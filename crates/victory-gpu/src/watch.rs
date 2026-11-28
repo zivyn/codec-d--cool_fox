@@ -3778,7 +3778,10 @@ pub mod mapping_stats {
             let s = &SITES[slot];
             let mut held = s[0].load(Relaxed);
             if held == 0 {
-                held = s[0].compare_exchange(0, key, Relaxed, Relaxed).unwrap_or(key);
+                held = match s[0].compare_exchange(0, key, Relaxed, Relaxed) {
+                    Ok(_) => key,
+                    Err(now) => now,
+                };
             }
             if held == key {
                 s[1].fetch_add(1, Relaxed);

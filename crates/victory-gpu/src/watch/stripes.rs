@@ -121,6 +121,17 @@ fn wait(word: &AtomicU32, seen: u32) {
     }
 }
 
+/// A wait of half a minute in a test is a deadlock: said, with where the waiter came from, and the process ends.
+#[cfg(test)]
+fn stuck(since: &mut Option<std::time::Instant>, what: &str, word: &AtomicU32) {
+    let began = *since.get_or_insert_with(std::time::Instant::now);
+    if began.elapsed() > std::time::Duration::from_secs(30) {
+        eprintln!("the stripes' lock is stuck in {what}: its word is {:#x}
+{}", word.load(Relaxed), std::backtrace::Backtrace::force_capture());
+        std::process::exit(102);
+    }
+}
+
 fn wake(word: &AtomicU32) {
     // SAFETY: wakes the threads that wait on the word.
     unsafe { WakeByAddressAll(word.as_ptr().cast_const().cast()) };
@@ -145,9 +156,13 @@ impl Cell {
     }
 
     fn read(&self) {
+        #[cfg(test)]
+        let mut since = None;
         loop {
             let now = self.0.load(Relaxed);
             if now & (WRITER | PENDING) != 0 {
+                #[cfg(test)]
+                stuck(&mut since, "a read", &self.0);
                 wait(&self.0, now);
                 continue;
             }
@@ -166,6 +181,8 @@ impl Cell {
 
     /// Alone. Only one thread at a time asks (the lock's writers' mutex).
     fn write(&self) {
+        #[cfg(test)]
+        let mut since = None;
         self.0.fetch_or(PENDING, Relaxed);
         loop {
             let now = self.0.load(Relaxed);
@@ -176,6 +193,8 @@ impl Cell {
                 }
                 continue;
             }
+            #[cfg(test)]
+            stuck(&mut since, "a change", &self.0);
             wait(&self.0, now);
         }
     }

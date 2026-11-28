@@ -73,12 +73,14 @@ impl Now {
 #[derive(Default)]
 pub(super) struct Memo {
     slots: Vec<Ready>,
-    /// Asked and skipped, for a slot read in place and for a table the list made before.
-    counts: [u64; 4],
+    /// Asked and skipped, for a slot read in place and for a table the list made before; then the tables a
+    /// draw's stages ask for: made now, the slots of those, found made before, of those skipped whole; and the entries
+    /// read in place of any kind.
+    counts: [u64; 9],
 }
 
 /// Asked and skipped, per frame, of all lists: [`Memo::counts`].
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 impl Memo {
     fn slot(handle: u64) -> usize {
@@ -100,6 +102,11 @@ impl Memo {
             self.counts[if direct { 1 } else { 3 }] += 1;
         }
         same.then_some(r.depth)
+    }
+
+    /// `by` more of count `i` ([`Memo::counts`]).
+    pub(super) fn count(&mut self, i: usize, by: u64) {
+        self.counts[i] += by;
     }
 
     pub(super) fn note(&mut self, r: Ready) {
@@ -127,13 +134,19 @@ impl Drop for Memo {
 
 /// With the frame line: the entries asked for and skipped per frame over `frames`.
 pub(crate) fn line(frames: f64) {
-    let [direct, direct_skipped, known, known_skipped] = [0, 1, 2, 3].map(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64);
-    if direct + known == 0.0 {
+    let [direct, direct_skipped, known, known_skipped, made, slots, found, once, entries] =
+        [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64);
+    if direct + known + made + found + entries == 0.0 {
         return;
     }
     let share = |asked: f64, skipped: f64| if asked > 0.0 { 100.0 * skipped / asked } else { 0.0 };
     tracing::info!(
-        "table entries brought up to date per frame (VICTORY_TABLE_READY): {:.0} read in place, {:.0} skipped ({:.0}%); {:.0} in tables made before, {:.0} skipped ({:.0}%)",
+        "tables of the draws per frame: {:.0} made afresh ({:.1} slots each), {:.0} found made before ({:.0} of them left out whole), {:.0} entries read in place;          shader views brought up to date again (VICTORY_TABLE_READY): {:.0} read in place, {:.0} skipped ({:.0}%); {:.0} in tables made before, {:.0} skipped ({:.0}%)",
+        made / frames,
+        if made > 0.0 { slots / made } else { 0.0 },
+        found / frames,
+        once / frames,
+        entries / frames,
         direct / frames,
         direct_skipped / frames,
         share(direct, direct_skipped),

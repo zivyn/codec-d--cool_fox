@@ -4337,6 +4337,7 @@ impl State {
         };
         // A shader view this list brought up to date for the same record, with nothing changed since, and the
         // host's slot still made from it: not gone through again (`VICTORY_TABLE_READY`).
+        self.ready.count(8, 1);
         let memo = memo && u.kind == ResourceType::Srv;
         if memo
             && let Some(key) = host.mirror_known(index, handle)
@@ -4484,9 +4485,11 @@ impl State {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
+                    self.ready.count(7, 1);
                     made.push((slot, first * 32));
                     continue;
                 }
+                self.ready.count(6, 1);
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
@@ -4552,6 +4555,8 @@ impl State {
             if crate::list::replay::on() {
                 crate::list::replay::table(key.0 ^ u64::from(key.1).rotate_left(48) ^ key.2.rotate_left(17));
             }
+            self.ready.count(4, 1);
+            self.ready.count(5, u64::from(n));
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));

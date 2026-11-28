@@ -275,7 +275,7 @@ impl Lock {
     }
 
     pub(super) fn try_read_all(&self) -> Option<Held<'_>> {
-        self.all.try_read().then_some(Held { lock: self, mask: None })
+        self.all.try_read().then(|| Held { lock: self, mask: None })
     }
 
     /// `all` and the stripes of `mask`, alone.

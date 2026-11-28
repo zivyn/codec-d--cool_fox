@@ -152,23 +152,89 @@ fn mirror(handle: u64) {
     // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
     // the `SHADER_HEAPS` lock we hold here.
     let heap = unsafe { &*(at as *const Heap) };
+    mirror_in(heap, handle, mirror_fast());
+}
+
+/// What [`mirror`] does for `handle` once its heap is found (held alive by the caller). With `fast` a heap whose
+/// host heap is made is not asked through the lock of the slots written before it was: they were all replayed
+/// when it was published.
+#[cfg(windows)]
+fn mirror_in(heap: &Heap, handle: u64, fast: bool) {
     let Some(index) = heap.index(handle) else {
         return;
     };
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-    match heap.host.get() {
-        None => pending.push(index),
-        Some(host) => {
-            drop(pending);
-            if let Some(host) = host {
-                // SAFETY: the handle is a descriptor slot in title memory.
-                if !heap.samplers() && unsafe { (handle as *const u32).read_unaligned() } == VIEW_TAG {
-                    host.usage().written(index, host.count());
+    let host = if fast { heap.host.get() } else { None };
+    let host = match host {
+        Some(host) => host,
+        None => {
+            let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+            match heap.host.get() {
+                None => {
+                    pending.push(index);
+                    return;
                 }
-                host.mirror(index, handle, false);
+                Some(host) => {
+                    drop(pending);
+                    host
+                }
             }
         }
+    };
+    if let Some(host) = host {
+        // SAFETY: the handle is a descriptor slot in title memory.
+        if !heap.samplers() && unsafe { (handle as *const u32).read_unaligned() } == VIEW_TAG {
+            host.usage().written(index, host.count());
+        }
+        host.mirror(index, handle, false);
     }
+}
+
+/// [`mirror`] for `count` descriptors `step` bytes apart from `handle`: with `VICTORY_MIRROR_FAST` the heap is found
+/// once for the run (and the host heap's slots are not asked through the lock of the pending ones), not once for each.
+#[cfg(windows)]
+fn mirror_range(handle: u64, count: u64, step: u64) {
+    mirror_range_with(handle, count, step, mirror_fast());
+}
+
+#[cfg(windows)]
+fn mirror_range_with(handle: u64, count: u64, step: u64, fast: bool) {
+    if count == 0 {
+        return;
+    }
+    if count == 1 || step == 0 || !fast {
+        for i in 0..count {
+            mirror(handle + i * step);
+        }
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut at = handle;
+    let end = handle.saturating_add(count * step);
+    while at < end {
+        let Some(&(_, heap_end, heap_at)) = heaps
+            .iter()
+            .find(|&&(start, end, _)| (start..end).contains(&at))
+        else {
+            // (Not in a heap of ours: nothing to make, and the next may be.)
+            at += step;
+            continue;
+        };
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes the `SHADER_HEAPS` lock held here.
+        let heap = unsafe { &*(heap_at as *const Heap) };
+        // The run of this heap: the descriptors that start in it.
+        let run_end = end.min(heap_end);
+        while at < run_end {
+            mirror_in(heap, at, true);
+            at += step;
+        }
+    }
+}
+
+/// Whether descriptors are mirrored by runs and without the lock of the pending ones once the host heap is made
+/// (`VICTORY_MIRROR_FAST=1`; live in an A/B).
+#[cfg(windows)]
+fn mirror_fast() -> bool {
+    crate::ab::live_flag!("VICTORY_MIRROR_FAST")
 }
 
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
@@ -1305,6 +1371,47 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     )
 }
 
+/// Whether a thread keeps the shapes it asked for ([`shape_known`]; `VICTORY_SHAPE_CACHE=1`, live in an A/B).
+fn shape_cache() -> bool {
+    crate::ab::live_flag!("VICTORY_SHAPE_CACHE")
+}
+
+/// Shapes a thread keeps: a number never changes once a shape has it (the table only grows), so what a thread
+/// found stays true. A direct-mapped table of 128 by a hash of the shape.
+const SHAPE_KEPT: usize = 128;
+
+type ShapeKept = [Option<(Shape, u32)>; SHAPE_KEPT];
+
+thread_local! {
+    static SHAPES_SEEN: std::cell::RefCell<ShapeKept> = const { std::cell::RefCell::new([const { None }; SHAPE_KEPT]) };
+}
+
+/// Where in [`ShapeKept`] `shape` goes (the top bits of a multiplicative hash of all its words).
+fn shape_slot(shape: &Shape) -> usize {
+    let mut h = u64::from(shape.0);
+    for &word in shape.1.iter().chain(shape.2.iter()) {
+        h = (h.rotate_left(5) ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    (h >> 57) as usize % SHAPE_KEPT
+}
+
+/// The number of `shape` (a new one if it has none), from what this thread kept when it can: the table of shapes
+/// is asked for each view of placed memory the title makes, from several threads, under one lock.
+fn shape_known(shape: &Shape) -> Option<u32> {
+    let slot = shape_slot(shape);
+    let kept = SHAPES_SEEN.with_borrow(|seen| match &seen[slot] {
+        Some((kept, number)) if kept == shape => Some(*number),
+        _ => None,
+    });
+    if kept.is_some() {
+        return kept;
+    }
+    let known = views_read().shape_index.get(shape).copied();
+    let number = known.or_else(|| views_write().shape(*shape))?;
+    SHAPES_SEEN.with_borrow_mut(|seen| seen[slot] = Some((*shape, number)));
+    Some(number)
+}
+
 /// The record words that name the view of placed memory at `address` with
 /// shape number `shape`.
 fn placed_words(shape: u32, address: u64) -> [u32; 2] {
@@ -1389,8 +1496,12 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
+                    let shape = if shape_cache() {
+                        shape_known(&shape)
+                    } else {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        known.or_else(|| views_write().shape(shape))
+                    };
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
@@ -1776,9 +1887,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
         #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
-        }
+        mirror_range(dst, u64::from(count), step);
     }
 }
 
@@ -2161,6 +2270,95 @@ mod tests {
         assert_eq!(view(s3), view(s1));
         assert_eq!(view(at(0) + 8), None);
         heap[0] = 0;
+    }
+
+    /// Mirroring a run of descriptors asks each slot of the run once, in order, whichever way it is done, and
+    /// leaves out what is not in the heap: before it, after it.
+    #[cfg(windows)]
+    #[test]
+    fn a_run_of_descriptors_is_mirrored_slot_by_slot_as_one_by_one() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 32,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: 32 * 32,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        let start = memory as u64;
+        let pending = || std::mem::take(&mut *heap(h).pending.lock().unwrap());
+        // Nothing written yet: the host heap is not made, so each slot waits in `pending`.
+        pending();
+        for (at, count, want) in [
+            (start + 5 * 32, 4u64, vec![5u32, 6, 7, 8]),
+            (start + 5 * 32, 1, vec![5]),
+            (start, 32, (0..32).collect()),
+            // Two slots before the heap, and two of it.
+            (start - 2 * 32, 4, vec![0, 1]),
+            // Two slots at the end, and two past it.
+            (start + 30 * 32, 4, vec![30, 31]),
+            (start + 33 * 32, 3, vec![]),
+        ] {
+            for fast in [false, true] {
+                mirror_range_with(at, count, 32, fast);
+                assert_eq!(pending(), want, "from {at:#x}, {count} slots, fast {fast}");
+            }
+        }
+        // The same for one at a time, as `copy_simple` did.
+        for i in 0..32 {
+            mirror(start + i * 32);
+        }
+        assert_eq!(pending(), (0..32).collect::<Vec<u32>>());
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// A shape a thread kept is the number the table gave it, for this thread and for another, and a new shape
+    /// gets a new number.
+    #[test]
+    fn the_shapes_a_thread_keeps_are_the_numbers_of_the_table() {
+        let shape = |seed: u32, unordered: bool| -> Shape {
+            (unordered, std::array::from_fn(|k| 0x5ee1_0000 + seed * 64 + k as u32), std::array::from_fn(|k| 0x7a71_0000 + seed + k as u32))
+        };
+        let numbers: Vec<u32> = (0..300)
+            .map(|n| shape_known(&shape(n, n % 2 == 0)).expect("room for shapes"))
+            .collect();
+        // 300 shapes through a table of 128 places: every one is found again, kept or not, with its number.
+        for round in 0..2 {
+            for (n, &number) in numbers.iter().enumerate() {
+                let n = n as u32;
+                assert_eq!(shape_known(&shape(n, n % 2 == 0)), Some(number), "round {round}");
+                assert_eq!(VIEWS.read().unwrap().shape_index.get(&shape(n, n % 2 == 0)), Some(&number));
+            }
+        }
+        let mut distinct = numbers.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 300, "a number for each shape");
+        let seen_elsewhere = std::thread::spawn(move || {
+            (0..300u32).map(|n| shape_known(&shape(n, n % 2 == 0))).collect::<Vec<_>>()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(seen_elsewhere, numbers.iter().map(|&n| Some(n)).collect::<Vec<_>>());
     }
 
     /// Constant buffer views are named whole in their records: any address

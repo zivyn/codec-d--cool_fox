@@ -169,6 +169,7 @@ switch is read.
 | `VICTORY_AMBIENT_AIR` | 1.5 | no | The multiple of the air's scattering bound of the stand-in (A: 1.5, B: the value; `=0` leaves the title's own air). |
 | `VICTORY_AMBIENT_DIRECTION` | 1.2 | no | The weight of the directional term of the stand-in's estimate (0 leaves the mean alone). |
 | `VICTORY_AMBIENT_GAIN` | 1 | no | Scales the light the indirect-light stand-in puts in (share, floor and constant); 1 changes nothing. |
+| `VICTORY_APU_ASYNC` | off | yes | The title's `XApuEnqueueCommand` queues the command to a thread of ours (`victory-apu`) and returns; the Opus packets are decoded there, in order, and a dequeue that finds no result with commands in the air waits up to `VICTORY_APU_ASYNC_WAIT_US` (300) for one. Off: decoded in the title's call, as before (perf/hle1). |
 | `VICTORY_ASK_ASIDE` | on (=0 turns off) | yes | Offers the write-watch asking to a side thread and joins it where it used to ask. |
 | `VICTORY_ASK_CACHE` | off | yes | Lets a thread remember more write-watch answers, including windows outside buffers. |
 | `VICTORY_ASK_EARLY` | off | yes | Milliseconds between rounds that ask early about pages the title wrote lately; unset is off. |
@@ -218,6 +219,7 @@ switch is read.
 | `VICTORY_MAPPING_STRIPES` | off | no | The readers' lock of title memory in stripes by address: a read in place and a change of mapping wait for each other only where their bytes can meet. Read once (process pairs, not the A/B). |
 | `VICTORY_LUX` | unset (the title's own) | no | A value from 1 to 1024 forced as the target of the title's lux block (its luminance passes and its composite's bloom scale read it); unset leaves the title's own range. |
 | `VICTORY_MAKE_ASIDE` | on (=0 turns off) | yes | Makes a buffer's copy aside from its lock; =0 makes it under the lock. |
+| `VICTORY_MIRROR_FAST` | off | yes | A run of descriptors the title copies (`CopyDescriptorsSimple`) finds its heap once, and a host heap that is made is not asked through the lock of the slots written before it was (perf/hle1). Off: one lookup and one lock for each descriptor. |
 | `VICTORY_ONE_CALL` | off | yes | A submission joined of several parts is given to the queue in one `ExecuteCommandLists` call (integ/validation-26). |
 | `VICTORY_ONE_PASS` | off | yes | Prepare a submission from one pass over the steps instead of four walks. |
 | `VICTORY_OPEN_ONE_VIEW` | on (=0 turns off) | no | Open only the guarded block a write faults on instead of all views of it. |
@@ -247,6 +249,7 @@ switch is read.
 | `VICTORY_RESOLVE_WORKERS` | all but a quarter of the workers | no | How many workers make ray-tracing resolves at once with `VICTORY_RESOLVE_ASYNC` (`0`: every one). |
 | `VICTORY_SAME_RECORDS` | on (=0 turns off) | no | Skips writing records into title memory that already hold the same bytes. |
 | `VICTORY_SEND_COPYQ` | off | yes | Sends submission bytes over the bus on a copy queue. |
+| `VICTORY_SHAPE_CACHE` | off | yes | A thread keeps the numbers of the shapes of placed views it asked for (128 places), so a view of placed memory is named without the table's lock and its tree (perf/hle1). Off: asked of the table each time. |
 | `VICTORY_SNAP_ASIDE` | on (=0 turns off) | yes | Gives snapshots to kept threads and waits for them before sending, saving about 3.5 ms. |
 | `VICTORY_STAGE_A` | off | yes | Offers the next submission's refreshes before the steps of the one being prepared. |
 | `VICTORY_STAGE_A_DEEP` | off | yes | (integ/validation-23) Also refreshes the copies of the entry after the next while the next is prepared. |
@@ -320,6 +323,8 @@ translation of shaders.
 | `VICTORY_AMBIENT_AIR` | 1.5 | text |  | live |  | Multiple of the air's scattering for the stand-in light, with optional max:level cap; the multiple is live in the A/B (`=0`: the title's own air, no bound). |
 | `VICTORY_AMBIENT_DIRECTION` | 1.2 | number |  | live |  | Weight of the directional (first-order) term of the stand-in's estimate; 0 leaves the mean alone. |
 | `VICTORY_AMBIENT_GAIN` | 1 | number |  | live |  | Scales the light the indirect-light stand-in puts in (share, floor and constant); 1 changes nothing. |
+| `VICTORY_APU_ASYNC` | off | flag |  | live |  | The audio decoder's commands are decoded by a thread of ours, in order, and the title's call returns at once; a dequeue waits `VICTORY_APU_ASYNC_WAIT_US` (300) for a result of a command in the air. |
+| `VICTORY_APU_ASYNC_WAIT_US` | 300 | number |  |  |  | Microseconds a dequeue that finds no result waits for one while commands are being decoded (`VICTORY_APU_ASYNC`); 0: not at all (the title polls). |
 | `VICTORY_AMBIENT_RT` | off | flag |  |  |  | Lets the stand-in run as a floor under the title's own traced light while the structure builder lights (needs `VICTORY_BVH_BUILDER=1`); what the program left is kept up to 64 times the estimate. |
 | `VICTORY_AMBIENT_SHADE` | 1.0,0.6 | list |  |  |  | Strength and radius in metres of the creases' shade in the stand-in light. |
 | `VICTORY_AMBIENT_TRUST` | 4 | number |  |  |  | Bounds what the title's own program left by this multiple of the estimate; 0 drops it. |
@@ -597,6 +602,7 @@ translation of shaders.
 | `VICTORY_MAP_FRESH` | off | flag |  |  |  | Gives pages the guest commits one at a time their own mapping, not a shared one. |
 | `VICTORY_MAP_LEAN` | on (=0 turns off) | flag |  |  |  | When a page is both committed and mapped to the GPU, do each step once instead of twice. |
 | `VICTORY_MAP_THREADS` | on, 1 | number |  |  |  | Threads that map a group of pages side by side; auto picks 1 or 16 by load. |
+| `VICTORY_MIRROR_FAST` | off | flag |  | live |  | Descriptors the title copies are mirrored by runs, without the lock of the pending slots once the host heap is made. |
 | `VICTORY_MASK_NUMBERS` | on (=0 turns off) | flag | yes |  |  | In the retry translation of a program refused for a mask read as data, allow mask numbers. |
 | `VICTORY_MASK_WHY` | off | flag |  |  |  | Prints why a mask has no value of its own, for finding mask refusals. |
 | `VICTORY_MEMORY_CARD_MB` | 4096 | number |  |  |  | Most MiB of title memory kept by address on the card before falling back to PC memory. |
@@ -740,6 +746,7 @@ translation of shaders.
 | `VICTORY_SEND_COPYQ` | off | flag |  | live |  | Sends submission bytes over the bus on a copy queue. |
 | `VICTORY_SEND_COPYQ_MB` | 64 | number |  |  |  | Most video memory in MB the copy-queue stages take together. |
 | `VICTORY_SEND_COPYQ_MIN_KB` | 512 | number |  |  |  | Least a submission must send, in KiB, to use a copy-queue stage. |
+| `VICTORY_SHAPE_CACHE` | off | flag |  | live |  | A thread keeps the numbers of placed views' shapes it asked for; no lock, no tree walk for a shape seen. |
 | `VICTORY_SEND_OWN` | on (=0 turns off) | flag |  |  |  | Takes the bytes a submission sends into memory of its own when it is prepared. |
 | `VICTORY_SEND_SPARE_MB` | 768 (256 with VICTORY_SEND_BAR=1); lean 128 | number |  |  |  | Megabytes of send memory kept while no submission holds it. |
 | `VICTORY_SHADER_CENSUS` | off | path |  |  |  | Appends a line of instruction counts per emitted program to the given file. |

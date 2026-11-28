@@ -39,6 +39,7 @@
 pub(crate) mod abi;
 mod budget;
 pub mod choose;
+pub(crate) mod composite;
 mod diag;
 pub mod plan;
 
@@ -1583,9 +1584,10 @@ pub fn upscaler_destroyed(context: usize) {
 /// frame 3 on in the 1440p runs with DLSS; `draw::State::native_frontend_viewport`
 /// (DexNom's) names the same draw.
 ///
-/// The two hashes (vertex, pixel) are not in the repository: they come from
-/// `VICTORY_INTERFACE_COMPOSITE=<vertex>,<pixel>` (unset: no draw is taken
-/// for the composite, so no colour without the interface is copied).
+/// The two hashes (vertex, pixel) are not in the repository: they may come
+/// from `VICTORY_INTERFACE_COMPOSITE=<vertex>,<pixel>`. Unset, the draw is
+/// found by its shape ([`composite::classify`]); `=0` takes no draw for the
+/// composite, so no colour without the interface is copied.
 fn interface_composite() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
@@ -1593,6 +1595,12 @@ fn interface_composite() -> &'static [String] {
         let hashes: Vec<String> = text.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect();
         if hashes.len() == 2 { hashes } else { Vec::new() }
     })
+}
+
+/// What the variable asks of the search for the composite, read once.
+fn composite_search() -> composite::Search {
+    static SEARCH: OnceLock<composite::Search> = OnceLock::new();
+    *SEARCH.get_or_init(|| composite::search_of(std::env::var("VICTORY_INTERFACE_COMPOSITE").ok().as_deref()))
 }
 
 /// Whether `has` holds for every one of `hashes`, none being no match.
@@ -1757,6 +1765,35 @@ static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 // draws, those after a copy in their list, draws of other pipelines into a
 // presented texture.
 static HUD_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Over the whole run: copies recorded, presents with frame generation on
+/// (and the interface not a plane) that had none.
+static HUD_EVER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The presents without a copy, none made yet, after which the search for the
+/// composite says it found nothing.
+const NO_COPY_AFTER: u64 = 120;
+
+/// Whether the search for the composite has found nothing after `missing`
+/// presents that had no copy (`copies` made so far).
+fn no_copy_due(missing: u64, copies: u64) -> bool {
+    missing == NO_COPY_AFTER && copies == 0
+}
+
+/// At a present with no copy: after [`NO_COPY_AFTER`] of them with none ever
+/// made, once, what was searched for and that the run goes on without it.
+fn no_copy_note(missing: u64, copies: u64) {
+    if !no_copy_due(missing, copies) {
+        return;
+    }
+    let how = match composite_search() {
+        composite::Search::Shape => "no draw into a presented texture has the shape of the interface composite (one triangle blending an interface-sized 8-bit texture over the frame; the pipelines that draw there are named above with the fact that rules each out)",
+        composite::Search::Hashes => "the pipeline VICTORY_INTERFACE_COMPOSITE names did not draw into a presented texture",
+        composite::Search::Off => "VICTORY_INTERFACE_COMPOSITE=0 takes no draw for it",
+    };
+    tracing::info!(
+        presents = missing,
+        "DLSS Frame Generation: no colour without the interface is copied: {how}; frame generation goes on without it, so the generated frames carry the interface with the scene (VICTORY_FRAMEGEN_HUDLESS=0 hides this)"
+    );
+}
 const HUD_COPIES: usize = 0;
 const HUD_TAGGED: usize = 1;
 const HUD_MISSING: usize = 2;
@@ -1777,19 +1814,44 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// the colour without the interface. One copy a list. Other pipelines that
 /// draw into a presented texture are named in the log once each: the
 /// interface is in the copy if one of them draws it before the composite.
+///
+/// The composite is the pipeline `VICTORY_INTERFACE_COMPOSITE` names, or,
+/// with it unset, the draw whose shape `facts` (what the draw state says of
+/// this draw, asked for only for a triangle) gives it ([`composite::classify`]).
 pub(crate) fn before_target_draw(
     list: &crate::host::HostList,
     target: crate::object::This,
     pipeline: &crate::pipeline::host::HostPipeline,
     triangle: bool,
+    facts: impl FnOnce() -> composite::Facts,
 ) {
+    let search = composite_search();
+    if search == composite::Search::Off {
+        return;
+    }
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
         return;
     }
-    let composite = triangle && is_pair(interface_composite(), |hash| pipeline.stages.iter().any(|s| s.shader.hash == hash));
-    if !composite {
+    let mut seen_facts = None;
+    let mut found = if search == composite::Search::Hashes {
+        let by_hashes = triangle && is_pair(interface_composite(), |hash| pipeline.stages.iter().any(|s| s.shader.hash == hash));
+        by_hashes.then_some("the pipeline named by VICTORY_INTERFACE_COMPOSITE")
+    } else {
+        None
+    };
+    let mut miss = None;
+    if search == composite::Search::Shape && triangle {
+        let drawn = facts();
+        match composite::classify(&drawn) {
+            Ok(how) => found = Some(how.text()),
+            Err(why) => miss = Some(why.text()),
+        }
+        seen_facts = Some(drawn);
+    }
+    let is_composite = found.is_some();
+    if !is_composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Relaxed);
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         let key = std::ptr::from_ref(pipeline) as usize;
@@ -1800,6 +1862,8 @@ pub(crate) fn before_target_draw(
                 pipeline = %pipeline.name,
                 state = %pipeline.state,
                 triangle,
+                not_the_composite = miss.unwrap_or("not asked for by its shape"),
+                facts = ?seen_facts,
                 after_the_copy_in_its_list = list.hudless() != 0,
                 "DLSS Frame Generation: this pipeline draws into the texture the title presents (the scene's composite does; an interface drawn here before the interface composite would be in the colour without the interface)"
             );
@@ -1830,6 +1894,7 @@ pub(crate) fn before_target_draw(
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Relaxed);
+    HUD_EVER[0].fetch_add(1, Relaxed);
     spent(T_COPY, began);
     // SAFETY: a live texture.
     let desc = unsafe { texture.GetDesc() };
@@ -1840,6 +1905,8 @@ pub(crate) fn before_target_draw(
         format = desc.Format.0,
         pipeline = %pipeline.name,
         state = %pipeline.state,
+        found = found.unwrap_or_default(),
+        facts = ?seen_facts,
         "DLSS Frame Generation: the colour without the interface is copied in front of the title's interface composite (first time)"
     );
 }
@@ -2034,12 +2101,21 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             (depth.tagged(), abi::BUFFER_DEPTH, camera.render),
             (motion.tagged(), abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
         ];
+        let interface_size = planes.overlay.map(|(over, _)| {
+            // SAFETY: a live texture.
+            let desc = unsafe { over.GetDesc() };
+            [desc.Width, u64::from(desc.Height)]
+        });
         // Two planes: the scene is the colour without the interface, the
         // interface plane its colour and alpha (premultiplied, as `compose`
         // blends it).
         if let Some((over, over_state)) = planes.overlay {
             resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
             resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
+            once!(
+                info,
+                "DLSS Frame Generation: the title's interface is a plane of its present (Series S): the scene plane is tagged as the colour without the interface and the interface plane as the interface, so no copy is taken and none is needed"
+            );
         } else if let Some(copy) = &hudless {
             // One plane with the interface drawn into it: the copy taken in
             // front of the interface composite (ours, always a copy's
@@ -2049,6 +2125,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             HUD_COUNTS[HUD_TAGGED].fetch_add(1, Relaxed);
         } else if hudless_wanted() {
             HUD_COUNTS[HUD_MISSING].fetch_add(1, Relaxed);
+            no_copy_note(HUD_EVER[1].fetch_add(1, Relaxed) + 1, HUD_EVER[0].load(Relaxed));
         }
         let tags: Vec<abi::ResourceTag> = resources
             .iter_mut()
@@ -2067,6 +2144,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             output = ?camera.output,
             back_buffer = ?planes.size,
             interface_plane = planes.overlay.is_some(),
+            interface_size = ?interface_size,
             interface_free_copy = hudless.is_some(),
             depth_state = format_args!("{:#x}", resources[0].0.state),
             motion_state = format_args!("{:#x}", resources[1].0.state),
@@ -2752,7 +2830,18 @@ mod failing_tests {
 
 #[cfg(test)]
 mod composite_tests {
-    use super::is_pair;
+    use super::{is_pair, no_copy_due};
+
+    #[test]
+    fn the_search_says_it_found_nothing_once_after_a_while_with_no_copy_ever() {
+        assert!(!no_copy_due(1, 0));
+        assert!(!no_copy_due(119, 0));
+        assert!(no_copy_due(120, 0));
+        // Once: the count passes the mark.
+        assert!(!no_copy_due(121, 0));
+        // A copy was made: nothing to say.
+        assert!(!no_copy_due(120, 1));
+    }
 
     #[test]
     fn the_composite_is_a_pipeline_with_both_stages_and_none_when_unset() {

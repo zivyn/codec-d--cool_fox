@@ -4786,7 +4786,83 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::streamline::before_target_draw(list, target as This, p, triangle);
+        crate::streamline::before_target_draw(list, target as This, p, triangle, || self.composite_facts(p, target as This));
+    }
+
+    /// What this state says of the draw that is about to go into the presented texture `target`, for the search of
+    /// the interface composite by its shape ([`crate::streamline::composite::classify`]): the target and its
+    /// viewport, the pipeline's blend, what its pixel stage reads and the texture it reads, and whether the first
+    /// root table has the frontend's canvas projection.
+    fn composite_facts(&self, pipeline: &HostPipeline, target: This) -> crate::streamline::composite::Facts {
+        use crate::streamline::composite::{Facts, Reads, Tex};
+        let tex = |resource: &ID3D12Resource| {
+            // SAFETY: a live texture.
+            let d = unsafe { resource.GetDesc() };
+            Tex {
+                width: d.Width,
+                height: d.Height,
+                format: d.Format.0,
+                flat: d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && d.DepthOrArraySize == 1
+                    && d.MipLevels == 1
+                    && d.SampleDesc.Count == 1,
+            }
+        };
+        let target = crate::resource::host_resource(target);
+        let mut ps = Reads::default();
+        let mut source = None;
+        let mut source_is_target = false;
+        if let Some(stage) = pipeline.stages.iter().find(|stage| stage.shader.stage == "pixel") {
+            for u in &stage.translated().used {
+                match u.kind {
+                    ResourceType::Srv => {
+                        ps.srvs += 1;
+                        // (The first one: more than one is not the composite anyway.)
+                        if source.is_none()
+                            && u.root == RootType::Table
+                            && let Some(Root::Table(table)) = self.graphics.get(usize::from(u.slot))
+                            && let Some(View::Shader(resource, _)) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                            && let Some(texture) = crate::resource::host_resource(resource as This)
+                        {
+                            source_is_target = target.is_some_and(|t| t.as_raw() == texture.as_raw());
+                            source = Some(tex(texture));
+                        }
+                    }
+                    ResourceType::Sampler => ps.samplers += 1,
+                    ResourceType::Cbv => ps.cbvs += 1,
+                    ResourceType::Uav => ps.uavs += 1,
+                    ResourceType::Other(_) => {}
+                }
+            }
+        }
+        Facts {
+            triangle: true,
+            targets: self.targets.len(),
+            depth: self.depth != 0,
+            target: target.map(tex),
+            viewport: match self.viewports.as_slice() {
+                [v] => Some([v.TopLeftX, v.TopLeftY, v.Width, v.Height]),
+                _ => None,
+            },
+            blend: pipeline.blend,
+            ps,
+            source,
+            source_is_target,
+            canvas_projection: self.canvas_projection_bound(),
+        }
+    }
+
+    /// Whether the first root table of the graphics state holds the legacy canvas's projection: a 480-byte
+    /// constant buffer behind its descriptor at +64 bytes, whose matrix at +64 bytes is exactly [`legacy_canvas`].
+    fn canvas_projection_bound(&self) -> bool {
+        let Some(Root::Table(table)) = self.roots_ref(false).first() else {
+            return false;
+        };
+        let Some(View::Constant(address, 480)) = table.checked_add(64).and_then(crate::descriptor::view) else {
+            return false;
+        };
+        let mut matrix = [0u8; 64];
+        address.checked_add(64).is_some_and(|at| crate::host::read_into(at as *const u8, &mut matrix)) && legacy_canvas(&matrix)
     }
 
     /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
@@ -4816,14 +4892,7 @@ impl State {
         if !crate::streamline::composite_wanted(|hash| pipeline.stages.iter().any(|stage| stage.shader.hash == hash)) {
             return None;
         }
-        let Root::Table(table) = self.roots_ref(false).first()? else {
-            return None;
-        };
-        let View::Constant(address, 480) = crate::descriptor::view(table.checked_add(64)?)? else {
-            return None;
-        };
-        let mut matrix = [0u8; 64];
-        if !crate::host::read_into(address.checked_add(64)? as *const u8, &mut matrix) || !legacy_canvas(&matrix) {
+        if !self.canvas_projection_bound() {
             return None;
         }
         static FIRST: std::sync::Once = std::sync::Once::new();

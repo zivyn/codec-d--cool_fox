@@ -4,8 +4,8 @@
 //! `texture_at(address, description)` is asked for every view of a texture the title placed (not made as an object), by the
 //! eight threads that translate lists, each time through one mutex and a search of a map by (address, fourteen words).
 //! What it answers does not change: a placed texture's resource is made once, put in the map, kept for the run and never
-//! taken out. So a thread that was answered once may answer the same ask itself, from a table of 512 slots by a hash of the
-//! ask, with nothing to invalidate. (An ask that is not answered, a buffer's or one the host refused, is not remembered.)
+//! taken out. So a thread that was answered once may answer the same ask itself, from a table of 512 slots in pairs by a
+//! hash of the ask, with nothing to invalidate. (An ask that is not answered, a buffer's or one the host refused, is not remembered.)
 
 /// A thread's slots.
 const SLOTS: usize = 512;
@@ -32,14 +32,19 @@ impl Recent {
         (h >> 32) as usize % SLOTS
     }
 
-    /// The resource this thread was answered for the ask, if it was and it was the same ask.
+    /// The resource this thread was answered for the ask, if it was and it was the same ask: it is in one of the two
+    /// slots of its pair.
     #[inline]
     pub(crate) fn get(&self, address: u64, desc: &[u32; 14]) -> Option<usize> {
-        let &(a, d, resource) = self.slots.get(Self::at(address, desc))?;
-        (resource != 0 && a == address && d == *desc).then_some(resource)
+        let first = Self::at(address, desc);
+        [first, first ^ 1].into_iter().find_map(|at| {
+            let &(a, d, resource) = self.slots.get(at)?;
+            (resource != 0 && a == address && d == *desc).then_some(resource)
+        })
     }
 
-    /// The ask was answered with `resource` (not 0).
+    /// The ask was answered with `resource` (not 0). It takes the first slot of its pair; what that held goes to the
+    /// second (and what the second held is let go).
     pub(crate) fn put(&mut self, address: u64, desc: &[u32; 14], resource: usize) {
         if resource == 0 {
             return;
@@ -47,7 +52,18 @@ impl Recent {
         if self.slots.is_empty() {
             self.slots = vec![(0, [0; 14], 0); SLOTS];
         }
-        self.slots[Self::at(address, desc)] = (address, *desc, resource);
+        let first = Self::at(address, desc);
+        let second = first ^ 1;
+        let is = |slot: &Slot| slot.2 != 0 && slot.0 == address && slot.1 == *desc;
+        let held = self.slots[first];
+        // What the first held, if it is another ask, goes to the second (the second's own goes); if it is this ask or
+        // nothing, the second holds no copy of this ask.
+        if held.2 != 0 && !is(&held) {
+            self.slots[second] = held;
+        } else if is(&self.slots[second]) {
+            self.slots[second] = (0, [0; 14], 0);
+        }
+        self.slots[first] = (address, *desc, resource);
     }
 }
 
@@ -127,7 +143,43 @@ mod tests {
             };
             assert_eq!(by_cache, by_map);
         }
-        assert!(maps < asks / 2, "{maps} of {asks} asks reached the map");
+        // (A fifth of the asks are new ones, each in the slots of its texture's pair: they all miss and push out.)
+        assert!(maps < asks * 3 / 4, "{maps} of {asks} asks reached the map");
+    }
+
+    /// Asks that are fewer than the slots mostly stay: 120 textures in 256 pairs reach the map a few times each at most.
+    #[test]
+    fn what_fits_stays() {
+        let mut recent = Recent::new();
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let textures: Vec<(u64, [u32; 14])> = (0..120u64)
+            .map(|i| {
+                let mut d = [0u32; 14];
+                for w in d.iter_mut() {
+                    *w = (next() >> 20) as u32;
+                }
+                (0x3000_0000 + i * 0x2_0000, d)
+            })
+            .collect();
+        let (mut maps, mut asks) = (0u32, 0u32);
+        for _ in 0..50_000 {
+            let (address, desc) = textures[(next() % 120) as usize];
+            asks += 1;
+            match recent.get(address, &desc) {
+                Some(r) => assert_eq!(r, address as usize ^ 0x55),
+                None => {
+                    maps += 1;
+                    recent.put(address, &desc, address as usize ^ 0x55);
+                }
+            }
+        }
+        assert!(maps < asks / 5, "{maps} of {asks} asks reached the map");
     }
 
     /// An ask that was not answered is not kept, and a slot taken by another ask is the other's.

@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
+mod lux;
+#[cfg(windows)]
 mod bufscan;
 mod asked;
 mod changes;
@@ -102,6 +104,8 @@ mod sizes;
 #[cfg(windows)]
 mod pagedrive;
 #[cfg(windows)]
+mod propcount;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod standin;
@@ -118,6 +122,8 @@ mod switch;
 pub use switch::on as env_on;
 #[cfg(windows)]
 pub mod ab;
+mod opcost;
+mod viewat;
 #[cfg(windows)]
 mod echo;
 #[cfg(windows)]
@@ -150,6 +156,13 @@ pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
+/// Whether `VICTORY_WAIT_NICE` is on now (`VICTORY_AB` may flip it while the title runs): the loader asks, at each pass of
+/// a wait loop of the title's (`victory_loader::wait_nice_from`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn wait_nice_now() -> bool {
+    ab::live_flag!("VICTORY_WAIT_NICE")
+}
+
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {
@@ -166,6 +179,6 @@ pub use watch::mapping_stats;
 #[cfg(windows)]
 pub use watch::{
     Remapping, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_unpin_wait, title_memory_written,
     writing as kernel_will_write,
 };

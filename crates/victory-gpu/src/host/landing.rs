@@ -912,6 +912,7 @@ impl Host {
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
                     if let Some((compute, value)) = behind_compute {
+                        spans::wait_seen(spans::wait_site::LANDING);
                         queue.Wait(compute, value)?;
                     }
                     queue.ExecuteCommandLists(&lists);
@@ -927,6 +928,7 @@ impl Host {
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((compute, value)) = behind_compute {
+                    spans::wait_seen(spans::wait_site::LANDING);
                     self.queue.Wait(compute, value)?;
                 }
                 self.queue.ExecuteCommandLists(&lists);
@@ -954,6 +956,12 @@ impl Host {
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
+        }
+        crate::propcount::fetched(&pieces);
+        // Pieces nothing but the title's CPU can read stay on the card (`VICTORY_LAND_OWN`): their bytes are kept,
+        // their pages guarded, and they land if anything reads or writes one.
+        if land::own::on() && land::on() && check.is_none() {
+            pieces = land::own::offer(std::mem::take(&mut pieces), data, after);
         }
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
@@ -1091,6 +1099,10 @@ impl Host {
         // What an earlier landing still owes is in before this one begins, and
         // so before any signal behind it is told.
         crate::land::owed::finish_all();
+        // The switch that keeps pieces on the card was turned off (`VICTORY_AB`): what is kept lands now.
+        if !crate::land::own::on() && crate::land::owed::kept_count() > 0 {
+            crate::land::owed::finish_kept();
+        }
         let landing = std::time::Instant::now();
         let _tail = crate::land::tail(tail);
         let (mut card_us, mut pc_us) = (0u64, 0u64);

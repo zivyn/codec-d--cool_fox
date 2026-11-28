@@ -473,6 +473,7 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    crate::opcost::line(frames);
     if !wanted() || !on() {
         return;
     }
@@ -486,6 +487,7 @@ pub(crate) fn line(frames: f64) {
         s[3]
     );
     crate::descriptor::host::view_cache_line(frames);
+    crate::descriptor::window::line(frames);
     super::replay::line(frames);
     crate::draw::state_filter_line(frames);
     crate::shadow::world_line(frames);

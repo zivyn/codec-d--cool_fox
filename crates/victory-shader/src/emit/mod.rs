@@ -155,12 +155,16 @@ mod sampler_table_tests;
 #[cfg(all(test, windows))]
 mod view_index_tests;
 #[cfg(all(test, windows))]
+mod bindless_tests;
+#[cfg(all(test, windows))]
 mod fuse_tests;
 #[cfg(all(test, windows))]
 mod loop_limit_tests;
 mod local_exit_form;
 #[cfg(all(test, windows))]
 mod local_exit_tests;
+#[cfg(all(test, windows))]
+mod loops_wave_tests;
 #[cfg(all(test, windows))]
 mod loop_note_tests;
 #[cfg(all(test, windows))]
@@ -186,9 +190,16 @@ pub use lower::fuse::{
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    FUSE_MEMBERS, FUSE_ROWS, FUSE_WIDTH, SLOT_FUSE, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_ROOT_VIEW_INDEX, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    FUSE_MEMBERS, FUSE_ROWS, FUSE_WIDTH, SLOT_FUSE, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, SLOT_VIEW_WINDOWS,
+    SLOT_WINDOWS_COUNT, USER_WINDOW_BASE, WINDOW_COPIES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_ROOT_VIEW_INDEX, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+
+/// Whether table buffers are read through windows (`VICTORY_BINDLESS_BUFFERS=1`): the host makes the table of
+/// windows for the shaders translated so.
+pub fn bindless_buffers() -> bool {
+    lower::bindless::on()
+}
 
 /// The loop limit without an override: 2^20 (the "no number given" value; the limits a
 /// program really gets are per stage, see [`loop_limit_for`]).
@@ -708,7 +719,7 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
 }
 
 /// A translated shader and what the host binds for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HostShader {
     pub stage: HwStage,
     /// The DXIL container, hashed as D3D12 expects.
@@ -731,6 +742,31 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// The table entries (root parameter, offset in dwords) the shader reads through the host's windows
+    /// alone (`VICTORY_BINDLESS_BUFFERS`): their views need not be made for it.
+    pub bindless: Vec<(u8, u32)>,
+}
+
+/// As the derive wrote it, but for `bindless`, which is named only when it holds something: `translate --list`
+/// hashes this text to say which programs a change touches, and a translation that has no entry there (any made
+/// without `VICTORY_BINDLESS_BUFFERS`) is what it was.
+impl std::fmt::Debug for HostShader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("HostShader");
+        d.field("stage", &self.stage)
+            .field("dxil", &self.dxil)
+            .field("user_data", &self.user_data)
+            .field("samplers", &self.samplers)
+            .field("static_samplers", &self.static_samplers)
+            .field("root_cbvs", &self.root_cbvs)
+            .field("root_srvs", &self.root_srvs)
+            .field("root_uavs", &self.root_uavs)
+            .field("root_indexed_views", &self.root_indexed_views);
+        if !self.bindless.is_empty() {
+            d.field("bindless", &self.bindless);
+        }
+        d.finish()
+    }
 }
 
 impl HostShader {
@@ -1462,8 +1498,103 @@ fn code_digits(c: &Container) -> String {
     blake3::hash(code).to_hex()[..8].to_owned()
 }
 
-/// The translated program, and the wave size it requires of the host.
+/// Which programs get the branches that close or leave their loops taken by each host wave
+/// together where cross-lane code depends on the wave ([`emit_program`]), `VICTORY_LOOPS_WAVE`:
+/// - `1`: console wave64 compute programs on a host of 32-lane waves;
+/// - `2`: every compute program;
+/// - unset or anything else: none (off);
+/// - with `VICTORY_LOOPS_WAVE_ONLY=<names>`: only the programs those names (words of the container,
+///   comma-separated) name.
+fn loops_wave(c: &Container, native: &NativeProgram) -> bool {
+    if native.stage != HwStage::Cs {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(mode) = TEST_LOOPS_WAVE.get() {
+        return mode == 2 || mode == 1 && native.wave64 && lower::host_max_wave() == 32;
+    }
+    let on = match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {
+        Some("2") => true,
+        Some("1") => native.wave64 && lower::host_max_wave() == 32,
+        _ => false,
+    };
+    // `VICTORY_LOOPS_WAVE_ONLY=<names>`: only the programs a word of whose container is one of the
+    // comma-separated names (as `VICTORY_WAVE_WIDE_FIRST` names them), to try the water's alone.
+    on && std::env::var("VICTORY_LOOPS_WAVE_ONLY").ok().is_none_or(|names| wide_first(c, &names))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's `VICTORY_LOOPS_WAVE`, for its thread only.
+    pub(super) static TEST_LOOPS_WAVE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`emit_program_plain`]; a program that comes out depending on the host's waves is
+/// translated once more with the per-lane branches that close or leave its loops taken by
+/// each host wave together ([`structure::structure_wide_host`]), and that translation is the
+/// one given if it needs no wider waves (`VICTORY_LOOPS_WAVE`, off by default).
+///
+/// Why: the lowering turns the console's wave loops into loops each lane leaves on its own,
+/// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
+/// that left a loop early run on as a wave of their own, so a ballot, a first-lane read or an
+/// exchange between the halves of a console wave behind the loop saw a part of the wave: in
+/// the water's tile generation (`GenerateTiles`: a loop over a tile's light slots, then a
+/// count of the lanes that found a local light and an atomic add of that count) the tiles with
+/// local lights never counted themselves in, their list stayed empty and those tiles of the
+/// water kept no light: dark rectangles beside lit objects.
+///
+/// (Ported from trustno1-coder/VIctory-NVIDIA, "Water light on, ...", GPL-3.0.)
 fn emit_program(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let first = emit_program_plain(c, native, p, st, io, res);
+    let Ok((_, Some(wave))) = &first else {
+        return first;
+    };
+    if !loops_wave(c, native) || !st.host_wide.is_empty() {
+        return first;
+    }
+    let loops = lower::loop_branches(p, st);
+    if loops.is_empty() {
+        return first;
+    }
+    let needs = lower::take_needs();
+    let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
+        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        emit_program_plain(c, native, p, &st, io, &res)
+    });
+    let why = crate::env_on("VICTORY_WAVE_WHY");
+    match again {
+        // (only a translation the host runs: one that still wants waves it has not is no better, and
+        // it would hide from the forms after it what the first one needed, [`lower::take_needs`])
+        Ok((shader, Some(w))) if w <= *wave && w <= lower::host_max_wave() => {
+            if why {
+                eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
+            }
+            lower::take_needs();
+            Ok((shader, Some(w)))
+        }
+        other => {
+            if why {
+                let what = match &other {
+                    Ok((_, w)) => format!("wave {w:?}"),
+                    Err(e) => e.to_string(),
+                };
+                eprintln!("WAVE-LOOPS not taken ({} loop branches): {what}", loops.len());
+            }
+            lower::set_needs(needs);
+            first
+        }
+    }
+}
+
+/// The translated program, and the wave size it requires of the host.
+fn emit_program_plain(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -1600,6 +1731,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        bindless: l.bindless,
     };
     Ok((shader, wave_size))
 }
@@ -2428,6 +2560,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            bindless: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2440,6 +2573,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                bindless: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3108,6 +3242,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            bindless: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3262,6 +3397,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                bindless: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3678,6 +3814,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            bindless: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

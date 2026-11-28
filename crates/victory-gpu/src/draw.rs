@@ -41,10 +41,13 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    // The descriptors only the program's windows read (`HostShader::bindless`): their views are not made for it
+    // (`VICTORY_BINDLESS_HOST=2`).
+    skip: Vec<u32>,
 }
 
 impl TablePlan {
-    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView]) -> Self {
+    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView], bindless: &[(u8, u32)]) -> Self {
         let mut slots: Vec<_> = used
             .iter()
             .filter(|u| u.root == RootType::Table)
@@ -61,6 +64,7 @@ impl TablePlan {
                 max_dword: 0,
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
+                skip: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
             })
             .collect();
@@ -82,6 +86,23 @@ impl TablePlan {
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
+            // A descriptor is skipped when every declaration at it is an SRV that only windows read.
+            let mut skip: Vec<u32> = group
+                .entries
+                .iter()
+                .filter(|u| u.kind == ResourceType::Srv && bindless.contains(&(u.slot, u.table_offset_dwords)))
+                .map(|u| u.table_offset_dwords / 8)
+                .collect();
+            skip.sort_unstable();
+            skip.dedup();
+            skip.retain(|&d| {
+                group
+                    .entries
+                    .iter()
+                    .filter(|u| u.table_offset_dwords / 8 == d)
+                    .all(|u| u.kind == ResourceType::Srv && bindless.contains(&(u.slot, u.table_offset_dwords)))
+            });
+            group.skip = skip;
         }
         Self { groups, direct }
     }
@@ -468,6 +489,9 @@ pub(crate) struct State {
     /// `(what, value)`, 0 for nothing known, and for its vertex and index buffers.
     root_shadow: [Vec<(u64, u64)>; 2],
     ia_shadow: IaShadow,
+    /// What [`state_filter`] said when this recording first asked: a recording keeps its mode to its end (the shadows
+    /// above say what the host list holds only if every call since the start was told to them).
+    filter: Option<u8>,
     /// Calls the filter looked at, issued and left out ([`CALLS`]), until the state is dropped.
     calls: [u64; 12],
     /// Tables made afresh in this list: (table, slot count, contents) → first
@@ -511,12 +535,16 @@ pub(crate) fn state_filter() -> u8 {
             return forced;
         }
     }
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_STATE_FILTER").as_deref() {
-        Ok("1") => 1,
-        Ok("2") => 2,
+    crate::ab::live_value!("VICTORY_STATE_FILTER", u8, filter_of)
+}
+
+/// What the text of `VICTORY_STATE_FILTER` (none when it is not set) comes to.
+fn filter_of(text: Option<&str>) -> u8 {
+    match text {
+        Some("1") => 1,
+        Some("2") => 2,
         _ => 0,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -571,11 +599,17 @@ impl Drop for State {
 }
 
 impl State {
+    /// The mode of the filter this recording runs by: [`state_filter`] as it was when it was first asked (the A/B may
+    /// flip it between recordings, never inside one).
+    fn filter_mode(&mut self) -> u8 {
+        *self.filter.get_or_insert_with(state_filter)
+    }
+
     /// Whether the host list is to be given `value` as `what` for root parameter `param`, because it has something else (or
     /// the filter is off): `what` is 1 for constants (`value` a hash of them), 2 a descriptor's address, 3 a table's
     /// handle; `kind` says which count it adds to.
     fn root_changed(&mut self, compute: bool, param: u32, what: u64, value: u64) -> bool {
-        let mode = state_filter();
+        let mode = self.filter_mode();
         if mode == 0 {
             return true;
         }
@@ -596,7 +630,7 @@ impl State {
 
     /// Whether the host list is to be given these vertex buffers (it has others, or the filter is off).
     fn vertex_changed(&mut self, views: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
-        let mode = state_filter();
+        let mode = self.filter_mode();
         if mode == 0 {
             return true;
         }
@@ -613,7 +647,7 @@ impl State {
 
     /// As [`State::vertex_changed`], for the index buffer.
     fn index_changed(&mut self, view: &D3D12_INDEX_BUFFER_VIEW) -> bool {
-        let mode = state_filter();
+        let mode = self.filter_mode();
         if mode == 0 {
             return true;
         }
@@ -630,7 +664,7 @@ impl State {
     fn set_user_data(&mut self, l: &ID3D12GraphicsCommandList, compute: bool, param: u32, values: &[u32]) {
         let quiet = self.fold_note(compute, param, values);
         // (With the filter: a hash of the dwords and their number says whether the list has them.)
-        let set = !quiet && (state_filter() == 0 || self.root_changed(compute, param, 1, constants_hash(values)));
+        let set = !quiet && (self.filter_mode() == 0 || self.root_changed(compute, param, 1, constants_hash(values)));
         // SAFETY: an open list; `values` covers the parameter.
         if set {
             unsafe {
@@ -646,7 +680,7 @@ impl State {
     /// The host list was given `values` for root parameter `param` without [`State::root_changed`] having been asked
     /// (the user data of the call that ended a run, set after it): the filter's record is what the list holds.
     fn root_told(&mut self, compute: bool, param: u32, values: &[u32]) {
-        if state_filter() == 0 {
+        if self.filter_mode() == 0 {
             return;
         }
         let shadow = &mut self.root_shadow[usize::from(compute)];
@@ -1590,7 +1624,15 @@ impl State {
     ) -> u32 {
         use victory_shader::emit::{
             USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_ROOT_VIEW_INDEX, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_WINDOW_BASE,
         };
+        if kind == USER_WINDOW_BASE {
+            // The run of the copies' raw views in the view heap (`descriptor::window`).
+            return match self.heaps[0] {
+                0 => 0,
+                h => crate::descriptor::heap(h as This).host().map_or(0, |host| host.window_base()),
+            };
+        }
         if kind == USER_ROOT_VIEW_INDEX {
             // Made by `bind` (`root_srv_index`) before it reads the dwords of the stage.
             return self.view_index.get(usize::from(slot)).copied().unwrap_or(0);
@@ -1947,6 +1989,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _time = crate::opcost::time(crate::opcost::Op::Bind);
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -2159,6 +2202,27 @@ impl State {
                                 }
                             }
                             None => once!("a shader inspects table view kinds without a view heap set"),
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_VIEW_WINDOWS {
+                        // Ours: the window of the buffer view at each slot of the view heap, for a shader that
+                        // reads the buffers of its tables through them.
+                        match self.heap_windows(list) {
+                            // SAFETY: an open list; the table lives as long as the heap the list holds.
+                            Some(gpu) => {
+                                if self.root_changed(compute, param, 2, gpu) {
+                                    // SAFETY: as above.
+                                    unsafe {
+                                        if compute {
+                                            l.SetComputeRootShaderResourceView(param, gpu);
+                                        } else {
+                                            l.SetGraphicsRootShaderResourceView(param, gpu);
+                                        }
+                                    }
+                                }
+                            }
+                            None => once!("a shader reads windows of buffer views from a view heap that has none"),
                         }
                         continue;
                     }
@@ -2661,6 +2725,25 @@ impl State {
         // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
         if list.first_use(gpu as usize | 2)
             && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
+    /// The GPU address of the bound view heap's table of windows by slot, which the list holds.
+    fn heap_windows(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.windows_gpu()?;
+        // Tag bit 3 (distinct from `heap_buffers`'s, `heap_strides`'s and `heap_view_addresses`'s).
+        if list.first_use(gpu as usize | 8)
+            && let Some(buffer) = host.windows_buffer()
         {
             list.keep(buffer);
         }
@@ -3644,6 +3727,34 @@ impl State {
         });
     }
 
+    /// `VICTORY_LUX` (`crate::lux`): before the title's program that moves its lux block runs, the ends of its
+    /// range are the wanted value, in the constants the program reads (title memory the title writes again
+    /// before the next frame's dispatch).
+    fn force_lux(&self, p: &HostPipeline) {
+        let Some(value) = crate::lux::forced() else {
+            return;
+        };
+        let Some(stage) = p.stages.first() else {
+            return;
+        };
+        for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table) {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
+                continue;
+            };
+            let needs = crate::lux::NEEDS;
+            if size >= needs && crate::texture::committed(address as *const u8, needs as usize) {
+                once!(value, "VICTORY_LUX: the range of the title's lux block is forced to a value");
+                // SAFETY: the constants are committed title memory of at least NEEDS bytes.
+                unsafe { crate::lux::force(address, value) };
+                return;
+            }
+        }
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
@@ -3690,6 +3801,9 @@ impl State {
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
             return;
+        }
+        if p.stages.first().is_some_and(|s| s.shader.lux) {
+            self.force_lux(p);
         }
         // The groups the dispatch runs (counted in threads: whole groups of them), for what its shaders can write.
         let groups = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
@@ -3771,7 +3885,7 @@ impl State {
             && let Some(role) = stage.shader.ambient
             && crate::ambient::wanted()
         {
-            let outcome = if crate::pipeline::builder_lights() {
+            let outcome = if crate::pipeline::builder_lights() && !crate::ambient::with_traced() {
                 Err(crate::ambient::BUILDER_RUNS)
             } else {
                 self.ambient(list, p, role)
@@ -4244,6 +4358,7 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        let _time = crate::opcost::time(crate::opcost::Op::Tables);
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4317,6 +4432,9 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
+            // The descriptors whose views this program leaves unmade (it reads them through windows): a table
+            // made so is not the one a program that reads their views is given.
+            let skip: &[u32] = if crate::descriptor::window::level() >= 2 { &group.skip } else { &[] };
             // The table and what its entries hold (record words).
             let key = {
                 let mut h = RecordHash::default();
@@ -4325,7 +4443,11 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                 }
-                (table, n, h.0)
+                let mut skipped = RecordHash::default();
+                for &d in skip {
+                    skipped.add([d, 0x5b1d_0001, 0]);
+                }
+                (table, n, h.0 ^ skipped.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
@@ -4415,14 +4537,15 @@ impl State {
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays). (With the filter the descriptors the views give are copied
             // together at the end.)
-            crate::descriptor::host::copies_hold(state_filter() == 1);
+            let filtering = self.filter_mode() == 1;
+            crate::descriptor::host::copies_hold(filtering);
             for k in 0..n {
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, skip.binary_search(&k).is_ok())
                 {
                     let kind = group
                         .entry(k)
@@ -5380,6 +5503,7 @@ impl RecordHash {
 
 fn readable(list: &HostList, kind: ResourceType, view: &View, entry: Option<&UsedResource>) {
     const UNORDERED_ACCESS: u32 = 0x8;
+    let _time = crate::opcost::time(crate::opcost::Op::Readable);
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
@@ -5610,14 +5734,34 @@ fn constants_text(address: u64, size: u32) -> String {
 /// census listed; whether it differs between a banded process and a smooth one is the question.
 #[cfg(feature = "diagnostics")]
 fn placed_words(dimension: u32, format: u32, width: u64, address: u64) -> String {
-    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        std::env::var("VICTORY_CAPTURE_BUFFER_WORDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
-    });
+    let limit = buffer_words_limit();
     if limit == 0 || dimension != 1 || format != 0 || width == 0 || width > limit || address == 0 {
         return String::new();
     }
     constants_text(address, width as u32)
+}
+
+/// `VICTORY_CAPTURE_BUFFER_WORDS=<bytes>`: the largest buffer whose words the listing prints (0: none).
+#[cfg(feature = "diagnostics")]
+fn buffer_words_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_CAPTURE_BUFFER_WORDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
+}
+
+/// EXPO2: the non-zero dwords of a small buffer view (a shader or unordered access view of a buffer of
+/// at most `VICTORY_CAPTURE_BUFFER_WORDS` bytes), as the title's memory holds them now. The 16-byte
+/// block the title's lighting, luminance and composite passes all read (the lux compression info:
+/// the exposure chain's scale) is a buffer view of this kind that no census listed.
+#[cfg(feature = "diagnostics")]
+fn small_buffer_words(range: Option<(u64, u64)>) -> String {
+    match range {
+        Some((address, bytes)) if address != 0 && bytes != 0 && bytes <= buffer_words_limit() => {
+            constants_text(address, bytes as u32)
+        }
+        _ => String::new(),
+    }
 }
 
 /// A view in a few words (diagnostics builds).
@@ -5632,14 +5776,16 @@ fn describe(view: Option<&View>) -> String {
     };
     match view {
         None => "no view".into(),
-        Some(v @ View::Shader(r, _)) => texture(*r as This)
-            .unwrap_or_else(|| format!("buffer {:?}", crate::descriptor::host::buffer_range(v))),
+        Some(v @ View::Shader(r, _)) => texture(*r as This).unwrap_or_else(|| {
+            let range = crate::descriptor::host::buffer_range(v);
+            format!("buffer {range:?}{}", small_buffer_words(range))
+        }),
         Some(v @ View::Unordered(r, ..)) => match texture(*r as This) {
             Some(t) => format!("uav texture {t}"),
             None => {
                 let range = crate::descriptor::host::buffer_range(v);
                 crate::capture::note_uav_buffer(range);
-                format!("uav resource {r:#x} buffer {range:?}")
+                format!("uav resource {r:#x} buffer {range:?}{}", small_buffer_words(range))
             }
         },
         Some(View::Placed(u, r, d)) => {
@@ -5851,6 +5997,38 @@ mod tests {
         assert!(!step(&mut kept, 19, (0, 200), 2));
     }
 
+    /// The descriptors of a table a program's windows read alone are the ones its plan leaves unmade: SRVs the
+    /// translator listed (`HostShader::bindless`), only where every declaration at the descriptor is one.
+    #[test]
+    fn a_table_plan_skips_the_srvs_only_windows_read() {
+        use victory_shader::native::{ResourceType, RootType, UsedResource};
+        let used = |kind, table_offset_dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 3,
+        };
+        let declared = [
+            used(ResourceType::Srv, 0),
+            used(ResourceType::Srv, 8),
+            used(ResourceType::Uav, 16),
+            used(ResourceType::Srv, 24),
+            // The same descriptor as the one before, declared as another kind.
+            used(ResourceType::Uav, 24),
+        ];
+        let plan = super::TablePlan::new(&declared, &[], &[(3, 0), (3, 16), (3, 24)]);
+        assert_eq!(plan.groups.len(), 1);
+        // Descriptor 0 is listed and an SRV; 1 is not listed; 2 is listed but a UAV; 3 has an SRV the window reads
+        // and a UAV that is not listed.
+        assert_eq!(plan.groups[0].skip, [0]);
+        let plan = super::TablePlan::new(&declared, &[], &[]);
+        assert!(plan.groups[0].skip.is_empty());
+    }
+
     use super::staging_budget_per_frame;
 
     #[test]
@@ -6006,6 +6184,32 @@ mod state_filter_tests {
         // A new host list (a cut) has none.
         state.ia_shadow = IaShadow::default();
         assert!(state.index_changed(&index));
+        TEST_STATE_FILTER.store(u8::MAX, Ordering::Relaxed);
+    }
+
+    /// The A/B flips the filter between recordings and never inside one: a recording that began with the filter on goes
+    /// on by it when the switch goes off (the shadows say what the list holds only if all of its calls were told to
+    /// them), and one that began with it off goes on without it when the switch goes on.
+    #[test]
+    fn a_recording_keeps_the_mode_it_began_with() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_STATE_FILTER.store(1, Ordering::Relaxed);
+        let mut with = State::default();
+        let mut without = State::default();
+        TEST_STATE_FILTER.store(0, Ordering::Relaxed);
+        // `without` first asks now, with the switch off; `with` asks below, with it on.
+        assert_eq!(without.filter_mode(), 0);
+        TEST_STATE_FILTER.store(1, Ordering::Relaxed);
+        assert_eq!(without.filter_mode(), 0, "it keeps it");
+        assert_eq!(with.filter_mode(), 1);
+        assert!(with.root_changed(false, 3, 1, 77));
+        TEST_STATE_FILTER.store(0, Ordering::Relaxed);
+        assert!(!with.root_changed(false, 3, 1, 77), "still filtered: it began so");
+        assert_eq!(State::default().filter_mode(), 0, "the next recording reads it anew");
+        assert_eq!(filter_of(None), 0);
+        assert_eq!(filter_of(Some("1")), 1);
+        assert_eq!(filter_of(Some("2")), 2);
+        assert_eq!(filter_of(Some("3")), 0);
         TEST_STATE_FILTER.store(u8::MAX, Ordering::Relaxed);
     }
 

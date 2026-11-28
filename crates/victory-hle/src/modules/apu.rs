@@ -292,7 +292,7 @@ impl Shared {
             }
             self.done.notify_all();
             let n = ASYNC_JOBS.fetch_add(1, Relaxed) + 1;
-            if n % 8192 == 0 {
+            if n.is_multiple_of(8192) {
                 tracing::info!(
                     jobs = n,
                     dequeues_that_waited = ASYNC_WAITS.load(Relaxed),

@@ -2339,14 +2339,14 @@ mod tests {
             (unordered, std::array::from_fn(|k| 0x5ee1_0000 + seed * 64 + k as u32), std::array::from_fn(|k| 0x7a71_0000 + seed + k as u32))
         };
         let numbers: Vec<u32> = (0..300)
-            .map(|n| shape_known(&shape(n, n % 2 == 0)).expect("room for shapes"))
+            .map(|n| shape_known(&shape(n, n.is_multiple_of(2))).expect("room for shapes"))
             .collect();
         // 300 shapes through a table of 128 places: every one is found again, kept or not, with its number.
         for round in 0..2 {
             for (n, &number) in numbers.iter().enumerate() {
                 let n = n as u32;
-                assert_eq!(shape_known(&shape(n, n % 2 == 0)), Some(number), "round {round}");
-                assert_eq!(VIEWS.read().unwrap().shape_index.get(&shape(n, n % 2 == 0)), Some(&number));
+                assert_eq!(shape_known(&shape(n, n.is_multiple_of(2))), Some(number), "round {round}");
+                assert_eq!(VIEWS.read().unwrap().shape_index.get(&shape(n, n.is_multiple_of(2))), Some(&number));
             }
         }
         let mut distinct = numbers.clone();
@@ -2354,7 +2354,7 @@ mod tests {
         distinct.dedup();
         assert_eq!(distinct.len(), 300, "a number for each shape");
         let seen_elsewhere = std::thread::spawn(move || {
-            (0..300u32).map(|n| shape_known(&shape(n, n % 2 == 0))).collect::<Vec<_>>()
+            (0..300u32).map(|n| shape_known(&shape(n, n.is_multiple_of(2)))).collect::<Vec<_>>()
         })
         .join()
         .unwrap();

@@ -66,7 +66,7 @@ pub use profile::profile_on_schedule;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use spinsample::spin_sample_on_schedule;
 #[cfg(windows)]
-pub use console_insn::wait_nice_from;
+pub use console_insn::{wait_addr_from, wait_nice_from};
 #[cfg(windows)]
 pub use threads::disable_thread_calls;
 #[cfg(windows)]

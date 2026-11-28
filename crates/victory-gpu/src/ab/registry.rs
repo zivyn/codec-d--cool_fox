@@ -136,10 +136,12 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_UPLOAD_HELD_ONLY", Kind::Flag),
     ("VICTORY_VIEW_AT_CACHE", Kind::Flag),
     ("VICTORY_VIEW_CACHE", Kind::Modes(&["1", "2"])),
+    ("VICTORY_WAIT_ADDR", Kind::Flag),
     ("VICTORY_WAIT_NICE", Kind::Flag),
     ("VICTORY_WAIT_ORDER", Kind::Flag),
     ("VICTORY_WIDE_SPIN", Kind::Count),
     ("VICTORY_WIDE_WHOLE", Kind::Flag),
+    ("VICTORY_YIELD_EASE", Kind::Flag),
 ];
 
 /// How `name` reads its value, if it is a switch that may be named.

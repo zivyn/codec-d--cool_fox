@@ -95,12 +95,21 @@ fn nice_waits() -> bool {
 /// little dearer than the title as it runs without the A/B (its kernel time; its user time is the same spin).
 fn nice_flips() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_AB").is_ok_and(|v| names_wait_nice(&v)))
+    *ON.get_or_init(|| std::env::var("VICTORY_AB").is_ok_and(|v| names_wait_nice(&v) || names_wait_addr(&v)))
 }
 
 /// Whether a `VICTORY_AB` value names `VICTORY_WAIT_NICE` as a switch (and not a longer name that starts with it).
 fn names_wait_nice(ab: &str) -> bool {
-    ab.split([',', ';', ' ']).any(|part| part.split('=').next().is_some_and(|name| name.trim() == "VICTORY_WAIT_NICE"))
+    names(ab, "VICTORY_WAIT_NICE")
+}
+
+/// Whether a `VICTORY_AB` value names `VICTORY_WAIT_ADDR` as a switch.
+fn names_wait_addr(ab: &str) -> bool {
+    names(ab, "VICTORY_WAIT_ADDR")
+}
+
+fn names(ab: &str, switch: &str) -> bool {
+    ab.split([',', ';', ' ']).any(|part| part.split('=').next().is_some_and(|name| name.trim() == switch))
 }
 
 /// What the A/B says of `VICTORY_WAIT_NICE` now (set by the host, which has the A/B: this crate has not).
@@ -109,6 +118,139 @@ static NICE_LIVE: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new()
 /// The host tells this crate where the A/B's phase for `VICTORY_WAIT_NICE` is read ([`nice_flips`]).
 pub fn wait_nice_from(read: fn() -> bool) {
     let _ = NICE_LIVE.set(read);
+}
+
+/// Whether a wait loop that has gone on for some passes waits ON THE ADDRESS it watches instead of spinning or
+/// sleeping blind (`VICTORY_WAIT_ADDR=1`; live in the A/B when `VICTORY_AB` names it; off by default).
+///
+/// The loops are the title's `monitorx; load; compare; mwaitx(timer)` waits for a value in memory that another party
+/// writes. The memory is mostly written by us (the card's writes when a list has run, `queue::Written::write`, which
+/// calls `WakeByAddressAll` on the address it wrote) and the replacement of `mwaitx` by `pause` made each such wait a
+/// spin of a whole core that also called `Sleep(0)` on each pass (PROF1-P1: 0.49 core, 6 % of the process, from one
+/// function of the title: 0.28 in `pause`, 0.21 in `NtDelayExecution(0)`). With this on, `monitorx` is not replaced:
+/// each one faults and notes the address and the 8 (or 4) bytes there, and the `mwaitx` that follows `pause`s for
+/// [`ADDR_SPIN_PASSES`] passes and then blocks in `WaitOnAddress` on that address with the value it saw (1 ms at most,
+/// for writes that wake nobody: a title thread's plain store), so a write of ours that wakes the address ends the wait
+/// at once and a wait that lasts costs no processor time at all. A pass that finds no address it can read goes down
+/// the ladder of [`eased`] (yield, then sleep).
+fn addr_waits() -> bool {
+    if addr_flips() {
+        return ADDR_LIVE.get().is_some_and(|read| read());
+    }
+    addr_static()
+}
+
+fn addr_static() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_ADDR").is_some_and(|v| v == "1"))
+}
+
+fn addr_flips() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_AB").is_ok_and(|v| names_wait_addr(&v)))
+}
+
+/// Whether the address wait can be on at all in this run (so that no `monitorx` is replaced).
+fn addr_possible() -> bool {
+    addr_flips() || addr_static()
+}
+
+static ADDR_LIVE: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// The host tells this crate where the A/B's phase for `VICTORY_WAIT_ADDR` is read.
+pub fn wait_addr_from(read: fn() -> bool) {
+    let _ = ADDR_LIVE.set(read);
+}
+
+/// Passes of a wait loop that only `pause` before the address wait ([`addr_waits`]): a wait that is over within a few
+/// passes costs what it did.
+const ADDR_SPIN_PASSES: u32 = 8;
+/// The longest one blocked pass lasts (ms), for a write that does not wake the address.
+const ADDR_BLOCK_MS: u32 = 1;
+
+/// The address a `monitorx` armed on this thread, the bytes there when it did, and how many (4 or 8).
+type Armed = Option<(usize, u64, usize)>;
+
+thread_local! {
+    static ARMED: Cell<Armed> = const { Cell::new(None) };
+}
+
+/// Passes that spun, blocked and were woken, blocked and timed out, found no address and eased, since the start.
+static ADDR_SPUN: AtomicU64 = AtomicU64::new(0);
+static ADDR_WOKEN: AtomicU64 = AtomicU64::new(0);
+static ADDR_TIMED_OUT: AtomicU64 = AtomicU64::new(0);
+static ADDR_NONE: AtomicU64 = AtomicU64::new(0);
+
+/// What `monitorx` at `address` arms: the address and what is there, if it can be read and waited on.
+fn armed_at(address: usize) -> Armed {
+    let size = if address.is_multiple_of(8) {
+        8
+    } else if address.is_multiple_of(4) {
+        4
+    } else {
+        return None;
+    };
+    if !readable(address, size) {
+        return None;
+    }
+    // SAFETY: `size` bytes at the address are readable (just asked), and it is aligned for them.
+    let value = unsafe {
+        if size == 8 { (address as *const u64).read() } else { u64::from((address as *const u32).read()) }
+    };
+    Some((address, value, size))
+}
+
+/// What a pass of an address wait does: `pass` is the number of the pass in its wait (1 for the first).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AddrStep {
+    Spin,
+    Block,
+    /// No address to block on: the ladder of [`eased`].
+    Ease,
+}
+
+fn addr_step(pass: u32, armed: bool) -> AddrStep {
+    if pass <= ADDR_SPIN_PASSES {
+        AddrStep::Spin
+    } else if armed {
+        AddrStep::Block
+    } else {
+        AddrStep::Ease
+    }
+}
+
+/// Blocks while the `size` bytes at `address` are `value`, until a wake of that address or `ms`: true if woken.
+fn block_on(address: usize, value: u64, size: usize, ms: u32) -> bool {
+    use windows_sys::Win32::System::Threading::WaitOnAddress;
+    // SAFETY: the address was readable when it was armed, the comparand is a local of at least `size` bytes.
+    unsafe { WaitOnAddress(address as *const _, (&raw const value).cast(), size, ms) != 0 }
+}
+
+/// One `mwaitx` pass of the wait loop at `rip` when the address wait is on.
+fn on_the_address(rip: usize) {
+    let now = std::time::Instant::now();
+    let before = WAITING.with(Cell::get);
+    let pass = next_pass(before.map(|b| (b.0, b.1)), rip, before.map_or(u64::MAX, |b| now.duration_since(b.2).as_millis() as u64));
+    WAITING.with(|w| w.set(Some((rip, pass, now))));
+    let armed = ARMED.with(Cell::take);
+    match addr_step(pass, armed.is_some()) {
+        AddrStep::Spin => {
+            ADDR_SPUN.fetch_add(1, Relaxed);
+            std::hint::spin_loop();
+        }
+        AddrStep::Block => {
+            let (address, value, size) = armed.expect("a block has an address");
+            if block_on(address, value, size, ADDR_BLOCK_MS) {
+                ADDR_WOKEN.fetch_add(1, Relaxed);
+            } else {
+                ADDR_TIMED_OUT.fetch_add(1, Relaxed);
+            }
+        }
+        AddrStep::Ease => {
+            ADDR_NONE.fetch_add(1, Relaxed);
+            eased(rip);
+        }
+    }
 }
 
 /// The places of the title's code where a `monitorx` or `mwaitx` has faulted: the sampler of the title's wait loops
@@ -428,11 +570,15 @@ mod sites {
         let top: Vec<String> =
             all.iter().take(8).map(|s| format!("{:#x} {} {:.0}", s.1, NAMES[s.2], s.0 as f64 / seconds)).collect();
         tracing::info!(
-            "console CPU instructions that fault, a second: {}; places replaced so far: {}; passes of waits eased (VICTORY_WAIT_NICE) by a yield {}, by a sleep {}; the busiest places: {}",
+            "console CPU instructions that fault, a second: {}; places replaced so far: {}; passes of waits eased (VICTORY_WAIT_NICE) by a yield {}, by a sleep {}; passes of address waits (VICTORY_WAIT_ADDR) spun {}, blocked and woken {}, blocked and timed out {}, with no address {}; the busiest places: {}",
             kinds.join(", "),
             PATCHED.load(Relaxed),
             super::YIELDED.load(Relaxed),
             super::SLEPT.load(Relaxed),
+            super::ADDR_SPUN.load(Relaxed),
+            super::ADDR_WOKEN.load(Relaxed),
+            super::ADDR_TIMED_OUT.load(Relaxed),
+            super::ADDR_NONE.load(Relaxed),
             top.join(", ")
         );
     }
@@ -555,6 +701,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 && patches_waits()
                 && !eases
                 && !nice_flips()
+                && !addr_possible()
                 && let Some(new) = wait_patch(what)
                 // SAFETY: the title's code, where the instruction just faulted; both
                 // replacements are waits that wait for nothing, as the emulation is.
@@ -563,7 +710,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 #[cfg(feature = "diagnostics")]
                 sites::patched();
             }
-            if eases {
+            if addr_possible() && addr_waits() {
+                // `VICTORY_WAIT_ADDR`: `monitorx` notes the address, `mwaitx` waits on it (after a few passes).
+                if what == ConsoleOnly::Monitorx {
+                    ARMED.with(|a| a.set(armed_at(ctx.Rax as usize)));
+                    std::hint::spin_loop();
+                } else {
+                    on_the_address(rip);
+                }
+            } else if eases {
                 eased(rip);
             } else {
                 std::hint::spin_loop();
@@ -742,6 +897,70 @@ mod tests {
         assert!(!names_wait_nice("10,VICTORY_WAIT_NICE_MORE,VICTORY_ONE_PASS"));
         assert!(!names_wait_nice("10,VICTORY_ONE_PASS"));
         assert!(!names_wait_nice(""));
+    }
+
+    #[test]
+    fn the_ab_list_is_read_for_the_address_switch_by_whole_names() {
+        assert!(names_wait_addr("10,VICTORY_WAIT_ADDR,VICTORY_ONE_PASS"));
+        assert!(names_wait_addr("VICTORY_WAIT_ADDR=1"));
+        assert!(!names_wait_addr("10,VICTORY_WAIT_ADDRESS,VICTORY_WAIT_NICE"));
+        assert!(!names_wait_addr(""));
+        // (The two switches are told apart.)
+        assert!(!names_wait_nice("VICTORY_WAIT_ADDR") && !names_wait_addr("VICTORY_WAIT_NICE"));
+    }
+
+    /// An address wait spins its first passes, then blocks on the address it was armed with, and goes down the ladder of
+    /// the eased waits when there is none.
+    #[test]
+    fn an_address_wait_spins_first_then_blocks_or_eases() {
+        assert_eq!(addr_step(1, true), AddrStep::Spin);
+        assert_eq!(addr_step(ADDR_SPIN_PASSES, true), AddrStep::Spin);
+        assert_eq!(addr_step(ADDR_SPIN_PASSES + 1, true), AddrStep::Block);
+        assert_eq!(addr_step(u32::MAX, true), AddrStep::Block);
+        assert_eq!(addr_step(ADDR_SPIN_PASSES, false), AddrStep::Spin);
+        assert_eq!(addr_step(ADDR_SPIN_PASSES + 1, false), AddrStep::Ease);
+    }
+
+    /// `monitorx` arms an aligned address with what is there; one that is not aligned for 4 bytes, or not readable, is
+    /// no address to wait on.
+    #[test]
+    fn monitorx_arms_what_it_can_wait_on() {
+        let words = Box::new([0x1122_3344_5566_7788u64, 7]);
+        let at = words.as_ptr() as usize;
+        assert_eq!(armed_at(at), Some((at, 0x1122_3344_5566_7788, 8)));
+        // A 4-byte word that is not on an 8-byte boundary is waited on by its 4 bytes.
+        let halves = Box::new([1u32, 0xAABB_CCDD, 3, 4]);
+        let odd = (halves.as_ptr() as usize + 4) & !3;
+        let odd = if odd.is_multiple_of(8) { odd + 4 } else { odd };
+        assert_eq!(armed_at(odd), Some((odd, u64::from(unsafe { (odd as *const u32).read() }), 4)));
+        assert_eq!(armed_at(at + 1), None);
+        assert_eq!(armed_at(0x10), None);
+    }
+
+    /// A wait on an address ends at once when the address is woken (the card's writes do), and at its time when not.
+    #[test]
+    fn a_wait_on_an_address_ends_at_a_wake_and_at_its_time() {
+        use std::sync::atomic::AtomicU64;
+        use windows_sys::Win32::System::Threading::WakeByAddressAll;
+        static CELL: AtomicU64 = AtomicU64::new(5);
+        let at = CELL.as_ptr() as usize;
+        // Not woken: the time is up.
+        let t = std::time::Instant::now();
+        let woke = block_on(at, 5, 8, 20);
+        assert!(!woke && t.elapsed() >= std::time::Duration::from_millis(10), "woke {woke} after {:?}", t.elapsed());
+        // A value that is not the one given: back at once.
+        assert!(block_on(at, 6, 8, 5000));
+        // Woken by a write and a wake from another thread.
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            CELL.store(9, Relaxed);
+            // SAFETY: a wake of an address.
+            unsafe { WakeByAddressAll(at as *const _) };
+        });
+        let t = std::time::Instant::now();
+        assert!(block_on(at, 5, 8, 5000));
+        assert!(t.elapsed() < std::time::Duration::from_millis(2500), "{:?}", t.elapsed());
+        waker.join().unwrap();
     }
 
     /// A place is remembered once, however often it faults, and a loop around it is found from any of its bytes.

@@ -1,5 +1,10 @@
-//! Diagnostics: hotkeys that change what the title shows while it runs
-//! (`VICTORY_HOTKEYS=1`; off by default: no thread, no key is looked at).
+//! Hotkeys that change what the title shows while it runs.
+//!
+//! `VICTORY_HOTKEYS` unset: Ctrl+Shift+F5 only, and only in a run where frame
+//! generation is planned (the fluid mode's, or `VICTORY_FRAMEGEN=1`'s): it is
+//! the player's way to turn frame generation off and on. Without it no thread
+//! is started and no key is looked at. `VICTORY_HOTKEYS=1`: all four keys below,
+//! for a run that measures (also without frame generation); `=0`: none.
 //!
 //! While one of our windows is in front, with Ctrl and Shift both held (a
 //! chord the title does not use; nothing is taken from the title, which keeps
@@ -40,6 +45,38 @@ pub(crate) enum Action {
     Hudless,
     Preset,
     Mark,
+}
+
+/// Which keys are looked at ([`keys`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Keys {
+    /// No thread.
+    Off,
+    /// Ctrl+Shift+F5 only: the player's.
+    Player,
+    /// All four: a measuring run's.
+    All,
+}
+
+/// What `VICTORY_HOTKEYS` (`value`) and the run (`framegen_planned`) make of the keys: `0`, `off`, `false`,
+/// `no` or empty none; any other value all four; unset the player's key if frame generation is planned,
+/// else none.
+pub(crate) fn keys(value: Option<&str>, framegen_planned: bool) -> Keys {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None if framegen_planned => Keys::Player,
+        None | Some("" | "0" | "off" | "false" | "no") => Keys::Off,
+        Some(_) => Keys::All,
+    }
+}
+
+/// The keys of [`KEYS`] that `keys` looks at: the others are never asked of the system (one query a poll
+/// for the player's key).
+pub(crate) fn polled(keys: Keys) -> [bool; KEYS.len()] {
+    match keys {
+        Keys::Off => [false; KEYS.len()],
+        Keys::Player => [true, false, false, false],
+        Keys::All => [true; KEYS.len()],
+    }
 }
 
 /// The keys, in the order of the `down` array [`Edges::step`] takes.
@@ -122,15 +159,23 @@ static PHASE: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn ensure_started() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        if !crate::switch::on("VICTORY_HOTKEYS") {
+        let mode = keys(std::env::var("VICTORY_HOTKEYS").ok().as_deref(), crate::streamline::framegen_planned());
+        if mode == Keys::Off {
             return;
         }
+        let looked_at = polled(mode);
         let started = Instant::now();
         let spawned = std::thread::Builder::new().name("victory-hotkeys".into()).spawn(move || {
             let mut edges = Edges::default();
             loop {
                 std::thread::sleep(Duration::from_millis(15));
-                let keys = KEYS.map(|(vk, _)| down(vk));
+                // (Only the keys looked at are asked of the system; `GetAsyncKeyState` reads, it takes nothing:
+                // every key still reaches the title.)
+                let mut i = 0;
+                let keys = KEYS.map(|(vk, _)| {
+                    i += 1;
+                    looked_at[i - 1] && down(vk)
+                });
                 // (Only asked which window is in front when a key is down.)
                 let chord = keys.iter().any(|k| *k) && down(VK_CONTROL) && down(VK_SHIFT) && ours();
                 for action in edges.step(keys, chord) {
@@ -139,6 +184,9 @@ pub(crate) fn ensure_started() {
             }
         });
         match spawned {
+            Ok(_) if mode == Keys::Player => {
+                tracing::info!("hotkeys: with one of our windows in front, Ctrl+Shift+F5 turns frame generation off and on");
+            }
             Ok(_) => tracing::info!(
                 "hotkeys: with one of our windows in front, Ctrl+Shift+F5 frame generation off/on, F6 the colour without the interface off/on, F7 next DLSS model preset, F8 a mark in the log; F3 the stats panel"
             ),
@@ -179,6 +227,36 @@ fn run(action: Action, started: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_player_gets_one_key_and_only_with_frame_generation() {
+        assert_eq!(keys(None, true), Keys::Player);
+        assert_eq!(keys(None, false), Keys::Off);
+        // Set: the old meaning (all four, also without frame generation), or none.
+        assert_eq!(keys(Some("1"), false), Keys::All);
+        assert_eq!(keys(Some("1"), true), Keys::All);
+        for none in ["0", "off", "False", " no ", ""] {
+            assert_eq!(keys(Some(none), true), Keys::Off, "{none:?}");
+        }
+        assert_eq!(polled(Keys::Off), [false; 4]);
+        assert_eq!(polled(Keys::Player), [true, false, false, false]);
+        assert_eq!(polled(Keys::All), [true; 4]);
+        // The one key of the player's is the frame generation's.
+        assert_eq!(KEYS[0], (VK_F5, Action::FrameGen));
+    }
+
+    #[test]
+    fn a_key_that_is_not_looked_at_is_never_a_press() {
+        // The keys the player's mode does not poll are false, so even with the chord held they do nothing.
+        let mut edges = Edges::default();
+        let looked_at = polled(Keys::Player);
+        let raw = [false, true, true, true];
+        let down = [0, 1, 2, 3].map(|i| looked_at[i] && raw[i]);
+        assert!(edges.step(down, true).is_empty());
+        let raw = [true, true, true, true];
+        let down = [0, 1, 2, 3].map(|i| looked_at[i] && raw[i]);
+        assert_eq!(edges.step(down, true), vec![Action::FrameGen]);
+    }
 
     #[test]
     fn a_press_is_one_action_while_the_chord_is_held() {

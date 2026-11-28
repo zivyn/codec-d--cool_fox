@@ -111,6 +111,11 @@ pub fn run(
     if let Some(note) = victory_hle::streamline::upscaling_note() {
         println!("upscaling      {note}");
     }
+    // The fluid mode (DLSS Frame Generation by default on an RTX 40 or later with Super Resolution on):
+    // on, or off with the reason, in one line; nothing when `VICTORY_FRAMEGEN` or `VICTORY_DLSS` was set.
+    if let Some(note) = victory_hle::streamline::fluid_note() {
+        println!("fluid mode     {note}");
+    }
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.

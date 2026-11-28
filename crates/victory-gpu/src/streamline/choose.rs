@@ -46,15 +46,18 @@ pub enum Switch {
 /// force it off; unset or empty is automatic. Anything else is an error, not
 /// a silent "off" (a typo must not turn the default off unseen).
 pub fn parse_switch(value: Option<&str>) -> Result<Switch, String> {
+    parse_named("VICTORY_DLSS", value)
+}
+
+/// [`parse_switch`] for the variable `name` (`VICTORY_FRAMEGEN` reads the same three ways).
+pub fn parse_named(name: &str, value: Option<&str>) -> Result<Switch, String> {
     let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(Switch::Auto);
     };
     match v.to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Ok(Switch::On),
         "0" | "off" | "false" | "no" => Ok(Switch::Off),
-        _ => Err(format!(
-            "VICTORY_DLSS={v}: not 1 (on), 0 (off) or unset (automatic)"
-        )),
+        _ => Err(format!("{name}={v}: not 1 (on), 0 (off) or unset (automatic)")),
     }
 }
 
@@ -202,7 +205,12 @@ pub fn pick(candidates: &[PathBuf], complete: impl Fn(&Path) -> bool) -> PathBuf
 
 /// Which of [`SR_FILES`] `present` does not have.
 pub fn missing(present: impl Fn(&str) -> bool) -> Vec<&'static str> {
-    SR_FILES.iter().copied().filter(|f| !present(f)).collect()
+    missing_of(&SR_FILES, present)
+}
+
+/// Which of `files` `present` does not have.
+pub fn missing_of(files: &[&'static str], present: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    files.iter().copied().filter(|f| !present(f)).collect()
 }
 
 #[cfg(test)]
@@ -230,6 +238,16 @@ mod tests {
         assert_eq!(parse_switch(Some("False")), Ok(Switch::Off));
         let bad = parse_switch(Some("2")).unwrap_err();
         assert!(bad.contains("VICTORY_DLSS=2"), "{bad}");
+    }
+
+    #[test]
+    fn frame_generation_reads_its_switch_the_same_three_ways() {
+        assert_eq!(parse_named("VICTORY_FRAMEGEN", None), Ok(Switch::Auto));
+        assert_eq!(parse_named("VICTORY_FRAMEGEN", Some("1")), Ok(Switch::On));
+        assert_eq!(parse_named("VICTORY_FRAMEGEN", Some("0")), Ok(Switch::Off));
+        let bad = parse_named("VICTORY_FRAMEGEN", Some("2")).unwrap_err();
+        assert!(bad.contains("VICTORY_FRAMEGEN=2"), "{bad}");
+        assert_eq!(missing_of(&["a", "b", "c"], |f| f == "b"), vec!["a", "c"]);
     }
 
     #[test]

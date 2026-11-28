@@ -47,10 +47,27 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
 ];
 
+/// Settings that are defaults only for this run, because of what the start
+/// found out (the fluid mode: `streamline::fluid`). Set once, before the
+/// switches are read; the environment still wins over them.
+static RUN_DEFAULTS: std::sync::OnceLock<&'static [(&'static str, &'static str)]> = std::sync::OnceLock::new();
+
+/// Makes `settings` the defaults of this run besides [`DEFAULTS`]; the first
+/// call counts, later ones are ignored (the start decides once).
+pub fn set_run_defaults(settings: &'static [(&'static str, &'static str)]) {
+    let _ = RUN_DEFAULTS.set(settings);
+}
+
 /// What `switch` is when nothing sets it.
 pub fn default_of(switch: &str) -> Option<&'static str> {
+    default_in(RUN_DEFAULTS.get().copied().unwrap_or_default(), switch)
+}
+
+/// [`default_of`] with the run's defaults given: the built-in ones first.
+fn default_in(run: &'static [(&'static str, &'static str)], switch: &str) -> Option<&'static str> {
     DEFAULTS
         .iter()
+        .chain(run)
         .find(|(name, _)| *name == switch)
         .map(|(_, value)| *value)
 }
@@ -150,6 +167,19 @@ mod tests {
         );
         let odd = VarError::NotUnicode(OsString::from("x"));
         assert_eq!(resolve(Err(odd.clone()), "VICTORY_THIN", true), Err(odd));
+    }
+
+    #[test]
+    fn the_defaults_of_a_run_come_after_the_built_in_ones_and_never_replace_them() {
+        const RUN: &[(&str, &str)] = &[("VICTORY_POOL_COMPACT", "1"), ("VICTORY_THIN", "0")];
+        assert_eq!(default_in(RUN, "VICTORY_POOL_COMPACT"), Some("1"));
+        assert_eq!(default_in(&[], "VICTORY_POOL_COMPACT"), None);
+        assert_eq!(default_in(RUN, "VICTORY_THIN"), Some("1"), "a built-in default wins");
+        assert_eq!(default_in(RUN, "VICTORY_NONE_SUCH"), None);
+        // The environment still wins over a default of the run, as over a built-in one (`=0`).
+        let unset = Err(VarError::NotPresent);
+        assert_eq!(resolve(Ok("0".to_string()), "VICTORY_POOL_COMPACT", true), Ok("0".to_string()));
+        assert_eq!(resolve(unset, "VICTORY_POOL_COMPACT", false), Err(VarError::NotPresent));
     }
 
     /// The numbers among the defaults parse as numbers (the text ones are

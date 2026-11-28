@@ -244,9 +244,10 @@ impl Shared {
             return;
         }
         let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self
-            .done
-            .wait_while(q, |q| !q.closed && self.in_flight.load(Acquire) > 0);
+        drop(
+            self.done
+                .wait_while(q, |q| !q.closed && self.in_flight.load(Acquire) > 0),
+        );
     }
 
     fn completed(&self) -> u64 {
@@ -787,9 +788,11 @@ fn dequeue(connection: &Connection, out: *mut ApuResult) -> HRESULT {
             ASYNC_WAITS.fetch_add(1, Relaxed);
         }
         let q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = shared
-            .done
-            .wait_timeout_while(q, left, |q| q.completed == seen && !q.closed);
+        drop(
+            shared
+                .done
+                .wait_timeout_while(q, left, |q| q.completed == seen && !q.closed),
+        );
     }
 }
 

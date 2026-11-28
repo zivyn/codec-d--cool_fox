@@ -516,6 +516,9 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// The shader views of table entries this list brought up to date, by the
+    /// record (`VICTORY_TABLE_READY`).
+    ready: ready::Memo,
 }
 
 /// The vertex and index buffers the host list was last given.
@@ -718,6 +721,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
+        self.ready.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1098,6 +1102,7 @@ pub(crate) mod access;
 pub(crate) mod bufnan;
 pub(crate) mod fold;
 pub(crate) mod fuse;
+pub(crate) mod ready;
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
@@ -4319,7 +4324,7 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool, memo: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -4330,8 +4335,23 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        // A shader view this list brought up to date for the same record, with nothing changed since, and the
+        // host's slot still made from it: not gone through again (`VICTORY_TABLE_READY`).
+        let memo = memo && u.kind == ResourceType::Srv;
+        if memo
+            && let Some(key) = host.mirror_known(index, handle)
+            && let Some(depth) = self.ready.hit(handle, key, &ready::Now::of(list), true)
+        {
+            State::ready_depth(depth);
+            return;
+        }
+        // (Before the asks it stamps.)
+        let world = crate::shadow::world();
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view, Some(u));
+            match memo.then(|| host.mirror_known(index, handle)).flatten() {
+                Some(key) => self.readable_noted(list, u, &view, (handle, key, world), true),
+                None => readable(list, u.kind, &view, Some(u)),
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -4383,10 +4403,11 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        let memo = ready::on();
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                self.table_entry(list, &group.entries[e], compute, memo);
             }
         }
         let mut made = Few::default();
@@ -4470,6 +4491,23 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    // A shader view this list brought up to date for the same record, with nothing changed since
+                    // (`VICTORY_TABLE_READY`).
+                    if memo
+                        && u.kind == ResourceType::Srv
+                        && let Some(words) = crate::descriptor::record_at(handle)
+                    {
+                        let key = State::record_key(words);
+                        if let Some(depth) = self.ready.hit(handle, key, &ready::Now::of(list), false) {
+                            State::ready_depth(depth);
+                            continue;
+                        }
+                        let world = crate::shadow::world();
+                        if let Some(view) = crate::descriptor::view(handle) {
+                            self.readable_noted(list, u, &view, (handle, key, world), false);
+                        }
+                        continue;
+                    }
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view, Some(u));
                     }
@@ -6355,5 +6393,38 @@ mod state_filter_tests {
                 }
             }
         }
+    }
+
+    /// The host's slot of a title slot says it was made from the record there only while it was: the answer of
+    /// `VICTORY_TABLE_READY` for a slot read in place.
+    #[test]
+    fn a_slot_made_from_its_record_says_so_until_the_title_writes_another() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        let null = std::ptr::null();
+        let (_heap_object, heap) = view_heap(8);
+        let host_heap = heap.host().expect("a host heap");
+        let handle = |i: u32| heap.handle(i).expect("a slot of the heap");
+        let first = uav_texture_at(title_memory(), DXGI_FORMAT_R32_UINT.0 as u32);
+        let second = uav_texture_at(title_memory(), DXGI_FORMAT_R32_UINT.0 as u32);
+        let key_at = |i: u32| crate::descriptor::record_at(handle(i)).map(State::record_key);
+        crate::descriptor::create_srv(null, first, std::ptr::null(), handle(1));
+        let old = key_at(1).expect("a record");
+        assert!(host_heap.mirror(1, handle(1), true).is_some());
+        assert_eq!(host_heap.mirror_known(1, handle(1)), Some(old), "made from the record that is there");
+        // The title writes another view there: the slot is not said to be made from it until it is asked for again,
+        // and never from the first.
+        crate::descriptor::create_srv(null, second, std::ptr::null(), handle(1));
+        let new = key_at(1).expect("a record");
+        assert_ne!(new, old);
+        assert_ne!(host_heap.mirror_known(1, handle(1)), Some(old), "the record changed");
+        assert!(host_heap.mirror(1, handle(1), true).is_some());
+        assert_eq!(host_heap.mirror_known(1, handle(1)), Some(new));
+        // A slot the title never wrote says nothing, nor does one past the heap.
+        assert_eq!(host_heap.mirror_known(2, handle(2)), None);
+        assert_eq!(host_heap.mirror_known(u32::MAX, handle(2)), None);
     }
 }

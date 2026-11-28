@@ -3992,6 +3992,23 @@ impl HostHeap {
         Some(view)
     }
 
+    /// The key of the record the title has at `handle` (its view's generation and index) if host slot `index`
+    /// is made from it and stays so: what [`HostHeap::mirror`] asks first, without a lock and without the view.
+    /// `None` if it is another, or the slot is not made, or the quick answer is switched off
+    /// (`VICTORY_QUICK_MIRROR=0`).
+    pub(crate) fn mirror_known(&self, index: u32, handle: u64) -> Option<u64> {
+        if index >= self.count || !quick_mirror() {
+            return None;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let key = u64::from(generation) << 32 | u64::from(i);
+        (tag == VIEW_TAG
+            && key != 0
+            && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key))
+        .then_some(key)
+    }
+
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
     /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {

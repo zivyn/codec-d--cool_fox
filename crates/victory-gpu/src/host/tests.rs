@@ -122,3 +122,87 @@ fn warp_adapter_accepts_only_software() {
         desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
     );
 }
+
+/// `VICTORY_RETIRE_BATCH`: what a thread kept to retire goes to the line whole and in order, and a batch that is
+/// dropped puts what it holds in the line of everyone's (nothing of it is lost with the thread).
+#[test]
+fn a_retire_batch_goes_to_the_line_whole_and_in_order() {
+    use super::{Retired, RetireBatch};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    struct Marker(u64);
+    impl Drop for Marker {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let mut line: VecDeque<(u64, Retired)> = VecDeque::new();
+    // The line has one in it already, of another thread's.
+    line.push_back((3, Retired::Any(Box::new(Marker(100)))));
+    let mut batch = RetireBatch(Vec::new());
+    for n in 0..40u64 {
+        batch.0.push((4 + n / 10, Retired::Any(Box::new(Marker(n)))));
+    }
+    assert_eq!(batch.flush_into(&mut line), 40);
+    assert!(batch.0.is_empty());
+    assert_eq!(line.len(), 41);
+    // In the order of the batch, after the one that was there; `bury` takes from the front those that are done.
+    let at: Vec<u64> = line.iter().map(|(at, _)| *at).collect();
+    assert_eq!(at[0], 3);
+    assert!(at[1..].windows(2).all(|w| w[0] <= w[1]));
+    for (i, (_, kept)) in line.iter().enumerate().skip(1) {
+        let Retired::Any(any) = kept else { panic!("kept as it was") };
+        assert_eq!(any.downcast_ref::<Marker>().expect("a marker").0, i as u64 - 1);
+    }
+    // Nothing was dropped on the way.
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 0);
+    // An empty batch is nothing, and a flush twice does not repeat.
+    assert_eq!(batch.flush_into(&mut line), 0);
+    assert_eq!(line.len(), 41);
+    // They are dropped when the line is, once each.
+    drop(line);
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 41);
+}
+
+/// What a thread pays to retire 100,000 objects: a push into the shared line under its one lock each, or a batch of 32
+/// (an ignored test, the `bench_list2` input of the CI), on one thread and on four.
+#[test]
+#[ignore = "benchmark (build.yml bench_list2)"]
+fn list2_bench_retire() {
+    use super::{RetireBatch, Retired};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    for threads in [1usize, 4] {
+        let mut best = [f64::MAX; 2];
+        for _ in 0..7 {
+            for way in 0..2 {
+                let line: Mutex<VecDeque<(u64, Retired)>> = Mutex::new(VecDeque::new());
+                let t = std::time::Instant::now();
+                std::thread::scope(|sc| {
+                    for _ in 0..threads {
+                        let line = &line;
+                        sc.spawn(move || {
+                            let mut batch = RetireBatch(Vec::new());
+                            for n in 0..100_000u64 {
+                                let item = (n / 1000, Retired::Any(Box::new(n)));
+                                if way == 0 {
+                                    line.lock().unwrap().push_back(item);
+                                } else {
+                                    batch.0.push(item);
+                                    if batch.0.len() >= 32 {
+                                        batch.flush_into(&mut line.lock().unwrap());
+                                    }
+                                }
+                            }
+                            batch.flush_into(&mut line.lock().unwrap());
+                        });
+                    }
+                });
+                best[way] = best[way].min(t.elapsed().as_secs_f64() * 1e9 / (threads * 100_000) as f64);
+                assert_eq!(line.lock().unwrap().len(), threads * 100_000);
+            }
+        }
+        println!("list2_bench_retire: {threads} thread(s), ns an object: one lock each {:.1}, batches of 32 {:.1}", best[0], best[1]);
+    }
+}

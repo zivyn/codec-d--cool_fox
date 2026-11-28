@@ -41,6 +41,9 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    // The same, by descriptor number straight to the entry (`NO_ENTRY`: none), up to `DENSE_MOST` descriptors; empty
+    // when the numbers reach past that (`VICTORY_PLAN_DENSE`: `entry_by` takes this in place of the search).
+    dense: Vec<u32>,
     // The descriptors only the program's windows read (`HostShader::bindless`): their views are not made for it
     // (`VICTORY_BINDLESS_HOST=2`).
     skip: Vec<u32>,
@@ -64,6 +67,7 @@ impl TablePlan {
                 max_dword: 0,
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
+                dense: Vec::new(),
                 skip: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
             })
@@ -86,6 +90,7 @@ impl TablePlan {
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
+            group.dense = dense_of(&group.by_descriptor);
             // A descriptor is skipped when every declaration at it is an SRV that only windows read.
             let mut skip: Vec<u32> = group
                 .entries
@@ -108,6 +113,33 @@ impl TablePlan {
     }
 }
 
+/// No entry at a descriptor of [`TableGroup::dense`].
+const NO_ENTRY: u32 = u32::MAX;
+
+/// The most descriptors a group's dense table spans (a table of descriptors past it keeps the search).
+const DENSE_MOST: u32 = 4096;
+
+/// `by_descriptor` (sorted by descriptor number, one item each) laid out by number.
+fn dense_of(by_descriptor: &[(u32, usize)]) -> Vec<u32> {
+    let Some(&(last, _)) = by_descriptor.last() else {
+        return Vec::new();
+    };
+    if last >= DENSE_MOST {
+        return Vec::new();
+    }
+    let mut dense = vec![NO_ENTRY; last as usize + 1];
+    for &(descriptor, entry) in by_descriptor {
+        dense[descriptor as usize] = entry as u32;
+    }
+    dense
+}
+
+/// Whether a group answers `entry` from its dense table (`VICTORY_PLAN_DENSE`, on unless `=0`; the A/B flips it at any
+/// instant: both answers are the same entry).
+fn plan_dense() -> bool {
+    crate::ab::live_value!("VICTORY_PLAN_DENSE", bool, crate::ab::unless_zero)
+}
+
 impl TableGroup {
     fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
         let i = self
@@ -115,6 +147,20 @@ impl TableGroup {
             .binary_search_by_key(&descriptor, |item| item.0)
             .ok()?;
         Some(&self.entries[self.by_descriptor[i].1])
+    }
+
+    /// [`TableGroup::entry`], by the dense table when `dense` says so and the group has one: one load for the
+    /// descriptors of a table that the draw's loops ask about one after another (the search was 1 to 2 % of the
+    /// translators' time).
+    #[inline]
+    fn entry_by(&self, descriptor: u32, dense: bool) -> Option<&UsedResource> {
+        if dense && !self.dense.is_empty() {
+            return match self.dense.get(descriptor as usize) {
+                Some(&at) if at != NO_ENTRY => Some(&self.entries[at as usize]),
+                _ => None,
+            };
+        }
+        self.entry(descriptor)
     }
 
     /// The highest slot of the title's heap this group's entries reach.
@@ -4359,6 +4405,8 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let _time = crate::opcost::time(crate::opcost::Op::Tables);
+        let dense = plan_dense();
+        let lanes = key_lanes();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4437,17 +4485,13 @@ impl State {
             let skip: &[u32] = if crate::descriptor::window::level() >= 2 { &group.skip } else { &[] };
             // The table and what its entries hold (record words).
             let key = {
-                let mut h = RecordHash::default();
-                for k in 0..n {
-                    let at = table + u64::from(k) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
-                }
+                // SAFETY: the `n` descriptor slots of the table, in title memory.
+                let records = unsafe { RecordHash::of_table(table, n, lanes) };
                 let mut skipped = RecordHash::default();
                 for &d in skip {
                     skipped.add([d, 0x5b1d_0001, 0]);
                 }
-                (table, n, h.0 ^ skipped.0)
+                (table, n, records ^ skipped.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
@@ -4475,7 +4519,7 @@ impl State {
                     }
                 }
                 for k in selected {
-                    if group.entry(k).is_some() {
+                    if group.entry_by(k, dense).is_some() {
                         continue;
                     }
                     let handle = table + u64::from(k) * 32;
@@ -4524,7 +4568,7 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                for k in (0..n).filter(|&k| n <= 64 || group.entry_by(k, dense).is_some()) {
                     host.slot_tabled(title + k);
                 }
             }
@@ -4548,7 +4592,7 @@ impl State {
                     && let Some(mut listed) = host.make_listed(recording, words, index, skip.binary_search(&k).is_ok())
                 {
                     let kind = group
-                        .entry(k)
+                        .entry_by(k, dense)
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
@@ -4561,7 +4605,7 @@ impl State {
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view, group.entry(k));
+                            readable(list, kind, &view, group.entry_by(k, dense));
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
@@ -4584,7 +4628,7 @@ impl State {
                     }
                     continue;
                 }
-                let used = group.entry(k);
+                let used = group.entry_by(k, dense);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
@@ -5570,6 +5614,65 @@ impl RecordHash {
     }
 }
 
+impl RecordHash {
+    /// A hash of the `n` records of the table at `table` (one every 32 bytes, 12 bytes of each). With `lanes` the
+    /// records are hashed apart from one another, four at a time, and added up (the position of a record is in its
+    /// hash): the same table gives the same value and tables that differ give different ones, as with the chain, but
+    /// the loop is not one long chain of multiplications that waits for each record's before the next (`VICTORY_KEY_LANES`).
+    /// The two ways give different numbers: a table is known by whichever one the recording asked.
+    ///
+    /// # Safety
+    /// The `n` records are readable.
+    unsafe fn of_table(table: u64, n: u32, lanes: bool) -> u64 {
+        if !lanes {
+            let mut h = RecordHash::default();
+            for k in 0..n {
+                let at = table + u64::from(k) * 32;
+                // SAFETY: as the caller says.
+                h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+            }
+            return h.0;
+        }
+        // SAFETY: as the caller says.
+        let record = |k: u32| unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
+        RecordHash::lanes(n, record)
+    }
+
+    /// The lane hash of `n` records, `record(k)` the one at `k`.
+    fn lanes(n: u32, record: impl Fn(u32) -> [u32; 3]) -> u64 {
+        const POSITION: u64 = 0x9e37_79b9_7f4a_7c15;
+        let fold = |x: u64, y: u64| {
+            let p = u128::from(x) * u128::from(y);
+            p as u64 ^ (p >> 64) as u64
+        };
+        let one = |k: u32| {
+            let [a, b, c] = record(k);
+            let words = u64::from(a) << 32 | u64::from(b);
+            fold(words ^ u64::from(k).wrapping_mul(POSITION) ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c))
+        };
+        let mut sums = [0u64; 4];
+        let mut k = 0;
+        while k + 4 <= n {
+            for (lane, sum) in sums.iter_mut().enumerate() {
+                *sum = sum.wrapping_add(one(k + lane as u32));
+            }
+            k += 4;
+        }
+        while k < n {
+            sums[0] = sums[0].wrapping_add(one(k));
+            k += 1;
+        }
+        let total = sums[0].wrapping_add(sums[1]).wrapping_add(sums[2]).wrapping_add(sums[3]);
+        fold(total ^ u64::from(n).wrapping_mul(POSITION) ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47)
+    }
+}
+
+/// Whether tables are hashed by [`RecordHash::lanes`] (`VICTORY_KEY_LANES`, on unless `=0`; the A/B flips it at any
+/// instant: a recording that finds a table under the other way's number makes it again, in slots of its own).
+fn key_lanes() -> bool {
+    crate::ab::live_value!("VICTORY_KEY_LANES", bool, crate::ab::unless_zero)
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View, entry: Option<&UsedResource>) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let _time = crate::opcost::time(crate::opcost::Op::Readable);
@@ -6098,6 +6201,95 @@ mod tests {
         assert!(plan.groups[0].skip.is_empty());
     }
 
+    /// `VICTORY_PLAN_DENSE`: the dense table gives the entry the search gives, for every descriptor a group has and
+    /// every one it has not, and a group with descriptors far out keeps the search.
+    #[test]
+    fn the_dense_entry_is_the_entry_the_search_finds() {
+        use victory_shader::native::{ResourceType, RootType, UsedResource};
+        let used = |kind, table_offset_dwords, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot,
+        };
+        let kinds = [ResourceType::Srv, ResourceType::Uav, ResourceType::Cbv];
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut dense_groups, mut search_groups) = (0, 0);
+        for round in 0..300 {
+            let count = 1 + next() % 40;
+            // Some rounds reach far out: past the dense table's span.
+            let reach = if round % 7 == 0 { 40_000 } else { 200 };
+            let declared: Vec<UsedResource> = (0..count)
+                .map(|_| used(kinds[(next() % 3) as usize], (next() % reach) as u32 * 8 + (next() % 8) as u32, (next() % 3) as u8))
+                .collect();
+            let plan = super::TablePlan::new(&declared, &[], &[]);
+            for group in &plan.groups {
+                let far = group.by_descriptor.last().is_none_or(|l| l.0 >= super::DENSE_MOST);
+                assert_eq!(group.dense.is_empty(), far);
+                if far {
+                    search_groups += 1;
+                } else {
+                    dense_groups += 1;
+                }
+                for d in 0..(reach as u32 + 40) {
+                    let (a, b) = (group.entry(d), group.entry_by(d, true));
+                    assert_eq!(a.map(std::ptr::from_ref), b.map(std::ptr::from_ref), "descriptor {d}");
+                    assert_eq!(a.map(std::ptr::from_ref), group.entry_by(d, false).map(std::ptr::from_ref));
+                }
+            }
+        }
+        assert!(dense_groups > 100 && search_groups > 10, "{dense_groups} dense, {search_groups} searched");
+    }
+
+    /// The entry of a descriptor of a group of 30 declarations among 200 descriptors, by the search and by the dense array
+    /// (an ignored test, the `bench_list2` input of the CI).
+    #[test]
+    #[ignore = "benchmark (build.yml bench_list2)"]
+    fn list2_bench_plan_entry() {
+        use victory_shader::native::{ResourceType, RootType, UsedResource};
+        let declared: Vec<UsedResource> = (0..30u32)
+            .map(|i| UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: (i * 7 % 200) * 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 1,
+            })
+            .collect();
+        let plan = super::TablePlan::new(&declared, &[], &[]);
+        let group = &plan.groups[0];
+        let mut best = [f64::MAX; 2];
+        let mut sum = [0usize; 2];
+        for _ in 0..9 {
+            for (way, dense) in [false, true].into_iter().enumerate() {
+                let t = std::time::Instant::now();
+                let mut hits = 0usize;
+                for round in 0..20_000u32 {
+                    for d in 0..200u32 {
+                        hits += usize::from(group.entry_by(std::hint::black_box((d + round) % 200), dense).is_some());
+                    }
+                }
+                best[way] = best[way].min(t.elapsed().as_secs_f64() * 1e9 / (20_000.0 * 200.0));
+                sum[way] = hits;
+            }
+        }
+        assert_eq!(sum[0], sum[1]);
+        println!("list2_bench_plan_entry: ns an ask (hot): search {:.2}, dense {:.2} ({} hits)", best[0], best[1], sum[0]);
+    }
+
     use super::staging_budget_per_frame;
 
     #[test]
@@ -6155,6 +6347,109 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+
+    /// `VICTORY_KEY_LANES`: the table's hash by lanes tells tables apart as the chain does (the numbers differ, what
+    /// they decide does not).
+    #[test]
+    fn the_lane_hash_tells_tables_apart() {
+        let of = |records: &[[u32; 3]]| RecordHash::lanes(records.len() as u32, |k| records[k as usize]);
+        let mut seen = std::collections::HashSet::new();
+        for a in 0..64u32 {
+            for b in 0..64u32 {
+                for c in [0, 1, 0x8000_0000, u32::MAX] {
+                    assert!(seen.insert(of(&[[a, b, c]])));
+                    assert!(seen.insert(of(&[[1, 2, 3], [a, b, c]])));
+                    assert!(seen.insert(of(&[[a, b, c], [1, 2, 3], [0, 0, 0]])));
+                    // The record's place counts, and so does a count of the same records.
+                    assert!(seen.insert(of(&[[0, 0, 0], [a, b, c], [1, 2, 3], [4, 5, 6], [7, 8, 9]])));
+                }
+            }
+        }
+        assert!(seen.insert(of(&[])));
+        let zeros: Vec<u64> = (2..200).map(|n| of(&vec![[0; 3]; n])).collect();
+        assert!(zeros.iter().all(|h| seen.insert(*h)));
+        // Swapped records (a table with two of its views exchanged) are another table, at every place in a run.
+        let run: Vec<[u32; 3]> = (0..37u32).map(|i| [i * 7 + 1, i ^ 0x55, i.wrapping_mul(0x9e37_79b9)]).collect();
+        let base = of(&run);
+        for i in 0..run.len() {
+            for j in i + 1..run.len() {
+                let mut swapped = run.clone();
+                swapped.swap(i, j);
+                assert_ne!(of(&swapped), base, "{i} and {j} swapped");
+            }
+            let mut changed = run.clone();
+            changed[i][1] ^= 1;
+            assert_ne!(of(&changed), base, "{i} changed");
+        }
+        assert_eq!(of(&run), of(&run.clone()));
+    }
+
+    /// The table's hash reads one record every 32 bytes and 12 bytes of each, by either way.
+    #[test]
+    fn a_table_is_hashed_from_its_records_in_memory_by_either_way() {
+        for n in [0u32, 1, 3, 4, 5, 8, 31, 64, 65, 257] {
+            let mut bytes = vec![0xa5u8; n as usize * 32 + 32];
+            let records: Vec<[u32; 3]> = (0..n).map(|k| [k + 1, k.wrapping_mul(0x85eb_ca6b), !k]).collect();
+            for (k, r) in records.iter().enumerate() {
+                for (w, word) in r.iter().enumerate() {
+                    bytes[k * 32 + w * 4..k * 32 + w * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            let at = bytes.as_ptr() as u64;
+            // SAFETY: `n` records of 32 bytes in `bytes`.
+            let (chain, lanes) = unsafe { (RecordHash::of_table(at, n, false), RecordHash::of_table(at, n, true)) };
+            let mut h = RecordHash::default();
+            records.iter().for_each(|r| h.add(*r));
+            assert_eq!(chain, h.0, "n {n}");
+            assert_eq!(lanes, RecordHash::lanes(n, |k| records[k as usize]), "n {n}");
+            // The bytes between the records are not part of it.
+            for k in 0..n as usize {
+                bytes[k * 32 + 12..k * 32 + 32].fill(0x11);
+            }
+            // SAFETY: as above.
+            let (chain2, lanes2) = unsafe { (RecordHash::of_table(at, n, false), RecordHash::of_table(at, n, true)) };
+            assert_eq!((chain, lanes), (chain2, lanes2), "n {n}");
+        }
+    }
+
+    /// The hash of a table of 128 records, on cold records: the chain against the lanes (an ignored test, the
+    /// `bench_list2` input of the CI).
+    #[test]
+    #[ignore = "benchmark (build.yml bench_list2)"]
+    fn list2_bench_table_key() {
+        const TABLES: usize = 2048;
+        const N: u32 = 128;
+        let mut mem = vec![0u8; TABLES * N as usize * 32];
+        for (i, b) in mem.iter_mut().enumerate() {
+            *b = (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[2];
+        }
+        let base = mem.as_ptr() as u64;
+        // A 64 MiB sweep before each run: the records are not in the cache, as a draw's are not.
+        let mut sweep = vec![1u8; 64 << 20];
+        let mut best = [f64::MAX; 2];
+        let mut check = [0u64; 2];
+        for _ in 0..7 {
+            for (way, lanes) in [false, true].into_iter().enumerate() {
+                sweep.iter_mut().for_each(|b| *b = b.wrapping_add(1));
+                std::hint::black_box(&sweep);
+                let t = std::time::Instant::now();
+                let mut acc = 0u64;
+                for t in 0..TABLES {
+                    // SAFETY: `N` records of 32 bytes inside `mem`.
+                    acc ^= unsafe { RecordHash::of_table(base + (t as u64) * u64::from(N) * 32, N, lanes) };
+                }
+                best[way] = best[way].min(t.elapsed().as_secs_f64() * 1e9 / TABLES as f64);
+                check[way] = acc;
+            }
+        }
+        println!(
+            "list2_bench_table_key: {N} records a table, ns a table, cold: chain {:.0} ({:.2} a record), lanes {:.0} ({:.2} a record) {check:x?}",
+            best[0],
+            best[0] / f64::from(N),
+            best[1],
+            best[1] / f64::from(N)
+        );
     }
 }
 

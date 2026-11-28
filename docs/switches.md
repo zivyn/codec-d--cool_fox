@@ -177,6 +177,7 @@ switch is read.
 | `VICTORY_ASK_MERGE` | on (=0 turns off) | yes | Asks the write watch about all ranges in one sorted pass instead of per range. |
 | `VICTORY_ASYNC_COMPUTE` | off | yes | Runs the title's compute lists on a compute queue (stage 1 or 2; 2 needs submit line, relay). |
 | `VICTORY_ASYNC_SUBMIT` | on (via VICTORY_THIN default 1) | no | Prepares and sends submissions on a separate thread of ours instead of the title's thread. |
+| `VICTORY_BUFFER_SNAP` | on (=0 turns off) | yes | The asks that find a title buffer's copy made already are answered from a flat sorted copy of the table of buffers, with no lock (the walk of the map for the buffer, nearest of 64 first); same copy. |
 | `VICTORY_CARD_AWAKE` | on, 1 (`=0` off; named in `VICTORY_AB` it is off in the phases without its bit) | yes | Keeps the card's clocks up between submissions (integ/validation-26: live). |
 | `VICTORY_CARD_BIG_FIRST` | on (=0 turns off) | no | Big title buffer copies come first: the texture queue keeps room free for them. |
 | `VICTORY_CLOSED_IDLE` | on (=0 turns off) | yes | Whether an idle host command list is kept closed instead of open as a reset leaves it. |
@@ -201,6 +202,7 @@ switch is read.
 | `VICTORY_JOIN_WAITS` | off | yes | Takes along a part behind a wait met in a way not seen before. |
 | `VICTORY_JOIN_WIDE_MB` | off | yes | Joins parts whose upload fills read up to this many MiB; 0 refuses such parts. |
 | `VICTORY_KEEP_SHOWN` | 1 | no | When a slot gets a view of another texture: 0 show nothing, 1 keep a similar one, 2 any same-dimension one. |
+| `VICTORY_KEY_LANES` | on (=0 turns off) | yes | A table's key (the hash of its descriptors' records, per draw) is hashed apart for each record, four at a time, not as one chain of multiplications; same tables found. |
 | `VICTORY_LAND_AHEAD` | on (=0 turns off) | yes | The landing merge asks for its bytes ahead (the card's, the copy's, title memory: 1 KiB in front, and the head of the next piece); same bytes, fewer stalls. |
 | `VICTORY_LAND_ASIDE` | on (=0 turns off) | yes | Lands a submission's lists aside, on another thread, saving time on the submitting thread. |
 | `VICTORY_LAND_ECHO` | on (=0 turns off) | no | Compares pages 4 KiB at a time and sends up only those that differ from what landed. |
@@ -230,8 +232,10 @@ switch is read.
 | `VICTORY_PIPELINE_PRIORITY` | on (=0 turns off) | yes | Pipelines the title waits on or touches go first in the queue. |
 | `VICTORY_PIPELINE_RAM_FREE_MB` | 1536 (0: no limit) | no | The free physical memory below which an extra pipeline worker or a ray-tracing resolve starts no new compile. |
 | `VICTORY_PIPELINE_WAIT_ADAPT` | off | yes | Let the per-frame pipeline wait budget follow how the waits end. |
+| `VICTORY_PLACED_CACHE` | on (=0 turns off) | yes | A thread keeps the resource the table of placed textures gave it for a (address, description), and does not take the table's lock again for it; same resource. |
 | `VICTORY_PLACED_CONSTANTS` (needs `VICTORY_COPIES_IN_PLACE`, on) | off | yes | A constant buffer that reads bytes the list's own placed copy wrote is snapshotted on the card (integ/validation-26). |
 | `VICTORY_PLACED_ORDER` | off | no | Order placed copies by where they stand in title memory. |
+| `VICTORY_PLAN_DENSE` | on (=0 turns off) | yes | A table plan answers which declared resource sits at a descriptor from an array by descriptor number, not by a binary search; same entry. |
 | `VICTORY_PRECISE_BARRIERS` | off | yes | Hold the title UAV waits as precise barriers. |
 | `VICTORY_PRECISE_LOOK` | off | yes | Make and keep precise write ranges beside the declarations. |
 | `VICTORY_PRECISE_WRITES` | off | yes | Declare buffer views as the precise ranges a shader writes. |
@@ -246,6 +250,7 @@ switch is read.
 | `VICTORY_RESIDENT_BATCH` | on (=0 turns off) | yes | Makes residency calls for a batch of objects together instead of one call or round trip each. |
 | `VICTORY_RESOLVE_ASYNC` | off | no | The ray-tracing resolves (`CS_RaytracingResolve`) are made in a lane of their own and a dispatch of one is dropped, never waited for, while its pipeline is made. Not with the structure builder. |
 | `VICTORY_RESOLVE_WORKERS` | all but a quarter of the workers | no | How many workers make ray-tracing resolves at once with `VICTORY_RESOLVE_ASYNC` (`0`: every one). |
+| `VICTORY_RETIRE_BATCH` | on (=0 turns off) | yes | The threads that translate lists put the resources their descriptor slots let go in the line of retired objects 32 at a time (and at the end of a recording), not one lock and one count each. |
 | `VICTORY_SAME_RECORDS` | on (=0 turns off) | no | Skips writing records into title memory that already hold the same bytes. |
 | `VICTORY_SEND_COPYQ` | off | yes | Sends submission bytes over the bus on a copy queue. |
 | `VICTORY_SNAP_ASIDE` | on (=0 turns off) | yes | Gives snapshots to kept threads and waits for them before sending, saving about 3.5 ms. |
@@ -350,6 +355,7 @@ translation of shaders.
 | `VICTORY_BUFFER_NAN_EVERY` | 5 | number |  |  | diag | (integ/validation-23, diag) Scan every Nth frame. |
 | `VICTORY_BUFFER_NAN_MAX` | 4000 | number |  |  | diag | (integ/validation-23, diag) Most watched dispatches scanned. |
 | `VICTORY_BUFFER_PROBE` | off | list |  |  |  | Hex addresses of title buffers whose title memory and copy contents are logged now and then. |
+| `VICTORY_BUFFER_SNAP` | on (=0 turns off) | flag |  | live |  | The asks that find a title buffer's copy made already are answered from a flat sorted copy of the table of buffers, with no lock (the walk of the map for the buffer, nearest of 64 first); same copy. |
 | `VICTORY_BUFFER_WHOLE` | off | list |  |  |  | Hex addresses of title buffers taken whole from title memory at every refresh (experiment). |
 | `VICTORY_BURY_LAG` | 64 (16 on a PC with 32 GiB or less) | number |  |  |  | Submissions that must finish before a released object or reset host list is dropped. |
 | `VICTORY_BINDLESS_BUFFERS` | off | flag | yes |  |  | A program reads the SRV of a descriptor table as raw dwords through the host's window of its heap slot when there is one (`VICTORY_BINDLESS_HOST`), else through its view. |
@@ -533,6 +539,7 @@ translation of shaders.
 | `VICTORY_KEPT_SKIPS_ONLY` | off | text | yes |  |  | (integ/validation-27, fix/defrag1) With `VICTORY_KEPT_SKIPS_WIDE=audited`: the program tags (seven hex digits, comma list) the audited kept skips' form is taken for. Env only. |
 | `VICTORY_KEYS` | off | list |  |  |  | Scripted key presses: seconds:key pairs separated by commas, held for the set time. |
 | `VICTORY_KEYS_FILE` | off | path |  |  |  | File whose contents give the keys held right now, re-read at most every 10 ms. |
+| `VICTORY_KEY_LANES` | on (=0 turns off) | flag |  | live |  | A table's key (the hash of its descriptors' records, per draw) is hashed apart for each record, four at a time, not as one chain of multiplications; same tables found. |
 | `VICTORY_KNOWN_HOLES` | on (=0 turns off) | flag |  |  |  | Treats placeholder views as known for what they are, to cut lock waits. |
 | `VICTORY_LAND` | on (=0 turns off) | flag |  |  |  | Lands writes from card back to guest memory in bulk instead of piece by piece. |
 | `VICTORY_LAND_ANYTIME` | on (=0 turns off) | flag |  |  |  | Lands writes through a mapping at any time instead of through the guest address. |
@@ -649,9 +656,11 @@ translation of shaders.
 | `VICTORY_PIPELINE_WAIT_SHARED` | on (=0 turns off) | flag |  |  |  | Count the pipeline wait budget over all threads together. |
 | `VICTORY_PIPELINE_WIDE` | off | flag |  |  |  | Add extra pipeline workers while a world pass waits for its compute pipeline. |
 | `VICTORY_PIPELINE_WORKERS` | on, 2/3 of logical CPUs | number |  |  |  | Number of threads making host pipelines; clamp 1..64. |
+| `VICTORY_PLACED_CACHE` | on (=0 turns off) | flag |  | live |  | A thread keeps the resource the table of placed textures gave it for a (address, description), and does not take the table's lock again for it; same resource. |
 | `VICTORY_PLACED_CONSTANTS` | off | flag |  | live |  | A constant buffer that reads bytes the list's own placed copy wrote is snapshotted on the card instead of filled from the title's ring behind flights (the 22.7 ms flight wait of the lane). Port of k0ma2k15's VIctory-NVIDIA #34. |
 | `VICTORY_PLACED_FILLER` | off | flag |  |  |  | Keep filler fields of a placed resource description in the lookup key. |
 | `VICTORY_PLACED_ORDER` | off | flag |  | live |  | Order placed copies by where they stand in title memory. |
+| `VICTORY_PLAN_DENSE` | on (=0 turns off) | flag |  | live |  | A table plan answers which declared resource sits at a descriptor from an array by descriptor number, not by a binary search; same entry. |
 | `VICTORY_POKE` | off | list |  |  | diag | Debug aid: write bytes at given RVAs, form rva:byte,... in hex, into title data. |
 | `VICTORY_POOL_COMPACT` | off; on in the fluid mode (`=0` off) | flag |  |  |  | (integ/validation-27; checked only with frame generation, so on only with it) Keeps the blocks of textures dense (VRAM2): pieces are cut from the fullest block with room, and while the card is under pressure the blocks with the fewest bytes in use are emptied once a second (`VICTORY_POOL_COMPACT_MB` of textures each), their textures made again in the others and shown after their upload ran; a block that stays after a minute is left alone for two. Gives back the 1.2 to 1.9 GB the blocks hold free at the window spot. |
 | `VICTORY_POOL_COMPACT_MB` | 48 | number |  |  |  | MB of textures the compaction makes again each second (`VICTORY_POOL_COMPACT=1`). |
@@ -722,6 +731,7 @@ translation of shaders.
 | `VICTORY_RESIDENT_BATCH` | on (=0 turns off) | flag |  | live |  | Makes residency calls for a batch of objects together instead of one call or round trip each. |
 | `VICTORY_RESOLVE_ASYNC` | off | flag |  |  |  | The ray-tracing resolves are made in a lane of their own and a dispatch of one is dropped, never waited for, while its pipeline is made (not with `VICTORY_BVH_BUILDER=1`). |
 | `VICTORY_RESOLVE_WORKERS` | all but a quarter of the workers | number |  |  |  | How many workers make ray-tracing resolves at once with `VICTORY_RESOLVE_ASYNC` (`0`: every one). |
+| `VICTORY_RETIRE_BATCH` | on (=0 turns off) | flag |  | live |  | The threads that translate lists put the resources their descriptor slots let go in the line of retired objects 32 at a time (and at the end of a recording), not one lock and one count each. |
 | `VICTORY_REUPLOAD_WHEN_FULL` | on (=0 turns off) | flag |  |  |  | Keeps bringing textures that have a host copy up to date while the card has no room. |
 | `VICTORY_RIPE_BLOCKS` | 12 | number |  |  |  | Number of blocks kept ready in the pool lists before pieces are cut from fresh ones. |
 | `VICTORY_ROOT_SRV_DIRECT` | off | flag |  |  |  | Goes back to root descriptors for buffer views instead of the bounded descriptor-table path. |

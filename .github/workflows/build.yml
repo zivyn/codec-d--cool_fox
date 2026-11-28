@@ -81,6 +81,10 @@ on:
         description: Measure the landing merge's kernels in release (victory-gpu, ignored test), in the job summary
         type: boolean
         default: false
+      bench_list2:
+        description: Measure the list translators' hot paths in release (victory-gpu, ignored tests list2_bench_*), in the job summary
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -406,6 +410,33 @@ jobs:
             echo "## Landing merge kernels (release, $(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" 2>/dev/null || echo "runner CPU"), $(nproc) logical CPUs)"
             echo '```'
             grep -h "land_merge_bench" "$RUNNER_TEMP/bench.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # What the list translators' lookups cost on the runner's CPU, before and after: the table key hash, the plan's entry
+  # lookup, the buffer find by a flat array, the placed texture cache, the retire batch; one thread and four. The
+  # equivalence tests of the same code run with the rest (test-rest).
+  bench-list2:
+    if: ${{ inputs.bench_list2 }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
+      - name: Bench
+        run: |
+          set -o pipefail
+          cargo test --release -p victory-gpu --lib --locked -- --ignored --nocapture --test-threads=1 list2_bench 2>&1 | tee "$RUNNER_TEMP/bench.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## List translators' hot paths (release, $(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" 2>/dev/null || echo "runner CPU"), $(nproc) logical CPUs)"
+            echo '```'
+            grep -h "list2_bench" "$RUNNER_TEMP/bench.log" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

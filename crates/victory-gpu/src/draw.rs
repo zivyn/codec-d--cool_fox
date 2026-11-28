@@ -6258,7 +6258,7 @@ mod tests {
             let declared: Vec<UsedResource> = (0..count)
                 .map(|_| used(kinds[(next() % 3) as usize], (next() % reach) as u32 * 8 + (next() % 8) as u32, (next() % 3) as u8))
                 .collect();
-            let plan = super::TablePlan::new(&declared, &[], &[]);
+            let plan = super::TablePlan::new(&declared, &[], &[], &[]);
             for group in &plan.groups {
                 let far = group.by_descriptor.last().is_none_or(|l| l.0 >= super::DENSE_MOST);
                 assert_eq!(group.dense.is_empty(), far);
@@ -6295,7 +6295,7 @@ mod tests {
                 slot: 1,
             })
             .collect();
-        let plan = super::TablePlan::new(&declared, &[], &[]);
+        let plan = super::TablePlan::new(&declared, &[], &[], &[]);
         let group = &plan.groups[0];
         let mut best = [f64::MAX; 2];
         let mut sum = [0usize; 2];

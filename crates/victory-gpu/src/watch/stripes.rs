@@ -126,8 +126,16 @@ fn wait(word: &AtomicU32, seen: u32) {
 fn stuck(since: &mut Option<std::time::Instant>, what: &str, word: &AtomicU32) {
     let began = *since.get_or_insert_with(std::time::Instant::now);
     if began.elapsed() > std::time::Duration::from_secs(30) {
-        eprintln!("the stripes' lock is stuck in {what}: its word is {:#x}
-{}", word.load(Relaxed), std::backtrace::Backtrace::force_capture());
+        // (Not through a macro that the test harness captures.)
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "the stripes' lock is stuck in {what}: its word is {:#x}, thread {:?}
+{}",
+            word.load(Relaxed),
+            std::thread::current().name(),
+            std::backtrace::Backtrace::force_capture()
+        );
         std::process::exit(102);
     }
 }

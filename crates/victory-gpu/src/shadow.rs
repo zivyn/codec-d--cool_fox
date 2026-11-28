@@ -7335,7 +7335,8 @@ struct Entry {
 ///
 /// Read by every view a draw names, on all recording threads at once, and
 /// written when a buffer comes, goes or gets its copy: readers share it.
-static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
+static BUFFERS: crate::lockstat::RwLock<BTreeMap<(u64, usize), Entry>> =
+    crate::lockstat::RwLock::new(crate::lockstat::id::BUFFERS, BTreeMap::new());
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
@@ -8231,7 +8232,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 /// Copies of title memory outside buffers, by (start, length).
-static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+static LOOSE: crate::lockstat::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> =
+    crate::lockstat::RwLock::new(crate::lockstat::id::LOOSE, BTreeMap::new());
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
@@ -8306,6 +8308,42 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         changed(start, start + len);
         return Some(shadow);
     }
+    // Made with the table's lock held, or (`VICTORY_LOCK_ASIDE=1`) with it let go: the card's memory is made here, a
+    // millisecond or more with the card at its budget, and every thread that asks for any window waited for it.
+    if crate::claims::aside() {
+        let mut held = Some(map);
+        let Some(_claim) = LOOSE_MAKING.claim((start, len), || drop(held.take())) else {
+            // (The maker is done: the window is there to be found.)
+            return loose(address, end, unsized_ask, any);
+        };
+        drop(held);
+        let made = make_loose(start, len);
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map.get(&(start, len)) {
+            // (Put there by the other way of making one while this was made: the one made here is let go.)
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        let shadow = made?;
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        moved(7);
+        changed(start, start + len);
+        return Some(shadow);
+    }
+    let shadow = make_loose(start, len)?;
+    note(&shadow);
+    map.insert((start, len), shadow.clone());
+    moved(7);
+    changed(start, start + len);
+    Some(shadow)
+}
+
+/// The windows being made ([`loose`], `VICTORY_LOCK_ASIDE`).
+static LOOSE_MAKING: crate::claims::Claims = crate::claims::Claims::new();
+
+/// A window `[start, start + len)` of title memory outside buffers, made but not put in [`LOOSE`].
+fn make_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
@@ -8314,12 +8352,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        moved(7);
-        changed(start, start + len);
-        return Some(shadow);
+        return Some(Arc::new(shadow));
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
@@ -8355,17 +8388,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if shadow.card.is_some() {
         carded_note(&shadow);
     }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    moved(7);
-    changed(start, start + len);
     Some(shadow)
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
 /// bytes), each with the asking that last took it; and the askings so far.
 #[allow(clippy::type_complexity)]
-static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+static EXACT: crate::lockstat::Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> =
+    crate::lockstat::Mutex::new(crate::lockstat::id::EXACT, (0, BTreeMap::new()));
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];

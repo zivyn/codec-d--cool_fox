@@ -663,7 +663,8 @@ struct Shown {
 const SHORT: usize = 64;
 
 /// Taken after [`PHYSICAL`] where both are.
-static SHOWN: LazyLock<RwLock<Shown>> = LazyLock::new(Default::default);
+static SHOWN: LazyLock<victory_gpu::lockstat::RwLock<Shown>> =
+    LazyLock::new(|| victory_gpu::lockstat::RwLock::with_default(victory_gpu::lockstat::id::SHOWN));
 
 fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
     SHOWN.write().unwrap_or_else(|e| e.into_inner())
@@ -721,7 +722,8 @@ pub(crate) fn stream_notice() -> bool {
 
 /// The views, changed by the title's mapping calls; held for as long as
 /// those take (the host maps, commits and unmaps under it).
-static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
+static PHYSICAL: LazyLock<victory_gpu::lockstat::Mutex<Physical>> =
+    LazyLock::new(|| victory_gpu::lockstat::Mutex::with_default(victory_gpu::lockstat::id::PHYSICAL));
 
 fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
@@ -732,8 +734,8 @@ fn physical() -> MutexGuard<'static, Physical> {
 /// mapping calls (12,000 waits of 1 to 170 ms in a load of 90 s). Written
 /// only where the title allocates or frees pages. Taken after [`PHYSICAL`]
 /// where both are.
-static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
-    RwLock::new(Pages {
+static PAGES: LazyLock<victory_gpu::lockstat::RwLock<Pages>> = LazyLock::new(|| {
+    victory_gpu::lockstat::RwLock::new(victory_gpu::lockstat::id::PAGES, Pages {
         // Page numbers are opaque to titles; 0 stays unused.
         next_page: 0x10_0000,
         pages: HashMap::new(),
@@ -1189,7 +1191,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // into that gap (`victory_gpu::title_memory_remapping`). Pages mapped
     // where no view is make no gap (`fresh_maps`).
     let fresh = pages.is_some() && fresh_maps() && no_view(&physical, base, n * PAGE);
-    let _changing = changing(fresh);
+    let _changing = changing(fresh, &physical, || vec![(base, n * PAGE)]);
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
@@ -1300,9 +1302,37 @@ fn no_view(physical: &Physical, base: usize, len: usize) -> bool {
 
 /// What a change of mapping holds while it works: the readers' lock, or none
 /// when the pages are fresh.
-fn changing(fresh: bool) -> Option<victory_gpu::Remapping> {
+///
+/// With `VICTORY_MAPPING_STRIPES=1` the lock is the stripes of `ranges` alone (address, length of each page or run the
+/// change maps or unmaps) and of the whole of every view it takes away of them: a part of a view is unmapped by
+/// unmapping the view and mapping what stays again, and a read of what stays must not meet that gap.
+fn changing(fresh: bool, physical: &Physical, ranges: impl FnOnce() -> Vec<(usize, usize)>) -> Option<victory_gpu::Remapping> {
     calls::locked(!fresh);
-    (!fresh).then(victory_gpu::title_memory_remapping)
+    if fresh {
+        return None;
+    }
+    if !victory_gpu::title_memory_striped() {
+        return Some(victory_gpu::title_memory_remapping());
+    }
+    Some(victory_gpu::title_memory_remapping_of(&with_their_views(physical, ranges())))
+}
+
+/// `ranges` and every view of ours that overlaps one of them, whole.
+fn with_their_views(physical: &Physical, mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let asked = ranges.len();
+    for i in 0..asked {
+        let (base, len) = ranges[i];
+        let end = base.saturating_add(len);
+        if let Some((at, (size, _))) = physical.views.range(..=base).next_back()
+            && at + size > base
+        {
+            ranges.push((*at, *size));
+        }
+        if end > base.saturating_add(1) {
+            ranges.extend(physical.views.range(base + 1..end).map(|(at, (size, _))| (*at, *size)));
+        }
+    }
+    ranges
 }
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
@@ -1319,7 +1349,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let mut physical = physical();
     calls::waited_for_views(asked.elapsed());
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = changing(from != 0 && fresh_maps() && no_view(&physical, to, len));
+    let _changing = changing(from != 0 && fresh_maps() && no_view(&physical, to, len), &physical, || vec![(to, len)]);
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1385,7 +1415,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         if ops.is_empty() {
             continue;
         }
-        let _changing = changing(fresh_maps() && ops.iter().all(|op| no_view(&physical, op.at, PAGE)));
+        let _changing = changing(fresh_maps() && ops.iter().all(|op| no_view(&physical, op.at, PAGE)), &physical, || {
+            ops.iter().map(|op| (op.at, PAGE)).collect()
+        });
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1463,7 +1495,9 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = changing(fresh_maps() && ops.iter().all(|op| no_view(&physical, op.at, PAGE)));
+        let _changing = changing(fresh_maps() && ops.iter().all(|op| no_view(&physical, op.at, PAGE)), &physical, || {
+            ops.iter().map(|op| (op.at, PAGE)).collect()
+        });
         ok &= change(&mut physical, ops);
     }
     ok
@@ -2474,6 +2508,63 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
+    /// A read in place of one page of a view, which names that page alone (`title_memory_reading_of`), never meets the
+    /// gap of a change of ANOTHER page of the same view: the runtime unmaps the whole view and maps what stays again,
+    /// so the change has to hold the stripes of the whole view, not of its page. The stripes of the lock are on in
+    /// the tests; a read of a page of another view meanwhile is not waited for.
+    #[test]
+    fn a_read_of_one_page_never_meets_the_gap_of_a_change_of_another_page_of_its_view() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pages = allocate(4);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 4, pages.as_ptr()), a);
+        let last = (a as usize) + 3 * PAGE;
+        // SAFETY: mapped read-write.
+        unsafe { (last as *mut u8).write_volatile(7) };
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let reader = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while reads == 0 || !stop.load(Ordering::Relaxed) {
+                    let _reading = victory_gpu::title_memory_reading_of(last, PAGE);
+                    // SAFETY: the page is mapped whenever no change of its view is under way, and none is while
+                    // `_reading` is held (a fault would end the process).
+                    assert_eq!(unsafe { (last as *const u8).read_volatile() }, 7);
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        for _ in 0..1500 {
+            // Page 0 alone: the view of the four goes and the three that stay come back.
+            assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
+            assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(reader.join().expect("the reader never faulted") > 0);
+        assert_eq!(XMemMapPhysicalPages(a, 4, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// What a change takes the stripes of: its pages and the whole of each view it takes away of them.
+    #[test]
+    fn a_change_holds_what_its_views_cover() {
+        let mut physical = Physical::default();
+        let pages = allocate(4);
+        let slice = page_table().pages.get(&pages[0]).cloned().expect("known page");
+        physical.views.insert(10 * PAGE, (4 * PAGE, slice.clone()));
+        physical.views.insert(20 * PAGE, (PAGE, slice));
+        // One page of the first view: the whole of it. A page of nothing: itself. Two pages that reach the second
+        // view and the end of the first: both.
+        assert_eq!(with_their_views(&physical, vec![(12 * PAGE, PAGE)]), [(12 * PAGE, PAGE), (10 * PAGE, 4 * PAGE)]);
+        assert_eq!(with_their_views(&physical, vec![(30 * PAGE, PAGE)]), [(30 * PAGE, PAGE)]);
+        let both = with_their_views(&physical, vec![(13 * PAGE, 8 * PAGE)]);
+        assert!(both.contains(&(10 * PAGE, 4 * PAGE)) && both.contains(&(20 * PAGE, PAGE)), "{both:?}");
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
     /// A title thread that reads and writes a page of a view while other
     /// pages of the view are unmapped and mapped again, as the console lets
     /// it: the page was never given up.
@@ -2674,12 +2765,12 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::time::Duration;
         let reading = victory_gpu::title_memory_reading();
-        assert!(changing(true).is_none(), "fresh pages take no lock");
+        assert!(changing(true, &Physical::default(), Vec::new).is_none(), "fresh pages take no lock");
         let done = std::sync::Arc::new(AtomicBool::new(false));
         let waiting = {
             let done = done.clone();
             std::thread::spawn(move || {
-                let _held = changing(false);
+                let _held = changing(false, &Physical::default(), Vec::new);
                 done.store(true, Ordering::SeqCst);
             })
         };

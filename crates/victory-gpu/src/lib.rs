@@ -24,6 +24,9 @@ mod bufscan;
 mod asked;
 mod changes;
 pub mod defaults;
+pub mod lockstat;
+#[cfg(windows)]
+mod claims;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -178,7 +181,8 @@ pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
 pub use watch::mapping_stats;
 #[cfg(windows)]
 pub use watch::{
-    Remapping, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_unpin_wait, title_memory_written,
+    Remapping, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_reading_now_of,
+    title_memory_reading_of, title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_striped,
+    title_memory_splitting, title_memory_unmapping, title_memory_unpin_wait, title_memory_written,
     writing as kernel_will_write,
 };

@@ -23,13 +23,16 @@ impl Recent {
         Recent { slots: Vec::new() }
     }
 
-    /// The slot of an ask: a hash of the address and the words that tell textures apart (the rest is compared).
+    /// The slot of an ask: a hash of the address and the eight words after the first two that tell textures apart (the
+    /// rest is compared), four independent products.
     fn at(address: u64, desc: &[u32; 14]) -> usize {
-        let mut h = address.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        for &w in &desc[2..10] {
-            h = (h.rotate_left(7) ^ u64::from(w)).wrapping_mul(0xff51_afd7_ed55_8ccd);
-        }
-        (h >> 32) as usize % SLOTS
+        let pair = |i: usize| u64::from(desc[i]) << 32 | u64::from(desc[i + 1]);
+        let h = address.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ pair(2).wrapping_mul(0xff51_afd7_ed55_8ccd)
+            ^ pair(4).wrapping_mul(0xc4ce_b9fe_1a85_ec53)
+            ^ pair(6).wrapping_mul(0x2545_f491_4f6c_dd1d)
+            ^ pair(8).wrapping_mul(0x9fb2_1c65_1e98_df25);
+        ((h ^ h >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 40) as usize % SLOTS
     }
 
     /// The resource this thread was answered for the ask, if it was and it was the same ask: it is in one of the two

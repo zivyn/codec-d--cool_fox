@@ -4987,6 +4987,25 @@ mod tests {
         }
     }
 
+    /// This thread owns the memory of `spans` (address, bytes) until it is dropped: no fault of it opens a block
+    /// beside its own in any other ([`lean::OWN_IN_TEST`]).
+    pub(super) struct OwnFor;
+
+    impl OwnFor {
+        pub(super) fn set(spans: &[(usize, usize)]) -> OwnFor {
+            lean::OWN_IN_TEST.with(|own| {
+                *own.borrow_mut() = spans.iter().map(|&(at, len)| (at / BLOCK, (at + len).div_ceil(BLOCK))).collect();
+            });
+            OwnFor
+        }
+    }
+
+    impl Drop for OwnFor {
+        fn drop(&mut self) {
+            lean::OWN_IN_TEST.with(|own| own.borrow_mut().clear());
+        }
+    }
+
     /// The pages, of those written, that a check was not told of.
     fn missed(told: &[usize], wrote: &[usize]) -> Vec<usize> {
         wrote.iter().copied().filter(|page| !told.contains(page)).collect()
@@ -5001,6 +5020,7 @@ mod tests {
         const BLOCKS: usize = 16;
         let _lean = LeanFor::set(4, 0, false);
         let (section, guarded, other) = two_views(BLOCKS * BLOCK);
+        let _own = OwnFor::set(&[(guarded, BLOCKS * BLOCK), (other, BLOCKS * BLOCK)]);
         let page = |block: usize| guarded / PAGE + block;
         let end = guarded + BLOCKS * BLOCK;
         assert_eq!(guard(guarded, end), Some((0..BLOCKS).map(page).collect()));
@@ -5042,6 +5062,33 @@ mod tests {
         unsafe { ((guarded + 14 * BLOCK + 8) as *mut u64).write_volatile(4) };
         let told = guard(guarded, end).expect("a view");
         assert_eq!(missed(&told, &[page(14)]), [page(14)], "a write nobody was told of is found missing");
+        drop_views(section, &[guarded, other], BLOCKS * BLOCK);
+    }
+
+    /// A fault opens beside its block only blocks of memory its thread owns, in a test (what lies next to a view
+    /// is another test's, with its own locks): hot and read-only as they are, the blocks past the owned ones stay
+    /// as they are, and the ones within are opened.
+    #[test]
+    fn a_fault_opens_no_hot_block_past_the_memory_its_thread_owns() {
+        const BLOCKS: usize = 8;
+        let _lean = LeanFor::set(8, 0, false);
+        let (section, guarded, other) = two_views(BLOCKS * BLOCK);
+        let end = guarded + BLOCKS * BLOCK;
+        // Blocks 0 to 3 are this test's; 4 to 7 are "another test's", lying next to them.
+        let _own = OwnFor::set(&[(guarded, 4 * BLOCK), (other, BLOCKS * BLOCK)]);
+        assert_eq!(guard(guarded, end).map(|pages| pages.len()), Some(BLOCKS));
+        let frame = crate::frame::current();
+        for block in 0..BLOCKS {
+            lean::faulted(guarded / BLOCK + block, frame);
+        }
+        let open_in = |view: usize| (0..BLOCKS).filter(|&b| writable(view + b * BLOCK)).collect::<Vec<_>>();
+        assert!(open_in(guarded).is_empty());
+        // SAFETY: a view of ours, read-write once the handler has opened it.
+        unsafe { ((guarded + 2 * BLOCK + 8) as *mut u64).write_volatile(1) };
+        assert_eq!(open_in(guarded), [0, 1, 2, 3], "its own hot blocks, and none of those past them");
+        // SAFETY: as above; a fault in the foreign part opens that block alone.
+        unsafe { ((guarded + 5 * BLOCK + 8) as *mut u64).write_volatile(3) };
+        assert_eq!(open_in(guarded), [0, 1, 2, 3, 5], "a block in the foreign part opens alone");
         drop_views(section, &[guarded, other], BLOCKS * BLOCK);
     }
 
@@ -5842,6 +5889,105 @@ mod many_askers_tests {
     /// The mode of the guards that changes with the round (and goes through the gate).
     const MIXED: usize = usize::MAX;
 
+    /// One run of the harness with `VIEWS` views of 12 blocks, asked about in spans of up to 3, in `mode`; `lean_on`
+    /// has the switches of `super::lean` on (cpu5: faults opening runs, the spin, the alias batch).
+    fn one_case<const VIEWS: usize>(rest: u64, mode: usize, lean_on: bool) {
+        let lean = if lean_on {
+            super::lean::Lean { around: 8, spin_us: 40, batch: true }
+        } else {
+            super::lean::Lean::OFF
+        };
+        writes_to_views_are_not_lost_lean::<VIEWS, 12, 3>(rest, mode, lean);
+    }
+
+    /// CI only (the `stress_guards` input of build.yml): a case of the tests above run again and again with varied
+    /// counts of threads (and idle cores taken by spinners every third time), and the runs that lost a write
+    /// counted, so that a flake has a rate. `VICTORY_STRESS_CASE` (`mixed_r50_1v`, `mixed_r0_3v`, `mixed_r50_3v`,
+    /// `s64_r50_1v`, `s0_r50_1v`, `s2_r50_1v`, `s64_r0_1v`, `s2_r0_1v`, `in_stripes`), `VICTORY_STRESS_N` runs at most, `VICTORY_STRESS_SECS` at most,
+    /// `VICTORY_STRESS_LEAN=1` for the switches of cpu5. Fails if a run lost a write (or failed otherwise).
+    #[test]
+    #[ignore = "the stress of the CI job stress-guards"]
+    fn stress_guard_modes() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::sync::Mutex;
+        static MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let var = |key: &str, default: &str| std::env::var(key).unwrap_or_else(|_| default.to_string());
+        let (n, secs): (usize, u64) = (var("VICTORY_STRESS_N", "100").parse().unwrap(), var("VICTORY_STRESS_SECS", "1500").parse().unwrap());
+        let (case, lean_on) = (var("VICTORY_STRESS_CASE", "mixed_r50_1v"), var("VICTORY_STRESS_LEAN", "0") == "1");
+        std::panic::set_hook(Box::new(|info| {
+            let text = info.to_string();
+            eprintln!("STRESS-PANIC {}", text.replace('\n', " | "));
+            MESSAGES.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+        }));
+        let counts = [8usize, 4, 12, 16, 2];
+        let started = std::time::Instant::now();
+        let (mut done, mut lost, mut other) = (0usize, 0usize, 0usize);
+        let mut by_threads = [[0usize; 2]; 5];
+        for i in 0..n {
+            if started.elapsed().as_secs() >= secs {
+                break;
+            }
+            let k = i % counts.len();
+            THREADS_IN_TEST.set(counts[k]);
+            let stop = AtomicBool::new(false);
+            MESSAGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let result = std::thread::scope(|s| {
+                for _ in 0..if i % 3 == 2 { 2 } else { 0 } {
+                    s.spawn(|| {
+                        while !stop.load(Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                    });
+                }
+                let result = std::panic::catch_unwind(|| match case.as_str() {
+                    "mixed_r50_1v" => one_case::<1>(50, MIXED, lean_on),
+                    "mixed_r0_3v" => one_case::<3>(0, MIXED, lean_on),
+                    "mixed_r50_3v" => one_case::<3>(50, MIXED, lean_on),
+                    "s64_r50_1v" => one_case::<1>(50, 64, lean_on),
+                    "s0_r50_1v" => one_case::<1>(50, 0, lean_on),
+                    "s2_r50_1v" => one_case::<1>(50, 2, lean_on),
+                    "s64_r0_1v" => one_case::<1>(0, 64, lean_on),
+                    "s2_r0_1v" => one_case::<1>(0, 2, lean_on),
+                    // The body of `no_write_to_views_is_lost_between_askers_in_stripes`.
+                    "in_stripes" => {
+                        for shards in [64, 2] {
+                            one_case::<1>(0, shards, lean_on);
+                            one_case::<1>(50, shards, lean_on);
+                        }
+                    }
+                    unknown => panic!("no such case {unknown}"),
+                });
+                stop.store(true, Relaxed);
+                result
+            });
+            done += 1;
+            if result.is_err() {
+                let messages = MESSAGES.lock().unwrap_or_else(|e| e.into_inner());
+                if messages.iter().any(|m| m.contains("is not after")) {
+                    lost += 1;
+                    by_threads[k][0] += 1;
+                } else {
+                    other += 1;
+                    by_threads[k][1] += 1;
+                }
+            }
+        }
+        let _ = std::panic::take_hook();
+        println!(
+            "STRESS-RESULT case={case} lean={} runs={done} lost_a_write={lost} other_failures={other} seconds={} lost_by_threads(8,4,12,16,2)={:?} other_by_threads={:?}",
+            u8::from(lean_on),
+            started.elapsed().as_secs(),
+            by_threads.map(|b| b[0]),
+            by_threads.map(|b| b[1])
+        );
+        assert_eq!(lost + other, 0, "{lost} runs lost a write, {other} failed otherwise, of {done}");
+    }
+
+    thread_local! {
+        /// Threads that write and ask in the harness below, for what this thread runs (the stress only changes it).
+        static THREADS_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(8) };
+    }
+
     /// This thread works in `mode` (`shards`, or [`MIXED`]) in round `round`.
     fn tune(mode: usize, round: usize) {
         if mode == MIXED {
@@ -5870,7 +6016,7 @@ mod many_askers_tests {
     ) {
         tune(mode, 0);
         let rest = std::time::Duration::from_micros(rest);
-        const THREADS: usize = 8;
+        let threads = THREADS_IN_TEST.get();
         // SAFETY: views of a section of our own.
         let (section, all): (usize, [usize; VIEWS]) = unsafe {
             let _map = super::title_memory_remapping();
@@ -5900,6 +6046,8 @@ mod many_askers_tests {
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
                     super::lean::LEAN_IN_TEST.set(lean);
+                    // (Only the views of this test: the blocks beside them are other tests', under other locks.)
+                    super::lean::OWN_IN_TEST.with(|own| *own.borrow_mut() = all.iter().map(|&at| (at / PAGE, at / PAGE + PAGES)).collect());
                     let mut last = [0u64; VIEWS];
                     for round in 0..300usize {
                         tune(mode, round);
@@ -5913,7 +6061,7 @@ mod many_askers_tests {
                         assert_ne!(one, 0);
                         super::title_memory_remapped(one, PAGE);
                         crate::title_memory_view(one, PAGE, section, (page * PAGE) as u64);
-                        unsafe { ((one + THREADS * 8) as *mut u64).write_volatile(round as u64) };
+                        unsafe { ((one + threads * 8) as *mut u64).write_volatile(round as u64) };
                         let (now, written) =
                             writes(all[asked] + page * PAGE, all[asked] + (page + 1) * PAGE, true).expect("a view");
                         let number = written.first().map_or(0, |w| w.1);
@@ -5928,11 +6076,13 @@ mod many_askers_tests {
                     }
                 });
             }
-            for t in 0..THREADS {
+            for t in 0..threads {
                 let (by_bits, past, title_beside) = (&by_bits, &past, &title_beside);
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
                     super::lean::LEAN_IN_TEST.set(lean);
+                    // (Only the views of this test: the blocks beside them are other tests', under other locks.)
+                    super::lean::OWN_IN_TEST.with(|own| *own.borrow_mut() = all.iter().map(|&at| (at / PAGE, at / PAGE + PAGES)).collect());
                     let mut last = [[0u64; PAGES]; VIEWS];
                     let mut seed = t as u64 * 7919 + 1;
                     let mut next = |n: usize| {

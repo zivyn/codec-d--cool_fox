@@ -1,0 +1,1480 @@
+//! Where the threads run on a 6 core / 12 thread machine, and at what priority: `VICTORY_PLACE=<mode>`.
+//!
+//! The frame is the longer of a few threads: the lane (`victory-submit`), and the one or two of the title's 28 threads
+//! that carry most of its work (0.4-0.55 core each, the rest of them under 0.3). Everything else (the list translators,
+//! the helpers, the pipeline pool: ~7 cores of work between them) runs for them. On a machine with two logical
+//! processors to a core, a thread whose sibling is busy runs at 60-70 % of its speed, and nothing in the system knows
+//! which threads the frame waits for. This module tells it, with the system's own soft hints: CPU sets
+//! (`SetThreadSelectedCpuSets`, `SetProcessDefaultCpuSets`: the scheduler prefers them and never lets a thread wait for
+//! a processor outside them to be free when none of them is), and priorities.
+//!
+//! A thread (`victory-place`, 2 s a tick, a walk of the process's ~140 threads and two system calls for each thread
+//! it touches) does the work, and reads `VICTORY_PLACE` at each tick, so the A/B flips it
+//! (`VICTORY_AB=10,VICTORY_PLACE=3`; the A phase is 0):
+//!
+//! | mode | what |
+//! |---|---|
+//! | 0 | nothing; what an earlier mode set is put back |
+//! | 1 | priorities only: the threads that translate lists are one level below the title's (`VICTORY_LIST_NICE=1` for them), the lane at the highest (`VICTORY_LANE_HIGH=1`) |
+//! | 2 | 1 + the lane has a core to itself (both logical processors: the sibling stands idle); every other thread, the title's included, runs on the other cores |
+//! | 3 | 2 + the title's critical threads (`VICTORY_PLACE_TITLE`, 2) each get one core's first logical processor; the sibling stays open to the rest, at the lower priority |
+//! | 4 | 2 + the title's critical threads each get a whole core, the sibling reserved: the rest runs on what is left (6 logical processors of 12 at two critical threads) |
+//! | 5 | 3 + the helpers the lane waits for run at the normal priority and not above it |
+//!
+//! The title's critical threads are found by how much processor time they ran (a moving average over ticks, so one
+//! busy second does not move them), and a thread keeps its place until another is clearly busier (1.5 times) or it falls
+//! out of the first `2 x VICTORY_PLACE_TITLE`. The lane's core is the one it was last seen on (a sample taken at each
+//! submission it serves) unless that is the first core, where the system's interrupts land: then the last core.
+//!
+//! No thread is starved: the sets of everything but the lane and the critical threads always hold at least four
+//! logical processors (the mode is left off if the machine cannot give that), a thread that is ready and does not run for
+//! two ticks in a row among those that were put below the title's (the lists, the helpers of mode 5) ends the lowering for
+//! ten ticks, and nothing here takes a lock. A machine with fewer than three cores is left alone.
+//!
+//! The diagnostics build also writes, every 10 s, what each of the busiest threads is: its ideal processor, its priority,
+//! and the logical processors it was seen on (a sample where the lane serves a submission, a list translator takes a
+//! recording, the title faults on a guarded block), with the load of the sibling of each (from the system's per processor
+//! times). That is the data that says whether the frame's time moves with where the lane and the title's busy threads land.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+
+use crate::sched::CpuSet;
+use crate::threadcpu::census::{self, Kind, Row};
+use crate::threadcpu::switches;
+
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessorNumber, GetCurrentThreadId, GetThreadIdealProcessorEx,
+    GetThreadPriority, OpenThread, SetProcessDefaultCpuSets, SetThreadPriority,
+    SetThreadSelectedCpuSets, THREAD_PRIORITY_NORMAL, THREAD_QUERY_LIMITED_INFORMATION,
+    THREAD_SET_LIMITED_INFORMATION,
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The machine: physical cores and their logical processors.
+
+/// A physical core as the system's table of cores says it (`GetLogicalProcessorInformationEx`, `RelationProcessorCore`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PhysCore {
+    /// The logical processors of the core (bit `n` is processor `n` of group 0).
+    pub mask: u64,
+    /// The core has more than one logical processor (`LTP_PC_SMT`).
+    pub smt: bool,
+    pub efficiency: u8,
+}
+
+fn rd16(buf: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(buf.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn rd32(buf: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(buf.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn rd64(buf: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(buf.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// The cores in a buffer of `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` records (x64 layout: relationship and size, then
+/// `PROCESSOR_RELATIONSHIP`: flags at 8, efficiency class at 9, group count at 30, the first group's mask at 32 and its
+/// group at 40). Records of another kind, of another group than 0, and a record cut short are left out.
+pub(crate) fn parse_cores(buf: &[u8]) -> Vec<PhysCore> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    const LTP_PC_SMT: u8 = 1;
+    let mut cores = Vec::new();
+    let mut at = 0usize;
+    while let (Some(relation), Some(size)) = (rd32(buf, at), rd32(buf, at + 4)) {
+        let size = size as usize;
+        if size < 8 || at + size > buf.len() {
+            break;
+        }
+        if relation == RELATION_PROCESSOR_CORE && size >= 48 {
+            let record = &buf[at..at + size];
+            let groups = rd16(record, 30).unwrap_or(0);
+            if let (true, Some(mask), Some(group)) =
+                (groups >= 1, rd64(record, 32), rd16(record, 40))
+                && group == 0
+                && mask != 0
+            {
+                cores.push(PhysCore {
+                    mask,
+                    smt: record[8] & LTP_PC_SMT != 0,
+                    efficiency: record[9],
+                });
+            }
+        }
+        at += size;
+    }
+    cores
+}
+
+/// The system's cores (none when the call is not there or fails).
+fn os_cores() -> Vec<PhysCore> {
+    use windows_sys::Win32::System::SystemInformation::GetLogicalProcessorInformationEx;
+    let mut bytes = 0u32;
+    // SAFETY: a size query (the call fails with the size it needs).
+    unsafe { GetLogicalProcessorInformationEx(0, std::ptr::null_mut(), &mut bytes) };
+    if bytes == 0 {
+        return Vec::new();
+    }
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8)];
+    // SAFETY: the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetLogicalProcessorInformationEx(0, buffer.as_mut_ptr().cast(), &mut bytes) };
+    if ok == 0 {
+        return Vec::new();
+    }
+    let len = (bytes as usize).min(buffer.len() * 8);
+    // SAFETY: `len` bytes of the buffer were written by the call.
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), len) };
+    parse_cores(bytes)
+}
+
+/// A physical core and its logical processors, as processor sets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Core {
+    pub index: u8,
+    /// Sorted by logical processor.
+    pub sets: Vec<CpuSet>,
+}
+
+impl Core {
+    fn ids(&self) -> Vec<u32> {
+        self.sets.iter().map(|s| s.id).collect()
+    }
+}
+
+/// The cores, each with its logical processors, by core. When the system's table of cores covers every processor set,
+/// a core is one of its masks (and the siblings are the processors in it); otherwise the core index the sets carry.
+pub(crate) fn topology(sets: &[CpuSet], cores: &[PhysCore]) -> Vec<Core> {
+    let in_mask = |c: &PhysCore, logical: u8| logical < 64 && (c.mask >> logical) & 1 == 1;
+    let covered = !cores.is_empty()
+        && sets
+            .iter()
+            .all(|s| cores.iter().any(|c| in_mask(c, s.logical)));
+    let mut out: Vec<Core> = Vec::new();
+    for s in sets {
+        let key = if covered {
+            cores
+                .iter()
+                .position(|c| in_mask(c, s.logical))
+                .unwrap_or(0) as u8
+        } else {
+            s.core
+        };
+        match out.iter_mut().find(|c| c.index == key) {
+            Some(c) => c.sets.push(*s),
+            None => out.push(Core {
+                index: key,
+                sets: vec![*s],
+            }),
+        }
+    }
+    out.sort_by_key(|c| c.index);
+    for c in &mut out {
+        c.sets.sort_by_key(|s| s.logical);
+    }
+    out
+}
+
+/// The core that logical processor `logical` belongs to.
+pub(crate) fn core_of(topo: &[Core], logical: u8) -> Option<u8> {
+    topo.iter()
+        .find(|c| c.sets.iter().any(|s| s.logical == logical))
+        .map(|c| c.index)
+}
+
+/// The other logical processors of the core of `logical`.
+pub(crate) fn siblings(topo: &[Core], logical: u8) -> Vec<u8> {
+    topo.iter()
+        .find(|c| c.sets.iter().any(|s| s.logical == logical))
+        .map(|c| {
+            c.sets
+                .iter()
+                .filter(|s| s.logical != logical)
+                .map(|s| s.logical)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The plan.
+
+/// What a mode asks of the machine.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Layout {
+    /// The lane's core and its processor sets (empty: nothing is set).
+    pub lane: (Option<u8>, Vec<u32>),
+    /// For each critical thread, in the order they were given: its core and its sets.
+    pub crit: Vec<(u8, Vec<u32>)>,
+    /// What every other thread runs on (none: the process has no default).
+    pub rest: Option<Vec<u32>>,
+}
+
+/// The fewest logical processors the others are left with (on a machine of fewer than eight, half of them).
+const LEAST_REST: usize = 4;
+
+/// The layout of `mode` for `want` critical threads. `lane_core` is where the lane was last seen, `hints[i]` where critical
+/// thread `i` was placed before (it keeps the core when it still can). `None`: the machine is too small (fewer than three
+/// cores, or the others would have fewer than [`LEAST_REST`] logical processors) and nothing is set. Modes 0 and 1 set
+/// nothing and are `Some(default)`.
+pub(crate) fn layout(
+    topo: &[Core],
+    mode: u32,
+    want: usize,
+    lane_core: Option<u8>,
+    hints: &[Option<u8>],
+) -> Option<Layout> {
+    if mode < 2 {
+        return Some(Layout::default());
+    }
+    if topo.len() < 3 {
+        return None;
+    }
+    let first = topo[0].index;
+    let last = topo[topo.len() - 1].index;
+    let lane = lane_core
+        .filter(|c| *c != first && topo.iter().any(|t| t.index == *c))
+        .unwrap_or(last);
+    let whole = mode == 4;
+    let wants = if mode >= 3 { want } else { 0 };
+    // The cores the critical threads may have: not the first, not the lane's; whole cores must leave the others two.
+    let candidates: Vec<u8> = topo
+        .iter()
+        .rev()
+        .map(|c| c.index)
+        .filter(|c| *c != first && *c != lane)
+        .collect();
+    let room = if whole {
+        topo.len().saturating_sub(3)
+    } else {
+        candidates.len()
+    };
+    let n = wants.min(room).min(candidates.len());
+    let mut taken: Vec<u8> = Vec::new();
+    let mut cores: Vec<Option<u8>> = vec![None; n];
+    // Hints first, so that a thread that has a core keeps it.
+    for (i, slot) in cores.iter_mut().enumerate() {
+        if let Some(Some(h)) = hints.get(i)
+            && candidates.contains(h)
+            && !taken.contains(h)
+        {
+            *slot = Some(*h);
+            taken.push(*h);
+        }
+    }
+    for slot in cores.iter_mut().filter(|s| s.is_none()) {
+        let next = candidates.iter().find(|c| !taken.contains(c))?;
+        taken.push(*next);
+        *slot = Some(*next);
+    }
+    let core = |index: u8| topo.iter().find(|c| c.index == index);
+    let lane_sets = core(lane)?.ids();
+    let mut crit = Vec::new();
+    let mut crit_first: Vec<u32> = Vec::new();
+    for c in cores.into_iter().flatten() {
+        let t = core(c)?;
+        let sets = if whole { t.ids() } else { vec![t.sets[0].id] };
+        crit_first.push(t.sets[0].id);
+        crit.push((c, sets));
+    }
+    let rest: Vec<u32> = topo
+        .iter()
+        .filter(|c| c.index != lane && !(whole && taken.contains(&c.index)))
+        .flat_map(|c| c.sets.iter())
+        .map(|s| s.id)
+        .filter(|id| whole || !crit_first.contains(id))
+        .collect();
+    let logical: usize = topo.iter().map(|c| c.sets.len()).sum();
+    if rest.len() < LEAST_REST.min(logical / 2) {
+        return None;
+    }
+    Some(Layout {
+        lane: (Some(lane), lane_sets),
+        crit,
+        rest: Some(rest),
+    })
+}
+
+/// The title's critical threads for the next tick: those of `prev` that are still among the `2 k` busiest and above
+/// `floor` (cores), then the busiest others up to `k`; and a thread more than 1.5 times busier than the weakest member
+/// takes its place. `load` is the moving average of each thread's cores.
+pub(crate) fn pick_critical(prev: &[u32], load: &[(u32, f64)], k: usize, floor: f64) -> Vec<u32> {
+    let mut sorted = load.to_vec();
+    sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let of = |tid: u32| sorted.iter().find(|s| s.0 == tid).map_or(0.0, |s| s.1);
+    let mut out: Vec<u32> = prev
+        .iter()
+        .copied()
+        .filter(|t| sorted.iter().take(2 * k).any(|s| s.0 == *t) && of(*t) >= floor)
+        .collect();
+    out.truncate(k);
+    for (tid, cores) in &sorted {
+        if out.len() >= k {
+            break;
+        }
+        if *cores >= floor && !out.contains(tid) {
+            out.push(*tid);
+        }
+    }
+    if out.len() == k
+        && let Some(best) = sorted.iter().find(|s| !out.contains(&s.0) && s.1 >= floor)
+        && let Some(weakest) = out.iter().copied().min_by(|a, b| of(*a).total_cmp(&of(*b)))
+        && best.1 > 1.5 * of(weakest)
+    {
+        let at = out.iter().position(|t| *t == weakest).unwrap_or(0);
+        out[at] = best.0;
+    }
+    out
+}
+
+/// A thread that is ready for a processor and has run nothing is starved when it has been for [`STARVED_LOOKS`] looks in a
+/// row.
+#[derive(Default)]
+pub(crate) struct Starve {
+    waiting: HashMap<u32, u32>,
+}
+
+pub(crate) const STARVED_LOOKS: u32 = 2;
+
+impl Starve {
+    /// One look at a thread: whether the system says it is ready, and the ms of processor time it ran since the look before.
+    /// True when it is starved.
+    pub(crate) fn look(&mut self, tid: u32, ready: bool, ran_ms: f64) -> bool {
+        if ready && ran_ms < 0.5 {
+            let n = self.waiting.entry(tid).or_insert(0);
+            *n += 1;
+            *n >= STARVED_LOOKS
+        } else {
+            self.waiting.remove(&tid);
+            false
+        }
+    }
+}
+
+/// What a thread is to the plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    Lane,
+    Title,
+    /// Translates the title's lists: nothing waits for it.
+    Lists,
+    /// Compiles pipelines in the background.
+    Pipelines,
+    /// Does work that the lane waits for.
+    Helper,
+    Other,
+}
+
+/// The class of a thread by the group the census put it in.
+pub(crate) fn class_of(group: &str, kind: Kind) -> Class {
+    const HELPERS: &[&str] = &[
+        "victory-wide",
+        "victory-land",
+        "victory-under",
+        "victory-records",
+        "victory-relay",
+        "victory-late-wait",
+        "victory-heap-sync",
+        "victory-aside",
+        "victory-views",
+        "victory-ask-aside",
+        "victory-front",
+        "victory-prefetch",
+        "victory-card-awake",
+    ];
+    match (kind, group) {
+        (Kind::Title, _) => Class::Title,
+        (Kind::Ours, "victory-submit") => Class::Lane,
+        (Kind::Ours, "victory-list") => Class::Lists,
+        (Kind::Ours, "victory-pipelines") => Class::Pipelines,
+        (Kind::Ours, g) if HELPERS.contains(&g) => Class::Helper,
+        _ => Class::Other,
+    }
+}
+
+/// `VICTORY_PLACE`'s value: a whole number, 0 when it is not one.
+pub(crate) fn parse_mode(text: Option<&str>) -> u32 {
+    text.and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(5)
+}
+
+/// The mode now (the A/B may flip it).
+fn mode_live() -> u32 {
+    crate::ab::live_value!("VICTORY_PLACE", u32, |t: Option<&str>| parse_mode(t))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the other threads ask: the mode the placer has applied, and whether the lists go below.
+
+static MODE: AtomicU32 = AtomicU32::new(0);
+static NICE: AtomicU32 = AtomicU32::new(0);
+
+/// The mode the placer has applied (0: none, or the placer is not running).
+pub(crate) fn mode() -> u32 {
+    MODE.load(Relaxed)
+}
+
+/// Levels below the title's that the list translators should run at on account of `VICTORY_PLACE` (0 or 1).
+pub(crate) fn list_nice() -> u32 {
+    NICE.load(Relaxed)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Where threads were seen: a count of logical processors for each thread that calls [`note_cpu`].
+
+const CPUS: usize = 32;
+const SLOTS: usize = 128;
+
+struct Hist {
+    tid: AtomicU32,
+    last: AtomicU32,
+    seen: [AtomicU32; CPUS],
+}
+
+impl Hist {
+    const fn new() -> Self {
+        Self {
+            tid: AtomicU32::new(0),
+            last: AtomicU32::new(u32::MAX),
+            seen: [const { AtomicU32::new(0) }; CPUS],
+        }
+    }
+}
+
+static HISTS: [Hist; SLOTS] = [const { Hist::new() }; SLOTS];
+static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// 0: not yet; 255: no slot left; otherwise slot + 1.
+    static SLOT: Cell<u8> = const { Cell::new(0) };
+}
+
+/// The calling thread says which logical processor it is on (a thread-local, a query of the processor number and two
+/// relaxed stores: at the places where the lane serves a submission, a list translator takes a recording, the title
+/// faults on a guarded block).
+pub(crate) fn note_cpu() {
+    let slot = match SLOT.get() {
+        255 => return,
+        0 => {
+            let n = NEXT_SLOT.fetch_add(1, Relaxed);
+            if n >= SLOTS || n >= 254 {
+                SLOT.set(255);
+                return;
+            }
+            // SAFETY: a plain query.
+            HISTS[n].tid.store(unsafe { GetCurrentThreadId() }, Relaxed);
+            SLOT.set(n as u8 + 1);
+            n
+        }
+        s => usize::from(s) - 1,
+    };
+    // SAFETY: a plain query.
+    let cpu = unsafe { GetCurrentProcessorNumber() };
+    let h = &HISTS[slot];
+    h.seen[(cpu as usize).min(CPUS - 1)].fetch_add(1, Relaxed);
+    h.last.store(cpu, Relaxed);
+}
+
+fn hist_of(tid: u32) -> Option<&'static Hist> {
+    let used = NEXT_SLOT.load(Relaxed).min(SLOTS);
+    HISTS[..used]
+        .iter()
+        .rev()
+        .find(|h| h.tid.load(Relaxed) == tid)
+}
+
+/// The samples of thread `tid` since the last time, and where it was last seen.
+fn take_hist(tid: u32) -> Option<([u32; CPUS], Option<u32>)> {
+    let h = hist_of(tid)?;
+    let mut out = [0u32; CPUS];
+    for (o, s) in out.iter_mut().zip(&h.seen) {
+        *o = s.swap(0, Relaxed);
+    }
+    let last = h.last.load(Relaxed);
+    Some((out, (last != u32::MAX).then_some(last)))
+}
+
+/// Where a thread was seen, most often first: `cpu7 62%, cpu6 30%`.
+pub(crate) fn hist_text(seen: &[u32], top: usize) -> String {
+    let total: u64 = seen.iter().map(|n| u64::from(*n)).sum();
+    if total == 0 {
+        return "no samples".to_string();
+    }
+    let mut by: Vec<(usize, u32)> = seen
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    by.sort_by(|a, b| b.1.cmp(&a.1));
+    let parts: Vec<String> = by
+        .iter()
+        .take(top)
+        .map(|(cpu, n)| format!("cpu{cpu} {:.0}%", f64::from(*n) * 100.0 / total as f64))
+        .collect();
+    format!("{} of {total}", parts.join(", "))
+}
+
+/// How busy the siblings of the processors a thread was seen on were, on average over its samples (`busy[cpu]` is the load
+/// of a logical processor, 0..1): the chance that the thread ran next to a busy thread, when the processors are as busy as
+/// they were over the window.
+pub(crate) fn sibling_busy(topo: &[Core], seen: &[u32], busy: &[f64]) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut total = 0.0;
+    for (cpu, n) in seen.iter().enumerate().filter(|(_, n)| **n > 0) {
+        let sib = siblings(topo, cpu as u8);
+        if sib.is_empty() {
+            continue;
+        }
+        let load = sib
+            .iter()
+            .map(|s| busy.get(usize::from(*s)).copied().unwrap_or(0.0))
+            .sum::<f64>()
+            / sib.len() as f64;
+        sum += load * f64::from(*n);
+        total += f64::from(*n);
+    }
+    (total > 0.0).then(|| sum / total)
+}
+
+/// The busy fraction of each logical processor between two readings of `(idle, total)` times.
+pub(crate) fn busy_between(before: &[(u64, u64)], now: &[(u64, u64)]) -> Vec<f64> {
+    now.iter()
+        .zip(before)
+        .map(|(n, b)| {
+            let total = n.1.saturating_sub(b.1) as f64;
+            if total <= 0.0 {
+                0.0
+            } else {
+                (1.0 - n.0.saturating_sub(b.0) as f64 / total).clamp(0.0, 1.0)
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The system calls.
+
+/// `(idle, kernel + user)` of each logical processor since the boot, 100 ns (`SystemProcessorPerformanceInformation`).
+fn cpu_times() -> Option<Vec<(u64, u64)>> {
+    const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
+    const RECORD: usize = 48;
+    let call = switches::query()?;
+    let mut buf = vec![0u8; RECORD * 256];
+    let mut needed = 0u32;
+    // SAFETY: the buffer is as long as the length given.
+    let status = unsafe {
+        call(
+            SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut needed,
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    let n = (needed as usize).min(buf.len()) / RECORD;
+    Some(
+        (0..n)
+            .map(|i| {
+                let at = i * RECORD;
+                let idle = rd64(&buf, at).unwrap_or(0);
+                let kernel = rd64(&buf, at + 8).unwrap_or(0);
+                let user = rd64(&buf, at + 16).unwrap_or(0);
+                (idle, kernel + user)
+            })
+            .collect(),
+    )
+}
+
+/// A thread of this process opened for what the placer does to it; closed when dropped.
+struct Opened(HANDLE);
+
+impl Opened {
+    fn new(tid: u32) -> Option<Self> {
+        // SAFETY: a thread of this process, opened with the rights named.
+        let h = unsafe {
+            OpenThread(
+                THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+                0,
+                tid,
+            )
+        };
+        (!h.is_null()).then_some(Self(h))
+    }
+
+    fn set_sets(&self, ids: &[u32]) -> bool {
+        // SAFETY: a thread handle of ours and a list of the system's own ids (none: the process's default again).
+        unsafe { SetThreadSelectedCpuSets(self.0, ids.as_ptr(), ids.len() as u32) != 0 }
+    }
+
+    fn set_priority(&self, level: i32) -> bool {
+        // SAFETY: a thread handle of ours.
+        unsafe { SetThreadPriority(self.0, level) != 0 }
+    }
+
+    fn priority(&self) -> i32 {
+        // SAFETY: a thread handle of ours.
+        unsafe { GetThreadPriority(self.0) }
+    }
+
+    fn ideal(&self) -> Option<u8> {
+        let mut p = windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER {
+            Group: 0,
+            Number: 0,
+            Reserved: 0,
+        };
+        // SAFETY: a thread handle of ours and an out structure.
+        (unsafe { GetThreadIdealProcessorEx(self.0, &mut p) } != 0 && p.Group == 0)
+            .then_some(p.Number)
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        // SAFETY: opened in `new`.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn set_process_default(ids: &[u32]) -> bool {
+    // SAFETY: this process, and a list of the system's own ids (none: any processor).
+    unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), ids.as_ptr(), ids.len() as u32) != 0 }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The thread.
+
+fn env_number(name: &str, default: u64, least: u64, most: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+        .clamp(least, most)
+}
+
+/// Ticks between the diagnostic lines.
+const REPORT_EVERY: u64 = 5;
+/// Ticks that the lowering stays off after a starved thread.
+const RELIEF_TICKS: u64 = 5;
+
+struct Placer {
+    topo: Vec<Core>,
+    cores: usize,
+    /// Cores of the system's table with more than one logical processor, and kinds of core (efficiency classes) in it.
+    smt_cores: usize,
+    classes: usize,
+    want_crit: usize,
+    known: HashMap<u32, (String, Kind)>,
+    last: HashMap<u32, (u64, u64)>,
+    ema: HashMap<u32, f64>,
+    /// The critical threads and the core each has now.
+    crit: Vec<(u32, Option<u8>)>,
+    /// Threads that have a set of their own from here.
+    own_sets: HashSet<u32>,
+    /// The priority each helper had before mode 5 took it down one level.
+    lowered: HashMap<u32, i32>,
+    reader: switches::Reader,
+    starve: Starve,
+    engaged: bool,
+    ticks: u64,
+    relief_until: u64,
+    reliefs: u64,
+    at: std::time::Instant,
+    cpu_before: Vec<(u64, u64)>,
+    refused: bool,
+    /// The process has default sets from here.
+    sets_on: bool,
+}
+
+impl Placer {
+    fn new() -> Self {
+        let sets = crate::sched::system_cpu_sets();
+        let phys = os_cores();
+        let topo = topology(&sets, &phys);
+        let mut classes: Vec<u8> = phys.iter().map(|c| c.efficiency).collect();
+        classes.sort_unstable();
+        classes.dedup();
+        Self {
+            cores: topo.len(),
+            smt_cores: phys.iter().filter(|c| c.smt).count(),
+            classes: classes.len(),
+            topo,
+            want_crit: env_number("VICTORY_PLACE_TITLE", 2, 0, 4) as usize,
+            known: HashMap::new(),
+            last: HashMap::new(),
+            ema: HashMap::new(),
+            crit: Vec::new(),
+            own_sets: HashSet::new(),
+            lowered: HashMap::new(),
+            reader: switches::Reader::default(),
+            starve: Starve::default(),
+            engaged: false,
+            ticks: 0,
+            relief_until: 0,
+            reliefs: 0,
+            at: std::time::Instant::now(),
+            cpu_before: cpu_times().unwrap_or_default(),
+            refused: false,
+            sets_on: false,
+        }
+    }
+
+    /// The sets the placer gave are taken back.
+    fn clear_sets(&mut self) {
+        if self.sets_on {
+            set_process_default(&[]);
+            self.sets_on = false;
+        }
+        for tid in self.own_sets.drain() {
+            if let Some(t) = Opened::new(tid) {
+                t.set_sets(&[]);
+            }
+        }
+        self.crit.clear();
+    }
+
+    /// Everything the placer set is put back.
+    fn release(&mut self) {
+        self.clear_sets();
+        for (tid, level) in self.lowered.drain() {
+            if let Some(t) = Opened::new(tid) {
+                t.set_priority(level);
+            }
+        }
+        self.engaged = false;
+        NICE.store(0, Relaxed);
+        tracing::info!("placement: everything put back (VICTORY_PLACE=0)");
+    }
+
+    fn tick(&mut self) {
+        let mode = mode_live();
+        MODE.store(mode, Relaxed);
+        self.ticks += 1;
+        let wall_ms = self.at.elapsed().as_secs_f64() * 1e3;
+        self.at = std::time::Instant::now();
+        let rows = census::snapshot(&mut self.known);
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut load: Vec<(u32, f64)> = Vec::new();
+        let mut ran: HashMap<u32, f64> = HashMap::new();
+        for r in &rows {
+            seen.insert(r.tid);
+            let now = (r.user, r.kernel);
+            let ms = match self.last.insert(r.tid, now) {
+                Some(w) => (now.0.saturating_sub(w.0) + now.1.saturating_sub(w.1)) as f64 / 1e4,
+                None => 0.0,
+            };
+            ran.insert(r.tid, ms);
+            let cores = if wall_ms > 0.0 { ms / wall_ms } else { 0.0 };
+            let e = self.ema.entry(r.tid).or_insert(cores);
+            *e = 0.5 * *e + 0.5 * cores;
+            if r.kind == Kind::Title {
+                load.push((r.tid, *e));
+            }
+        }
+        self.last.retain(|t, _| seen.contains(t));
+        self.ema.retain(|t, _| seen.contains(t));
+        self.own_sets.retain(|t| seen.contains(t));
+        self.lowered.retain(|t, _| seen.contains(t));
+
+        if mode == 0 {
+            if self.engaged {
+                self.release();
+            }
+        } else {
+            self.apply(mode, &rows, &load, &ran);
+        }
+        if self.ticks.is_multiple_of(REPORT_EVERY)
+            && cfg!(feature = "diagnostics")
+            && std::env::var_os("VICTORY_PLACE_DIAG").is_none_or(|v| v != "0")
+        {
+            self.report(mode, &rows);
+        }
+    }
+
+    fn apply(&mut self, mode: u32, rows: &[Row], load: &[(u32, f64)], ran: &HashMap<u32, f64>) {
+        self.engaged = true;
+        let states: HashMap<u32, switches::Thread> = self
+            .reader
+            .read()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (t.tid, t))
+            .collect();
+        // Starved threads end the lowering for a while.
+        for r in rows {
+            if matches!(class_of(&r.group, r.kind), Class::Lists | Class::Pipelines)
+                || (mode >= 5 && class_of(&r.group, r.kind) == Class::Helper)
+            {
+                let ready = states.get(&r.tid).is_some_and(|t| t.ready());
+                if self
+                    .starve
+                    .look(r.tid, ready, ran.get(&r.tid).copied().unwrap_or(0.0))
+                {
+                    self.relief_until = self.ticks + RELIEF_TICKS;
+                    self.reliefs += 1;
+                }
+            }
+        }
+        let relief = self.ticks < self.relief_until;
+        NICE.store(u32::from(!relief), Relaxed);
+
+        // Priorities of the helpers (mode 5): the normal level, and back.
+        for r in rows
+            .iter()
+            .filter(|r| class_of(&r.group, r.kind) == Class::Helper)
+        {
+            let lower = mode >= 5 && !relief;
+            if lower && !self.lowered.contains_key(&r.tid) {
+                if let Some(t) = Opened::new(r.tid) {
+                    let was = t.priority();
+                    if was > THREAD_PRIORITY_NORMAL && t.set_priority(THREAD_PRIORITY_NORMAL) {
+                        self.lowered.insert(r.tid, was);
+                    }
+                }
+            } else if !lower && let Some(was) = self.lowered.remove(&r.tid) {
+                if let Some(t) = Opened::new(r.tid) {
+                    t.set_priority(was);
+                }
+            }
+        }
+
+        if mode < 2 {
+            self.clear_sets();
+            return;
+        }
+        // The title's critical threads.
+        let prev: Vec<u32> = self.crit.iter().map(|c| c.0).collect();
+        let picked = if mode >= 3 {
+            pick_critical(&prev, load, self.want_crit, 0.15)
+        } else {
+            Vec::new()
+        };
+        let hints: Vec<Option<u8>> = picked
+            .iter()
+            .map(|t| self.crit.iter().find(|c| c.0 == *t).and_then(|c| c.1))
+            .collect();
+        let lane = rows
+            .iter()
+            .find(|r| class_of(&r.group, r.kind) == Class::Lane);
+        let lane_core = lane
+            .and_then(|r| hist_of(r.tid))
+            .map(|h| h.last.load(Relaxed))
+            .filter(|c| *c != u32::MAX)
+            .and_then(|c| core_of(&self.topo, c as u8));
+        let Some(plan) = layout(&self.topo, mode, picked.len(), lane_core, &hints) else {
+            if !self.refused {
+                self.refused = true;
+                tracing::info!(
+                    cores = self.cores,
+                    "placement: the machine is too small for VICTORY_PLACE={mode}: nothing is set"
+                );
+            }
+            return;
+        };
+        self.refused = false;
+        if let Some(rest) = &plan.rest {
+            if set_process_default(rest) {
+                self.sets_on = true;
+            } else {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "placement: the default sets of the process could not be set");
+            }
+        }
+        let mut wanted: HashMap<u32, &[u32]> = HashMap::new();
+        if let Some(r) = lane
+            && !plan.lane.1.is_empty()
+        {
+            wanted.insert(r.tid, &plan.lane.1);
+        }
+        let mut crit = Vec::new();
+        for (i, tid) in picked.iter().enumerate() {
+            match plan.crit.get(i) {
+                Some((core, sets)) => {
+                    wanted.insert(*tid, sets);
+                    crit.push((*tid, Some(*core)));
+                }
+                None => crit.push((*tid, None)),
+            }
+        }
+        for (tid, sets) in &wanted {
+            match Opened::new(*tid) {
+                Some(t) if t.set_sets(sets) => {
+                    self.own_sets.insert(*tid);
+                }
+                _ => {
+                    self.own_sets.remove(tid);
+                }
+            }
+        }
+        // A thread that had a set of its own and is not in the plan any more goes back to the default.
+        let gone: Vec<u32> = self
+            .own_sets
+            .iter()
+            .copied()
+            .filter(|t| !wanted.contains_key(t))
+            .collect();
+        for tid in gone {
+            if let Some(t) = Opened::new(tid) {
+                t.set_sets(&[]);
+            }
+            self.own_sets.remove(&tid);
+        }
+        if crit.iter().map(|c| c.0).collect::<Vec<_>>() != prev
+            || crit.iter().zip(&self.crit).any(|(a, b)| a.1 != b.1)
+        {
+            let text: Vec<String> = crit
+                .iter()
+                .map(|(t, c)| {
+                    format!(
+                        "tid {t} core {}",
+                        c.map_or("-".to_string(), |c| c.to_string())
+                    )
+                })
+                .collect();
+            tracing::info!(
+                mode,
+                lane_core = plan.lane.0.map_or(-1, i32::from),
+                "placement: the lane has core {}; critical title threads: {}; the others have {} logical processors",
+                plan.lane.0.map_or("-".to_string(), |c| c.to_string()),
+                if text.is_empty() {
+                    "none".to_string()
+                } else {
+                    text.join(", ")
+                },
+                plan.rest.as_ref().map_or(0, Vec::len)
+            );
+        }
+        self.crit = crit;
+    }
+
+    /// The diagnostic lines: the lane, the critical threads, the busiest others, the load of each core's processors.
+    fn report(&mut self, mode: u32, rows: &[Row]) {
+        let times = cpu_times().unwrap_or_default();
+        let busy = busy_between(&self.cpu_before, &times);
+        self.cpu_before = times;
+        let mut order: Vec<&Row> = rows.iter().collect();
+        order.sort_by(|a, b| {
+            self.ema
+                .get(&b.tid)
+                .unwrap_or(&0.0)
+                .total_cmp(self.ema.get(&a.tid).unwrap_or(&0.0))
+        });
+        let mut parts = Vec::new();
+        for r in order
+            .iter()
+            .take(10)
+            .filter(|r| self.ema.get(&r.tid).copied().unwrap_or(0.0) >= 0.05)
+        {
+            let class = class_of(&r.group, r.kind);
+            let (ideal, prio) =
+                Opened::new(r.tid).map_or((None, None), |t| (t.ideal(), Some(t.priority())));
+            let (seen, last) = take_hist(r.tid).unwrap_or(([0; CPUS], None));
+            let sib = sibling_busy(&self.topo, &seen, &busy)
+                .map_or("-".to_string(), |s| format!("{:.0}%", s * 100.0));
+            let critical = self.crit.iter().any(|c| c.0 == r.tid);
+            parts.push(format!(
+                "{} {} {:?}{} {:.2} core, ideal {}, priority {}, last cpu {}, seen on {}, sibling busy {}",
+                r.tid,
+                if r.name.is_empty() { &r.group } else { &r.name },
+                class,
+                if critical { " (critical)" } else { "" },
+                self.ema.get(&r.tid).copied().unwrap_or(0.0),
+                ideal.map_or("-".to_string(), |i| i.to_string()),
+                prio.map_or("-".to_string(), |p| p.to_string()),
+                last.map_or("-".to_string(), |l| l.to_string()),
+                hist_text(&seen, 3),
+                sib
+            ));
+        }
+        let per_core: Vec<String> = self
+            .topo
+            .iter()
+            .map(|c| {
+                let loads: Vec<String> = c
+                    .sets
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{:.0}",
+                            busy.get(usize::from(s.logical)).copied().unwrap_or(0.0) * 100.0
+                        )
+                    })
+                    .collect();
+                format!("core {} {}%", c.index, loads.join("/"))
+            })
+            .collect();
+        // The chance that both processors of a core are busy at once, if they were independent: the cores that have a busy sibling.
+        let both: f64 = self
+            .topo
+            .iter()
+            .filter(|c| c.sets.len() == 2)
+            .map(|c| {
+                c.sets
+                    .iter()
+                    .map(|s| busy.get(usize::from(s.logical)).copied().unwrap_or(0.0))
+                    .product::<f64>()
+            })
+            .sum();
+        tracing::info!(
+            "placement (VICTORY_PLACE={mode}, frame {}, {} cores ({} with SMT, {} kinds) of {} logical, lowering ended by a starved thread {} times): by the load of each logical processor over 10 s: {}; cores with both processors busy at once if independent: {:.1}; the busiest threads (moving average of cores): {}",
+            crate::frame::current(),
+            self.cores,
+            self.smt_cores,
+            self.classes,
+            self.topo.iter().map(|c| c.sets.len()).sum::<usize>(),
+            self.reliefs,
+            per_core.join(", "),
+            both,
+            parts.join("; ")
+        );
+    }
+}
+
+/// Starts the thread, once, when it is wanted: in the diagnostics build always (it reads `VICTORY_PLACE` at each tick, and
+/// says where the threads are); in the release build when the variable names a mode.
+pub(crate) fn start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if !cfg!(feature = "diagnostics")
+            && parse_mode(std::env::var("VICTORY_PLACE").ok().as_deref()) == 0
+        {
+            return;
+        }
+        let every = std::time::Duration::from_millis(env_number(
+            "VICTORY_PLACE_EVERY_MS",
+            2000,
+            250,
+            60_000,
+        ));
+        let spawned = std::thread::Builder::new()
+            .name("victory-place".into())
+            .spawn(move || {
+                let mut placer = Placer::new();
+                if placer.topo.is_empty() {
+                    tracing::info!(
+                        "placement: the system lists no processor sets: nothing to place"
+                    );
+                    return;
+                }
+                loop {
+                    std::thread::sleep(every);
+                    placer.tick();
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "placement: the thread could not be started");
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` record of `RelationProcessorCore` as the x64 system writes it.
+    fn record(relation: u32, flags: u8, efficiency: u8, mask: u64, group: u16) -> Vec<u8> {
+        let mut r = vec![0u8; 48];
+        r[0..4].copy_from_slice(&relation.to_le_bytes());
+        r[4..8].copy_from_slice(&48u32.to_le_bytes());
+        r[8] = flags;
+        r[9] = efficiency;
+        r[30..32].copy_from_slice(&1u16.to_le_bytes());
+        r[32..40].copy_from_slice(&mask.to_le_bytes());
+        r[40..42].copy_from_slice(&group.to_le_bytes());
+        r
+    }
+
+    /// Twelve logical processors of six cores (processors 2k and 2k+1 are core k), as the cores of the test machine are.
+    fn six_cores() -> Vec<CpuSet> {
+        (0..12u8)
+            .map(|l| CpuSet {
+                id: 256 + u32::from(l),
+                logical: l,
+                core: l / 2,
+            })
+            .collect()
+    }
+
+    fn six_masks() -> Vec<PhysCore> {
+        (0..6)
+            .map(|k| PhysCore {
+                mask: 0b11 << (2 * k),
+                smt: true,
+                efficiency: 0,
+            })
+            .collect()
+    }
+
+    fn topo6() -> Vec<Core> {
+        topology(&six_cores(), &six_masks())
+    }
+
+    #[test]
+    fn the_system_table_of_cores_gives_masks_smt_and_efficiency() {
+        let mut buf = Vec::new();
+        for k in 0..6u32 {
+            buf.extend(record(0, 1, 0, 0b11 << (2 * k), 0));
+        }
+        let cores = parse_cores(&buf);
+        assert_eq!(cores.len(), 6);
+        assert_eq!(
+            cores[3],
+            PhysCore {
+                mask: 0b11 << 6,
+                smt: true,
+                efficiency: 0
+            }
+        );
+        // A machine without a second thread per core, and one with a slower kind of core.
+        let mut plain = record(0, 0, 1, 0b1, 0);
+        plain.extend(record(0, 0, 0, 0b10, 0));
+        let c = parse_cores(&plain);
+        assert_eq!((c[0].smt, c[0].efficiency, c[1].efficiency), (false, 1, 0));
+    }
+
+    #[test]
+    fn records_of_other_kinds_groups_and_sizes_are_left_out() {
+        let mut buf = record(0, 1, 0, 0b11, 0);
+        buf.extend(record(3, 0, 0, 0b11, 0)); // a cache, not a core
+        buf.extend(record(0, 1, 0, 0b11, 1)); // another group
+        buf.extend(record(0, 1, 0, 0, 0)); // an empty mask
+        buf.extend(record(0, 1, 0, 0b1100, 0));
+        assert_eq!(
+            parse_cores(&buf).iter().map(|c| c.mask).collect::<Vec<_>>(),
+            vec![0b11, 0b1100]
+        );
+        // Cut short in the middle of a record: what came before stays, the rest is not read.
+        let mut cut = record(0, 1, 0, 0b11, 0);
+        cut.extend(&record(0, 1, 0, 0b1100, 0)[..30]);
+        assert_eq!(parse_cores(&cut).len(), 1);
+        assert!(parse_cores(&[]).is_empty());
+        // A record that says it is smaller than its header does not loop.
+        let mut zero = record(0, 1, 0, 0b11, 0);
+        zero[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(parse_cores(&zero).is_empty());
+    }
+
+    #[test]
+    fn processors_are_grouped_by_the_masks_with_their_siblings() {
+        let t = topo6();
+        assert_eq!(t.len(), 6);
+        assert_eq!(
+            t[2].sets.iter().map(|s| s.logical).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert_eq!(core_of(&t, 5), Some(2));
+        assert_eq!(core_of(&t, 40), None);
+        assert_eq!(siblings(&t, 4), vec![5]);
+        assert_eq!(siblings(&t, 11), vec![10]);
+        assert!(siblings(&t, 40).is_empty());
+    }
+
+    #[test]
+    fn the_masks_win_over_the_core_index_the_sets_carry_and_the_sets_are_the_fallback() {
+        // Sets that say one processor to a core, masks that say two: the masks are the system's table of cores.
+        let flat: Vec<CpuSet> = (0..12u8)
+            .map(|l| CpuSet {
+                id: u32::from(l),
+                logical: l,
+                core: l,
+            })
+            .collect();
+        let t = topology(&flat, &six_masks());
+        assert_eq!(t.len(), 6);
+        assert!(t.iter().all(|c| c.sets.len() == 2));
+        // No table, or one that leaves a processor out: the sets' own index.
+        assert_eq!(topology(&six_cores(), &[]).len(), 6);
+        assert_eq!(topology(&flat, &six_masks()[..5]).len(), 12);
+        assert!(topology(&[], &six_masks()).is_empty());
+        // Processors numbered past the last of a mask are not in it.
+        let high = [CpuSet {
+            id: 1,
+            logical: 70,
+            core: 3,
+        }];
+        assert_eq!(topology(&high, &six_masks())[0].index, 3);
+    }
+
+    #[test]
+    fn the_machines_own_table_covers_every_processor_once() {
+        let sets = crate::sched::system_cpu_sets();
+        let t = topology(&sets, &os_cores());
+        assert!(!t.is_empty());
+        let mut ids: Vec<u32> = t.iter().flat_map(|c| c.sets.iter().map(|s| s.id)).collect();
+        ids.sort_unstable();
+        let mut all: Vec<u32> = sets.iter().map(|s| s.id).collect();
+        all.sort_unstable();
+        assert_eq!(ids, all, "each processor set is in one core");
+        assert!(t.iter().all(|c| !c.sets.is_empty() && c.sets.len() <= 2));
+    }
+
+    fn ids(t: &[Core], cores: &[u8]) -> Vec<u32> {
+        t.iter()
+            .filter(|c| cores.contains(&c.index))
+            .flat_map(|c| c.sets.iter().map(|s| s.id))
+            .collect()
+    }
+
+    #[test]
+    fn modes_below_two_set_nothing_and_a_small_machine_is_left_alone() {
+        let t = topo6();
+        assert_eq!(layout(&t, 0, 2, None, &[]), Some(Layout::default()));
+        assert_eq!(layout(&t, 1, 2, None, &[]), Some(Layout::default()));
+        assert_eq!(layout(&t[..2], 3, 2, None, &[]), None);
+        assert_eq!(layout(&[], 2, 0, None, &[]), None);
+    }
+
+    #[test]
+    fn mode_two_gives_the_lane_a_core_and_the_rest_the_others() {
+        let t = topo6();
+        // Last seen on core 3: stays; both of its processors are the lane's and nobody else's.
+        let p = layout(&t, 2, 2, Some(3), &[]).unwrap();
+        assert_eq!(p.lane, (Some(3), ids(&t, &[3])));
+        assert!(p.crit.is_empty(), "no critical threads below mode 3");
+        assert_eq!(p.rest, Some(ids(&t, &[0, 1, 2, 4, 5])));
+        // On the first core, or nowhere known: the last core.
+        assert_eq!(layout(&t, 2, 0, Some(0), &[]).unwrap().lane.0, Some(5));
+        assert_eq!(layout(&t, 2, 0, None, &[]).unwrap().lane.0, Some(5));
+        assert_eq!(layout(&t, 2, 0, Some(9), &[]).unwrap().lane.0, Some(5));
+    }
+
+    #[test]
+    fn mode_three_gives_each_critical_thread_one_processor_and_leaves_the_sibling_open() {
+        let t = topo6();
+        let p = layout(&t, 3, 2, Some(5), &[]).unwrap();
+        assert_eq!(p.lane.0, Some(5));
+        assert_eq!(p.crit.len(), 2);
+        // Cores 4 and 3, the first processor of each; the sibling of each stays in what the rest runs on.
+        assert_eq!(p.crit[0], (4, vec![256 + 8]));
+        assert_eq!(p.crit[1], (3, vec![256 + 6]));
+        let rest = p.rest.unwrap();
+        assert!(
+            rest.contains(&(256 + 9)) && rest.contains(&(256 + 7)),
+            "the siblings are open to the others"
+        );
+        assert!(!rest.contains(&(256 + 8)) && !rest.contains(&(256 + 6)));
+        assert!(
+            !rest.contains(&(256 + 10)) && !rest.contains(&(256 + 11)),
+            "the lane's core is its own"
+        );
+        assert_eq!(rest.len(), 12 - 2 - 2);
+    }
+
+    #[test]
+    fn mode_four_reserves_whole_cores_and_keeps_the_others_four_processors() {
+        let t = topo6();
+        let p = layout(&t, 4, 2, Some(5), &[]).unwrap();
+        assert_eq!(p.crit[0], (4, ids(&t, &[4])));
+        assert_eq!(p.crit[1], (3, ids(&t, &[3])));
+        assert_eq!(p.rest, Some(ids(&t, &[0, 1, 2])));
+        // Asked for more than the machine has to give: the others keep two cores (four processors) at least.
+        let p = layout(&t, 4, 4, Some(5), &[]).unwrap();
+        assert_eq!(p.crit.len(), 3);
+        assert_eq!(p.rest.unwrap().len(), 4);
+        // A machine of three cores leaves one for the lane, and the others have two.
+        let three: Vec<Core> = t[..3].to_vec();
+        let p = layout(&three, 4, 2, None, &[]).unwrap();
+        assert!(p.crit.is_empty());
+        assert_eq!(p.rest.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_critical_thread_keeps_its_core_and_nothing_is_given_twice() {
+        let t = topo6();
+        let p = layout(&t, 3, 2, Some(5), &[Some(2), None]).unwrap();
+        assert_eq!((p.crit[0].0, p.crit[1].0), (2, 4));
+        // A hint that is the lane's core, the first core, or already taken is not kept.
+        let p = layout(&t, 3, 2, Some(5), &[Some(5), Some(0)]).unwrap();
+        assert_eq!((p.crit[0].0, p.crit[1].0), (4, 3));
+        let p = layout(&t, 3, 2, Some(5), &[Some(1), Some(1)]).unwrap();
+        assert_eq!((p.crit[0].0, p.crit[1].0), (1, 4));
+        let mut cores: Vec<u8> = p.crit.iter().map(|c| c.0).collect();
+        cores.dedup();
+        assert_eq!(cores.len(), 2);
+    }
+
+    #[test]
+    fn the_others_always_have_a_processor_in_every_mode() {
+        let t = topo6();
+        for mode in 2..=5 {
+            for want in 0..=4 {
+                let p = layout(&t, mode, want, Some(2), &[]).unwrap();
+                let rest = p.rest.unwrap();
+                assert!(
+                    rest.len() >= LEAST_REST,
+                    "mode {mode}, {want} critical: {}",
+                    rest.len()
+                );
+                assert!(
+                    p.lane.1.iter().all(|id| !rest.contains(id)),
+                    "the lane's processors are not in the rest"
+                );
+            }
+        }
+        // Without a second thread to a core: six processors, the lane takes one, the critical ones one each.
+        let plain: Vec<CpuSet> = (0..6u8)
+            .map(|l| CpuSet {
+                id: u32::from(l),
+                logical: l,
+                core: l,
+            })
+            .collect();
+        let t = topology(&plain, &[]);
+        let p = layout(&t, 3, 2, None, &[]).unwrap();
+        assert_eq!(p.rest.unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_critical_threads_are_the_busiest_and_a_thread_has_to_be_clearly_busier_to_take_a_place()
+    {
+        let load = [(1, 0.55), (2, 0.45), (3, 0.30), (4, 0.28), (5, 0.05)];
+        assert_eq!(pick_critical(&[], &load, 2, 0.15), vec![1, 2]);
+        // Members stay while they are among the first four, even when another is busier by a little.
+        let load = [(3, 0.50), (1, 0.48), (2, 0.40), (4, 0.20), (5, 0.05)];
+        assert_eq!(pick_critical(&[1, 2], &load, 2, 0.15), vec![1, 2]);
+        // Clearly busier (over 1.5 times the weakest member): it takes the weakest's place.
+        let load = [(3, 0.80), (1, 0.48), (2, 0.40), (4, 0.20)];
+        assert_eq!(pick_critical(&[1, 2], &load, 2, 0.15), vec![1, 3]);
+        // A member that fell out of the first four, or under the floor, is replaced.
+        let load = [(3, 0.50), (4, 0.45), (5, 0.40), (6, 0.35), (1, 0.30)];
+        assert_eq!(pick_critical(&[1], &load, 1, 0.15), vec![3]);
+        let load = [(1, 0.10), (2, 0.05)];
+        assert!(pick_critical(&[1], &load, 2, 0.15).is_empty());
+        // Nothing wanted, nothing picked.
+        assert!(pick_critical(&[1], &[(1, 0.9)], 0, 0.15).is_empty());
+    }
+
+    #[test]
+    fn a_thread_that_waits_ready_and_does_not_run_is_starved_after_two_looks() {
+        let mut s = Starve::default();
+        assert!(!s.look(7, true, 0.0));
+        assert!(s.look(7, true, 0.1));
+        // It ran in between, or was not ready: the count starts again.
+        assert!(!s.look(7, true, 40.0));
+        assert!(!s.look(7, true, 0.0));
+        assert!(!s.look(7, false, 0.0));
+        assert!(!s.look(7, true, 0.0));
+        // Threads are counted apart.
+        assert!(!s.look(8, true, 0.0));
+        assert!(s.look(8, true, 0.0));
+    }
+
+    #[test]
+    fn threads_are_classed_by_their_group() {
+        assert_eq!(class_of("victory-submit", Kind::Ours), Class::Lane);
+        assert_eq!(class_of("victory-list", Kind::Ours), Class::Lists);
+        assert_eq!(class_of("victory-pipelines", Kind::Ours), Class::Pipelines);
+        assert_eq!(class_of("victory-relay", Kind::Ours), Class::Helper);
+        assert_eq!(class_of("victory-wide", Kind::Ours), Class::Helper);
+        assert_eq!(class_of("title", Kind::Title), Class::Title);
+        assert_eq!(class_of("title", Kind::Other), Class::Other);
+        assert_eq!(class_of("victory-place", Kind::Ours), Class::Other);
+        assert_eq!(class_of("ours (no name)", Kind::Ours), Class::Other);
+    }
+
+    #[test]
+    fn the_mode_is_a_whole_number_up_to_five() {
+        assert_eq!(parse_mode(None), 0);
+        assert_eq!(parse_mode(Some("3")), 3);
+        assert_eq!(parse_mode(Some(" 4 ")), 4);
+        assert_eq!(parse_mode(Some("9")), 5);
+        assert_eq!(parse_mode(Some("lane")), 0);
+        assert_eq!(parse_mode(Some("")), 0);
+    }
+
+    #[test]
+    fn where_a_thread_was_seen_and_how_busy_its_siblings_were() {
+        let mut seen = [0u32; CPUS];
+        seen[4] = 6;
+        seen[2] = 3;
+        seen[7] = 1;
+        assert_eq!(hist_text(&seen, 2), "cpu4 60%, cpu2 30% of 10");
+        assert_eq!(hist_text(&[0; CPUS], 2), "no samples");
+        let t = topo6();
+        // Processor 5 is the sibling of 4, 3 of 2, 6 of 7.
+        let mut busy = vec![0.0; 12];
+        busy[5] = 1.0;
+        busy[3] = 0.5;
+        busy[6] = 0.0;
+        let s = sibling_busy(&t, &seen, &busy).unwrap();
+        assert!(
+            (s - (0.6 * 1.0 + 0.3 * 0.5 + 0.1 * 0.0)).abs() < 1e-9,
+            "{s}"
+        );
+        assert_eq!(sibling_busy(&t, &[0; CPUS], &busy), None);
+        // Without a sibling there is nothing to say.
+        let plain = topology(
+            &[CpuSet {
+                id: 1,
+                logical: 0,
+                core: 0,
+            }],
+            &[],
+        );
+        assert_eq!(sibling_busy(&plain, &seen, &busy), None);
+    }
+
+    #[test]
+    fn the_load_of_a_processor_is_what_was_not_idle() {
+        let before = [(0u64, 0u64), (100, 1000)];
+        let now = [(750u64, 1000u64), (100, 2000)];
+        let b = busy_between(&before, &now);
+        assert!((b[0] - 0.25).abs() < 1e-9);
+        assert!((b[1] - 1.0).abs() < 1e-9);
+        // Nothing elapsed, or the counters went back: no load, not a nonsense one.
+        assert_eq!(busy_between(&[(5, 5)], &[(5, 5)]), vec![0.0]);
+        assert_eq!(busy_between(&[(9, 9)], &[(1, 1)]), vec![0.0]);
+    }
+
+    #[test]
+    fn a_thread_that_notes_its_processor_is_found_by_its_id_and_the_samples_are_taken() {
+        std::thread::spawn(|| {
+            for _ in 0..5 {
+                note_cpu();
+            }
+            // SAFETY: a plain query.
+            let tid = unsafe { GetCurrentThreadId() };
+            let (counts, last) = take_hist(tid).expect("the thread is in the table");
+            assert_eq!(counts.iter().sum::<u32>(), 5);
+            assert!(last.is_some());
+            // Taken: what comes next starts from nothing.
+            let (again, _) = take_hist(tid).unwrap();
+            assert_eq!(again.iter().sum::<u32>(), 0);
+            note_cpu();
+            assert_eq!(take_hist(tid).unwrap().0.iter().sum::<u32>(), 1);
+        })
+        .join()
+        .unwrap();
+        assert!(take_hist(u32::MAX - 1).is_none());
+    }
+
+    #[test]
+    fn a_thread_is_given_a_set_and_a_priority_by_its_id_and_gets_them_back() {
+        use windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
+        let (to_test, from_test) = std::sync::mpsc::channel::<u32>();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: a plain query.
+            to_test.send(unsafe { GetCurrentThreadId() }).unwrap();
+            let _ = wait.recv();
+        });
+        let tid = from_test.recv().unwrap();
+        let sets = crate::sched::system_cpu_sets();
+        assert!(!sets.is_empty());
+        let t = Opened::new(tid).expect("a thread of this process opens");
+        assert!(t.set_sets(&[sets[0].id]));
+        assert!(t.set_sets(&[]));
+        let before = t.priority();
+        assert!(t.set_priority(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(t.priority(), THREAD_PRIORITY_BELOW_NORMAL);
+        assert!(t.set_priority(before));
+        assert!(t.ideal().is_some());
+        drop(t);
+        assert!(Opened::new(0).is_none());
+        done.send(()).unwrap();
+        worker.join().unwrap();
+    }
+}

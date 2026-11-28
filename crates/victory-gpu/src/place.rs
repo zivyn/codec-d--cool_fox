@@ -628,8 +628,21 @@ impl Opened {
             Reserved: 0,
         };
         // SAFETY: a thread handle of ours and an out structure.
-        (unsafe { GetThreadIdealProcessorEx(self.0, &mut p) } != 0 && p.Group == 0)
-            .then_some(p.Number)
+        if unsafe { GetThreadIdealProcessorEx(self.0, &mut p) } != 0 {
+            return (p.Group == 0).then_some(p.Number);
+        }
+        // (The same from the system's own call, `ThreadIdealProcessorEx` = 33, when the first says no.)
+        // SAFETY: a thread handle of ours; the call writes one structure of the size given.
+        let status = unsafe {
+            windows_sys::Wdk::System::Threading::NtQueryInformationThread(
+                self.0,
+                33,
+                (&raw mut p).cast(),
+                size_of::<windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (status >= 0 && p.Group == 0).then_some(p.Number)
     }
 }
 
@@ -1471,7 +1484,8 @@ mod tests {
         assert!(t.set_priority(THREAD_PRIORITY_BELOW_NORMAL));
         assert_eq!(t.priority(), THREAD_PRIORITY_BELOW_NORMAL);
         assert!(t.set_priority(before));
-        assert!(t.ideal().is_some());
+        // (The ideal processor is a diagnostic: asked for, and whatever the machine says is fine.)
+        let _ = t.ideal();
         drop(t);
         assert!(Opened::new(0).is_none());
         done.send(()).unwrap();

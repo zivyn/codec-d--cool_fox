@@ -790,11 +790,238 @@ pub(crate) fn report(frame: u64) {
     }
 }
 
+/// `VICTORY_AMBIENT_WATCH=<seconds>` (diagnostics builds, 0: off): every that many seconds, at a present, one line
+/// says what the stand-in works from and what the title's diffuse-light image holds after it: the 64x36 cells of
+/// the light visible surfaces send out (mean, smallest and largest luma, how many are black, the slow mean), and an
+/// 8x4 grid of the mean luma of the image the resolve program writes (R9G9B9E5, times 1000) with the share of its
+/// texels that are exactly zero. FDDARK1: in a "dark" process the walls lose nearly all of their indirect light
+/// (a tenth of the usual in linear light) while the window and the sun-lit parts stay; this tells whether the
+/// stand-in's input is already empty (the cells), or the light is there and the picture does not take it (the image).
+#[cfg(feature = "diagnostics")]
+fn watch_period() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("VICTORY_AMBIENT_WATCH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// The diffuse-light image the resolve program wrote at its last dispatch (kept only while the watch is on).
+#[cfg(feature = "diagnostics")]
+static WATCHED: Mutex<Option<std::sync::Arc<crate::resource::HostTexture>>> = Mutex::new(None);
+
+/// The title's diffuse-light image (a resource of the title) the resolve program writes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn watch_note(image: crate::object::This) {
+    if watch_period() == 0 {
+        return;
+    }
+    if let Some(copy) = crate::resource::host_copy(image) {
+        *WATCHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy);
+    }
+}
+
+/// Whether the watch looks at this present: it is on, the light has been kept, and its period passed.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn watch_due() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let every = watch_period();
+    if every == 0 || !KEPT.load(Relaxed) {
+        return false;
+    }
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    if now < LAST.load(Relaxed) + every {
+        return false;
+    }
+    LAST.store(now, Relaxed);
+    true
+}
+
+/// A texel of R9G9B9E5 (red, green and blue mantissas of 9 bits, then a shared 5-bit exponent, bias 15).
+#[cfg(feature = "diagnostics")]
+fn e5(texel: u32) -> [f32; 3] {
+    let scale = 2f32.powi((texel >> 27) as i32 - 24);
+    [(texel & 511) as f32 * scale, ((texel >> 9) & 511) as f32 * scale, ((texel >> 18) & 511) as f32 * scale]
+}
+
+#[cfg(feature = "diagnostics")]
+fn luma_of(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// The cells' numbers: (mean luma, smallest, largest, how many are under 0.001, the slow mean's colour).
+#[cfg(feature = "diagnostics")]
+fn cell_stats(floats: &[f32]) -> (f32, f32, f32, u32, [f32; 3]) {
+    let cells = CELLS as usize;
+    let (mut sum, mut least, mut most, mut black) = (0.0f64, f32::MAX, 0.0f32, 0u32);
+    for c in floats[..cells * 4].chunks_exact(4) {
+        let l = luma_of([c[0], c[1], c[2]]);
+        sum += f64::from(l);
+        least = least.min(l);
+        most = most.max(l);
+        black += u32::from(l < 0.001);
+    }
+    let slow = &floats[cells * 4..cells * 4 + 3];
+    ((sum / cells as f64) as f32, least, most, black, [slow[0], slow[1], slow[2]])
+}
+
+/// The mean luma (x1000) in each cell of an 8x4 grid of `texels` (rows of `pitch` bytes, `width` x `height`), and the
+/// share of the sampled texels that are exactly zero (every fourth in each direction).
+#[cfg(feature = "diagnostics")]
+fn image_grid(bytes: &[u8], pitch: usize, width: usize, height: usize) -> ([f32; 32], f32) {
+    let (mut sum, mut count) = ([0.0f64; 32], [0u32; 32]);
+    let mut zero = 0u32;
+    let mut all = 0u32;
+    for y in (0..height).step_by(4) {
+        for x in (0..width).step_by(4) {
+            let at = y * pitch + x * 4;
+            let Some(word) = bytes.get(at..at + 4) else { continue };
+            let texel = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            let cell = (y * 4 / height) * 8 + x * 8 / width;
+            sum[cell] += f64::from(luma_of(e5(texel)));
+            count[cell] += 1;
+            all += 1;
+            zero += u32::from(texel & 0x07ff_ffff == 0);
+        }
+    }
+    let mut grid = [0.0f32; 32];
+    for (g, (s, n)) in grid.iter_mut().zip(sum.iter().zip(count)) {
+        *g = if n == 0 { 0.0 } else { (s / f64::from(n) * 1000.0) as f32 };
+    }
+    (grid, if all == 0 { 0.0 } else { zero as f32 / all as f32 })
+}
+
+/// Reads the cells and the image back and logs them (at a present, after the submissions ran).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn watch_sample(frame: u64) {
+    let (Some(host), Some(pass)) = (host(), pass()) else {
+        return;
+    };
+    let bytes = (CELLS + 1) * 16;
+    if let (Some(back), Ok(list)) = (host.read_back_buffer(bytes), host.new_list()) {
+        // SAFETY: an open list of ours; the cells are a buffer of ours that the passes left in the common state.
+        unsafe { list.list.CopyBufferRegion(&back, 0, &pass.cells, 0, bytes) };
+        list.close();
+        host.execute(&[&list]);
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy finished; the mapping spans the buffer.
+        let read = unsafe { back.Map(0, None, Some(&mut data)).ok().map(|()| std::slice::from_raw_parts(data.cast::<f32>(), (bytes / 4) as usize).to_vec()) };
+        // SAFETY: mapped above.
+        unsafe { back.Unmap(0, None) };
+        if let Some(floats) = read {
+            let (mean, least, most, black, slow) = cell_stats(&floats);
+            tracing::info!(
+                frame,
+                cells_mean_luma = format_args!("{mean:.4}"),
+                cells_least = format_args!("{least:.5}"),
+                cells_most = format_args!("{most:.3}"),
+                cells_black = black,
+                slow_mean = format_args!("{:.4} {:.4} {:.4}", slow[0], slow[1], slow[2]),
+                "ambient watch: the light the stand-in works from (64x36 cells)"
+            );
+        }
+    }
+    let copy = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(copy) = copy else {
+        return;
+    };
+    let texture = &copy.texture;
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    if desc.Format.0 != 42 || desc.DepthOrArraySize != 1 {
+        tracing::info!(frame, format = desc.Format.0, "ambient watch: the diffuse-light image is not a single R32_UINT image");
+        return;
+    }
+    let Ok(list) = host.new_list() else {
+        return;
+    };
+    let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, copy.state.load(std::sync::atomic::Ordering::Relaxed)) as i32);
+    let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    // SAFETY: an open list of ours and a live texture.
+    let read = unsafe {
+        if state != source {
+            list.list.ResourceBarrier(&[crate::host::transition(texture, state, source)]);
+        }
+        let read = crate::capture::read_back(&host.device, &list.list, texture);
+        if state != source {
+            list.list.ResourceBarrier(&[crate::host::transition(texture, source, state)]);
+        }
+        read
+    };
+    list.close();
+    host.execute(&[&list]);
+    let Some((buffer, footprint)) = read else {
+        return;
+    };
+    let pitch = footprint.Footprint.RowPitch as usize;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished; the mapping spans the footprint's rows.
+    let bytes = unsafe {
+        let Ok(()) = buffer.Map(0, None, Some(&mut data)) else {
+            return;
+        };
+        let held = usize::try_from(buffer.GetDesc().Width).unwrap_or(usize::MAX);
+        let rows = (pitch * desc.Height as usize).min(held);
+        let bytes = std::slice::from_raw_parts(data.cast::<u8>(), rows).to_vec();
+        buffer.Unmap(0, None);
+        bytes
+    };
+    let (grid, zero) = image_grid(&bytes, pitch, desc.Width as usize, desc.Height as usize);
+    let rows: Vec<String> = grid.chunks(8).map(|r| r.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(" ")).collect();
+    tracing::info!(
+        frame,
+        size = format_args!("{}x{}", desc.Width, desc.Height),
+        zero_share = format_args!("{zero:.4}"),
+        grid = rows.join(" / "),
+        "ambient watch: the diffuse-light image after the stand-in (mean luma x1000 in an 8x4 grid)"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use victory_shader::{ResourceType, RootType, UsedResource};
 
     use super::*;
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_watch_reads_r9g9b9e5_and_the_cells() {
+        // Exponent 15 and a mantissa of 256 is 0.5; zero is zero; the exponent is shared.
+        assert_eq!(e5(15 << 27 | 256), [0.5, 0.0, 0.0]);
+        assert_eq!(e5(16 << 27 | 256 << 9 | 128 << 18), [0.0, 1.0, 0.5]);
+        assert_eq!(e5(0), [0.0; 3]);
+        let mut floats = vec![0.0f32; (CELLS as usize + 1) * 4];
+        for c in floats.chunks_exact_mut(4).take(CELLS as usize / 2) {
+            c[..3].copy_from_slice(&[1.0, 1.0, 1.0]);
+        }
+        floats[CELLS as usize * 4..CELLS as usize * 4 + 3].copy_from_slice(&[0.25, 0.5, 0.75]);
+        let (mean, least, most, black, slow) = cell_stats(&floats);
+        assert!((mean - 0.5).abs() < 1e-6 && least == 0.0 && (most - 1.0).abs() < 1e-6);
+        assert_eq!(black, CELLS as u32 / 2);
+        assert_eq!(slow, [0.25, 0.5, 0.75]);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_watch_grid_is_the_mean_luma_by_cell_and_counts_zero_texels() {
+        // 64x32 texels, the left half "1.0" in every channel (exponent 16, mantissa 256), the right half zero.
+        let one = 16u32 << 27 | 256 | 256 << 9 | 256 << 18;
+        let (width, height) = (64usize, 32usize);
+        let mut bytes = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width / 2 {
+                let at = (y * width + x) * 4;
+                bytes[at..at + 4].copy_from_slice(&one.to_le_bytes());
+            }
+        }
+        let (grid, zero) = image_grid(&bytes, width * 4, width, height);
+        for row in 0..4 {
+            for column in 0..8 {
+                let want = if column < 4 { 1000.0 } else { 0.0 };
+                assert!((grid[row * 8 + column] - want).abs() < 1.0, "row {row} column {column}: {}", grid[row * 8 + column]);
+            }
+        }
+        assert!((zero - 0.5).abs() < 1e-6);
+    }
 
     #[test]
     fn the_gain_is_a_positive_multiple_or_nothing() {

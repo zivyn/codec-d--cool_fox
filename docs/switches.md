@@ -262,9 +262,11 @@ switch is read.
 | `VICTORY_UPLOAD_HELD_ONLY` | off | yes | Upload copies only the texture levels the title holds. |
 | `VICTORY_VIEW_AT_CACHE` | off | yes | A thread answers the view a record names from a table of its own (live in the A/B). |
 | `VICTORY_VIEW_CACHE` | 0 (off) | yes | Keeps buffer views from one recording to the next; 2 also compares each with one made again. |
+| `VICTORY_WAIT_ADDR` | off | yes | The title's wait loops (`monitorx`/`mwaitx`) block on the address they watch after a few passes instead of spinning; woken at once by our writes (live in the A/B since syscall1). |
 | `VICTORY_WAIT_ORDER` | off | yes | Gives a flush's copy refreshes to the threads costliest first. |
 | `VICTORY_WIDE_SPIN` | 0 | yes | Microseconds a wide wait spins awake before sleeping; 0 does not spin. |
 | `VICTORY_WIDE_WHOLE` | on (=0 turns off) | no | Copies a long unwatched range whole on several threads. |
+| `VICTORY_YIELD_EASE` | off | no | A thread that yields (`Sleep(0)`, `SwitchToThread`) over and over sleeps 1 ms instead after 48 in a row (live in the A/B since syscall1). |
 
 ## Added with the VIctory-NVIDIA port (2026-11-28, `feat/nv1-dlss-sr`)
 
@@ -771,6 +773,7 @@ translation of shaders.
 | `VICTORY_SUBMIT_DEPTH` | 64 | number |  |  |  | How many submissions may be in the line when a submit call returns. |
 | `VICTORY_SUBMIT_FRAMES` | 1 | number |  | live |  | How many presents may be in the line when a present returns. |
 | `VICTORY_SWEEP` | on (=0 turns off) | flag |  |  |  | Once a second lets go of host objects that nothing names any more. |
+| `VICTORY_SYNC_STAT` | off | flag |  |  | diag | Counts the title's waits and wakes (`Sleep`, `SwitchToThread`, `WaitFor*`, `SetEvent`, `WaitOnAddress`, the condition variables) and says the rate a second every 5 s (not live: it decides which imports are bound). |
 | `VICTORY_TABLED_TEXTURES` | on (=1 turns off) | flag |  |  |  | Drops slots that draws read through tables from the queue of textures picked by index. |
 | `VICTORY_TAKE_PARTS` | on (=0 turns off) | flag |  | live |  | Takes only the parts of a page written since last taken instead of the whole page. |
 | `VICTORY_TARGET_FPS` | off | number |  |  |  | Rewrites the title's settings file for a frame rate of 15, 20, 30 or 60 before start. |
@@ -835,6 +838,7 @@ translation of shaders.
 | `VICTORY_VRAM_HOLD` | off | flag |  |  |  | Keeps the hot allocations in the card's memory: residency priorities on every hot allocation (maximum for render targets and depth, high for the other textures made whole and the card buffers), the trim of heaps with no tile, and the limit of the card's whole use past the budget (`VICTORY_VRAM_OVER_MB`, 400 here). |
 | `VICTORY_VRAM_OS` | on (=0 turns off) | flag |  |  |  | Reads the kernel's statistics of this process's video memory (demoted bytes by priority class, allocations in a segment they do not prefer, evictions) and says them in the `vram os` line every 5 s; asks the system for budget change events. |
 | `VICTORY_VRAM_OVER_MB` | off (400 with `VICTORY_VRAM_HOLD`) | number |  |  |  | How far past the system's budget the card's whole use may stand, in MB, before the texture room says no (free room inside blocks and heaps does not count against it). |
+| `VICTORY_WAIT_ADDR` | off | flag |  | live |  | Blocks the title's wait loops on the address they watch (`WaitOnAddress`) after a few passes. |
 | `VICTORY_WAIT_ASK` | off | flag |  |  |  | Asks whether memory is committed before waiting on it. |
 | `VICTORY_WAIT_FORCE` | on (=0 turns off) | flag |  |  |  | Forces the held wait to finish across frames; =0 keeps it held. |
 | `VICTORY_WAIT_NICE` | off | flag |  | live |  | Replaces the title's busy-wait loops with eased waits. |
@@ -868,6 +872,7 @@ translation of shaders.
 | `VICTORY_WINDOW_MAX` | n/a (no limit) | text |  |  |  | Limits the title's window size to WIDTHxHEIGHT when smaller than the display. |
 | `VICTORY_WINDOW_TAILS` | off (on with VICTORY_RAM_LEAN=2) | flag |  |  |  | Windows of asks without a length begin at the ask instead of the grid line. |
 | `VICTORY_WRITE_SITES` | off (unset) | path |  |  |  | File naming title write sites that are made to look first (flags, registers). |
+| `VICTORY_YIELD_EASE` | off | flag |  | live |  | Turns a title thread's long run of `Sleep(0)`/`SwitchToThread` into 1 ms sleeps. |
 | `VICTORY_WRITE_SKIP` | on (=0 turns off) | flag |  |  |  | Skips comparing ranges known not to have been written since the last pass. |
 | `VICTORY_XMA_DUMP` | off (unset) | path |  |  | diag | Directory the audio decoder saves its input context words and streams to. |
 | `VICTORY_ZEROCOPY` | off | number |  |  |  | Zero copy (perf/zero-copy): 1 the title memory the title declares read-only to the GPU (its page protection: constant rings, dynamic data) is read by the GPU in place through a heap opened on the title's own pages, no copy in the card's memory, no send up, no guard; given only to ranges the title is seen to write (the bytes sent up into it); 2 also title buffers of upload heaps with no unordered access. Process-level (read once); tasks zerocopy1. |

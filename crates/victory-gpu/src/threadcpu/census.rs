@@ -18,6 +18,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use super::switches::{self, Thread};
+
 use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadQuerySetWin32StartAddress};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
@@ -155,6 +157,9 @@ struct State {
     at: std::time::Instant,
     /// Lines still to leave out, after a walk that took long ([`SLOW_MS`]).
     skip: u32,
+    /// The switches in of each thread at the last line, and the reader of the system's table that says them.
+    switches: HashMap<u32, u32>,
+    reader: switches::Reader,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -359,6 +364,76 @@ pub(crate) fn text(groups: &[Group], process: (f64, f64), frames: u64, wall_ms: 
     )
 }
 
+/// What the threads of one group were switched in, between two lines.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Switching {
+    pub name: String,
+    pub kind: Kind,
+    /// Threads of the group that were switched in at all.
+    pub threads: usize,
+    pub switches: u64,
+}
+
+/// What the census sees of the switches: by group, most first, and how many threads are running, ready and waiting now.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(crate) struct Switched {
+    pub groups: Vec<Switching>,
+    pub running: usize,
+    pub ready: usize,
+    pub waiting: usize,
+    /// The switches of threads that ended since the line before are not here (a thread not in `now`).
+    pub total: u64,
+}
+
+/// What each group's threads were switched in since `last` (the count of each thread at the line before; a thread not in
+/// it is new, all its switches count). Threads the census did not row are left out.
+pub(crate) fn switching(rows: &[Row], now: &[Thread], last: &HashMap<u32, u32>) -> Switched {
+    let by_tid: HashMap<u32, &Row> = rows.iter().map(|r| (r.tid, r)).collect();
+    let mut out = Switched::default();
+    for t in now {
+        out.running += usize::from(t.running());
+        out.ready += usize::from(t.ready());
+        out.waiting += usize::from(t.waiting());
+        let Some(r) = by_tid.get(&t.tid) else { continue };
+        let n = u64::from(t.switches.wrapping_sub(last.get(&t.tid).copied().unwrap_or(0)));
+        out.total += n;
+        let at = match out.groups.iter().position(|g| g.name == r.group && g.kind == r.kind) {
+            Some(at) => at,
+            None => {
+                out.groups.push(Switching { name: r.group.clone(), kind: r.kind, threads: 0, switches: 0 });
+                out.groups.len() - 1
+            }
+        };
+        let g = &mut out.groups[at];
+        g.threads += usize::from(n > 0);
+        g.switches += n;
+    }
+    out.groups.sort_by(|a, b| b.switches.cmp(&a.switches));
+    out
+}
+
+/// The line of the switches: a second and a frame of each group, and what the threads are doing at this moment.
+pub(crate) fn switch_text(s: &Switched, frames: u64, wall_ms: f64) -> String {
+    let per_frame = |n: u64| n as f64 / frames.max(1) as f64;
+    let per_second = |n: u64| n as f64 * 1e3 / wall_ms.max(1e-9);
+    let parts: Vec<String> = s
+        .groups
+        .iter()
+        .filter(|g| per_frame(g.switches) >= 1.0)
+        .take(18)
+        .map(|g| format!("{} {:.0}/s ({:.0} a frame, {} thr)", g.name, per_second(g.switches), per_frame(g.switches), g.threads))
+        .collect();
+    format!(
+        "CPU census, context switches (a thread put on a processor: each wait that ends is one, and a thread that was preempted coming back) over {frames} frames in {wall_ms:.0} ms: threads of the process {:.0}/s ({:.0} a frame); by group: {}; threads at this moment: {} running, {} ready for a processor, {} waiting",
+        per_second(s.total),
+        per_frame(s.total),
+        parts.join(", "),
+        s.running,
+        s.ready,
+        s.waiting
+    )
+}
+
 /// The busiest threads, as a line: tid, group, name, cores.
 fn busiest(now: &[Row], last: &HashMap<u32, (u64, u64)>, wall_ms: f64) -> String {
     let mut all: Vec<(f64, &Row)> = now
@@ -396,6 +471,8 @@ pub(crate) fn line() {
         frame: 0,
         at: std::time::Instant::now(),
         skip: 0,
+        switches: HashMap::new(),
+        reader: switches::Reader::default(),
     });
     if state.skip > 0 {
         state.skip -= 1;
@@ -415,6 +492,11 @@ pub(crate) fn line() {
     state.frame = frame;
     state.at = std::time::Instant::now();
     state.known.retain(|tid, _| state.last.contains_key(tid));
+    let threads = state.reader.read();
+    let switched = threads.as_ref().map(|t| switching(&rows, t, &state.switches));
+    if let Some(t) = &threads {
+        state.switches = t.iter().map(|t| (t.tid, t.switches)).collect();
+    }
     if first || frames == 0 || wall <= 0.0 {
         return;
     }
@@ -422,6 +504,9 @@ pub(crate) fn line() {
     let spent = (process.0.saturating_sub(was_process.0) as f64 / 1e4, process.1.saturating_sub(was_process.1) as f64 / 1e4);
     let logical = std::thread::available_parallelism().map_or(0, |n| n.get());
     tracing::info!("{}", text(&by, spent, frames, wall, logical));
+    if let Some(switched) = switched {
+        tracing::info!("{}", switch_text(&switched, frames, wall));
+    }
     tracing::info!(
         "CPU census, the busiest threads (thread, name, cores over the interval; the census itself took {took:.2} ms for {} threads): {}",
         rows.len(),
@@ -476,6 +561,32 @@ mod tests {
         // 20 ms of the busiest title thread over 100 ms of wall time.
         assert!((title.busiest - 0.20).abs() < 1e-9, "{}", title.busiest);
         assert!((list.busiest - 0.30).abs() < 1e-9, "{}", list.busiest);
+    }
+
+    #[test]
+    fn switches_are_summed_by_group_from_the_count_at_the_last_line_and_the_states_are_counted() {
+        let rows = vec![row(1, "title", Kind::Title, 0, 0), row(2, "title", Kind::Title, 0, 0), row(3, "victory-list", Kind::Ours, 0, 0)];
+        let last: HashMap<u32, u32> = [(1, 100), (2, 50), (3, u32::MAX - 4)].into();
+        let now = vec![
+            Thread { tid: 1, switches: 400, state: 5 },
+            Thread { tid: 2, switches: 50, state: 2 },
+            // The count wrapped: 10 switches.
+            Thread { tid: 3, switches: 5, state: 1 },
+            // Not in the rows (a thread of the system's): counted for its state only.
+            Thread { tid: 9, switches: 1_000, state: 3 },
+        ];
+        let s = switching(&rows, &now, &last);
+        assert_eq!((s.running, s.ready, s.waiting, s.total), (1, 2, 1, 310));
+        assert_eq!(s.groups.len(), 2);
+        assert_eq!((s.groups[0].name.as_str(), s.groups[0].threads, s.groups[0].switches), ("title", 1, 300));
+        assert_eq!((s.groups[1].name.as_str(), s.groups[1].threads, s.groups[1].switches), ("victory-list", 1, 10));
+        // A thread that is new has all its switches counted.
+        let new = switching(&rows, &[Thread { tid: 2, switches: 70, state: 5 }], &HashMap::new());
+        assert_eq!(new.total, 70);
+        let t = switch_text(&s, 10, 1000.0);
+        assert!(t.contains("threads of the process 310/s (31 a frame)"), "{t}");
+        assert!(t.contains("title 300/s (30 a frame, 1 thr)"), "{t}");
+        assert!(t.contains("1 running, 2 ready for a processor, 1 waiting"), "{t}");
     }
 
     #[test]

@@ -132,6 +132,8 @@ mod tdr;
 mod texture;
 pub mod timeline;
 #[cfg(windows)]
+pub mod syncshim;
+#[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
@@ -161,6 +163,13 @@ pub fn switched(switch: &str) -> Option<bool> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn wait_nice_now() -> bool {
     ab::live_flag!("VICTORY_WAIT_NICE")
+}
+
+/// Whether `VICTORY_WAIT_ADDR` is on now (`VICTORY_AB` may flip it while the title runs): the loader asks at each pass
+/// of a wait loop of the title's (`victory_loader::wait_addr_from`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn wait_addr_now() -> bool {
+    ab::live_flag!("VICTORY_WAIT_ADDR")
 }
 
 /// What the frame is at (`copystat::phase`), for the sampling profiler.

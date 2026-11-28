@@ -77,15 +77,19 @@ pub(super) struct Base {
     pub heap: usize,
     pub first: u32,
     pub n: u32,
+    /// How many of its entries were made as windows only (`VICTORY_BINDLESS_HOST=2`): a call at another level
+    /// reads views the base left unmade.
+    pub skipped: usize,
     /// The entries the program names, by number.
     pub entries: Vec<Entry>,
 }
 
 impl Base {
     /// Whether this base is for the group `ks` (the entries' numbers) of `n` slots made in `heap`.
-    pub(super) fn fits(&self, heap: usize, n: u32, ks: impl ExactSizeIterator<Item = u32>) -> bool {
+    pub(super) fn fits(&self, heap: usize, n: u32, skipped: usize, ks: impl ExactSizeIterator<Item = u32>) -> bool {
         self.heap == heap
             && self.n == n
+            && self.skipped == skipped
             && self.entries.len() == ks.len()
             && self.entries.iter().zip(ks).all(|(e, k)| e.k == k)
     }
@@ -280,7 +284,7 @@ impl State {
         let Some(base) = self.overlays.get_mut(&key) else {
             return Served::No;
         };
-        if recording == 0 || !base.fits(heap_id, n, group.by_descriptor.iter().map(|d| d.0)) {
+        if recording == 0 || !base.fits(heap_id, n, skip.len(), group.by_descriptor.iter().map(|d| d.0)) {
             return Served::No;
         }
         let m = base.entries.len();
@@ -350,7 +354,10 @@ impl State {
                 let view = r
                     .and_then(|words| crate::descriptor::host::listed_view(recording, words))
                     .or_else(|| crate::descriptor::view(handle));
-                if let Some(view) = view {
+                // (A constant buffer's view has nothing to bring up to date: a plain table only copies its data.)
+                if let Some(view) = view
+                    && !matches!(view, View::Constant(..))
+                {
                     let _ = crate::residency::take_staging_deferred();
                     TESTED_DEPTH.set((tested.0, false));
                     readable(list, kind, &view, group.entry(e.k));
@@ -389,6 +396,7 @@ impl State {
         table: u64,
         first: u32,
         n: u32,
+        skipped: usize,
     ) {
         let entries: Vec<Entry> = group
             .by_descriptor
@@ -403,7 +411,7 @@ impl State {
         COUNTS[1].fetch_add(1, Relaxed);
         self.overlays.insert(
             std::ptr::from_ref(group) as usize,
-            Base { heap: std::ptr::from_ref(heap) as usize, first, n, entries },
+            Base { heap: std::ptr::from_ref(heap) as usize, first, n, skipped, entries },
         );
     }
 }
@@ -417,6 +425,7 @@ mod tests {
             heap: 1,
             first: 100,
             n: 32,
+            skipped: 0,
             entries: records
                 .iter()
                 .map(|&(k, record)| Entry { k, record, ready: (u64::MAX, 0, false), texture: None })
@@ -457,11 +466,12 @@ mod tests {
     #[test]
     fn a_base_fits_only_its_own_group_heap_and_size() {
         let b = base(&[(0, rec(1)), (3, rec(4))]);
-        assert!(b.fits(1, 32, [0u32, 3].into_iter()));
-        assert!(!b.fits(2, 32, [0u32, 3].into_iter()), "another heap");
-        assert!(!b.fits(1, 16, [0u32, 3].into_iter()), "another size");
-        assert!(!b.fits(1, 32, [0u32, 2].into_iter()), "another entry");
-        assert!(!b.fits(1, 32, [0u32, 3, 4].into_iter()), "another number of entries");
+        assert!(b.fits(1, 32, 0, [0u32, 3].into_iter()));
+        assert!(!b.fits(2, 32, 0, [0u32, 3].into_iter()), "another heap");
+        assert!(!b.fits(1, 16, 0, [0u32, 3].into_iter()), "another size");
+        assert!(!b.fits(1, 32, 0, [0u32, 2].into_iter()), "another entry");
+        assert!(!b.fits(1, 32, 0, [0u32, 3, 4].into_iter()), "another number of entries");
+        assert!(!b.fits(1, 32, 1, [0u32, 3].into_iter()), "made at another level of the windows");
     }
 
     /// The delta table holds the entries of the mask in the order of their numbers, and the rule the shader reads

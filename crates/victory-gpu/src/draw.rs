@@ -4599,7 +4599,7 @@ impl State {
             crate::descriptor::host::copies_flush();
             crate::descriptor::host::copies_hold(false);
             if overlaid {
-                self.overlay_register(group, heap, table, first, n);
+                self.overlay_register(group, heap, table, first, n, skip.len());
             }
             made.push((slot, first * 32));
         }

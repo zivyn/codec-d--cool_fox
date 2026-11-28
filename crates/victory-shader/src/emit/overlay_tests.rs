@@ -256,6 +256,11 @@ fn an_overlay_reads_what_the_plain_table_of_its_entries_reads() {
         }
     }
     eprintln!("overlay equivalence ran {ran} cases");
+    // (The CI's runners have WARP: a run that compared nothing there is a test that proves nothing.)
+    assert!(
+        ran > 0 || std::env::var_os("GITHUB_ACTIONS").is_none(),
+        "no device ran the overlay"
+    );
 }
 
 /// With mask 0 an overlay program reads exactly what it reads without the switch from the same heap.

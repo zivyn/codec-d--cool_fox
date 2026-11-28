@@ -458,6 +458,7 @@ translation of shaders.
 | `VICTORY_FIRST_HALF` | on (=0 turns off) | flag | yes |  |  | Removes first-half interpolants only the second half reads before lowering. |
 | `VICTORY_FOLD_VIEWS` | off | flag | yes | live |  | Folds view heap indexing into raw user data in draws and shaders. |
 | `VICTORY_FOOTPRINT_STATS` | off | flag |  |  |  | Runs the store footprint analysis on every program and prints stats to stderr. |
+| `VICTORY_FRAME_STATS` | on (=0 turns off; a file name also writes every frame there) | text |  |  |  | Says the time of each presented frame every 5 s: p50, p95, p99, max, the frames over 100, 200 and 500 ms; given a file, also one line of time (ms since 1970) and frame time for every frame. |
 | `VICTORY_FULL_CARD_PASS` | on (=0 turns off) | flag |  |  |  | Texture pass puts back every slot needing a new host copy. |
 | `VICTORY_FUSE_DISPATCH` | off | flag | yes |  | key (text) | `1`: compute programs are translated in the form of a member of a run of dispatches (they read user data and group id from a record of a table, the root CBV `SLOT_FUSE`); a run of one when nothing joins. Off: the emitted code is the same as without the switch (checked on the corpus, integ/validation-26). |
 | `VICTORY_FUSE_RUNS` | off | flag |  | live |  | Needs the programs translated with `VICTORY_FUSE_DISPATCH=1`: the dispatches of one program that follow one another are one table and one dispatch of all their groups (`draw/fuse.rs`). |
@@ -707,6 +708,7 @@ translation of shaders.
 | `VICTORY_RELAUNCHED_FROM` | n/a | text |  |  |  | Internal hand-off: handle number of the old process, set in the environment of a relaunched copy. |
 | `VICTORY_RELAY` | on (stage 2; =1 stage 1; =0 off) | number |  |  |  | Lands what shaders wrote back to title memory on a thread of its own. |
 | `VICTORY_RELAY_COPY` | on (=0 turns off) | flag |  |  |  | Lands the relay's fetches over the card's copy queue instead of the drawing queue. |
+| `VICTORY_REMAP_BATCH` | off | flag |  |  |  | Does the title's page-mapping calls by groups of 64 pages (whatever `VICTORY_MAP_THREADS` is) and tells the GPU side of each group by runs of pages, its views at once, not page by page. |
 | `VICTORY_REPLAY_COUNT` | off | flag |  |  |  | Counts what reusing recorded lists could save, without reusing anything. |
 | `VICTORY_REPLAY_GBV` | off | flag |  |  | diag | Replay tool: also turns on GPU-based validation of every shader access under the debug layer. |
 | `VICTORY_REPLAY_PEEK` | off | flag |  |  | diag | Replay tool: peeks at the state at every diverging command, not only when several kinds differ. |

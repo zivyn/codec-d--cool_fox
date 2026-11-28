@@ -187,6 +187,11 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: super::sparse::Pages<ID3D12Resource>,
+    /// With `VICTORY_LIST_LIFETIMES=1`: the address of the resource each slot shows, one word a slot, in place of `kept`
+    /// (which is then empty): no lock, no COM reference and no retire for a slot written; the process holds one
+    /// reference for each resource shown anywhere, and lets it go when a sweep finds no slot showing it
+    /// ([`super::lifetimes`]). Fixed when the heap is made.
+    showing: Option<std::sync::Arc<super::lifetimes::Shown>>,
     /// With `VICTORY_KEEP_FAST=1`: the address of what each slot of `kept` holds, written under its lock, so that
     /// the draw that shows a slot what it shows already finds that out without taking the lock and touching the
     /// slot's own line (the lock took 3 to 4 % of the list threads' time: nearly every ask is for the same again).
@@ -1778,12 +1783,13 @@ impl HostHeap {
             })
             .flatten();
         let sparse = crate::lean::heap_sparse();
+        let lifetimes = super::lifetimes::enabled();
         let h = HostHeap {
             // The per-slot arrays: a lock and an option of a pointer (24 bytes) per slot kept, 8 per
             // quick slot, one more word each for what is made.
             _alive: HeapCount::new(
                 u64::from(size) * u64::from(step),
-                u64::from(count + extra) * 24 + u64::from(count) * 16,
+                u64::from(count + extra) * (if lifetimes { 8 } else { 24 }) + u64::from(count) * 16,
             ),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -1806,10 +1812,11 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept_raw: (0..if keep_fast_possible() { count + extra } else { 0 })
+            kept_raw: (0..if keep_fast_possible() && !lifetimes { count + extra } else { 0 })
                 .map(|_| std::sync::atomic::AtomicUsize::new(0))
                 .collect(),
-            kept: super::sparse::Pages::new((count + extra) as usize, sparse),
+            kept: super::sparse::Pages::new(if lifetimes { 0 } else { (count + extra) as usize }, sparse),
+            showing: lifetimes.then(|| super::lifetimes::registry().new_shown((count + extra) as usize)),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2288,7 +2295,7 @@ impl HostHeap {
             return false;
         }
         let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        self.made.get(index) == Some(key) && self.holds(index)
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -3457,6 +3464,9 @@ impl HostHeap {
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         use windows::core::Interface;
         let _time = crate::opcost::time(crate::opcost::Op::Keep);
+        if let Some(shown) = &self.showing {
+            return Self::show(shown, index, resource.as_ref());
+        }
         let slot = if resource.is_some() { self.kept.get(index as usize) } else { self.kept.peek(index as usize) };
         let Some(slot) = slot else {
             return;
@@ -3487,6 +3497,9 @@ impl HostHeap {
     fn keep_ref(&self, index: u32, resource: &Kept) {
         use windows::core::Interface;
         let _time = crate::opcost::time(crate::opcost::Op::Keep);
+        if let Some(shown) = &self.showing {
+            return Self::show(shown, index, resource.as_ref());
+        }
         let slot = if resource.is_some() { self.kept.get(index as usize) } else { self.kept.peek(index as usize) };
         let Some(slot) = slot else {
             return;
@@ -3508,6 +3521,28 @@ impl HostHeap {
         }
     }
 
+    /// [`HostHeap::keep`] with `VICTORY_LIST_LIFETIMES`: the slot's word is the address of `resource` (or 0), and the
+    /// process holds the resource for as long as any slot shows it.
+    fn show(shown: &super::lifetimes::Shown, index: u32, resource: Option<&ID3D12Resource>) {
+        use windows::core::Interface;
+        match resource {
+            Some(resource) => super::lifetimes::registry().show(shown, index as usize, resource.as_raw() as usize, resource),
+            None => shown.clear(index as usize),
+        }
+    }
+
+    /// [`HostHeap::keep`] of a buffer the caller holds (no reference of it is made for the slot with
+    /// `VICTORY_LIST_LIFETIMES`, which is all the difference).
+    fn keep_borrowed(&self, index: u32, resource: &ID3D12Resource) {
+        match &self.showing {
+            Some(shown) => {
+                let _time = crate::opcost::time(crate::opcost::Op::Keep);
+                Self::show(shown, index, Some(resource));
+            }
+            None => self.keep(index, Some(resource.clone())),
+        }
+    }
+
     /// Whether slot `index` holds the resource at `raw` (0: none), as the last change under its lock left it: a
     /// slot that is changed at the same time by another thread ends up as one of the two writes made it, as with
     /// the lock. Always false without `VICTORY_KEEP_FAST=1`.
@@ -3524,8 +3559,20 @@ impl HostHeap {
         }
     }
 
+    /// Whether slot `index` views a host resource.
+    fn holds(&self, index: u32) -> bool {
+        match &self.showing {
+            Some(shown) => shown.raw(index as usize) != 0,
+            None => self.kept_in(index).is_some(),
+        }
+    }
+
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
+        if let Some(shown) = &self.showing {
+            let raw = shown.raw(index as usize);
+            return if raw == 0 { None } else { super::lifetimes::registry().pinned(raw) };
+        }
         self.kept.peek(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
@@ -3558,7 +3605,7 @@ impl HostHeap {
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_borrowed(index, buffer);
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3603,7 +3650,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_borrowed(index, buffer);
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3728,7 +3775,8 @@ impl HostHeap {
         // it any more.
         match held {
             Some(held) => self.keep_ref(index, if holds { held } else { &None }),
-            None => self.keep(index, holds.then(|| buffer.clone())),
+            None if holds => self.keep_borrowed(index, buffer),
+            None => self.keep(index, None),
         }
     }
 
@@ -7623,6 +7671,115 @@ mod keep_fast_tests {
             let held = heap.kept_in(slot).map_or(0, |r| r.as_raw() as usize);
             assert!([0, a.as_raw() as usize, b.as_raw() as usize].contains(&held));
             assert!(heap.shows_already(slot, held), "slot {slot}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod lifetimes_tests {
+    use super::*;
+    use crate::descriptor::lifetimes;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use windows::core::Interface;
+
+    fn buffer() -> Option<ID3D12Resource> {
+        Some(host()?.shared_buffer(256)?.0)
+    }
+
+    /// A heap made as `VICTORY_LIST_LIFETIMES=1` makes it, and two buffers.
+    fn heap_and_buffers() -> Option<(HostHeap, ID3D12Resource, ID3D12Resource)> {
+        lifetimes::force_enabled(Some(true));
+        let made = (HostHeap::new(false, 8), buffer(), buffer());
+        lifetimes::force_enabled(None);
+        let (heap, a, b) = (made.0?, made.1?, made.2?);
+        assert!(heap.showing.is_some());
+        Some((heap, a, b))
+    }
+
+    /// The point of it: eight slots that show a buffer take one hold of it between them, by whichever way they are
+    /// written, and the hold is the process's, let go of when no slot of any heap shows it.
+    #[test]
+    fn slots_take_no_hold_of_their_own() {
+        let Some((heap, a, b)) = heap_and_buffers() else {
+            return; // no host GPU
+        };
+        let before = crate::host::references(&a);
+        for slot in 0..8 {
+            heap.keep_ref(slot, &Some(a.clone()));
+        }
+        let held = crate::host::references(&a);
+        assert_eq!(held, before + 1, "one hold for eight slots");
+        heap.keep(3, Some(a.clone()));
+        heap.keep_borrowed(4, &a);
+        heap.keep_ref(5, &Some(a.clone()));
+        assert_eq!(crate::host::references(&a), held);
+        assert_eq!(heap.kept_in(3).map(|r| r.as_raw()), Some(a.as_raw()));
+        assert!(heap.holds(3) && !heap.holds(9));
+        // Another one in some of the slots: the first is still shown by the others.
+        for slot in 0..4 {
+            heap.keep_ref(slot, &Some(b.clone()));
+        }
+        lifetimes::registry().sweep();
+        assert!(lifetimes::registry().pinned(a.as_raw() as usize).is_some());
+        assert_eq!(heap.kept_in(0).map(|r| r.as_raw()), Some(b.as_raw()));
+        assert_eq!(heap.kept_in(5).map(|r| r.as_raw()), Some(a.as_raw()));
+        // Nothing in the rest: the process lets go of the first.
+        for slot in 4..8 {
+            heap.keep(slot, None);
+        }
+        assert!(!heap.holds(6));
+        lifetimes::registry().sweep();
+        assert!(lifetimes::registry().pinned(a.as_raw() as usize).is_none());
+        assert!(lifetimes::registry().pinned(b.as_raw() as usize).is_some());
+        // The heap goes: so does the hold on the second.
+        drop(heap);
+        lifetimes::registry().sweep();
+        assert!(lifetimes::registry().pinned(b.as_raw() as usize).is_none());
+    }
+
+    /// Threads that write the same slots while a sweep runs over and over: what a slot shows is always held.
+    #[test]
+    fn slots_written_by_threads_while_the_sweep_runs_stay_held() {
+        let Some((heap, a, b)) = heap_and_buffers() else {
+            return; // no host GPU
+        };
+        let ours = [Some(a.clone()), Some(b.clone()), None];
+        let writing = AtomicBool::new(true);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while writing.load(SeqCst) {
+                    lifetimes::registry().sweep();
+                    std::thread::yield_now();
+                }
+            });
+            let writers: Vec<_> = (0..4usize)
+                .map(|t| {
+                    let (heap, ours) = (&heap, &ours);
+                    s.spawn(move || {
+                        for i in 0..4000usize {
+                            let slot = ((i * 7 + t) % 8) as u32;
+                            let r = &ours[(i + t) % 3];
+                            if i % 2 == 0 {
+                                heap.keep_ref(slot, r);
+                            } else {
+                                heap.keep(slot, r.clone());
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for w in writers {
+                w.join().unwrap();
+            }
+            writing.store(false, SeqCst);
+        });
+        for slot in 0..8u32 {
+            let shown = heap.showing.as_ref().map_or(0, |w| w.raw(slot as usize));
+            assert!([0, a.as_raw() as usize, b.as_raw() as usize].contains(&shown));
+            if shown != 0 {
+                assert!(lifetimes::registry().pinned(shown).is_some(), "slot {slot} shows what nothing holds");
+                assert_eq!(heap.kept_in(slot).map(|r| r.as_raw() as usize), Some(shown));
+            }
         }
     }
 }

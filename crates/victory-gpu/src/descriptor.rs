@@ -13,6 +13,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
+pub(crate) mod lifetimes;
+#[cfg(windows)]
 pub(crate) mod sparse;
 #[cfg(windows)]
 pub(crate) mod usage;

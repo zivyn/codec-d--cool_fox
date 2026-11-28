@@ -1,0 +1,475 @@
+//! The title's waits and wakes, counted, and its yield loops eased: the title's imports of `Sleep`, `SwitchToThread`, the
+//! wait and wake calls are bound to these wrappers when one of the two switches below asks (`import`; nothing is wrapped
+//! otherwise, and a wrapper is a counter and a jump).
+//!
+//! - `VICTORY_SYNC_STAT=1`: a line every 5 s (with the thread census) says how many of each call the title makes a
+//!   second: `Sleep(0)`, `Sleep(n)`, `SwitchToThread`, the waits (with a timeout of 0, which is a poll, apart), the
+//!   wakes (`SetEvent`, `ReleaseSemaphore`, `WakeByAddress*`, the condition variables). It is the rate the profiler's
+//!   cycle weights cannot give: a wait that is parked costs no processor time, a wait that is polled or a wake that
+//!   comes a million times does.
+//! - `VICTORY_YIELD_EASE=1` (live in the A/B): a thread that calls `Sleep(0)` or `SwitchToThread` again and again, each
+//!   call within [`STREAK_GAP_US`] of the one before, is a yield loop (a wait that spins and gives its turn away: on
+//!   the console `mwaitx`; here a trip into the kernel per pass that takes a processor all the same). After
+//!   [`FREE_YIELDS`] of them the next call sleeps a millisecond instead, which ends the streak: a loop costs a tenth of
+//!   a processor and not the whole one, at the price of up to 1 ms before it notices what it waits for.
+
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+type Handle = *mut c_void;
+
+/// Yields in a row (each within [`STREAK_GAP_US`] of the one before) that are let through before one sleeps.
+pub(crate) const FREE_YIELDS: u32 = 48;
+/// A yield that comes later than this after the last one is the first of a new streak.
+pub(crate) const STREAK_GAP_US: u64 = 150;
+
+/// What the calls of a thread in a row are: how many, and when (µs since the start) the last ended.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Streak {
+    count: u32,
+    last_us: u64,
+}
+
+/// The next yield, at `now_us`: the streak it makes and whether it should sleep (the ease is on).
+pub(crate) fn next_yield(before: Streak, now_us: u64) -> (Streak, bool) {
+    let count = if before.count > 0 && now_us.saturating_sub(before.last_us) <= STREAK_GAP_US {
+        before.count + 1
+    } else {
+        1
+    };
+    // A sleep ends the streak: the call after it begins a new one.
+    let sleeps = count > FREE_YIELDS;
+    (
+        Streak {
+            count: if sleeps { 0 } else { count },
+            last_us: now_us,
+        },
+        sleeps,
+    )
+}
+
+fn micros() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
+}
+
+thread_local! {
+    static STREAK: Cell<Streak> = const { Cell::new(Streak { count: 0, last_us: 0 }) };
+}
+
+#[repr(align(64))]
+struct Counter(AtomicU64);
+
+/// What is counted.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum C {
+    Sleep0,
+    SleepN,
+    Switch,
+    Wait,
+    Poll,
+    WaitMany,
+    SetEvent,
+    Semaphore,
+    WaitAddress,
+    WakeAddress,
+    CondWait,
+    CondWake,
+    Eased,
+}
+
+const NAMES: [&str; 13] = [
+    "Sleep(0)",
+    "Sleep(n)",
+    "SwitchToThread",
+    "WaitForSingleObject",
+    "WaitForSingleObject(0) polls",
+    "WaitForMultipleObjects",
+    "SetEvent",
+    "ReleaseSemaphore",
+    "WaitOnAddress",
+    "WakeByAddress",
+    "SleepConditionVariable",
+    "WakeConditionVariable",
+    "yields turned into a sleep",
+];
+
+static COUNTS: [Counter; NAMES.len()] = [const { Counter(AtomicU64::new(0)) }; NAMES.len()];
+
+fn count(what: C) {
+    COUNTS[what as usize].0.fetch_add(1, Relaxed);
+}
+
+/// Whether the yield ease is on now.
+fn eases() -> bool {
+    crate::ab::live_flag!("VICTORY_YIELD_EASE")
+}
+
+/// Whether the shim is wanted at all in this run (decided when the title's imports are bound).
+fn wanted() -> bool {
+    let env = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_YIELD_EASE").is_some() {
+        return true;
+    }
+    env("VICTORY_SYNC_STAT") || env("VICTORY_YIELD_EASE")
+}
+
+fn stat_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_STAT").is_some_and(|v| v == "1"))
+}
+
+/// A yield: `real` as the title asked, or, in a streak that went on, a sleep of a millisecond.
+fn yielded(count_as: C, real: impl FnOnce()) {
+    count(count_as);
+    if eases() {
+        let (streak, sleeps) = next_yield(STREAK.with(Cell::get), micros());
+        STREAK.with(|s| s.set(streak));
+        if sleeps {
+            count(C::Eased);
+            // SAFETY: a plain call.
+            unsafe { windows_sys::Win32::System::Threading::Sleep(1) };
+            STREAK.with(|s| {
+                s.set(Streak {
+                    count: 0,
+                    last_us: micros(),
+                })
+            });
+            return;
+        }
+    }
+    real();
+}
+
+macro_rules! real {
+    ($index:expr, $type:ty) => {
+        // SAFETY: the function of that name as the host has it, noted by `import` before the title ran.
+        unsafe { std::mem::transmute::<usize, $type>(REAL[$index].load(Relaxed)) }
+    };
+}
+
+/// The host's own functions, by the order of [`NAMES_WRAPPED`].
+static REAL: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+
+const NAMES_WRAPPED: [&str; 16] = [
+    "Sleep",
+    "SleepEx",
+    "SwitchToThread",
+    "WaitForSingleObject",
+    "WaitForSingleObjectEx",
+    "WaitForMultipleObjects",
+    "SetEvent",
+    "ReleaseSemaphore",
+    "WaitOnAddress",
+    "WakeByAddressSingle",
+    "WakeByAddressAll",
+    "SleepConditionVariableSRW",
+    "SleepConditionVariableCS",
+    "WakeConditionVariable",
+    "WakeAllConditionVariable",
+    "WaitForMultipleObjectsEx",
+];
+
+unsafe extern "system" fn sleep(ms: u32) {
+    let real = real!(0, unsafe extern "system" fn(u32));
+    if ms == 0 {
+        yielded(C::Sleep0, || unsafe { real(0) });
+    } else {
+        count(C::SleepN);
+        // SAFETY: the caller's own call.
+        unsafe { real(ms) }
+    }
+}
+
+unsafe extern "system" fn sleep_ex(ms: u32, alertable: i32) -> u32 {
+    let real = real!(1, unsafe extern "system" fn(u32, i32) -> u32);
+    if ms == 0 && alertable == 0 {
+        let mut result = 0;
+        yielded(C::Sleep0, || result = unsafe { real(0, 0) });
+        result
+    } else {
+        count(if ms == 0 { C::Sleep0 } else { C::SleepN });
+        // SAFETY: the caller's own call.
+        unsafe { real(ms, alertable) }
+    }
+}
+
+unsafe extern "system" fn switch_to_thread() -> i32 {
+    let real = real!(2, unsafe extern "system" fn() -> i32);
+    let mut result = 1;
+    yielded(C::Switch, || result = unsafe { real() });
+    result
+}
+
+unsafe extern "system" fn wait_single(object: Handle, ms: u32) -> u32 {
+    count(if ms == 0 { C::Poll } else { C::Wait });
+    // SAFETY: the caller's own call.
+    unsafe { real!(3, unsafe extern "system" fn(Handle, u32) -> u32)(object, ms) }
+}
+
+unsafe extern "system" fn wait_single_ex(object: Handle, ms: u32, alertable: i32) -> u32 {
+    count(if ms == 0 { C::Poll } else { C::Wait });
+    // SAFETY: the caller's own call.
+    unsafe { real!(4, unsafe extern "system" fn(Handle, u32, i32) -> u32)(object, ms, alertable) }
+}
+
+unsafe extern "system" fn wait_many(n: u32, objects: *const Handle, all: i32, ms: u32) -> u32 {
+    count(C::WaitMany);
+    // SAFETY: the caller's own call.
+    unsafe {
+        real!(
+            5,
+            unsafe extern "system" fn(u32, *const Handle, i32, u32) -> u32
+        )(n, objects, all, ms)
+    }
+}
+
+unsafe extern "system" fn wait_many_ex(
+    n: u32,
+    objects: *const Handle,
+    all: i32,
+    ms: u32,
+    alertable: i32,
+) -> u32 {
+    count(C::WaitMany);
+    // SAFETY: the caller's own call.
+    unsafe {
+        real!(
+            15,
+            unsafe extern "system" fn(u32, *const Handle, i32, u32, i32) -> u32
+        )(n, objects, all, ms, alertable)
+    }
+}
+
+unsafe extern "system" fn set_event(object: Handle) -> i32 {
+    count(C::SetEvent);
+    // SAFETY: the caller's own call.
+    unsafe { real!(6, unsafe extern "system" fn(Handle) -> i32)(object) }
+}
+
+unsafe extern "system" fn release_semaphore(object: Handle, n: i32, before: *mut i32) -> i32 {
+    count(C::Semaphore);
+    // SAFETY: the caller's own call.
+    unsafe { real!(7, unsafe extern "system" fn(Handle, i32, *mut i32) -> i32)(object, n, before) }
+}
+
+unsafe extern "system" fn wait_on_address(
+    at: Handle,
+    compare: Handle,
+    size: usize,
+    ms: u32,
+) -> i32 {
+    count(C::WaitAddress);
+    // SAFETY: the caller's own call.
+    unsafe {
+        real!(
+            8,
+            unsafe extern "system" fn(Handle, Handle, usize, u32) -> i32
+        )(at, compare, size, ms)
+    }
+}
+
+unsafe extern "system" fn wake_single(at: Handle) {
+    count(C::WakeAddress);
+    // SAFETY: the caller's own call.
+    unsafe { real!(9, unsafe extern "system" fn(Handle))(at) }
+}
+
+unsafe extern "system" fn wake_all(at: Handle) {
+    count(C::WakeAddress);
+    // SAFETY: the caller's own call.
+    unsafe { real!(10, unsafe extern "system" fn(Handle))(at) }
+}
+
+unsafe extern "system" fn cond_wait_srw(at: Handle, lock: Handle, ms: u32, flags: u32) -> i32 {
+    count(C::CondWait);
+    // SAFETY: the caller's own call.
+    unsafe {
+        real!(
+            11,
+            unsafe extern "system" fn(Handle, Handle, u32, u32) -> i32
+        )(at, lock, ms, flags)
+    }
+}
+
+unsafe extern "system" fn cond_wait_cs(at: Handle, lock: Handle, ms: u32) -> i32 {
+    count(C::CondWait);
+    // SAFETY: the caller's own call.
+    unsafe { real!(12, unsafe extern "system" fn(Handle, Handle, u32) -> i32)(at, lock, ms) }
+}
+
+unsafe extern "system" fn cond_wake(at: Handle) {
+    count(C::CondWake);
+    // SAFETY: the caller's own call.
+    unsafe { real!(13, unsafe extern "system" fn(Handle))(at) }
+}
+
+unsafe extern "system" fn cond_wake_all(at: Handle) {
+    count(C::CondWake);
+    // SAFETY: the caller's own call.
+    unsafe { real!(14, unsafe extern "system" fn(Handle))(at) }
+}
+
+fn wrapper(index: usize) -> usize {
+    match index {
+        0 => sleep as *const () as usize,
+        1 => sleep_ex as *const () as usize,
+        2 => switch_to_thread as *const () as usize,
+        3 => wait_single as *const () as usize,
+        4 => wait_single_ex as *const () as usize,
+        5 => wait_many as *const () as usize,
+        6 => set_event as *const () as usize,
+        7 => release_semaphore as *const () as usize,
+        8 => wait_on_address as *const () as usize,
+        9 => wake_single as *const () as usize,
+        10 => wake_all as *const () as usize,
+        11 => cond_wait_srw as *const () as usize,
+        12 => cond_wait_cs as *const () as usize,
+        13 => cond_wake as *const () as usize,
+        14 => cond_wake_all as *const () as usize,
+        15 => wait_many_ex as *const () as usize,
+        _ => 0,
+    }
+}
+
+/// What the title's import of `name`, which the host has at `address`, is bound to: the address itself, or our wrapper.
+pub fn import(name: &str, address: usize) -> usize {
+    if !wanted() {
+        return address;
+    }
+    let Some(index) = NAMES_WRAPPED.iter().position(|n| *n == name) else {
+        return address;
+    };
+    // The first address the host gave is the function; another import of the same name (from another DLL of the
+    // same API set) gets the same wrapper.
+    let _ = REAL[index].compare_exchange(0, address, Relaxed, Relaxed);
+    wrapper(index)
+}
+
+/// Writes what the counts say since the last line, if `VICTORY_SYNC_STAT=1`: a second of each call.
+pub(crate) fn line() {
+    if !stat_on() {
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, [u64; NAMES.len()])>> =
+        std::sync::Mutex::new(None);
+    let now: [u64; NAMES.len()] = std::array::from_fn(|i| COUNTS[i].0.load(Relaxed));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let at = std::time::Instant::now();
+    if let Some((then, was)) = last.replace((at, now)) {
+        let wall = at.duration_since(then).as_secs_f64().max(1e-9);
+        tracing::info!("{}", text(&now, &was, wall));
+    }
+}
+
+/// The line: the calls of the title's threads, a second.
+fn text(now: &[u64; NAMES.len()], was: &[u64; NAMES.len()], wall: f64) -> String {
+    let parts: Vec<String> = NAMES
+        .iter()
+        .zip(now.iter().zip(was))
+        .filter(|(_, (n, w))| n > w)
+        .map(|(name, (n, w))| format!("{name} {:.0}", (n - w) as f64 / wall))
+        .collect();
+    format!(
+        "the title's waits and wakes, calls a second over {wall:.1} s (VICTORY_SYNC_STAT; a poll is a wait with a timeout of 0): {}",
+        if parts.is_empty() {
+            "none".into()
+        } else {
+            parts.join(", ")
+        }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thread that yields again and again within the gap lets [`FREE_YIELDS`] through and sleeps the next, after
+    /// which it starts again; one that pauses between its yields never sleeps.
+    #[test]
+    fn a_yield_loop_sleeps_after_its_free_yields_and_a_slow_one_never_does() {
+        let mut s = Streak::default();
+        let mut t = 1_000u64;
+        for i in 1..=FREE_YIELDS {
+            let (next, sleeps) = next_yield(s, t);
+            assert!(!sleeps, "yield {i}");
+            assert_eq!(next.count, i);
+            s = next;
+            t += 3;
+        }
+        let (next, sleeps) = next_yield(s, t);
+        assert!(sleeps);
+        assert_eq!(next.count, 0, "a sleep ends the streak");
+        // The next yield, right after the sleep, is the first of a new streak.
+        let (after, sleeps) = next_yield(next, t + 1_100);
+        assert!(!sleeps);
+        assert_eq!(after.count, 1);
+        // Yields more than the gap apart are all first ones.
+        let mut s = Streak::default();
+        let mut t = 0;
+        for _ in 0..500 {
+            t += STREAK_GAP_US + 1;
+            let (next, sleeps) = next_yield(s, t);
+            assert!(!sleeps);
+            assert_eq!(next.count, 1);
+            s = next;
+        }
+        // Right at the gap still counts as the same streak.
+        let (a, _) = next_yield(Streak::default(), 10);
+        let (b, _) = next_yield(a, 10 + STREAK_GAP_US);
+        assert_eq!(b.count, 2);
+    }
+
+    #[test]
+    fn the_names_and_the_functions_wrapped_agree_and_the_line_says_a_second_of_each() {
+        assert!((0..NAMES_WRAPPED.len()).all(|i| wrapper(i) != 0));
+        assert_eq!(wrapper(NAMES_WRAPPED.len()), 0);
+        let mut now = [0u64; NAMES.len()];
+        let was = [0u64; NAMES.len()];
+        now[C::Sleep0 as usize] = 5_000;
+        now[C::SetEvent as usize] = 20;
+        let t = text(&now, &was, 2.0);
+        assert!(
+            t.contains("Sleep(0) 2500") && t.contains("SetEvent 10") && !t.contains("Poll"),
+            "{t}"
+        );
+        assert!(text(&was, &was, 1.0).ends_with("none"));
+    }
+
+    /// Bound as the title's imports, `Sleep` and `SetEvent` go through and keep their meaning.
+    #[test]
+    fn a_bound_import_calls_the_real_function_and_counts_it() {
+        use windows_sys::Win32::System::Threading::{
+            CreateEventW, SetEvent, Sleep, WaitForSingleObject,
+        };
+        // SAFETY: plain calls on an event made here.
+        unsafe {
+            REAL[0].store(Sleep as *const () as usize, Relaxed);
+            REAL[3].store(WaitForSingleObject as *const () as usize, Relaxed);
+            REAL[6].store(SetEvent as *const () as usize, Relaxed);
+            let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            let before: Vec<u64> = COUNTS.iter().map(|c| c.0.load(Relaxed)).collect();
+            assert_eq!(set_event(event), 1);
+            assert_eq!(wait_single(event, 0), 0, "a set event is signalled");
+            assert_eq!(wait_single(event, 5), 0);
+            sleep(2);
+            sleep(0);
+            let after: Vec<u64> = COUNTS.iter().map(|c| c.0.load(Relaxed)).collect();
+            let grew = |c: C| after[c as usize] - before[c as usize];
+            assert!(
+                grew(C::SetEvent) >= 1
+                    && grew(C::Poll) >= 1
+                    && grew(C::Wait) >= 1
+                    && grew(C::SleepN) >= 1
+                    && grew(C::Sleep0) >= 1
+            );
+            windows_sys::Win32::Foundation::CloseHandle(event);
+        }
+    }
+}

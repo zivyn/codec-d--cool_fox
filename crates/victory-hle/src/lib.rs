@@ -16,6 +16,8 @@ mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 #[cfg(all(windows, feature = "diagnostics"))]
+pub use victory_gpu::wait_addr_now;
+#[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::wait_nice_now;
 
 pub mod modules;

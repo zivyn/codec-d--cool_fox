@@ -23,7 +23,13 @@
 //! in the path where a sample says more: `[fault]` (the stack passes `KiUserExceptionDispatcher`: a
 //! vectored handler of ours or SEH is running), `[syscall]` (the thread is in a system call:
 //! it waits, or the kernel works for it), `[spin]` (it stands at a `pause`), `[truncated]` (the stack
-//! was deeper than `VICTORY_PROFILE_DEPTH`), `[nostack]`.
+//! was deeper than `VICTORY_PROFILE_DEPTH`), `[nostack]`. A sample that stands at a system call is also marked
+//! `[unseen]`: it carries the cycles the thread used since the look before, and a thread that has just been found
+//! waiting did not use them waiting. A thread that works in bursts of a fraction of a millisecond, or that is looked
+//! at one round in eight, puts all of a burst under the wait it ends in (PROF1-P1: 69 % of the title's samples were
+//! at `NtWaitForSingleObject` and 15 % of its processor time was kernel time). Read `[syscall]` + `[unseen]` as
+//! "ran, somewhere not seen, and then waited"; the kernel time itself is the `kernel` column of the thread and group
+//! lines.
 //!
 //! The files, every `VICTORY_PROFILE_SECS` seconds and at the end (written to a temporary file that
 //! then replaces the old one): `<file>` folded stacks (`group;frame;...;frame count`, count is samples;
@@ -71,6 +77,11 @@ const M_FAULT: u64 = 2;
 const M_SYSCALL: u64 = 3;
 const M_SPIN: u64 = 4;
 const M_NOSTACK: u64 = 5;
+/// A sample at a system call carries the cycles the thread used since the look before, which it did NOT use at the
+/// system call: it ran between the looks and is found where it stopped (a wait). Said by this mark after `[syscall]`,
+/// so that no reading takes a wait for the processor time it hides (PROF1-P1: 69 % of the title's samples sat at
+/// `NtWaitForSingleObject` while its kernel time was 15 %).
+const M_UNSEEN: u64 = 6;
 /// The mark of the node that is a thread's root: this bit and the thread id.
 const THREAD_KEY: u64 = 1 << 63;
 /// `CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER`: what the unwind needs.
@@ -627,7 +638,7 @@ impl Tree {
     /// Counts a sample: `frames` are the stack as the walk made it (innermost first); the path from
     /// `root` is the markers, then the frames outermost first, then the mark of the instruction.
     fn record(&mut self, root: u32, walked: &Walked, frames: &[u64], cycles: u64) {
-        let mut path = [0u64; MAX_DEPTH + 4];
+        let mut path = [0u64; MAX_DEPTH + 6];
         let mut n = 0;
         let mut push = |a: u64| {
             path[n] = a;
@@ -647,6 +658,7 @@ impl Tree {
         }
         if walked.syscall {
             push(M_SYSCALL);
+            push(M_UNSEEN);
         } else if walked.spin {
             push(M_SPIN);
         }
@@ -1225,6 +1237,7 @@ impl State {
                 M_SYSCALL => "[syscall]".into(),
                 M_SPIN => "[spin]".into(),
                 M_NOSTACK => "[nostack]".into(),
+                M_UNSEEN => "[unseen]".into(),
                 a => self.modules.label(a as usize),
             })
             .clone()
@@ -1266,6 +1279,7 @@ impl State {
                     M_FAULT => group.fault += u64::from(node.samples),
                     M_SYSCALL => group.syscall += u64::from(node.samples),
                     M_SPIN => group.spin += u64::from(node.samples),
+                    M_UNSEEN => group.unseen += node.cycles,
                     M_TRUNC | M_NOSTACK => {}
                     a => {
                         let key = *functions.entry(a).or_insert_with(|| {
@@ -1413,14 +1427,15 @@ impl State {
             }
             let _ = writeln!(
                 out,
-                "group\t{}\t{}\t{count}\t{user}\t{kernel}\t{}\t{}\t{}\t{}\t{}",
+                "group\t{}\t{}\t{count}\t{user}\t{kernel}\t{}\t{}\t{}\t{}\t{}\t{}",
                 g.name,
                 g.kind.text(),
                 g.samples,
                 g.cycles,
                 g.fault,
                 g.syscall,
-                g.spin
+                g.spin,
+                g.unseen
             );
         }
         // The tables, heaviest groups first.
@@ -1497,6 +1512,8 @@ struct GroupAgg {
     fault: u64,
     syscall: u64,
     spin: u64,
+    /// Cycles of the samples marked [`M_UNSEEN`].
+    unseen: u64,
     own: HashMap<(u64, u64), (u64, u64)>,
     inclusive: HashMap<u64, (u64, u64)>,
 }
@@ -1511,6 +1528,7 @@ impl GroupAgg {
             fault: 0,
             syscall: 0,
             spin: 0,
+            unseen: 0,
             own: HashMap::new(),
             inclusive: HashMap::new(),
         }
@@ -2087,9 +2105,20 @@ mod tests {
         assert!(
             folded
                 .lines()
-                .any(|l| l.starts_with("victory-prof-wait;") && l.contains(";[syscall] ")),
+                .any(|l| l.starts_with("victory-prof-wait;") && l.contains(";[syscall];[unseen] ")),
             "{folded}"
         );
+        // The cycles of a sample at a system call are said to be unseen, in the group's line too, and a thread that
+        // is not at one has none.
+        let unseen = |group: &str| -> u64 {
+            report
+                .lines()
+                .find(|l| l.starts_with(&format!("group\t{group}\t")))
+                .map(|l| l.split('\t').nth(11).unwrap().parse::<u64>().unwrap())
+                .unwrap_or_else(|| panic!("no group line for {group}\n{report}"))
+        };
+        assert!(unseen("victory-prof-wait") > 0, "{report}");
+        assert_eq!(unseen("victory-prof-spin"), 0, "{report}");
         assert!(count(&cycles, "victory-prof-spin") > 0);
         // The tree and the file agree: every sample is in a line (the file keeps all of them here).
         let in_tree: u64 = state.tree.nodes.iter().map(|n| u64::from(n.samples)).sum();

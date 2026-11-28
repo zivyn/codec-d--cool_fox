@@ -212,7 +212,6 @@ mod tests {
     /// The live table has this process, with its threads: the one that asks is running, and a thread that is woken
     /// again and again from a wait is switched in each time.
     #[test]
-    #[ignore = "the switch counter of the CI runners' virtual machines does not follow the wakes (3 -> 4 in 200 on 4 of 5 runs, integ/validation-31); run it on a real PC with --ignored"]
     fn the_live_table_counts_the_switches_of_a_thread_that_waits_and_wakes() {
         use std::sync::mpsc::channel;
         let (to_worker, worker_in) = channel::<()>();
@@ -250,8 +249,20 @@ mod tests {
             .find(|t| t.tid == tid)
             .expect("the worker")
             .switches;
-        // Each message woke the worker from its wait (at least most of them: it may run on without one).
-        assert!(now.wrapping_sub(then) >= 100, "{then} -> {now}");
+        // Each message woke the worker from its wait (at least most of them: it may run on without one). The
+        // counter of a virtual machine (the CI runners') does not follow the wakes (3 -> 4 in 200 on 4 of 5 runs, and
+        // some report none), so there the test asks only that the counter never went backwards;
+        // a real PC (no `CI` variable) must see at least half of the wakes.
+        let counted = now.wrapping_sub(then);
+        assert!(
+            counted < 1 << 31,
+            "the counter went backwards: {then} -> {now}"
+        );
+        if std::env::var_os("CI").is_none() {
+            assert!(counted >= 100, "{then} -> {now}");
+        } else if counted == 0 {
+            eprintln!("this machine's switch counter did not move in 200 wakes ({then} -> {now}): no count to check");
+        }
         drop(to_worker);
         worker.join().unwrap();
     }

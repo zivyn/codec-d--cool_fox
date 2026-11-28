@@ -263,6 +263,7 @@ switch is read.
 | `VICTORY_STEPS_MERGE_READS` | off | yes | Records each list's reads in one go, whole or joined. |
 | `VICTORY_STORE_BESIDE` | off | no | Writes title stores to a second place beside the title memory. |
 | `VICTORY_SUBMIT_FRAMES` | 1 | yes | How many presents may be in the line when a present returns. |
+| `VICTORY_TABLE_READY` | off | yes | A list does not bring a shader view of a table entry up to date again for the same record while nothing in the list changed (the entries of the title's tables are ~80 % the records of the call before). |
 | `VICTORY_TAKE_PARTS` | on (=0 turns off) | no | Takes only the parts of a page written since last taken instead of the whole page. |
 | `VICTORY_UNDER_TRY` | off | yes | Copies whose locks are free go first, copies a landing holds go last. |
 | `VICTORY_UNDER_WIDE` | on (=0 turns off) | no | Compares pages of merged under-writes on several threads instead of the submitting thread. |
@@ -796,6 +797,7 @@ translation of shaders.
 | `VICTORY_SWEEP` | on (=0 turns off) | flag |  |  |  | Once a second lets go of host objects that nothing names any more. |
 | `VICTORY_SYNC_STAT` | off | flag |  |  | diag | Counts the title's waits and wakes (`Sleep`, `SwitchToThread`, `WaitFor*`, `SetEvent`, `WaitOnAddress`, the condition variables) and says the rate a second every 5 s (not live: it decides which imports are bound). |
 | `VICTORY_TABLED_TEXTURES` | on (=1 turns off) | flag |  |  |  | Drops slots that draws read through tables from the queue of textures picked by index. |
+| `VICTORY_TABLE_READY` | off | flag |  | live |  | A list does not bring a shader view of a table entry up to date again for the same record (`mirror_known`, the list's epoch, the world of the copies, the tested depth target) while nothing changed; counted in the line "table entries brought up to date per frame". |
 | `VICTORY_TAKE_PARTS` | on (=0 turns off) | flag |  | live |  | Takes only the parts of a page written since last taken instead of the whole page. |
 | `VICTORY_TARGET_FPS` | off | number |  |  |  | Rewrites the title's settings file for a frame rate of 15, 20, 30 or 60 before start. |
 | `VICTORY_TEST_TITLES` | none (the config file's test_titles) | list |  |  |  | Path list of test titles, overriding the config file; split like PATH. |

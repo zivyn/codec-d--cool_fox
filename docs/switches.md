@@ -213,6 +213,9 @@ switch is read.
 | `VICTORY_LEVELS_RETRY` | on (=0 turns off) | yes | Lets a level-capped texture retry upload when room appears; =0 brings the old rule back. |
 | `VICTORY_LIST_NICE` | off | yes | Runs list-translating threads this many priority levels below the guest's; 0 is normal. |
 | `VICTORY_LIST_VIEWS` | on (=0 turns off) | no | Makes a view its tables hold once per list instead of once per table. |
+| `VICTORY_LOCK_ASIDE` | off | yes | The tables the recording threads read all at once (loose windows of shadow memory, staging buffers of textures, placed textures) are made to grow with their lock let go, a claim on the key in its place; the queue of retired host resources is one per thread. Off: made under the lock, one queue. |
+| `VICTORY_LOCK_STATS` | off | no | Counts how often each global lock was taken and waited for, and for how long, in a line every 5 s (with the memory calls'). |
+| `VICTORY_MAPPING_STRIPES` | off | no | The readers' lock of title memory in stripes by address: a read in place and a change of mapping wait for each other only where their bytes can meet. Read once (process pairs, not the A/B). |
 | `VICTORY_LUX` | unset (the title's own) | no | A value from 1 to 1024 forced as the target of the title's lux block (its luminance passes and its composite's bloom scale read it); unset leaves the title's own range. |
 | `VICTORY_MAKE_ASIDE` | on (=0 turns off) | yes | Makes a buffer's copy aside from its lock; =0 makes it under the lock. |
 | `VICTORY_ONE_CALL` | off | yes | A submission joined of several parts is given to the queue in one `ExecuteCommandLists` call (integ/validation-26). |
@@ -574,6 +577,9 @@ translation of shaders.
 | `VICTORY_LIST_SLOTS` | off | list |  |  | diag | Hash prefixes of pixel shaders whose draws get their slots listed in the frame listing. |
 | `VICTORY_LIST_OPS` | off | flag |  |  |  | Diagnostics: per frame, how often and how long each operation of the list translators ran (view_at, shadow lookup, hosted, keep, make_listed, make_twinned, readable, tables, bind). |
 | `VICTORY_LIST_VIEWS` | on (=0 turns off) | flag |  | live |  | Makes a view its tables hold once per list instead of once per table. |
+| `VICTORY_LOCK_ASIDE` | off | flag |  | live |  | Tables grown by one thread are made with their lock let go (claims); retired host resources queue per thread. |
+| `VICTORY_LOCK_STATS` | off | flag |  |  |  | Per global lock: taken, waited for, ms waited, in a line every 5 s. |
+| `VICTORY_MAPPING_STRIPES` | off | flag |  |  |  | The readers' lock of title memory in stripes by address. |
 | `VICTORY_LIVE_FILE` | off | path |  |  | diag | (integ/validation-23, diag) File read once a second; its `skip=<hash>,...` lines add programs to the skipped list while the title runs. |
 | `VICTORY_LOCAL_EXIT` | off | flag | yes |  |  | Translates console wave64 loops as two host waves of 32 that leave together (=1 screen programs, =2 broader). |
 | `VICTORY_LOG` | n/a | text |  |  |  | Log filter for the tracing output; falls back to RUST_LOG, for example crate=trace,info. |

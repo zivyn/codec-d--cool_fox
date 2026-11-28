@@ -3382,8 +3382,8 @@ pub(crate) extern "system" fn create_at_address(
 /// its host texture is let go when nothing names it any more
 /// ([`let_go_idle`]) and made again on the next use.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: crate::lockstat::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+    crate::lockstat::Mutex::new(crate::lockstat::id::PLACED, std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`].
@@ -3486,26 +3486,81 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
+    if crate::claims::aside() {
+        // The table is locked for the look and for the put, not for the making of the resource (a texture of the
+        // card's memory: every other draw's texture waited for it), and the count of the filler's twins is kept
+        // by a table of this thread's before the one of all.
+        if raw != key {
+            thread_local! {
+                static SEEN: std::cell::RefCell<std::collections::HashSet<(u64, [u32; 14])>> = Default::default();
+            }
+            let new = SEEN.with(|seen| {
+                let mut seen = seen.borrow_mut();
+                if seen.len() >= 8192 {
+                    seen.clear();
+                }
+                seen.insert((address, raw))
+            });
+            if new {
+                note_filler_twin(address, &raw, &key);
+            }
+        }
+        let by = (address, desc.iter().fold(0u64, |h, &w| (h.rotate_left(9) ^ u64::from(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        loop {
+            if let Some(&r) = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc)) {
+                return Some(r as This);
+            }
+            let Some(_claim) = PLACED_MAKING.claim(by, || {}) else {
+                continue;
+            };
+            if let Some(&r) = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc)) {
+                return Some(r as This);
+            }
+            let out = make_placed(address, desc)?;
+            PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).insert((address, *desc), out as usize);
+            return Some(out);
+        }
+    }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
     if raw != key {
-        let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.insert((address, raw)) {
-            let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
-                let mut blank = *r;
-                blank[1] = 0;
-                blank[13] = 0;
-                blank == key
-            });
-            if others.count() > 1 {
-                PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        note_filler_twin(address, &raw, &key);
     }
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }
+    let out = make_placed(address, desc)?;
+    map.insert((address, *desc), out as usize);
+    Some(out)
+}
+
+/// The placed textures being made ([`texture_at`], `VICTORY_LOCK_ASIDE`).
+#[cfg(windows)]
+static PLACED_MAKING: crate::claims::Claims = crate::claims::Claims::new();
+
+#[cfg(windows)]
+/// Counts a texture seen with a filler the key leaves out, if another with the same key and the same address was
+/// seen with another ([`PLACED_TWINS`]).
+fn note_filler_twin(address: u64, raw: &[u32; 14], key: &[u32; 14]) {
+    let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.insert((address, *raw)) {
+        let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
+            let mut blank = *r;
+            blank[1] = 0;
+            blank[13] = 0;
+            blank == *key
+        });
+        if others.count() > 1 {
+            PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(windows)]
+/// The resource of a texture placed at `address` with the description `desc` (the key), made and not put in
+/// [`PLACED_TEXTURES`].
+fn make_placed(address: u64, desc: &[u32; 14]) -> Option<This> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
@@ -3524,7 +3579,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host

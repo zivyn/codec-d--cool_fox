@@ -32,6 +32,7 @@ use std::sync::{Condvar, Mutex, RwLock};
 
 mod faultstat;
 mod lean;
+mod stripes;
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -3395,21 +3396,42 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// does.
 static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// The same lock in stripes by address (`VICTORY_MAPPING_STRIPES=1`, [`title_memory_striped`]): a read and a change
+/// wait for each other only where their bytes can meet (`watch/stripes.rs`). Then [`MAPPING`] is not taken at all.
+static STRIPED: stripes::Lock = stripes::Lock::new();
+
+/// Whether the readers' lock of title memory is in stripes by address (`VICTORY_MAPPING_STRIPES=1`; read once: it
+/// is not a switch of `VICTORY_AB`, a read that holds one lock is not kept from a change that holds the other). The
+/// tests run with it on.
+pub fn title_memory_striped() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_MAPPING_STRIPES").is_some_and(|v| v == "1"));
+    cfg!(test) || *ON
+}
+
+/// What a change of mapping holds, by the lock it is in.
+enum Writing {
+    One(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>),
+    Striped(#[allow(dead_code)] stripes::HeldAlone<'static>),
+}
+
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(
-    #[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>,
-    std::time::Instant,
-);
+pub struct Remapping {
+    held: Option<Writing>,
+    since: std::time::Instant,
+}
 
 impl Drop for Remapping {
     fn drop(&mut self) {
-        mapping_stats::held(self.1.elapsed());
+        mapping_stats::held(self.since.elapsed());
         // The change is done: what is there now may be guarded.
         if CHANGING.replace((false, false)).1 {
             changing_clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // (Only now: whoever is let in finds the change over.)
+        drop(self.held.take());
     }
 }
 
@@ -3548,6 +3570,19 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
+    remapping(None)
+}
+
+/// [`title_memory_remapping`] of the bytes of `ranges` (address, length) alone, with `VICTORY_MAPPING_STRIPES=1`:
+/// reads in place of other bytes go on, and what waits for the change is a read that could meet it. The ranges are
+/// every byte whose mapping the change may take away for a moment: the pages it changes and the whole of every view
+/// it takes away of them (the runtime unmaps a view and maps what stays of it again). Without the switch, as
+/// [`title_memory_remapping`].
+pub fn title_memory_remapping_of(ranges: &[(usize, usize)]) -> Remapping {
+    remapping(Some(ranges))
+}
+
+fn remapping(ranges: Option<&[(usize, usize)]>) -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -3559,23 +3594,38 @@ pub fn title_memory_remapping() -> Remapping {
         }
     }
     let asked = std::time::Instant::now();
-    let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
-    mapping_stats::waited(asked.elapsed());
+    let held = if title_memory_striped() {
+        let mask = ranges.map_or(stripes::Mask::ALL, |r| r.iter().fold(stripes::Mask::NONE, |m, &(at, len)| m.with(at, len)));
+        mapping_stats::striped_change(mask.count());
+        Writing::Striped(STRIPED.write(&mask))
+    } else {
+        Writing::One(MAPPING.write().unwrap_or_else(|e| e.into_inner()))
+    };
+    let waited = asked.elapsed();
+    mapping_stats::waited(waited);
+    crate::lockstat::note(crate::lockstat::id::MAPPING_WRITE, (waited.as_micros() > 20).then_some(waited));
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing, std::time::Instant::now())
+    Remapping { held: Some(held), since: std::time::Instant::now() }
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(
-    #[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>,
-    std::time::Instant,
-    &'static std::panic::Location<'static>,
-);
+pub struct Reading {
+    #[allow(dead_code)]
+    held: Reads,
+    since: std::time::Instant,
+    site: &'static std::panic::Location<'static>,
+}
+
+/// What a read holds, by the lock it is in.
+enum Reads {
+    One(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>),
+    Striped(#[allow(dead_code)] stripes::Held<'static>),
+}
 
 impl Drop for Reading {
     fn drop(&mut self) {
-        mapping_stats::read(self.2, self.1.elapsed());
+        mapping_stats::read(self.site, self.since.elapsed());
     }
 }
 
@@ -3585,11 +3635,33 @@ impl Drop for Reading {
 /// maps title memory.
 #[track_caller]
 pub fn title_memory_reading() -> Reading {
-    let site = std::panic::Location::caller();
+    reading(None, std::panic::Location::caller())
+}
+
+/// [`title_memory_reading`] of the bytes `[at, at + len)` alone, with `VICTORY_MAPPING_STRIPES=1`: until what it
+/// returns is dropped no change of mapping that can touch those bytes is made (one that is of other bytes may be, and
+/// is not waited for). Memory outside them is not kept mapped. Without the switch, as [`title_memory_reading`].
+#[track_caller]
+pub fn title_memory_reading_of(at: usize, len: usize) -> Reading {
+    reading(Some((at, len)), std::panic::Location::caller())
+}
+
+fn reading(range: Option<(usize, usize)>, site: &'static std::panic::Location<'static>) -> Reading {
     let asked = std::time::Instant::now();
-    let guard = MAPPING.read().unwrap_or_else(|e| e.into_inner());
-    mapping_stats::read_waited(asked.elapsed());
-    Reading(guard, std::time::Instant::now(), site)
+    let held = if title_memory_striped() {
+        let held = match range {
+            Some((at, len)) => STRIPED.read(&stripes::Mask::of(at, len)),
+            None => STRIPED.read_all(),
+        };
+        mapping_stats::striped_read(held.stripes());
+        Reads::Striped(held)
+    } else {
+        Reads::One(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    };
+    let waited = asked.elapsed();
+    mapping_stats::read_waited(waited);
+    crate::lockstat::note(crate::lockstat::id::MAPPING_READ, (waited.as_micros() > 20).then_some(waited));
+    Reading { held, since: std::time::Instant::now(), site }
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
@@ -3597,11 +3669,36 @@ pub fn title_memory_reading() -> Reading {
 /// way to read and would rather not wait.
 #[track_caller]
 pub fn title_memory_reading_now() -> Option<Reading> {
-    let site = std::panic::Location::caller();
-    let held = |guard| Some(Reading(guard, std::time::Instant::now(), site));
+    reading_now(None, std::panic::Location::caller())
+}
+
+/// [`title_memory_reading_now`] of the bytes `[at, at + len)` alone ([`title_memory_reading_of`]).
+#[track_caller]
+pub fn title_memory_reading_now_of(at: usize, len: usize) -> Option<Reading> {
+    reading_now(Some((at, len)), std::panic::Location::caller())
+}
+
+fn reading_now(range: Option<(usize, usize)>, site: &'static std::panic::Location<'static>) -> Option<Reading> {
+    let held = |held| Some(Reading { held, since: std::time::Instant::now(), site });
+    if title_memory_striped() {
+        let got = match range {
+            Some((at, len)) => STRIPED.try_read(&stripes::Mask::of(at, len)),
+            None => STRIPED.try_read_all(),
+        };
+        return match got {
+            Some(got) => {
+                mapping_stats::striped_read(got.stripes());
+                held(Reads::Striped(got))
+            }
+            None => {
+                mapping_stats::refused();
+                None
+            }
+        };
+    }
     match MAPPING.try_read() {
-        Ok(guard) => held(guard),
-        Err(std::sync::TryLockError::Poisoned(e)) => held(e.into_inner()),
+        Ok(guard) => held(Reads::One(guard)),
+        Err(std::sync::TryLockError::Poisoned(e)) => held(Reads::One(e.into_inner())),
         Err(std::sync::TryLockError::WouldBlock) => {
             mapping_stats::refused();
             None
@@ -3616,7 +3713,6 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// lock). Counted always: a few atomics a call.
 pub mod mapping_stats {
     use std::panic::Location;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Duration;
 
@@ -3624,8 +3720,14 @@ pub mod mapping_stats {
     static HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     static READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     static REFUSED: AtomicU64 = AtomicU64::new(0);
-    /// Readers by the place that took the lock: count, ns held, longest ns.
-    static SITES: Mutex<Vec<(&'static Location<'static>, u64, u64, u64)>> = Mutex::new(Vec::new());
+    /// Readers by the place that took the lock, in a table that is never locked (every read of title memory in place
+    /// ends here, from every thread: a mutex was a lock of its own, taken some 7,000 times a second):
+    /// the place (an address of a `Location`, 0: a slot not taken yet), how often, ns held, longest ns.
+    static SITES: [[AtomicU64; 4]; SITE_SLOTS] = [const { [const { AtomicU64::new(0) }; 4] }; SITE_SLOTS];
+    const SITE_SLOTS: usize = 128;
+    /// Reads by the stripes' lock: reads, the stripes they held (0 for the one lock of reads of no range), changes,
+    /// the stripes they held.
+    static STRIPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
     fn add(of: &[AtomicU64; 3], d: Duration) {
         let ns = d.as_nanos() as u64;
@@ -3654,17 +3756,40 @@ pub mod mapping_stats {
         REFUSED.fetch_add(1, Relaxed);
     }
 
+    /// A reader of the stripes' lock held `stripes` of them.
+    pub(super) fn striped_read(stripes: usize) {
+        STRIPED[0].fetch_add(1, Relaxed);
+        STRIPED[1].fetch_add(stripes as u64, Relaxed);
+    }
+
+    /// A change of mapping held `stripes` of them.
+    pub(super) fn striped_change(stripes: usize) {
+        STRIPED[2].fetch_add(1, Relaxed);
+        STRIPED[3].fetch_add(stripes as u64, Relaxed);
+    }
+
     /// A reader held the lock for `d`.
     pub(super) fn read(site: &'static Location<'static>, d: Duration) {
         let ns = d.as_nanos() as u64;
-        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-        match sites.iter_mut().find(|s| std::ptr::eq(s.0, site)) {
-            Some(s) => {
-                s.1 += 1;
-                s.2 += ns;
-                s.3 = s.3.max(ns);
+        let key = std::ptr::from_ref(site) as usize as u64;
+        // The slot by the place's address, the next ones if it is another's (the places are a dozen).
+        let mut slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as usize % SITE_SLOTS;
+        for _ in 0..SITE_SLOTS {
+            let s = &SITES[slot];
+            let mut held = s[0].load(Relaxed);
+            if held == 0 {
+                held = match s[0].compare_exchange(0, key, Relaxed, Relaxed) {
+                    Ok(_) => key,
+                    Err(now) => now,
+                };
             }
-            None => sites.push((site, 1, ns, ns)),
+            if held == key {
+                s[1].fetch_add(1, Relaxed);
+                s[2].fetch_add(ns, Relaxed);
+                s[3].fetch_max(ns, Relaxed);
+                return;
+            }
+            slot = (slot + 1) % SITE_SLOTS;
         }
     }
 
@@ -3678,6 +3803,8 @@ pub mod mapping_stats {
         pub change_holds: [u64; 3],
         pub reader_waits: [u64; 3],
         pub refused: u64,
+        /// By the stripes' lock: reads, the stripes they held, changes, the stripes they held.
+        pub striped: [u64; 4],
         /// Readers by place: `file:line`, holds, ns, longest ns; the longest
         /// total first.
         pub readers: Vec<(String, u64, u64, u64)>,
@@ -3685,11 +3812,18 @@ pub mod mapping_stats {
 
     pub fn take() -> Taken {
         let n = |of: &[AtomicU64; 3]| [of[0].swap(0, Relaxed), of[1].swap(0, Relaxed), of[2].swap(0, Relaxed)];
-        let mut readers: Vec<(String, u64, u64, u64)> = std::mem::take(&mut *SITES.lock().unwrap_or_else(|e| e.into_inner()))
-            .into_iter()
-            .map(|(at, n, ns, max)| {
+        let mut readers: Vec<(String, u64, u64, u64)> = SITES
+            .iter()
+            .filter_map(|s| {
+                let at = s[0].load(Relaxed);
+                let [n, ns, max] = [1, 2, 3].map(|i| s[i].swap(0, Relaxed));
+                if at == 0 || n == 0 {
+                    return None;
+                }
+                // SAFETY: the address of the `&'static Location` that `read` was given.
+                let at = unsafe { &*(at as usize as *const Location<'static>) };
                 let file = at.file().replace(std::path::MAIN_SEPARATOR, "/");
-                (format!("{}:{}", file.rsplit('/').next().unwrap_or(&file), at.line()), n, ns, max)
+                Some((format!("{}:{}", file.rsplit('/').next().unwrap_or(&file), at.line()), n, ns, max))
             })
             .collect();
         readers.sort_by_key(|r| std::cmp::Reverse(r.2));
@@ -3698,6 +3832,7 @@ pub mod mapping_stats {
             change_holds: n(&HELD),
             reader_waits: n(&READ_WAITS),
             refused: REFUSED.swap(0, Relaxed),
+            striped: [0, 1, 2, 3].map(|i| STRIPED[i].swap(0, Relaxed)),
             readers,
         }
     }
@@ -5713,6 +5848,97 @@ mod mapping_tests {
         assert!(taken.change_holds[0] >= 1, "{taken:?}");
         // Taken: counted from nothing again.
         assert!(mapping_stats::take().readers.iter().all(|r| r.0 != site));
+    }
+
+    /// Reads that name their bytes and changes that name theirs, over a few hundred megabytes of addresses (the
+    /// locks are numbers: no memory behind them), the readers some of them in places that take the lock only if it is
+    /// free: no read is ever under way while a change of bytes it shares is, whichever of the two came first, and the
+    /// change of everything (`title_memory_remapping`) and the reads of no range keep out all the others.
+    #[test]
+    fn reads_and_changes_by_bytes_never_meet() {
+        use super::{
+            title_memory_reading, title_memory_reading_now, title_memory_reading_now_of, title_memory_reading_of,
+            title_memory_remapping_of,
+        };
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Inside {
+            reads: Vec<(usize, usize)>,
+            changes: Vec<(usize, usize)>,
+        }
+        static INSIDE: Mutex<Inside> = Mutex::new(Inside { reads: Vec::new(), changes: Vec::new() });
+        fn meets(list: &[(usize, usize)], (at, len): (usize, usize)) -> bool {
+            list.iter().any(|&(a, l)| a < at.saturating_add(len) && at < a.saturating_add(l))
+        }
+        let stuck = Arc::new(AtomicBool::new(false));
+        {
+            let stuck = stuck.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(120));
+                if !stuck.load(Ordering::SeqCst) {
+                    eprintln!("reads and changes by bytes are stuck");
+                    std::process::exit(101);
+                }
+            });
+        }
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                s.spawn(move || {
+                    let mut seed = 5 + t as u64 * 104729;
+                    let mut next = |n: u64| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        (seed >> 33) % n
+                    };
+                    for _ in 0..2500 {
+                        let range = ((next(200) as usize) << 21 | (next(512) as usize) << 12, [1usize, 1 << 16, 5 << 20][next(3) as usize]);
+                        if t < 2 {
+                            // Changes, one in thirty of everything.
+                            let all = next(30) == 0;
+                            let _changing = if all {
+                                super::title_memory_remapping()
+                            } else {
+                                title_memory_remapping_of(&[range])
+                            };
+                            let mine = if all { (0, usize::MAX) } else { range };
+                            {
+                                let mut inside = INSIDE.lock().unwrap();
+                                assert!(!meets(&inside.reads, mine), "a change began under a read of its bytes");
+                                assert!(!meets(&inside.changes, mine), "two changes at once");
+                                inside.changes.push(mine);
+                            }
+                            for _ in 0..next(300) {
+                                std::hint::spin_loop();
+                            }
+                            let mut inside = INSIDE.lock().unwrap();
+                            let at = inside.changes.iter().position(|&c| c == mine).unwrap();
+                            inside.changes.swap_remove(at);
+                        } else {
+                            let (reading, mine) = match next(4) {
+                                0 => (title_memory_reading_now_of(range.0, range.1), range),
+                                1 => (title_memory_reading_now(), (0, usize::MAX)),
+                                2 => (Some(title_memory_reading()), (0, usize::MAX)),
+                                _ => (Some(title_memory_reading_of(range.0, range.1)), range),
+                            };
+                            let Some(_reading) = reading else {
+                                continue;
+                            };
+                            {
+                                let mut inside = INSIDE.lock().unwrap();
+                                assert!(!meets(&inside.changes, mine), "a read began in a change of its bytes");
+                                inside.reads.push(mine);
+                            }
+                            for _ in 0..next(300) {
+                                std::hint::spin_loop();
+                            }
+                            let mut inside = INSIDE.lock().unwrap();
+                            let at = inside.reads.iter().position(|&c| c == mine).unwrap();
+                            inside.reads.swap_remove(at);
+                        }
+                    }
+                });
+            }
+        });
+        stuck.store(true, Ordering::SeqCst);
     }
 
     /// A change of mapping waits for a read in place that is under way, and

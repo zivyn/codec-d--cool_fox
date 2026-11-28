@@ -78,6 +78,7 @@ the card.
 | `VICTORY_BVH_FENCES` | on (=0 turns off) | cache key (text) | Puts the structure builder's buffer atomics between two fences. |
 | `VICTORY_BVH_MISS` | off | cache key (text) | Every ray-tracing node test answers "nothing hit" without reading the node (a box has no child, anything else is the triangle miss), so a walk ends where it began and reads no title memory; never while `VICTORY_BVH_BUILDER=1`. |
 | `VICTORY_F16_NEAREST` | **2** (`=0` off, `=1` scalar ops only) since integ/validation-24; off before | cache key (value in force) | Rounds 16-bit float results to nearest, as the console does (2 also covers mixed and packed ops). Console-matching precision, not the white-out cure. |
+| `VICTORY_TABLE_OVERLAY` | off | cache key (text) | A program reads a descriptor table it names (SRV/UAV/CBV entries 0-31, no sampler, no dynamic index) at the delta slot plus the entries of a mask before it when the entry is in the mask, else at its own slot: two user-data dwords by table (`USER_TABLE_OVERLAY`), mask 0 reads what it always read. Needs `VICTORY_OVERLAY_HOST` on the host to do anything. |
 | `VICTORY_F32_FTZ` | **on** (`=0` off) since integ/validation-24; off before | cache key (value in force) | Asks the driver for the console float mode: 32-bit denormals flushed to zero (shader model 6.2). |
 | `VICTORY_FIRSTLANE_OWN` | off | cache key (text) | =1 takes the host wave's own first lane in wave-wide first-lane reads. |
 | `VICTORY_FIRST_HALF` | on (=0 turns off) | cache key (text) | Removes first-half interpolants only the second half reads before lowering. |
@@ -222,6 +223,7 @@ switch is read.
 | `VICTORY_ONE_PASS` | off | yes | Prepare a submission from one pass over the steps instead of four walks. |
 | `VICTORY_OPEN_ONE_VIEW` | on (=0 turns off) | no | Open only the guarded block a write faults on instead of all views of it. |
 | `VICTORY_OPUS_PITCH` | off | no | Resample audio packets to the pitch the title asks for. |
+| `VICTORY_OVERLAY_HOST` | off | no | The host serves overlay tables: a base table for each group of a list and, for each call, only the entries whose record differs, in a delta table (the programs must have been translated with `VICTORY_TABLE_OVERLAY=1`). |
 | `VICTORY_PAGE_REFRESH` | off | yes | Refreshes driven by pages the title wrote: 1 shadow mode, 2 driven mode. |
 | `VICTORY_PIPELINE_BOOST` | off | yes | Raise the level of pipelines being made, per pipeline at its time. |
 | `VICTORY_PIPELINE_NOW_FIRST` | off | yes | Of the requested pipelines a worker takes first one a draw of this frame or the one before asked for (also in the resolves' lane); else the oldest. |
@@ -258,6 +260,7 @@ switch is read.
 | `VICTORY_STORE_BESIDE` | off | no | Writes title stores to a second place beside the title memory. |
 | `VICTORY_SUBMIT_FRAMES` | 1 | yes | How many presents may be in the line when a present returns. |
 | `VICTORY_TAKE_PARTS` | on (=0 turns off) | no | Takes only the parts of a page written since last taken instead of the whole page. |
+| `VICTORY_TABLE_OVERLAY` | off | yes | Overlay tables, the translation side (see the list above); the host side is `VICTORY_OVERLAY_HOST`. |
 | `VICTORY_UNDER_TRY` | off | yes | Copies whose locks are free go first, copies a landing holds go last. |
 | `VICTORY_UNDER_WIDE` | on (=0 turns off) | no | Compares pages of merged under-writes on several threads instead of the submitting thread. |
 | `VICTORY_UNWATCHED_FRAMES` | 1 | yes | Refreshes copies of memory that is not write-watched every N frames; 1 is every frame. |
@@ -615,6 +618,7 @@ translation of shaders.
 | `VICTORY_ONE_PASS` | off | flag |  | live |  | Prepare a submission from one pass over the steps instead of four walks. |
 | `VICTORY_OPEN_ONE_VIEW` | on (=0 turns off) | flag |  | live |  | Open only the guarded block a write faults on instead of all views of it. |
 | `VICTORY_OPUS_PITCH` | off | flag |  | live |  | Resample audio packets to the pitch the title asks for. |
+| `VICTORY_OVERLAY_HOST` | off | flag |  | live |  | The host side of `VICTORY_TABLE_OVERLAY`: the list keeps a base table for each overlaid group and a call makes only the entries that differ from it. |
 | `VICTORY_OWED_CHECK` | off | flag |  |  |  | Compare what a lazy landing wrote with what was fetched. |
 | `VICTORY_PAGE_PARTS` | on (=0 turns off) | flag |  |  |  | Check written pages in smaller parts than the 64 KiB page. |
 | `VICTORY_PAGE_REFRESH` | off | text |  | live |  | Refreshes driven by pages the title wrote: 1 shadow mode, 2 driven mode. |
@@ -784,6 +788,7 @@ translation of shaders.
 | `VICTORY_SWEEP` | on (=0 turns off) | flag |  |  |  | Once a second lets go of host objects that nothing names any more. |
 | `VICTORY_SYNC_STAT` | off | flag |  |  | diag | Counts the title's waits and wakes (`Sleep`, `SwitchToThread`, `WaitFor*`, `SetEvent`, `WaitOnAddress`, the condition variables) and says the rate a second every 5 s (not live: it decides which imports are bound). |
 | `VICTORY_TABLED_TEXTURES` | on (=1 turns off) | flag |  |  |  | Drops slots that draws read through tables from the queue of textures picked by index. |
+| `VICTORY_TABLE_OVERLAY` | off | flag | yes |  |  | A program reads its descriptor tables as an overlay of a base table and a few entries of the call (`USER_TABLE_OVERLAY`), when it can (no sampler, no dynamic index, entries 0 to 31). |
 | `VICTORY_TAKE_PARTS` | on (=0 turns off) | flag |  | live |  | Takes only the parts of a page written since last taken instead of the whole page. |
 | `VICTORY_TARGET_FPS` | off | number |  |  |  | Rewrites the title's settings file for a frame rate of 15, 20, 30 or 60 before start. |
 | `VICTORY_TEST_TITLES` | none (the config file's test_titles) | list |  |  |  | Path list of test titles, overriding the config file; split like PATH. |

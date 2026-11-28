@@ -78,10 +78,34 @@ arena copy-back goes away, and the picture is equal or slightly crisper). Two th
 
 `VICTORY_DLSS=0` forces it off, `VICTORY_DLSS=1` forces it on (also on the Series X profile and with the files elsewhere; what
 is missing is then a warning). With DLSS on, the title renders through its FidelityFX path, which is another game image
-(cached in `images\upscaler-quality`): the first start with DLSS builds it, as a new build does. DLSS frame generation stays off
-(`VICTORY_FRAMEGEN=1` asks for it, with `VICTORY_DLSS=1` and `VICTORY_THIN=1`; it needs about 0.5 GB of video memory more,
-which an 8 GB card does not have to spare yet). Asking for frame generation without `VICTORY_DLSS=1` leaves Super Resolution
-off, as before.
+(cached in `images\upscaler-quality`): the first start with DLSS builds it, as a new build does. Asking for frame generation
+alone (`VICTORY_FRAMEGEN=1` without `VICTORY_DLSS=1`) leaves Super Resolution off, as before.
+
+### Fluid mode (RTX 40 and later): frame generation on by default
+
+When DLSS Super Resolution is on by default (above), on an RTX 40 series card or later, the game also runs with NVIDIA's
+DLSS Frame Generation: every frame the title renders is followed by a generated one, so the game shows twice the frames it
+renders (on the test RTX 4060: 11.4 rendered, 22.8 shown, with the game's window in front). It is on when all of these hold,
+and otherwise the start prints one line saying which does not (`fluid mode     ...`):
+
+- Super Resolution is on by the automatic choice (not forced with `VICTORY_DLSS=1`, not off);
+- the frame generation files are there too (`sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll`: the fetcher,
+  `Play-VIctory.cmd get-dlss`, gets all eight of NVIDIA's files in one go; if you fetched only the first four, run it again);
+- the card's memory budget is at least 6,500 MB (an 8 GB card has about 7,200 MB; a 6 GB card is below and stays without it;
+  `VICTORY_FLUID_MIN_VRAM_MB` changes the floor);
+- Streamline says the GPU runs frame generation.
+
+Frame generation needs room in the card's memory, so in this mode the textures are kept dense and given a smaller share of the
+budget (`VICTORY_POOL_COMPACT=1`, `VICTORY_BETWEEN_FIT=1`, `VICTORY_TEXTURE_ROOM_PERCENT=80`, plus the memory budget of
+frame generation). These were checked only together with it, so they are on only in this mode, and each has its own `=0`.
+
+**Latency.** At the frame rate the game reaches on an 8 GB card (about 11 rendered frames a second) frame generation holds the
+real frame back to show the generated one first, so the controls answer later than the doubled frame rate suggests (Reflex is on
+to take some of it back). If the delay bothers you, press **Ctrl+Shift+F5** while the game's window is in front to turn frame
+generation off and on again (the key is read, not taken: the game sees every key as before), or turn the mode off for good with
+`VICTORY_FRAMEGEN=0` (that also leaves the three memory settings off). `VICTORY_POOL_COMPACT=0`, `VICTORY_BETWEEN_FIT=0` or
+`VICTORY_TEXTURE_ROOM_PERCENT=90` put one setting back and keep frame generation. `VICTORY_FRAMEGEN=1` asks for plain frame
+generation as before (without the mode's memory settings).
 
 ## Where it stands (2026-11-28)
 
@@ -185,7 +209,8 @@ for comparing; the winner of a comparison becomes the default in the next integr
   computed from the title's own impulse responses with `VICTORY_DSP_CONVOLVE=1` (off). DLSS upscaling and frame generation
   come from the VIctory-NVIDIA fork (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`, `VICTORY_HOTKEYS`); they need NVIDIA's own
   files, which are not in the repository ([docs/switches.md](docs/switches.md)). DLSS Super Resolution is on by default
-  on an RTX with the files in place (see "DLSS" above); frame generation is off.
+  on an RTX with the files in place (see "DLSS" above); on an RTX 40 series or later frame generation is on with it
+  (the fluid mode, see "Fluid mode" above; `VICTORY_FRAMEGEN=0` turns it off).
 - **New and off, waiting for a measurement or a validation:** the video-memory pool compaction (`VICTORY_POOL_COMPACT`,
   `BETWEEN_FIT`), the look-ahead of stage A (`STAGE_A_LOOKAHEAD`), the audited form of the kept skips
   (`VICTORY_KEPT_SKIPS_WIDE=audited`), the automatic wave-wide form (`VICTORY_WAVE_WIDE_AUTO`), the guided page refresh (`VICTORY_PAGE_REFRESH`), one-pass

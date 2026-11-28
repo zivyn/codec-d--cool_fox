@@ -627,7 +627,7 @@ pub(crate) fn texture_room() -> u64 {
 /// 52 blocks of 64 MB, and no block empties while one of its pieces lives.
 pub(crate) fn compact_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_COMPACT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::defaults::var_os("VICTORY_POOL_COMPACT").is_some_and(|v| v == "1"))
 }
 
 /// Whether a piece is cut from the fullest block that has room for it

@@ -166,6 +166,9 @@ fn report_if_due() {
             phases_line(&window),
         );
     }
+    if let Some(line) = victory_gpu::lockstat::take_line(seconds) {
+        tracing::info!("{line}");
+    }
 }
 
 fn by_call(w: &Window) -> String {
@@ -234,7 +237,7 @@ fn readers_line(w: &Window, r: &victory_gpu::mapping_stats::Taken) -> String {
     format!(
         "changes of mapping that took the readers' lock {} (waited for readers {:.0} ms, longest {:.1}; held {:.0} ms, longest {:.1}), \
          without it {} (VICTORY_MAP_FRESH); readers of title memory in place waited for a change {} times {:.0} ms (longest {:.1}), \
-         {} turned away, held {:.0} ms in all, by {}",
+         {} turned away, held {:.0} ms in all, by {}; {}",
         w.locked[0],
         ms(r.change_waits[1]),
         ms(r.change_waits[2]),
@@ -247,6 +250,17 @@ fn readers_line(w: &Window, r: &victory_gpu::mapping_stats::Taken) -> String {
         r.refused,
         ms(r.readers.iter().map(|x| x.2).sum()),
         by_site.join(", "),
+        if r.striped[0] + r.striped[2] == 0 {
+            "readers' lock in one piece (VICTORY_MAPPING_STRIPES)".to_string()
+        } else {
+            format!(
+                "readers' lock in stripes: {} reads held {:.1} stripes each (0: the lock of reads of no range), {} changes held {:.1} each",
+                r.striped[0],
+                r.striped[1] as f64 / r.striped[0].max(1) as f64,
+                r.striped[2],
+                r.striped[3] as f64 / r.striped[2].max(1) as f64
+            )
+        },
     )
 }
 

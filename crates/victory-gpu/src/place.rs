@@ -508,7 +508,7 @@ pub(crate) fn hist_text(seen: &[u32], top: usize) -> String {
         .enumerate()
         .filter(|(_, n)| *n > 0)
         .collect();
-    by.sort_by(|a, b| b.1.cmp(&a.1));
+    by.sort_by_key(|a| std::cmp::Reverse(a.1));
     let parts: Vec<String> = by
         .iter()
         .take(top)
@@ -848,10 +848,11 @@ impl Placer {
                         self.lowered.insert(r.tid, was);
                     }
                 }
-            } else if !lower && let Some(was) = self.lowered.remove(&r.tid) {
-                if let Some(t) = Opened::new(r.tid) {
-                    t.set_priority(was);
-                }
+            } else if !lower
+                && let Some(was) = self.lowered.remove(&r.tid)
+                && let Some(t) = Opened::new(r.tid)
+            {
+                t.set_priority(was);
             }
         }
 

@@ -1056,6 +1056,10 @@ extern "system" fn present(
             before_sync();
             crate::probe_watch::sample(frame);
         }
+        if crate::ambient::watch_due() {
+            before_sync();
+            crate::ambient::watch_sample(frame);
+        }
         if crate::bufscan::due(frame) {
             before_sync();
             crate::bufscan::sample(frame);

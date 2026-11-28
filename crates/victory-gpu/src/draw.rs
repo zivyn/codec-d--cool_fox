@@ -3978,10 +3978,22 @@ impl State {
             let host = crate::resource::host_resource(resource as This).ok_or("its resource has no host copy")?;
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            Ok((desc, heap.gpu_handle((start + offset * 4) / 32)))
+            Ok((desc, heap.gpu_handle((start + offset * 4) / 32), resource))
         };
-        let (of, image) = entry(places.image)?;
-        let (seen, depth) = if role == Role::Resolve { entry(places.depth)? } else { (of, image) };
+        let (of, image, image_resource) = entry(places.image)?;
+        let (seen, depth) = if role == Role::Resolve {
+            let (seen, depth, _) = entry(places.depth)?;
+            (seen, depth)
+        } else {
+            (of, image)
+        };
+        // `VICTORY_AMBIENT_WATCH`: the title's diffuse-light image, looked at from time to time.
+        #[cfg(feature = "diagnostics")]
+        if role == Role::Resolve {
+            crate::ambient::watch_note(image_resource as This);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = image_resource;
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT, or the 16-bit float RGBA that stands in for it with
         // `VICTORY_R11G11B10_AS_F16`: the pass reads and writes the image through a typed view, three channels of it.)
         let format = if role == Role::Resolve { 42 } else { crate::resource::target_format(26) as i32 };

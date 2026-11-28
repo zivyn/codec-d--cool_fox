@@ -131,6 +131,11 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// command signature can set. The view is the sized one the table had: reads
 /// past the host copy's end return zeros as before.
 pub const USER_ROOT_VIEW_INDEX: u32 = 0x107;
+/// `RootType::Other` code of two user-data dwords the host computes (`VICTORY_TABLE_OVERLAY`, `overlay.rs`), for the
+/// descriptor table of root parameter `slot`: the view heap slot where the call's own entries begin (this code, dword
+/// 0) and the mask of the entries that are among them (this code + 1, bit `k` for the table's entry `k`). An entry
+/// whose bit is set is read at the delta slot plus the number of set bits below it; any other at the table's own slot.
+pub const USER_TABLE_OVERLAY: u32 = 0x109;
 
 /// The root CBV `b<SLOT_FUSE>` in [`ROOT_CBV_SPACE`] of a compute program translated for dispatches made one
 /// (`VICTORY_FUSE_DISPATCH=1`, `lower/fuse.rs`): the table of a run of dispatches of the program. The program reads its

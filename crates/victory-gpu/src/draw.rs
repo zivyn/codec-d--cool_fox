@@ -47,10 +47,17 @@ struct TableGroup {
     // The descriptors only the program's windows read (`HostShader::bindless`): their views are not made for it
     // (`VICTORY_BINDLESS_HOST=2`).
     skip: Vec<u32>,
+    // The program reads this table as an overlay (`victory_shader::emit::USER_TABLE_OVERLAY`, `draw/overlay.rs`).
+    overlay: bool,
 }
 
 impl TablePlan {
-    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView], bindless: &[(u8, u32)]) -> Self {
+    pub(crate) fn new(
+        used: &[UsedResource],
+        indexed: &[RootIndexedView],
+        bindless: &[(u8, u32)],
+        user_data: &[victory_shader::emit::UserData],
+    ) -> Self {
         let mut slots: Vec<_> = used
             .iter()
             .filter(|u| u.root == RootType::Table)
@@ -69,6 +76,9 @@ impl TablePlan {
                 by_descriptor: Vec::new(),
                 dense: Vec::new(),
                 skip: Vec::new(),
+                overlay: user_data
+                    .iter()
+                    .any(|w| w.slot == slot && w.root == RootType::Other(victory_shader::emit::USER_TABLE_OVERLAY)),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
             })
             .collect();
@@ -543,6 +553,11 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The base table of each overlaid table group (by the group's address in its plan) in this list
+    /// (`draw/overlay.rs`).
+    overlays: std::collections::HashMap<usize, overlay::Base, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// What the last [`State::tables`] served as overlays: root parameter, the delta's first slot, the mask.
+    overlay_words: Vec<(u8, u32, u32)>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -768,6 +783,7 @@ impl State {
         }
         self.fresh_tables.clear();
         self.ready.clear();
+        self.overlays.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1149,6 +1165,7 @@ pub(crate) mod bufnan;
 pub(crate) mod fold;
 pub(crate) mod fuse;
 pub(crate) mod ready;
+pub(crate) mod overlay;
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
@@ -1677,6 +1694,10 @@ impl State {
             USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_ROOT_VIEW_INDEX, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
             USER_WINDOW_BASE,
         };
+        if kind == victory_shader::emit::USER_TABLE_OVERLAY || kind == victory_shader::emit::USER_TABLE_OVERLAY + 1 {
+            // Made by `tables` (`overlay_serve`) just before the dwords of the stage are read: 0 for a table not served.
+            return self.overlay_word(slot, kind - victory_shader::emit::USER_TABLE_OVERLAY);
+        }
         if kind == USER_WINDOW_BASE {
             // The run of the copies' raw views in the view heap (`descriptor::window`).
             return match self.heaps[0] {
@@ -4440,6 +4461,7 @@ impl State {
         let _time = crate::opcost::time(crate::opcost::Op::Tables);
         let dense = plan_dense();
         let lanes = key_lanes();
+        self.overlay_words.clear();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4517,6 +4539,26 @@ impl State {
             // The descriptors whose views this program leaves unmade (it reads them through windows): a table
             // made so is not the one a program that reads their views is given.
             let skip: &[u32] = if crate::descriptor::window::level() >= 2 { &group.skip } else { &[] };
+            // A group of a program that reads its table as an overlay: a call that differs from the list's base
+            // table of the group in a few entries makes only those (`draw/overlay.rs`).
+            let overlaid = group.overlay
+                && overlay::on()
+                && selected.is_empty()
+                && group.indexed.is_empty()
+                && group.by_descriptor.last().is_some_and(|d| d.0 < 32);
+            if overlaid {
+                match self.overlay_serve(list, group, heap, host, table, n, skip) {
+                    overlay::Served::Base(first) => {
+                        made.push((slot, first * 32));
+                        continue;
+                    }
+                    overlay::Served::NoRoom => {
+                        made.push((slot, u32::MAX));
+                        continue;
+                    }
+                    overlay::Served::No => {}
+                }
+            }
             // The table and what its entries hold (record words).
             let key = {
                 // SAFETY: the `n` descriptor slots of the table, in title memory.
@@ -4638,98 +4680,27 @@ impl State {
             // together at the end.)
             let filtering = self.filter_mode() == 1;
             crate::descriptor::host::copies_hold(filtering);
+            let fill = overlay::Fill {
+                list,
+                host,
+                heap,
+                group,
+                table,
+                title_first,
+                recording,
+                list_views,
+                skip,
+                selected: &selected,
+                dense,
+            };
             for k in 0..n {
-                let index = first + k;
-                // A view this list has made before: its descriptor copied,
-                // and nothing more if nothing changed in the list since.
-                if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index, skip.binary_search(&k).is_ok())
-                {
-                    let kind = group
-                        .entry_by(k, dense)
-                        .map(|u| u.kind)
-                        .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
-                    let was = (listed.ready, listed.tabled);
-                    if let Some(kind) = kind {
-                        let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
-                            if listed.ready.2 {
-                                TESTED_DEPTH.set((tested.0, true));
-                            }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
-                            let _ = crate::residency::take_staging_deferred();
-                            TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view, group.entry_by(k, dense));
-                            let depth = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                listed.ready = (list.epoch(), tested.0, depth);
-                            }
-                        }
-                    }
-                    if let Some(title) = title_first
-                        && listed.texture
-                        && listed.tabled != Some((title + k, kind.is_some()))
-                    {
-                        listed.tabled = Some((title + k, kind.is_some()));
-                        host.texture_slot_tabled(title + k, kind.is_some());
-                        if kind.is_some() {
-                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
-                        }
-                    }
-                    if was != (listed.ready, listed.tabled) {
-                        crate::descriptor::host::note_listed(recording, words, listed);
-                    }
-                    continue;
-                }
-                let used = group.entry_by(k, dense);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
-                    Some(View::Constant(address, size)) => {
-                        if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
-                            host.constant_at(index, &buffer, gpu, size);
-                            continue;
-                        }
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
-                            continue;
-                        };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
-                    }
-                    Some(view) => {
-                        host.make_at(index, &view);
-                        let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
-                        });
-                        if let Some(kind) = kind {
-                            readable(list, kind, &view, used);
-                        }
-                        // The title's slot is a table's: out of the queue
-                        // of textures picked by index if the draw read it
-                        // (its texture is up to date now), and made in
-                        // place as the texture pass would have made it,
-                        // for a shader that picks it by index all the same.
-                        if let Some(title) = title_first
-                            && crate::descriptor::host::is_texture_view(&view)
-                        {
-                            host.texture_slot_tabled(title + k, kind.is_some());
-                            if kind.is_some() {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
-                            }
-                        }
-                    }
-                    None => {
-                        host.make_null(index);
-                        if used.is_some() {
-                            once!(slot, "a table entry without a view");
-                        }
-                    }
-                }
+                overlay::fill_entry(&fill, k, first + k);
             }
             crate::descriptor::host::copies_flush();
             crate::descriptor::host::copies_hold(false);
+            if overlaid {
+                self.overlay_register(group, heap, table, first, n, skip.len());
+            }
             made.push((slot, first * 32));
         }
         made
@@ -6247,12 +6218,12 @@ mod tests {
             // The same descriptor as the one before, declared as another kind.
             used(ResourceType::Uav, 24),
         ];
-        let plan = super::TablePlan::new(&declared, &[], &[(3, 0), (3, 16), (3, 24)]);
+        let plan = super::TablePlan::new(&declared, &[], &[(3, 0), (3, 16), (3, 24)], &[]);
         assert_eq!(plan.groups.len(), 1);
         // Descriptor 0 is listed and an SRV; 1 is not listed; 2 is listed but a UAV; 3 has an SRV the window reads
         // and a UAV that is not listed.
         assert_eq!(plan.groups[0].skip, [0]);
-        let plan = super::TablePlan::new(&declared, &[], &[]);
+        let plan = super::TablePlan::new(&declared, &[], &[], &[]);
         assert!(plan.groups[0].skip.is_empty());
     }
 

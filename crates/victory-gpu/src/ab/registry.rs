@@ -98,6 +98,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_ONE_PASS", Kind::Flag),
     ("VICTORY_OPEN_ONE_VIEW", Kind::Flag),
     ("VICTORY_OPUS_PITCH", Kind::Flag),
+    ("VICTORY_OVERLAY_HOST", Kind::Flag),
     ("VICTORY_PAGE_REFRESH", Kind::Modes(&["1", "2"])),
     ("VICTORY_PIPELINE_BOOST", Kind::Flag),
     ("VICTORY_PIPELINE_PREPARE", Kind::Flag),

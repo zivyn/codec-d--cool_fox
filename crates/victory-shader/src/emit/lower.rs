@@ -28,6 +28,8 @@ pub(super) mod intersect;
 pub(super) mod view_index;
 #[path = "bindless.rs"]
 pub(super) mod bindless;
+#[path = "overlay.rs"]
+pub(super) mod overlay;
 #[path = "fuse.rs"]
 pub(super) mod fuse;
 
@@ -435,6 +437,8 @@ struct Lower<'a> {
     /// The table entries read through the host's windows, and those through their views
     /// ([`bindless`]).
     bindless: bindless::Entries,
+    /// The tables read as overlays ([`overlay`]).
+    overlay: overlay::Tables,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -2085,6 +2089,7 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             bindless: Default::default(),
+            overlay: Default::default(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -8961,7 +8966,11 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let plain = self.s.m.bin(c, Bin::LShr, addr, shift);
+        if !sampler && let Some(slot) = self.overlay_index(load, first, plain) {
+            return Ok(slot);
+        }
+        Ok(plain)
     }
 
     fn interp(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {

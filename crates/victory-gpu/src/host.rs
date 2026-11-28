@@ -6945,6 +6945,7 @@ impl Host {
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::streamline::swap_chain_made(true, None);
+                    crate::streamline::window_made(hwnd.0 as isize);
                     // Frame generation must be off across a change between
                     // windowed and full screen (Streamline's guide, 12.0):
                     // the system's own Alt+Enter is not taken for this window.

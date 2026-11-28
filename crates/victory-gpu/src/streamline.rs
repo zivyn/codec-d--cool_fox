@@ -39,6 +39,7 @@
 pub(crate) mod abi;
 mod budget;
 pub mod choose;
+mod diag;
 pub mod plan;
 
 pub use plan::Mode;
@@ -770,6 +771,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
             }
         }
         abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
+        // (The plugin says why it does not generate a frame at the information level: "window not
+        // focused", "interpolation state changed". Those lines reach the log, see `diag`.)
+        abi::LOG_INFO if diag::forward_info(&text) => {}
         _ => tracing::debug!(target: "streamline", "{text}"),
     }
 }
@@ -1139,6 +1143,11 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
     // SAFETY: the proxy's reference, now ours.
     let proxy = unsafe { IDXGIFactory2::from_raw(raw) };
     Some((proxy, queue))
+}
+
+/// The window our swap chain presents to (for `VICTORY_FRAMEGEN_FOCUS`, see `diag`).
+pub(crate) fn window_made(window: isize) {
+    diag::window_made(window);
 }
 
 /// The swap chain was made through the proxy (or not, after all: then
@@ -1977,8 +1986,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let began = std::time::Instant::now();
         // SAFETY: a marker for a token of ours.
         unsafe { marker(m, token) };
+        diag::marker();
         spent(T_MARKERS, began);
     };
+    // `VICTORY_FRAMEGEN_FOCUS`: Streamline's plugin generates frames only for a window it takes as the foreground
+    // one (see `diag`); with the window parked by an unattended run, its modules are told it is.
+    static FOCUS: std::sync::Once = std::sync::Once::new();
+    FOCUS.call_once(|| {
+        if diag::focus_wanted() {
+            diag::spoof_foreground();
+        }
+    });
     let mut calls = calls();
     if calls.simulating != Some(frame) {
         mark(abi::SIMULATION_START);
@@ -1995,6 +2013,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    diag::present(fresh.is_some());
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
         let plan = PLAN.get()?;
@@ -2007,6 +2026,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        diag::constants(code);
         if code != 0 {
             once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
         }
@@ -2037,6 +2057,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // SAFETY: tags of live textures in the states they are in at the
         // present (the line of submissions sends the present after them).
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        diag::tags(tags.len(), code, false);
         if code != 0 {
             once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
         }
@@ -2065,7 +2086,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
                 .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
             // SAFETY: null tags.
-            unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            diag::tags(tags.len(), code, true);
         }
         false
     };
@@ -2126,6 +2148,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let used_before = if on && budget::on() { crate::host::host().and_then(|h| h.video_memory_os()) } else { None };
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
+        diag::options(code);
         tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
         // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
         // past its budget. Taken as set: asked again at every present (1,828 times in one
@@ -2293,15 +2316,28 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     let began = std::time::Instant::now();
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
+    diag::marker();
     let mut calls = calls();
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
         // SAFETY: as above, for the next frame.
         unsafe { marker(abi::SIMULATION_START, next) };
+        diag::marker();
         calls.simulating = Some(frame.wrapping_add(1));
     }
     spent(T_MARKERS, began);
     // Frames shown for this present: one, or what frame generation says it presented.
     let mut shown = 1;
+    // (Off, the state is read every 16th present for the state line: what it says without frame generation.)
+    static READS: AtomicU32 = AtomicU32::new(0);
+    let read_off = !calls.framegen_on && READS.fetch_add(1, Relaxed) % 16 == 0;
+    if read_off {
+        let mut state = abi::DlssgState::default();
+        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        // SAFETY: a structure to fill, no options.
+        if unsafe { get_state(&viewport, &mut state, std::ptr::null()) } == 0 {
+            diag::state(&state);
+        }
+    }
     if calls.framegen_on {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -2310,6 +2346,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
         spent(T_STATE, asked);
         if code == 0 {
+            diag::state(&state);
             shown = u64::from(state.num_frames_actually_presented).max(1);
             FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -2651,6 +2688,7 @@ pub(crate) fn line(frames: f64) {
             FG_STATUS.load(Relaxed),
             if FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; not running (see above)" }
         );
+        diag::line(frames, calls().framegen_on, FG_TIMES.load(Relaxed));
         // Where the time of a frame goes in Streamline's calls.
         let t: Vec<u64> = TIMES.iter().map(|t| t.swap(0, Relaxed)).collect();
         if on + off > 0 {

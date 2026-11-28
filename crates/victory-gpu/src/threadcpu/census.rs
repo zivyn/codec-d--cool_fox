@@ -208,7 +208,7 @@ fn exe_name() -> &'static str {
 }
 
 /// Every thread of the process, with what it has run.
-fn snapshot(known: &mut HashMap<u32, (String, Kind)>) -> Vec<Row> {
+pub(crate) fn snapshot(known: &mut HashMap<u32, (String, Kind)>) -> Vec<Row> {
     let mut rows = Vec::new();
     if !walk(known, &mut rows) {
         rows.clear();

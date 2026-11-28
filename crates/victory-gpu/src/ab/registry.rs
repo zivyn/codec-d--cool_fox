@@ -103,6 +103,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_PIPELINE_PREPARE", Kind::Flag),
     ("VICTORY_PIPELINE_PRIORITY", Kind::OnByDefault),
     ("VICTORY_PIPELINE_WAIT_ADAPT", Kind::Flag),
+    ("VICTORY_PLACE", Kind::Count),
     ("VICTORY_PLACED_CACHE", Kind::OnByDefault),
     ("VICTORY_PLACED_CONSTANTS", Kind::Flag),
     ("VICTORY_PLACED_ORDER", Kind::Flag),

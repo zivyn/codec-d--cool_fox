@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 pub(crate) mod census;
-mod switches;
+pub(crate) mod switches;
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
 use windows_sys::Win32::System::Threading::{
@@ -106,6 +106,7 @@ fn per_frame() -> Option<(Vec<(&'static str, usize, f64)>, u64, f64)> {
 /// The line: CPU ms per frame of each role, and the lane's share of the wall
 /// time it ran in.
 pub(crate) fn line() {
+    crate::place::start();
     census::line();
     crate::syncshim::line();
     let Some((roles, frames, wall)) = per_frame() else {

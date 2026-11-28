@@ -234,6 +234,10 @@ switch is read.
 | `VICTORY_PIPELINE_PRIORITY` | on (=0 turns off) | yes | Pipelines the title waits on or touches go first in the queue. |
 | `VICTORY_PIPELINE_RAM_FREE_MB` | 1536 (0: no limit) | no | The free physical memory below which an extra pipeline worker or a ray-tracing resolve starts no new compile. |
 | `VICTORY_PIPELINE_WAIT_ADAPT` | off | yes | Let the per-frame pipeline wait budget follow how the waits end. |
+| `VICTORY_PLACE` | off | yes | Where threads run and at what priority: 1 the lists one level below and the lane highest, 2 the lane alone on a core, 3 the title's two busiest threads each on a core (CPU sets, soft), 4 those cores whole, 5 3 plus the helpers at normal. |
+| `VICTORY_PLACE_DIAG` | on (=0 turns off) | no | The line every 10 s of where the busiest threads run (diagnostics build). |
+| `VICTORY_PLACE_EVERY_MS` | 2000 | no | Milliseconds between the placer's looks (250 to 60000), read once. |
+| `VICTORY_PLACE_TITLE` | 2 | no | How many of the title's threads are critical for `VICTORY_PLACE` 3 and up (0 to 4), read once. |
 | `VICTORY_PLACED_CACHE` | on (=0 turns off) | yes | A thread keeps the resource the table of placed textures gave it for a (address, description), and does not take the table's lock again for it; same resource. |
 | `VICTORY_PLACED_CONSTANTS` (needs `VICTORY_COPIES_IN_PLACE`, on) | off | yes | A constant buffer that reads bytes the list's own placed copy wrote is snapshotted on the card (integ/validation-26). |
 | `VICTORY_PLACED_ORDER` | off | no | Order placed copies by where they stand in title memory. |
@@ -664,6 +668,10 @@ translation of shaders.
 | `VICTORY_PIPELINE_WAIT_SHARED` | on (=0 turns off) | flag |  |  |  | Count the pipeline wait budget over all threads together. |
 | `VICTORY_PIPELINE_WIDE` | off | flag |  |  |  | Add extra pipeline workers while a world pass waits for its compute pipeline. |
 | `VICTORY_PIPELINE_WORKERS` | on, 2/3 of logical CPUs | number |  |  |  | Number of threads making host pipelines; clamp 1..64. |
+| `VICTORY_PLACE` | off | number |  | live |  | Where threads run and at what priority: 1 the lists one level below and the lane highest, 2 the lane alone on a core, 3 the title's two busiest threads each on a core (CPU sets, soft), 4 those cores whole, 5 3 plus the helpers at normal. |
+| `VICTORY_PLACE_DIAG` | on (=0 turns off) | flag |  |  | diag | The line every 10 s of where the busiest threads run. |
+| `VICTORY_PLACE_EVERY_MS` | 2000 | number |  |  |  | Milliseconds between the placer's looks (250 to 60000), read once. |
+| `VICTORY_PLACE_TITLE` | 2 | number |  |  |  | How many of the title's threads are critical for `VICTORY_PLACE` 3 and up (0 to 4), read once. |
 | `VICTORY_PLACED_CACHE` | on (=0 turns off) | flag |  | live |  | A thread keeps the resource the table of placed textures gave it for a (address, description), and does not take the table's lock again for it; same resource. |
 | `VICTORY_PLACED_CONSTANTS` | off | flag |  | live |  | A constant buffer that reads bytes the list's own placed copy wrote is snapshotted on the card instead of filled from the title's ring behind flights (the 22.7 ms flight wait of the lane). Port of k0ma2k15's VIctory-NVIDIA #34. |
 | `VICTORY_PLACED_FILLER` | off | flag |  |  |  | Keep filler fields of a placed resource description in the lookup key. |

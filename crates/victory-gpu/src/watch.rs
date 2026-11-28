@@ -4004,6 +4004,7 @@ pub(crate) fn install() {
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         use faultstat::{Kind, Probe};
+        crate::place::note_cpu();
         let _fault = crate::timeline::span("a fault looked at");
         // (What the trip costs, by kind, in a diagnostics build; and a thread in the handler may look for a busy
         // stripe for a while, `VICTORY_FAULT_SPIN`.)

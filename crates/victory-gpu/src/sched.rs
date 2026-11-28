@@ -147,6 +147,11 @@ thread_local! {
     static LIST_LEVELS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
 }
 
+/// The system's processor sets of group 0 (none if there is more than one group).
+pub(crate) fn system_cpu_sets() -> Vec<CpuSet> {
+    os::cpu_sets()
+}
+
 /// The calling thread is the lane.
 pub(crate) fn this_is_the_lane() {
     IS_LANE.set(true);
@@ -158,8 +163,11 @@ pub(crate) fn lane_sync() {
     if !IS_LANE.get() {
         return;
     }
-    let core = u8::from(crate::ab::live_flag!("VICTORY_LANE_CORE"));
-    let high = u8::from(crate::ab::live_flag!("VICTORY_LANE_HIGH"));
+    crate::place::note_cpu();
+    let place = crate::place::mode();
+    // `VICTORY_PLACE` from mode 2 gives the lane its core itself (`place::Placer`), and from mode 1 the highest priority.
+    let core = u8::from(crate::ab::live_flag!("VICTORY_LANE_CORE") && place < 2);
+    let high = u8::from(crate::ab::live_flag!("VICTORY_LANE_HIGH") || place >= 1);
     let want = core | (high << 1);
     let had = LANE_APPLIED.get();
     if want == had {
@@ -223,7 +231,10 @@ pub(crate) fn front_sync() {
 /// A thread that translates lists looks at `VICTORY_LIST_NICE` before each recording it takes: its priority is
 /// what the switch says, and what it was before when it is off.
 pub(crate) fn list_sync() {
+    crate::place::note_cpu();
     let nice = crate::ab::live_value!("VICTORY_LIST_NICE", u32, |t: Option<&str>| t.and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    // (`VICTORY_PLACE` puts them one level below too, until a thread that was put below is starved.)
+    let nice = nice.max(crate::place::list_nice());
     let (base, now) = LIST_LEVELS.get().unwrap_or_else(|| {
         let base = os::priority();
         (base, base)

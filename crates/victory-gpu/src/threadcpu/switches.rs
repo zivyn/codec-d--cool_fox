@@ -13,9 +13,9 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
-type Query = unsafe extern "system" fn(u32, *mut u8, u32, *mut u32) -> i32;
+pub(crate) type Query = unsafe extern "system" fn(u32, *mut u8, u32, *mut u32) -> i32;
 
-fn query() -> Option<Query> {
+pub(crate) fn query() -> Option<Query> {
     static CALL: OnceLock<Option<Query>> = OnceLock::new();
     *CALL.get_or_init(|| {
         // SAFETY: plain lookups in a module every process has; the function has the signature above.

@@ -319,7 +319,8 @@ impl<T: Clone + Send + 'static> Core<T> {
             .map(|p| p.held.clone())
     }
 
-    /// How many resources the registry holds.
+    /// How many resources the registry holds (tests).
+    #[cfg(test)]
     pub(crate) fn pinned_count(&self) -> usize {
         self.shards
             .iter()
@@ -327,7 +328,8 @@ impl<T: Clone + Send + 'static> Core<T> {
             .sum()
     }
 
-    /// Violations seen so far (validation).
+    /// Violations seen so far (validation tests).
+    #[cfg(test)]
     pub(crate) fn violations(&self) -> u64 {
         self.totals[2].load(Relaxed)
     }

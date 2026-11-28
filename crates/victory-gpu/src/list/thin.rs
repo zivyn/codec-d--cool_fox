@@ -432,6 +432,7 @@ fn start() {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::cores::prioritize("victory-list", crate::cores::Role::Translator);
             crate::queue::no_drain_here();
+            crate::host::retire_batching_here();
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -446,6 +447,7 @@ fn start() {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
+                crate::host::retire_flush_here();
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {

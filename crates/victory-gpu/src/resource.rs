@@ -3479,6 +3479,12 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // What this thread was answered for the same ask: the map's answers are made once and kept for the run, so the
+    // lock is not taken for them again (`VICTORY_PLACED_CACHE`).
+    let remembered = crate::placedcache::on();
+    if remembered && let Some(r) = crate::placedcache::get(address, desc) {
+        return Some(r as This);
+    }
     let raw = *desc;
     let mut key = *desc;
     if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
@@ -3504,6 +3510,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        if remembered {
+            crate::placedcache::put(address, &raw, r);
+        }
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -3530,6 +3539,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    if remembered {
+        crate::placedcache::put(address, &raw, out as usize);
+    }
     Some(out)
 }
 

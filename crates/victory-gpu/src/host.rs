@@ -601,8 +601,85 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         drop(object);
         return;
     }
+    if retire_batch() && RETIRE_HERE.with(std::cell::Cell::get) {
+        // Kept by this thread (one that translates lists), and put in the line of [`RETIRED`] with thirty-one more or at
+        // the end of its recording: the one lock of all threads, and the count beside it, were taken for each of the
+        // 30,000 a frame (`VICTORY_RETIRE_BATCH`).
+        let mut object = Some(object);
+        let held = RETIRE_BATCH.try_with(|batch| {
+            let mut batch = batch.borrow_mut();
+            batch.0.extend(object.take().map(|o| (started, Retired::Resource(o))));
+            if batch.0.len() >= RETIRE_BATCH_AT {
+                batch.flush();
+            }
+        });
+        // (A thread that is ending has no place for them any more: the closure did not run, the object is here.)
+        match object {
+            Some(object) if held.is_err() => retire_resource_unbatched(started, object),
+            _ => {}
+        }
+        return;
+    }
+    retire_resource_unbatched(started, object);
+}
+
+fn retire_resource_unbatched(started: u64, object: ID3D12Resource) {
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+}
+
+/// The resources a thread retired and has not yet put in [`RETIRED`]. They wait for the same submissions they would have
+/// in the line, only a little longer to be seen by [`bury`] (as the objects of threads that overtake each other already
+/// are), and go to the line when thirty-two are here or the thread ends.
+struct RetireBatch(Vec<(u64, Retired)>);
+
+/// How many a thread keeps before it puts them in the line.
+const RETIRE_BATCH_AT: usize = 32;
+
+impl RetireBatch {
+    fn flush(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let n = self.flush_into(&mut RETIRED.lock().unwrap_or_else(|e| e.into_inner()));
+        RETIREMENTS[1].fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// What was kept goes to the back of `line`, in the order it came; how many.
+    fn flush_into(&mut self, line: &mut std::collections::VecDeque<(u64, Retired)>) -> usize {
+        let n = self.0.len();
+        line.extend(self.0.drain(..));
+        n
+    }
+}
+
+impl Drop for RetireBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static RETIRE_BATCH: std::cell::RefCell<RetireBatch> = const { std::cell::RefCell::new(RetireBatch(Vec::new())) };
+    /// This thread retires so many a recording that it keeps them in [`RETIRE_BATCH`] (the threads that translate lists).
+    static RETIRE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The calling thread is one that retires thousands of resources a frame in recordings: [`retire_resource`] batches what
+/// it retires (with `VICTORY_RETIRE_BATCH`), and [`retire_flush_here`] puts the batch in the line.
+pub(crate) fn retire_batching_here() {
+    RETIRE_HERE.with(|here| here.set(true));
+}
+
+/// What this thread kept to retire is put in the line (a recording has ended).
+pub(crate) fn retire_flush_here() {
+    let _ = RETIRE_BATCH.try_with(|batch| batch.borrow_mut().flush());
+}
+
+/// Whether a thread keeps what it retires and puts it in the line a batch at a time (`VICTORY_RETIRE_BATCH`, on unless
+/// `=0`; the A/B flips it at any instant: what is kept is put in the line by the batch's own count).
+fn retire_batch() -> bool {
+    crate::ab::live_value!("VICTORY_RETIRE_BATCH", bool, crate::ab::unless_zero)
 }
 
 /// How many submissions later than it could (the last one that may use it

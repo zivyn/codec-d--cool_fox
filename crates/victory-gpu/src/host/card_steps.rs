@@ -897,7 +897,7 @@ struct Own {
 /// for each submission that is in the air.
 fn between_fit() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BETWEEN_FIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::defaults::var_os("VICTORY_BETWEEN_FIT").is_some_and(|v| v == "1"))
 }
 
 /// The bytes a buffer between is made with for a submission that reads `need`

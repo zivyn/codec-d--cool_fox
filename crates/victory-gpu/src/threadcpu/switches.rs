@@ -212,6 +212,7 @@ mod tests {
     /// The live table has this process, with its threads: the one that asks is running, and a thread that is woken
     /// again and again from a wait is switched in each time.
     #[test]
+    #[ignore = "the switch counter of the CI runners' virtual machines does not follow the wakes (3 -> 4 in 200 on 4 of 5 runs, integ/validation-31); run it on a real PC with --ignored"]
     fn the_live_table_counts_the_switches_of_a_thread_that_waits_and_wakes() {
         use std::sync::mpsc::channel;
         let (to_worker, worker_in) = channel::<()>();

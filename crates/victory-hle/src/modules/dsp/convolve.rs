@@ -221,6 +221,75 @@ pub(super) struct Spectra {
     h: Vec<f32>,
     /// Windows dropped from the end as inaudible.
     pruned: usize,
+    /// What the response is, for the log.
+    measure: Measure,
+}
+
+/// A response in the time domain, measured once, for the log: how loud a
+/// convolution with it is (the hardware's scale is not known, so the caller's
+/// gain makes up for it) and how long it rings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Measure {
+    /// The response's length, ms.
+    pub length_ms: f32,
+    /// Energy of the response (sum of squares of its samples), dB: the power
+    /// that white noise gains going through it at unit gain.
+    pub energy_db: f32,
+    /// Largest sample.
+    pub peak: f32,
+    /// Time its energy takes to fall 60 dB (backward integral, the slope
+    /// between -5 and -25 dB, or -15 dB if it falls no further), ms; `None`
+    /// when it does not fall that far.
+    pub rt60_ms: Option<f32>,
+}
+
+/// Samples of the response (the second half of each window) by 128, for the
+/// decay curve.
+const DECAY_STEP: usize = 128;
+
+impl Measure {
+    fn of(plan: &Plan, ir: &[f32], blocks: usize) -> Self {
+        let mut energy = 0f64;
+        let mut peak = 0f32;
+        let mut steps = Vec::with_capacity(blocks * B / DECAY_STEP);
+        for k in 0..blocks {
+            // The window's second half is samples k*B .., scaled by the
+            // unnormalized inverse.
+            let (_, second) = window(plan, &ir[k * N..(k + 1) * N]);
+            for part in second.chunks(DECAY_STEP) {
+                let e: f64 = part
+                    .iter()
+                    .map(|&v| (f64::from(v) / N as f64).powi(2))
+                    .sum();
+                energy += e;
+                steps.push(e);
+                peak = peak.max(part.iter().fold(0f32, |m, v| m.max(v.abs())) / N as f32);
+            }
+        }
+        // Schroeder's backward integral, in dB below the whole.
+        let mut left = energy;
+        let curve: Vec<f64> = steps
+            .iter()
+            .map(|e| {
+                let db = 10.0 * (left / energy).max(1e-30).log10();
+                left -= e;
+                db
+            })
+            .collect();
+        let first = |db: f64| curve.iter().position(|&c| c <= db);
+        let rt60_ms = match (first(-5.0), first(-25.0), first(-15.0)) {
+            (Some(a), Some(b), _) if b > a => Some((3 * (b - a)) as f64),
+            (Some(a), None, Some(b)) if b > a => Some((6 * (b - a)) as f64),
+            _ => None,
+        }
+        .map(|n| (n * DECAY_STEP as f64 * 1000.0 / 48_000.0) as f32);
+        Self {
+            length_ms: (blocks * B) as f32 * 1000.0 / 48_000.0,
+            energy_db: (10.0 * energy.max(1e-30).log10()) as f32,
+            peak,
+            rt60_ms,
+        }
+    }
 }
 
 impl Spectra {
@@ -274,6 +343,7 @@ impl Spectra {
             parts,
             h,
             pruned: blocks - parts,
+            measure: Measure::of(plan(), &ir[..blocks * N], blocks),
         })
     }
 
@@ -406,6 +476,10 @@ impl Convolver {
                             windows = s.parts,
                             pruned = s.pruned,
                             kib = s.bytes() / 1024,
+                            length_ms = s.measure.length_ms,
+                            energy_db = s.measure.energy_db,
+                            peak = s.measure.peak,
+                            rt60_ms = s.measure.rt60_ms.unwrap_or(-1.0),
                             ms = started.elapsed().as_secs_f32() * 1000.0,
                             "audio DSP: a response read for computed convolution"
                         );
@@ -437,6 +511,12 @@ impl Convolver {
         self.ring = None;
         self.head = 0;
         self.quiet = usize::MAX;
+    }
+
+    /// What the response measured.
+    #[cfg(test)]
+    pub(super) fn measure(&self) -> Measure {
+        self.spectra.measure
     }
 
     /// Windows of the response.
@@ -853,6 +933,39 @@ mod tests {
             let b = c.process(input, &mut out, [1.0, 1.0]);
             assert_eq!(b.windows, live);
         }
+    }
+
+    /// The log's numbers of a response: a response of known energy and
+    /// decay reads back as them.
+    #[test]
+    fn a_response_is_measured() {
+        // 1.2 s of a decaying pattern, 60 dB down at 600 ms: amplitude
+        // 10^(-3 t / 0.6 s); energy summed by hand.
+        let n = 57_600;
+        let rt = 28_800.0f64;
+        let ir: Vec<f32> = (0..n)
+            .map(|i| {
+                let sign = if (i * 7 + i / 3) % 5 < 2 { -1.0 } else { 1.0 };
+                (sign * 10f64.powf(-3.0 * i as f64 / rt)) as f32
+            })
+            .collect();
+        let want: f64 = ir.iter().map(|&v| f64::from(v).powi(2)).sum();
+        let m = Convolver::new(&layout(&ir)).unwrap().measure();
+        assert!(
+            (f64::from(m.energy_db) - 10.0 * want.log10()).abs() < 0.05,
+            "energy {} dB vs {}",
+            m.energy_db,
+            10.0 * want.log10()
+        );
+        assert!((m.peak - 1.0).abs() < 0.02, "peak {}", m.peak);
+        let rt60 = m.rt60_ms.expect("the response falls 60 dB");
+        assert!((rt60 - 600.0).abs() < 60.0, "rt60 {rt60} ms vs 600");
+        assert!(m.length_ms > 1000.0, "length {}", m.length_ms);
+        // one that does not ring: the whole of it in the first block
+        let click: Vec<f32> = (0..B).map(|i| if i == 5 { 1.0 } else { 0.0 }).collect();
+        let m = Convolver::new(&layout(&click)).unwrap().measure();
+        assert!(m.energy_db.abs() < 0.05, "energy {}", m.energy_db);
+        assert!(m.rt60_ms.is_none_or(|ms| ms < 30.0), "rt60 {:?}", m.rt60_ms);
     }
 
     /// Streams that play one response share it.

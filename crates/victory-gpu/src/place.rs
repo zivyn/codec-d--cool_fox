@@ -48,7 +48,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessorNumber, GetCurrentThreadId, GetThreadIdealProcessorEx,
     GetThreadPriority, OpenThread, SetProcessDefaultCpuSets, SetThreadPriority,
-    SetThreadSelectedCpuSets, THREAD_PRIORITY_NORMAL, THREAD_QUERY_LIMITED_INFORMATION,
+    SetThreadSelectedCpuSets, THREAD_PRIORITY_NORMAL, THREAD_QUERY_INFORMATION,
     THREAD_SET_LIMITED_INFORMATION,
 };
 
@@ -598,7 +598,7 @@ impl Opened {
         // SAFETY: a thread of this process, opened with the rights named.
         let h = unsafe {
             OpenThread(
-                THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+                THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION,
                 0,
                 tid,
             )

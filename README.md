@@ -44,7 +44,7 @@ executable, so `victory.exe run <game> --console series-s --execute` with no
 `VICTORY_*` variable in the environment behaves as the launcher does; they are in
 `crates/victory-gpu/src/defaults.rs`. A variable you set wins over them and `=0` turns
 one off (`VICTORY_THIN=0`; `VICTORY_JOIN_PARTS=1` and `VICTORY_MAP_THREADS=1` take a
-number; `VICTORY_AMBIENT=0` and `VICTORY_AMBIENT_AIR=0` leave the title's own light).
+number; `VICTORY_AMBIENT=0` and `VICTORY_AMBIENT_AIR=0` leave the title's own light; `VICTORY_AMBIENT_GAIN` is 1.6 by default, `=1` is the light before integ/validation-32).
 Other switches that won their comparison are on in the code without an entry in that file (the ray-tracing pair, the
 loop fixes, the seven switches of the submit thread's lane, `VICTORY_CLEAR_UAV` and more), and the rest of the
 `VICTORY_*` variables are for comparing and for diagnostics: [docs/switches.md](docs/switches.md) lists every one with its

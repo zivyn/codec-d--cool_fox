@@ -3513,17 +3513,28 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
         let by = (address, desc.iter().fold(0u64, |h, &w| (h.rotate_left(9) ^ u64::from(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
         loop {
-            if let Some(&r) = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc)) {
+            let found = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc)).copied();
+            if let Some(r) = found {
+                if remembered {
+                    crate::placedcache::put(address, &raw, r);
+                }
                 return Some(r as This);
             }
             let Some(_claim) = PLACED_MAKING.claim(by, || {}) else {
                 continue;
             };
-            if let Some(&r) = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc)) {
+            let found = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc)).copied();
+            if let Some(r) = found {
+                if remembered {
+                    crate::placedcache::put(address, &raw, r);
+                }
                 return Some(r as This);
             }
             let out = make_placed(address, desc)?;
             PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).insert((address, *desc), out as usize);
+            if remembered {
+                crate::placedcache::put(address, &raw, out as usize);
+            }
             return Some(out);
         }
     }
@@ -3541,6 +3552,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     }
     let out = make_placed(address, desc)?;
     map.insert((address, *desc), out as usize);
+    if remembered {
+        crate::placedcache::put(address, &raw, out as usize);
+    }
     Some(out)
 }
 
@@ -3593,9 +3607,6 @@ fn make_placed(address: u64, desc: &[u32; 14]) -> Option<This> {
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    if remembered {
-        crate::placedcache::put(address, &raw, out as usize);
-    }
     Some(out)
 }
 

@@ -145,7 +145,8 @@ fn retired_queue() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>>
             NEXT.fetch_add(1, Ordering::Relaxed) % RETIRED_SHARDS
         };
     }
-    if crate::claims::aside() { &RETIRED[SHARD.with(|s| *s)] } else { &RETIRED[0] }
+    // (`try_with`: the batch of a thread that is ending puts its objects in here from a destructor.)
+    if crate::claims::aside() { &RETIRED[SHARD.try_with(|s| *s).unwrap_or(0)] } else { &RETIRED[0] }
 }
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -659,7 +660,8 @@ impl RetireBatch {
         if self.0.is_empty() {
             return;
         }
-        let n = self.flush_into(&mut RETIRED.lock().unwrap_or_else(|e| e.into_inner()));
+        // (The queue of this thread's own, as one object at a time goes to: the batch keeps what is retired, not where.)
+        let n = self.flush_into(&mut retired_queue().lock().unwrap_or_else(|e| e.into_inner()));
         RETIREMENTS[1].fetch_add(n as u64, Ordering::Relaxed);
     }
 

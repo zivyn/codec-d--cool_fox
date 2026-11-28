@@ -41,7 +41,7 @@
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //!
-//! `VICTORY_AMBIENT_GAIN=<multiple>` (1) scales the light the stand-in puts in (`<share>`, `floor:` and
+//! `VICTORY_AMBIENT_GAIN=<multiple>` (1.6; `=1` is the light of before integ/validation-32) scales the light the stand-in puts in (`<share>`, `floor:` and
 //! `constant:` alike) and can be flipped while the title runs (`VICTORY_AB`, diagnostics builds): the A/B for
 //! "is the picture short of indirect light" without a process pair for each value. It changes nothing else
 //! (not the air, not what the title's own program left); the estimate follows it by the feedback of the frame
@@ -260,9 +260,16 @@ fn parse_trust(set: &str) -> f32 {
     set.trim().parse().ok().filter(|v: &f32| v.is_finite() && (0.0..=64.0).contains(v)).unwrap_or(4.0)
 }
 
-/// `VICTORY_AMBIENT_GAIN`: a multiple above 0 and up to 16; anything else is 1 (no change).
+/// The gain with the variable unset (integ/validation-32: measured by EXPO-A1, EXPO3-C1 and EXPO3-N1: 1.6 closes about
+/// half of the gap of the walls and posters to the console, +3 to 5 % in the dayroom, no overshoot, no white).
+const DEFAULT_GAIN: f32 = 1.6;
+
+/// `VICTORY_AMBIENT_GAIN`: a multiple above 0 and up to 16; unset, or anything else, is [`DEFAULT_GAIN`] (`=1`: no change
+/// to the light the stand-in estimates).
 fn parse_gain(text: Option<&str>) -> f32 {
-    text.and_then(|t| t.trim().parse().ok()).filter(|v: &f32| v.is_finite() && *v > 0.0 && *v <= 16.0).unwrap_or(1.0)
+    text.and_then(|t| t.trim().parse().ok())
+        .filter(|v: &f32| v.is_finite() && *v > 0.0 && *v <= 16.0)
+        .unwrap_or(DEFAULT_GAIN)
 }
 
 /// The gain now (live in the A/B: read at each dispatch, so the two arms differ from the next frame on).
@@ -798,12 +805,13 @@ mod tests {
 
     #[test]
     fn the_gain_is_a_positive_multiple_or_nothing() {
-        assert_eq!(parse_gain(None), 1.0);
+        assert_eq!(parse_gain(None), 1.6);
+        assert_eq!(parse_gain(Some("1")), 1.0);
         assert_eq!(parse_gain(Some("1.5")), 1.5);
         assert_eq!(parse_gain(Some(" 0.5 ")), 0.5);
         assert_eq!(parse_gain(Some("16")), 16.0);
         for odd in ["", "0", "-1", "17", "nan", "inf", "more"] {
-            assert_eq!(parse_gain(Some(odd)), 1.0, "{odd:?}");
+            assert_eq!(parse_gain(Some(odd)), 1.6, "{odd:?}");
         }
     }
 

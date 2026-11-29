@@ -20,6 +20,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        let _phase = crate::crit::phase(crate::crit::p::EXEC);
         late_threads();
         // The thread of stage A is done with the submission before any decision is made about it (and the one that
         // asks and refreshes the entry after it: every copy is the lane's again).
@@ -74,6 +75,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        let mut phase = crate::crit::phase(crate::crit::p::NOTE);
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
@@ -120,6 +122,7 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
+        phase.next(crate::crit::p::LAND);
         if land_aside() && HELPER_UP.load(Ordering::Acquire) {
             // The thread that settles flights gives the landed lists back, as it does when it is asked to look
             // at what is in the air: it resets nearly all of them already (1,025 of 1,263 in a timeline).
@@ -142,6 +145,7 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        let _phase = crate::crit::phase(crate::crit::p::NOTE);
         {
             let mut line = line();
             let pending = sent.pending.take();
@@ -203,6 +207,7 @@ impl Host {
             relay_wait(why, |line| line.line.is_empty() && !line.settling);
             return;
         }
+        let _phase = crate::crit::phase(crate::crit::p::SETTLE);
         let was_working = working(true);
         let _settling = crate::timeline::span("settling flights");
         let mut counted = false;
@@ -391,6 +396,7 @@ impl Host {
         // (A submission that is waited for takes its number after the one stage A prepared has taken its own: it gets
         // the lock when stage A is not asked for.)
         let mut stage = crate::timeline::span("submit: the submission lock");
+        let mut phase = crate::crit::phase(crate::crit::p::LOCK);
         let lock = || {
             waits::acquire(
                 waits::Wait::SubmitLock,
@@ -460,6 +466,7 @@ impl Host {
             }
         }
         stage.next("submit: steps given to the card");
+        phase.next(crate::crit::p::PLAN);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -495,6 +502,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
+        phase.next(crate::crit::p::FLIGHTS);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
@@ -534,6 +542,7 @@ impl Host {
         };
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
         stage.next("submit: the sweep");
+        phase.next(crate::crit::p::SWEEP);
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -559,6 +568,7 @@ impl Host {
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
+        phase.next(crate::crit::p::GATHER);
         let this_submission = match staged_number {
             Some(number) => number,
             None => STARTED.fetch_add(1, Ordering::AcqRel) + 1,
@@ -637,6 +647,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            phase.next(crate::crit::p::ASK);
             match aside.take() {
                 Some(offered) => {
                     // The asking made beside the planning is over (a drop of the holder waits for it).
@@ -656,6 +667,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
+            phase.next(crate::crit::p::STALE);
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
@@ -682,6 +694,7 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
+        phase.next(crate::crit::p::AHEAD);
         // (The records of the pass go with what is ahead by number of copy: they are used together or not at all.)
         // (Not with stage A: its thread does the front refreshes.)
         let front_pass = staged_number.is_none() && pass.is_some() && refresh_front() && !refresh_sizing() && !refresh_check();
@@ -696,6 +709,7 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        phase.next(crate::crit::p::STEPS);
         // With the summaries of the lists' steps [`onepass`]: the steps the card's plan takes, for each list in order (a
         // cursor over them, not a look in a table for each fill and copy).
         let takes: Option<Vec<Vec<usize>>> = (front_pass && own.is_some()).then(|| own.as_ref().map(|own| own.by_list(runs)).unwrap_or_default());
@@ -734,6 +748,7 @@ impl Host {
         // (The holds the pass took on the copies are let go; what is ahead stays with the batch to its end.)
         drop(pass.take());
         stage.next("submit: the last refreshes");
+        phase.next(crate::crit::p::FLUSH);
         batch.flush();
         match asking.take() {
             Some(standing) => crate::watch::end_standing(standing),
@@ -742,6 +757,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
+        phase.next(crate::crit::p::SNAP);
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -759,8 +775,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(3);
         stage.next("submit: waiting for the refreshes begun before the steps");
+        phase.next(crate::crit::p::EARLY);
         prefetch::join_early();
         stage.next("submit: copies in the card's memory");
+        phase.next(crate::crit::p::CARD);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -854,6 +872,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
+        phase.next(crate::crit::p::HEAPS);
         waits::timed(waits::Wait::Heaps, || drop(heaps_synced));
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -862,6 +881,7 @@ impl Host {
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
+        phase.next(crate::crit::p::SEND);
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
@@ -939,6 +959,7 @@ impl Host {
                 self.card_sent();
             }
             stage.next("submit: noting what is in the air");
+            phase.next(crate::crit::p::NOTE);
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }

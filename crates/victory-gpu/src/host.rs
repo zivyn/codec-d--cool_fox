@@ -577,14 +577,21 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    use crate::crit::p;
+    let mut phase = crate::crit::phase(p::SWEEP_MEMORY);
     crate::residency::refresh();
+    phase.next(p::SWEEP_POOL);
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    phase.next(p::SWEEP_LIBRARY);
     crate::pipeline::trim_library();
+    phase.next(p::SWEEP_SHADOW);
     crate::shadow::let_go_idle();
+    phase.next(p::SWEEP_TEXTURE);
     crate::texture::let_go_idle();
+    phase.next(p::SWEEP_RESOURCE);
     crate::resource::let_go_idle();
     crate::resource::compact_pool();
 }
@@ -6333,6 +6340,7 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        let mut phase = crate::crit::phase(crate::crit::p::PRESENT_PREP);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -6580,6 +6588,7 @@ impl Host {
                 list.ResourceBarrier(&post);
             }
             copy.close();
+            phase.next(crate::crit::p::PRESENT_SEND);
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -6592,6 +6601,7 @@ impl Host {
                 }
             };
             crate::crit::host_present(frame, 0);
+            phase.next(crate::crit::p::PRESENT_SL);
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -6622,14 +6632,18 @@ impl Host {
             );
             let called = crate::streamline::present_called(&presenting);
             crate::crit::host_present(frame, 1);
+            phase.next(crate::crit::p::PRESENT_SC);
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             crate::crit::host_present(frame, 2);
+            phase.next(crate::crit::p::PRESENT_AFTER);
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
+            phase.next(crate::crit::p::PRESENT_METER);
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
+            drop(phase);
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

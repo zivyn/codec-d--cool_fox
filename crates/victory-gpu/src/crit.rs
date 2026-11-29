@@ -14,7 +14,12 @@
 //!   wait it counts (`host::waits`) by group and kind, and the longer ones as events;
 //! - the card: every send (the card clock's signal after it) and, from a thread of ours that waits for each of those
 //!   signals, when the card finished it; from them the time the card was busy and the time it stood empty;
-//! - inside the host's present: the copy sent, the swap chain's Present called and returned.
+//! - inside the host's present: the copy sent, the swap chain's Present called and returned;
+//! - the lane's phases ([`phase`]): where the lane's own time goes inside a frame (choosing an entry, the submission
+//!   lock, planning, the sweep, the write-watch asking, the refreshes, the steps, the snapshots, the card's copies, the
+//!   heaps' records, the send, the settles, the present's record, the swap chain's call, the frame meter), each with the
+//!   phases nested in it taken out and with the part of it that was a wait of `host::waits`; two stamps of the
+//!   performance counter and one atomic addition each, on the lane only.
 //!
 //! Every [`line`] (the 5 s line of the frame meter) closes the frames that are done, says one summary line (which side
 //! bound the frames, what the bound side's period is made of, the slack of the others) and, with
@@ -37,6 +42,7 @@ use std::sync::atomic::{
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use math::f::*;
+pub(crate) use math::p;
 use ring::{Clock, Events, Slots, Trace};
 
 /// Frames kept, and how many ahead of the title's present are open for stamps.
@@ -439,6 +445,110 @@ pub(crate) fn lane_present(frame: u64, ends: bool) {
     }
 }
 
+/// Where the lane is among its phases: the one it is in (`NONE`: none) and the time the phases that ended inside it took.
+#[derive(Clone, Copy)]
+struct Inside {
+    phase: usize,
+    children: u64,
+}
+
+const NONE: usize = usize::MAX;
+
+thread_local! {
+    static INSIDE: std::cell::Cell<Inside> = const { std::cell::Cell::new(Inside { phase: NONE, children: 0 }) };
+}
+
+/// A phase of the lane's work, from [`phase`] to its drop (or [`Phase::next`], which ends it and begins another). The time
+/// goes to the lane frame it began in, as its own time with the phases inside it left out (they have their own).
+pub(crate) struct Phase {
+    id: usize,
+    frame: u64,
+    began: u64,
+    outer: Inside,
+}
+
+/// The lane begins phase `id` (one of `crit::p`). Free (no stamp) when the trace is off or the caller is not the lane.
+#[inline]
+pub(crate) fn phase(id: usize) -> Phase {
+    if !on() || !crate::host::waits::lane() {
+        return Phase::none();
+    }
+    Phase::begin(id)
+}
+
+impl Phase {
+    const fn none() -> Phase {
+        Phase {
+            id: 0,
+            frame: 0,
+            began: 0,
+            outer: Inside {
+                phase: NONE,
+                children: 0,
+            },
+        }
+    }
+
+    fn begin(id: usize) -> Phase {
+        let outer = INSIDE.replace(Inside {
+            phase: id,
+            children: 0,
+        });
+        Phase {
+            id,
+            frame: lane_frame(),
+            began: ticks(),
+            outer,
+        }
+    }
+
+    /// This phase ends here and `id` begins, in the same place of the nesting.
+    #[inline]
+    pub(crate) fn next(&mut self, id: usize) {
+        if self.began == 0 {
+            return;
+        }
+        self.end();
+        *self = Phase::begin(id);
+    }
+
+    fn end(&mut self) {
+        if self.began == 0 {
+            return;
+        }
+        let total = ticks().saturating_sub(self.began);
+        let inside = INSIDE.replace(Inside {
+            phase: self.outer.phase,
+            children: self.outer.children + total,
+        });
+        SLOTS.add(
+            self.frame,
+            LP_SELF + self.id,
+            total.saturating_sub(inside.children),
+        );
+        self.began = 0;
+    }
+}
+
+impl Drop for Phase {
+    #[inline]
+    fn drop(&mut self) {
+        if self.began != 0 {
+            self.end();
+        }
+    }
+}
+
+/// A wait of `took` ticks of `kind`, noted in lane frame `frame`, is the part of the phase the lane is in that it spent waiting
+/// (not the present path's wait, which is the whole of the present job with the phases of it inside; not the idle kinds,
+/// which are outside any phase).
+fn in_phase_wait(frame: u64, kind: usize, took: u64) {
+    let inside = INSIDE.get().phase;
+    if inside != NONE && kind != crate::host::waits::Wait::Present as usize {
+        SLOTS.add(frame, LP_WAIT + inside, took);
+    }
+}
+
 /// A stage of the host's present of `frame`: 0 the copy to the back buffer sent, 1 the swap chain's Present called,
 /// 2 it returned.
 pub(crate) fn host_present(frame: u64, stage: usize) {
@@ -460,6 +570,7 @@ pub(crate) fn lane_wait(kind: usize, who: usize, ns: u64) {
     if kind < math::WAIT_KINDS {
         SLOTS.add(frame, LW_KIND + kind, took);
     }
+    in_phase_wait(frame, kind, took);
     if ns >= LONG_WAIT_NS {
         EV.push(
             math::EV_LANE_WAIT,
@@ -566,10 +677,105 @@ pub(crate) fn line() {
     }
 }
 
+/// A bell that a thread waits for: rung any number of times while it is away, it answers once.
+struct Bell {
+    rung: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl Bell {
+    const fn new() -> Bell {
+        Bell {
+            rung: Mutex::new(false),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn ring(&self) {
+        *lock(&self.rung) = true;
+        self.ready.notify_one();
+    }
+
+    /// Whether it was rung since the last time (taken).
+    #[cfg(test)]
+    fn take(&self) -> bool {
+        std::mem::take(&mut *lock(&self.rung))
+    }
+
+    fn wait(&self) {
+        let mut rung = lock(&self.rung);
+        while !*rung {
+            rung = self.ready.wait(rung).unwrap_or_else(|e| e.into_inner());
+        }
+        *rung = false;
+    }
+}
+
+static BELL: Bell = Bell::new();
+
+/// Whether the trace's collector is run by a thread of its own and not by the lane (`VICTORY_CRIT_ASIDE`, on with the trace;
+/// `=0` runs it where the frame meter says its lines, on the lane, as the traces before it did).
+fn aside() -> bool {
+    static ASIDE: OnceLock<bool> = OnceLock::new();
+    *ASIDE.get_or_init(|| {
+        std::env::var("VICTORY_CRIT_ASIDE").is_ok_and(|v| v != "0")
+            || std::env::var_os("VICTORY_CRIT_ASIDE").is_none()
+    })
+}
+
+/// The frame meter's turn for the trace: [`line`], by a thread of its own (the collector walks every frame of the window
+/// and writes two files: work the lane should not do in the frames it is stamping; with `=0` it is the phase `crit_line`), or inline, as a phase
+/// of the lane, with `VICTORY_CRIT_ASIDE=0`.
+pub(crate) fn line_aside() {
+    if !on() {
+        return;
+    }
+    if !aside() {
+        let _collecting = phase(p::CRIT_LINE);
+        line();
+        return;
+    }
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-crit-line".into())
+            .spawn(|| {
+                loop {
+                    BELL.wait();
+                    line();
+                }
+            });
+    });
+    BELL.ring();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::waits::{Wait, Who};
+
+    #[test]
+    fn a_bell_rung_while_the_thread_is_away_answers_once() {
+        let bell = Bell::new();
+        assert!(!bell.take());
+        bell.ring();
+        bell.ring();
+        assert!(bell.take());
+        assert!(!bell.take());
+        // A thread that waits is let go by the ring, and the bell is quiet again.
+        let bell = std::sync::Arc::new(Bell::new());
+        let waiting = {
+            let bell = bell.clone();
+            std::thread::spawn(move || bell.wait())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        bell.ring();
+        waiting.join().unwrap();
+        assert!(!bell.take());
+        // One rung before the wait is not lost.
+        bell.ring();
+        bell.wait();
+    }
 
     #[test]
     fn nanoseconds_become_ticks_at_the_counters_rate() {
@@ -625,12 +831,58 @@ mod tests {
     }
 
     #[test]
+    fn a_phase_takes_its_own_time_and_leaves_the_time_of_the_phases_inside_it_to_them() {
+        // (The trace is off in the tests: the gate of `phase` is not passed, the phases are begun by hand, in lane frame 1.)
+        SLOTS.open(1);
+        let (began, ms) = (ticks(), |t: u64| t as f64 * 1000.0 / freq() as f64);
+        let mut outer = Phase::begin(p::STEPS);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        let mut inner = Phase::begin(p::FLUSH);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        // A wait in the inner phase, one of the present path's (not counted), one in the outer after the inner is over.
+        in_phase_wait(1, crate::host::waits::Wait::Heaps as usize, 7);
+        in_phase_wait(1, crate::host::waits::Wait::Present as usize, 1000);
+        inner.next(p::SNAP);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        drop(inner);
+        in_phase_wait(1, crate::host::waits::Wait::Flights as usize, 5);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        outer.next(p::JOB);
+        drop(outer);
+        let all = ms(ticks() - began);
+        let v = SLOTS.read(1).unwrap();
+        let (steps, flush, snap, job) = (
+            ms(v[LP_SELF + p::STEPS]),
+            ms(v[LP_SELF + p::FLUSH]),
+            ms(v[LP_SELF + p::SNAP]),
+            ms(v[LP_SELF + p::JOB]),
+        );
+        // Each is its own time: what was slept in it, and not what was slept in the phases inside it.
+        assert!(steps >= 4.0 && steps < 4.0 + 4.0, "steps {steps}");
+        assert!(flush >= 2.5 && flush < 2.5 + 4.0, "flush {flush}");
+        assert!(snap >= 1.5 && snap < 1.5 + 4.0, "snap {snap}");
+        assert!(job < 2.0, "job {job}");
+        // They add up to the time the outer one was open: nothing is counted twice, nothing is lost.
+        assert!(steps + flush + snap + job <= all + 0.01, "{all}");
+        assert!(steps + flush + snap + job >= all - 3.0, "{all}");
+        // The waits went to the phase the lane was in.
+        assert_eq!(v[LP_WAIT + p::FLUSH], 7);
+        assert_eq!(v[LP_WAIT + p::STEPS], 5);
+        assert_eq!(v[LP_WAIT + p::SNAP], 0);
+        // Out of every phase, a wait is no phase's.
+        in_phase_wait(1, crate::host::waits::Wait::Heaps as usize, 9);
+        assert_eq!(SLOTS.read(1).unwrap()[LP_WAIT + p::FLUSH], 7);
+    }
+
+    #[test]
     fn off_nothing_is_stamped_and_the_hooks_are_free_to_call() {
         // (The variable is not set in the tests.)
         if on() {
             return;
         }
         assert_eq!(now(), 0);
+        drop(phase(p::STEP));
+        phase(p::SEND).next(p::NOTE);
         assert_eq!(recording_born(), (0, 0));
         assert_eq!(lane_job(), (0, 0));
         drop(submit());
@@ -642,6 +894,7 @@ mod tests {
         fence_ask(1, 2, 3);
         title_present(5);
         title_present_ret(5, 10);
+        line_aside();
         lane_wait(8, 0, 1_000_000);
         card_sent(1);
         assert_eq!(title_frame(), 1);

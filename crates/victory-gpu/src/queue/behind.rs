@@ -701,6 +701,7 @@ impl<W: Work> Lane<W> {
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
+        let mut phase = crate::crit::phase(crate::crit::p::STEP);
         // Each queue's first entry, oldest first.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
@@ -788,7 +789,9 @@ impl<W: Work> Lane<W> {
         DOING.set(true);
         entry.what.seen(entry.queue);
         let stamped = crate::crit::lane_job();
+        phase.next(crate::crit::p::JOB);
         entry.what.go(forced);
+        phase.next(crate::crit::p::STEP);
         crate::crit::lane_job_end(stamped);
         DOING.set(false);
         AHEAD.with(|a| a.borrow_mut().take());

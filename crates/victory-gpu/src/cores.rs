@@ -112,6 +112,10 @@ pub(crate) enum Role {
 /// Sets the calling thread's priority for its `role` (`VICTORY_THREAD_PRIORITY`).
 pub(crate) fn prioritize(what: &str, role: Role) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    // (The helpers of the lane keep small blocks in a list of their own while `VICTORY_LANE_ALLOC` is on.)
+    if matches!(role, Role::Helper) {
+        crate::lane7::adopt_this_thread();
+    }
     let Some(level) = priority_for(priority_stage(), role) else {
         return;
     };

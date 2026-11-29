@@ -471,6 +471,7 @@ impl<W: Work> Lane<W> {
                 (state.asked, state.next)
             };
             crate::sched::lane_sync();
+            crate::lane7::lane_sync();
             self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
@@ -1347,6 +1348,7 @@ fn started() -> bool {
             crate::threadcpu::register("submit");
             crate::host::waits::this_is_the_lane();
             crate::sched::this_is_the_lane();
+            crate::lane7::adopt_this_thread();
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {

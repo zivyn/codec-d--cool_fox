@@ -551,7 +551,7 @@ fn alias_writers_landings_and_refreshes_never_lose_a_write() {
         for round in 0..rounds {
             // What the writers had done before the refresh begins.
             let before: Vec<u32> = floors.iter().map(|f| f.load(Ordering::Acquire)).collect();
-            let found = world.refresh(&mut random, true, |w, ranges, held| {
+            let found = world.refresh(&mut random, false, |w, ranges, held| {
                 w.find(ranges, held, |word, copy, _| {
                     let column = (word - w.g) % 32 / 4;
                     (column == 1 || column == 2) && copy < before[(word - w.g) / 4]

@@ -6,8 +6,13 @@
 //! where it would have waited for the device to be reset.
 //!
 //! The counters are the waves' own, so a barrier is reached the same number of times by every
-//! wave or the wait gives up: waves that left the program, or that went another way, are found
-//! out where the hardware's barrier would have counted them as arrived (or hung).
+//! wave or the wait gives up: waves that went another way (they wait at another barrier, or at
+//! none and are not gone) are found out where the hardware's barrier would hang. A wave that LEFT
+//! the program (every lane of it ended: the program's own early-outs, a loop's limit, the guard's
+//! own give-ups) counts as arrived at every barrier after it, as it does for the hardware's
+//! barrier (observed: the title's own programs leave before barriers the others reach and run;
+//! the first pilot row of the guard, which did not count them, spent 2^18 rounds of waiting in
+//! each of those barriers and ended the waiting waves with a note for programs that were fine).
 
 use super::super::hang::{self, kind};
 use super::*;
@@ -17,15 +22,39 @@ use super::*;
 pub(super) struct GuardState {
     pub cfg: hang::Guard,
     /// The first of the shared-memory dwords of the guard: one counter for each host wave, the
-    /// next wave's number, and a dword that takes what threads past the counters write.
+    /// next wave's number, one count of the lanes that left for each host wave, and a dword that
+    /// takes what threads past the counters write.
     pub base: u32,
     /// The host waves of the group.
     pub waves: u32,
 }
 
-/// The dwords of shared memory the guard needs for a group of `threads`, if it can be in force.
+/// The lanes of a host wave (the guard is for groups of whole waves).
+const WAVE_LANES: u32 = 32;
+
+/// What the counter of a wave holds once every lane of it has left the program: above every number
+/// of barriers a wave can arrive at, so that no one waits for it any more.
+const GONE: u32 = 0x4000_0000;
+
+impl GuardState {
+    /// The dword of the lanes' count: `left() + wave`.
+    fn left(&self) -> u32 {
+        self.base + self.waves + 1
+    }
+
+    /// The dword that takes what is written where no counter is meant.
+    fn sink(&self) -> u32 {
+        self.base + 2 * self.waves + 1
+    }
+}
+
+/// The dwords of shared memory the guard needs for a group of `threads`, if it can be in force:
+/// the counters, the next number, the counts of the lanes that left, a sink. (Groups of whole
+/// waves only, and with threads enough to zero them in the entry.)
 pub(super) fn dwords(threads: u32) -> Option<u32> {
-    (hang::guard().is_some() && (1..=1024).contains(&threads)).then(|| threads.div_ceil(32) + 2)
+    let waves = threads.div_ceil(WAVE_LANES);
+    (hang::guard().is_some() && (1..=1024).contains(&threads) && threads % WAVE_LANES == 0 && threads > 2 * waves)
+        .then(|| 2 * waves + 2)
 }
 
 impl<'a> Lower<'a> {
@@ -61,9 +90,9 @@ impl<'a> Lower<'a> {
         let lds = self.s.lds();
         let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
-        let n = self.s.m.i32(g.waves + 1);
+        let n = self.s.m.i32(2 * g.waves + 1);
         let mine = self.s.m.cmp(e, pred::IULT, flat, n);
-        let sink = self.s.m.i32(g.waves + 1);
+        let sink = self.s.m.i32(2 * g.waves + 1);
         let at = self.s.m.select(e, mine, flat, sink);
         let first = self.s.m.i32(g.base);
         let at = self.s.m.bin(e, Bin::Add, first, at);
@@ -114,8 +143,10 @@ impl<'a> Lower<'a> {
             self.s.op(at, "barrier", Attr::NoDuplicate, void, 80, &[m]);
         }
         let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        // (the wave arrives once, by its first lane that is still running: lane 0 may be gone)
         let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
-        let is_first = self.s.m.cmp(at, pred::EQ, lane, zero);
+        let first = self.s.op(at, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lane]);
+        let is_first = self.s.m.cmp(at, pred::EQ, lane, first);
         let inc = self.s.m.select(at, is_first, one, zero);
         let base = self.s.m.i32(g.base);
         let index = self.s.m.bin(at, Bin::Add, base, wave);
@@ -160,6 +191,33 @@ impl<'a> Lower<'a> {
         if fence != 0 {
             let m = self.s.m.i32(fence);
             self.s.op(at, "barrier", Attr::NoDuplicate, void, 80, &[m]);
+        }
+    }
+
+    /// With the guard, in every block that ends the program (the program's own ends, a loop's
+    /// limit, the guard's give-ups): each lane that leaves counts itself out, and the last of a
+    /// wave to go sets the wave's counter above every number of barriers, so that the waves that
+    /// wait at a barrier do not wait for a wave that is gone, as the hardware's barrier does not.
+    /// Called when the program is made.
+    pub(super) fn guard_mark_exits(&mut self) {
+        let (Some(g), Some(wave)) = (self.guard, self.guard_wave) else { return };
+        let lds = self.s.lds();
+        for b in self.s.m.exit_blocks() {
+            let one = self.s.m.i32(1);
+            let left = self.s.m.i32(g.left());
+            let at = self.s.m.bin(b, Bin::Add, left, wave);
+            let p = self.s.m.element(b, lds, at);
+            let old = self.s.m.atomic(b, Rmw::Add, p, one);
+            let now = self.s.m.bin(b, Bin::Add, old, one);
+            let all = self.s.m.i32(WAVE_LANES);
+            let last = self.s.m.cmp(b, pred::EQ, now, all);
+            let counters = self.s.m.i32(g.base);
+            let mine = self.s.m.bin(b, Bin::Add, counters, wave);
+            let sink = self.s.m.i32(g.sink());
+            let target = self.s.m.select(b, last, mine, sink);
+            let p = self.s.m.element(b, lds, target);
+            let gone = self.s.m.i32(GONE);
+            self.s.m.atomic(b, Rmw::Or, p, gone);
         }
     }
 

@@ -2049,11 +2049,11 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.
     calls::timed(calls::Phase::Noted, || shown_mut().note(base, len, &slice));
-    calls::timed(calls::Phase::Told, || {
-        // New contents, read-write: the GPU side's copies no longer guard it.
-        victory_gpu::title_memory_remapped(base, len);
-        // What the range shows now, for the GPU side's in-place census.
-        victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    // New contents, read-write: the GPU side's copies no longer guard it.
+    calls::timed(calls::Phase::Told, || victory_gpu::title_memory_remapped(base, len));
+    // What the range shows now, for the GPU side's in-place census.
+    calls::timed(calls::Phase::Viewed, || {
+        victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64)
     });
     physical.views.insert(base, (len, slice));
     true

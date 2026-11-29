@@ -64,13 +64,16 @@ pub(super) enum Phase {
     Readers,
     /// The host's calls (unmap, split, map, commit).
     Host,
-    /// Telling the GPU side what changed (`victory_gpu::title_memory_*`).
+    /// Telling the GPU side what changed (`victory_gpu::title_memory_unmapping`, `_splitting`, `_remapped`).
     Told,
+    /// Telling the GPU side what a view shows now (`victory_gpu::title_memory_view`, which opens the guards of the same
+    /// bytes at other views).
+    Viewed,
     /// Noting what the title sees ([`Shown`]), the lock of it included.
     Noted,
 }
 
-const PH: usize = 5;
+const PH: usize = 6;
 
 thread_local! {
     /// The kind of call this thread is in (`Kind as u8`), 255 for none.
@@ -308,7 +311,7 @@ fn phases_line(w: &Window) -> String {
 
 /// Where the title thread's time in each kind of call went (ms), and what was answered as nothing and what came back.
 fn by_phase_line(w: &Window) -> String {
-    let names = ["physical wait", "readers' wait", "host", "told", "noted"];
+    let names = ["physical wait", "readers' wait", "host", "told", "viewed", "noted"];
     let kinds: Vec<String> = KINDS
         .iter()
         .enumerate()

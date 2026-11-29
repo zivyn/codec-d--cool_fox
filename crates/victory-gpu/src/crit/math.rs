@@ -45,7 +45,7 @@ pub const GROUP_NAMES: [&str; GROUPS] = [
 /// The phases of the lane's work that are stamped (`crit::phase`): where in a frame the lane's own time goes. Each is the
 /// time between its stamps with the phases nested in it taken out (a phase that calls another does not count it twice),
 /// so the phases of a frame add up to the lane's time in jobs and steps.
-pub const PHASES: usize = 34;
+pub const PHASES: usize = 43;
 pub mod p {
     /// The lane's choosing of the entry to do (the heads of the queues, what follows it that goes along, the look ahead).
     pub const STEP: usize = 0;
@@ -112,6 +112,27 @@ pub mod p {
     /// The trace's own collector (`crit::line`, said with the frame meter's lines: the cost of the tracing itself, inside
     /// the meter's phase on the lane).
     pub const CRIT_LINE: usize = 33;
+    /// The lane's joins with the kept threads, by the place that gave them the work (`host::waits::Site`): the time the
+    /// lane spent at each with the jobs it took itself, and the part of it that was a wait (`lpw_`). They are inside the
+    /// phase that called them, which loses that time.
+    /// The refreshes in front of the steps.
+    pub const KEPT_FRONT: usize = 34;
+    /// The refreshes of the copies shaders are given, ahead of the steps.
+    pub const KEPT_AHEAD: usize = 35;
+    /// The flush of the pending refreshes at a title copy (the range it writes is known).
+    pub const KEPT_FLUSH_COPY: usize = 36;
+    /// The flush at a step of ours that writes title memory (no range).
+    pub const KEPT_FLUSH_RUN: usize = 37;
+    /// The other flushes (the end of a submission's steps, the batch's own).
+    pub const KEPT_FLUSH_END: usize = 38;
+    /// What goes up to the card, taken out of the copies' CPU sides (`send::take`).
+    pub const KEPT_SEND: usize = 39;
+    /// The slots of the steps done on the card.
+    pub const KEPT_CARD: usize = 40;
+    /// The title's bytes put in under flights' writes.
+    pub const KEPT_STALE: usize = 41;
+    /// The snapshots of ranges shaders may write.
+    pub const KEPT_SNAP: usize = 42;
 }
 
 /// The names of the phases, for the columns (`lp_<name>_us`, `lpw_<name>_us`) and the summary line.
@@ -150,6 +171,15 @@ pub const PHASE_NAMES: [&str; PHASES] = [
     "sweep_texture",
     "sweep_resource",
     "crit_line",
+    "kept_front",
+    "kept_ahead",
+    "kept_flush_copy",
+    "kept_flush_run",
+    "kept_flush_end",
+    "kept_send",
+    "kept_card",
+    "kept_stale",
+    "kept_snap",
 ];
 
 /// The first idle kind of `host::waits::Wait`.
@@ -864,7 +894,7 @@ mod tests {
         assert!(h.contains(",lw_card_us,"));
         assert!(h.contains(",lk_flights_us,"));
         assert!(h.contains(",lp_step_us,") && h.contains(",lp_present_meter_us,"));
-        assert!(h.contains(",lpw_flights_us,") && h.ends_with(",lpw_crit_line_us"));
+        assert!(h.contains(",lpw_flights_us,") && h.ends_with(",lpw_kept_snap_us"));
         assert_eq!(unit(T_RET), Unit::Stamp);
         assert_eq!(unit(W_ROOM), Unit::Span);
         assert_eq!(unit(SUBMITS), Unit::Count);
@@ -910,6 +940,15 @@ mod tests {
             (p::SWEEP_TEXTURE, "sweep_texture"),
             (p::SWEEP_RESOURCE, "sweep_resource"),
             (p::CRIT_LINE, "crit_line"),
+            (p::KEPT_FRONT, "kept_front"),
+            (p::KEPT_AHEAD, "kept_ahead"),
+            (p::KEPT_FLUSH_COPY, "kept_flush_copy"),
+            (p::KEPT_FLUSH_RUN, "kept_flush_run"),
+            (p::KEPT_FLUSH_END, "kept_flush_end"),
+            (p::KEPT_SEND, "kept_send"),
+            (p::KEPT_CARD, "kept_card"),
+            (p::KEPT_STALE, "kept_stale"),
+            (p::KEPT_SNAP, "kept_snap"),
         ];
         assert_eq!(ids.len(), PHASES);
         for (id, name) in ids {

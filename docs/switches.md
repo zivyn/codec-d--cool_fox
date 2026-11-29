@@ -210,6 +210,7 @@ switch is read.
 | `VICTORY_JOIN_WAITS` | off | yes | Takes along a part behind a wait met in a way not seen before. |
 | `VICTORY_JOIN_WIDE_MB` | off | yes | Joins parts whose upload fills read up to this many MiB; 0 refuses such parts. |
 | `VICTORY_KEEP_SHOWN` | 1 | no | When a slot gets a view of another texture: 0 show nothing, 1 keep a similar one, 2 any same-dimension one. |
+| `VICTORY_KEPT_PARTIAL_FLUSH` | off | yes | A title copy of a submission's steps does first only the pending refreshes of copies that read a page it writes; the others stay pending for the next flush that needs them (a copy over them, a copy given to shaders, a step that writes title memory where is not known, the end of the steps). |
 | `VICTORY_KEY_LANES` | on (=0 turns off) | yes | A table's key (the hash of its descriptors' records, per draw) is hashed apart for each record, four at a time, not as one chain of multiplications; same tables found. |
 | `VICTORY_LAND_AHEAD` | on (=0 turns off) | yes | The landing merge asks for its bytes ahead (the card's, the copy's, title memory: 1 KiB in front, and the head of the next piece); same bytes, fewer stalls. |
 | `VICTORY_LAND_ASIDE` | on (=0 turns off) | yes | Lands a submission's lists aside, on another thread, saving time on the submitting thread. |
@@ -561,6 +562,7 @@ translation of shaders.
 | `VICTORY_KEEP_LOOP_SKIPS` | on (=0 turns off) | flag | yes |  |  | Keeps the early-outs and skips over loops in the translated shader. |
 | `VICTORY_KEEP_REMARK` | on (=0 turns off) | flag |  |  |  | Re-marks snapshot copies as current again after they are used; =0 turns that off. |
 | `VICTORY_KEEP_SHOWN` | 1 | number |  | live |  | When a slot gets a view of another texture: 0 show nothing, 1 keep a similar one, 2 any same-dimension one. |
+| `VICTORY_KEPT_PARTIAL_FLUSH` | off | flag |  | live |  | A title copy flushes only the pending refreshes that read a page it writes; the others stay pending. |
 | `VICTORY_KEEP_SNAPSHOTS` | on (=0 turns off) | flag |  |  |  | Keeps snapshots of declared memory ranges between submissions instead of taking each afresh. |
 | `VICTORY_KEEP_SNAPSHOTS_MB` | 1024 | number |  |  |  | Megabytes of snapshots kept between submissions. |
 | `VICTORY_KEEP_VIEWS` | on (=0 turns off) | flag |  |  |  | Keeps a replaced view alive until its use ends instead of nulling it at once. |

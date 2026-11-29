@@ -91,11 +91,12 @@ impl Random {
     }
 }
 
+/// One submission at a time, as the lane prepares them (the asking is one for the process).
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Prepares as a submission does: one asking for all the ranges, the
 /// refreshes in several flushes, the asking's end.
 fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
-    // One at a time, as submissions are.
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
     crate::watch::ask_once(&asked);
@@ -171,6 +172,142 @@ fn refreshed_ranges_hold_title_memory() {
             assert!(same, "round {round}: {at:#x}+{n:#x} of a copy at {start:#x}; first byte {}", byte(*at));
         }
     }
+}
+
+/// A submission's refreshes and title copies in a random order (`Batch::flush_over`, `VICTORY_KEPT_PARTIAL_FLUSH`): a
+/// title copy does first only the pending refreshes that read a page it writes, and the others stay pending. Each range a
+/// refresh was added for holds, at the end, the title memory of the moment the whole flush (every pending refresh at every
+/// copy) would have read it; what is left pending after a copy is exactly the copies whose pending range shares no page
+/// with it, in the order they were, with a table that says where each is; the end's flush leaves none; and nothing waits
+/// for what does not come (the test ends: the flushes join their jobs on the kept threads, `wide_each_by_copy_by`).
+#[test]
+fn a_title_copy_flushes_only_the_refreshes_of_its_pages() {
+    const LEN: usize = 24 * PAGE;
+    let rounds: usize = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let mut random = Random(0xC0FF_EE00_1234_5678);
+    let region = title(LEN, false);
+    let mut copies = Vec::new();
+    for from in [0, 2 * PAGE + 100, 5 * PAGE, 9 * PAGE + 4000, 13 * PAGE, 15 * PAGE + 17, 17 * PAGE + 9, 20 * PAGE, 22 * PAGE + 7] {
+        let len = (PAGE / 2 + random.below(PAGE)).min(LEN - from);
+        let data = memory(len);
+        copies.push((Shadow::unbacked((region + from) as u64, data, len as u64, false), data));
+    }
+    let key = |shadow: &Arc<Shadow>| Arc::as_ptr(shadow) as usize;
+    let byte = |at: usize| unsafe { (at as *const u8).read_volatile() };
+    enum Op {
+        Add(usize, usize, usize),
+        Copy(usize, usize),
+    }
+    let (mut left_pending, mut copies_done) = (0usize, 0usize);
+    for round in 0..rounds {
+        // What the title wrote before the submission.
+        for _ in 0..random.below(4) {
+            let at = region + random.below(LEN - 64);
+            for i in 0..1 + random.below(60) {
+                unsafe { ((at + i) as *mut u8).write_volatile(random.below(256) as u8) };
+            }
+        }
+        let mut ops = Vec::new();
+        for _ in 0..4 + random.below(12) {
+            if random.below(3) < 2 {
+                let c = random.below(copies.len());
+                let (start, len) = copies[c].0.span();
+                let (start, len) = (start as usize, len as usize);
+                let from = if random.below(2) == 0 { 0 } else { random.below(len) };
+                let n = if random.below(2) == 0 { len - from } else { 1 + random.below((len - from).min(3000)) };
+                ops.push(Op::Add(c, start + from, n));
+            } else {
+                let n = 1 + random.below(if random.below(4) == 0 { 20_000 } else { 300 });
+                ops.push(Op::Copy(region + random.below(LEN - n), n));
+            }
+        }
+        let asked: Vec<(usize, usize)> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Add(c, at, n) if !copies[*c].0.unwatched() => Some((*at, at + n)),
+                _ => None,
+            })
+            .collect();
+        for partial in [false, true] {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            crate::watch::ask_once(&asked);
+            let mut batch = Batch::default();
+            // The whole flush: what each add reads, and when it would have (at the next copy, or the end).
+            let mut waiting: Vec<(usize, usize, usize)> = Vec::new();
+            let mut want: Vec<(usize, usize, usize, Vec<u8>)> = Vec::new();
+            // The partial flush: what is pending, by copy, from the lowest byte to the highest.
+            let mut pending: Vec<(usize, usize, usize)> = Vec::new();
+            for op in &ops {
+                match *op {
+                    Op::Add(c, at, n) => {
+                        batch.add(&copies[c].0, at, n);
+                        waiting.push((c, at, n));
+                        match pending.iter_mut().find(|p| p.0 == c) {
+                            Some(p) => (p.1, p.2) = (p.1.min(at), p.2.max(at + n)),
+                            None => pending.push((c, at, at + n)),
+                        }
+                    }
+                    Op::Copy(dst, n) => {
+                        copies_done += 1;
+                        for (c, at, n) in waiting.drain(..) {
+                            want.push((c, at, n, (0..n).map(|i| byte(at + i)).collect()));
+                        }
+                        if partial {
+                            batch.flush_over(dst, n);
+                            batch.forget_ahead(None);
+                            batch.textures.clear();
+                            pending.retain(|p| !crate::host::waits::pages_overlap(p.1, p.2, dst, dst + n));
+                            // (The order they were in.)
+                            let now: Vec<(usize, usize, usize)> = batch
+                                .refreshes
+                                .iter()
+                                .map(|(s, a, b)| (copies.iter().position(|c| Arc::ptr_eq(&c.0, s)).unwrap(), *a, *b))
+                                .collect();
+                            assert_eq!(now, pending, "round {round}: what is left pending after a copy of {dst:#x}+{n:#x}");
+                            assert_eq!(batch.index.len(), batch.refreshes.len(), "the table says where each is");
+                            for (i, (shadow, ..)) in batch.refreshes.iter().enumerate() {
+                                assert_eq!(batch.index.get(&key(shadow)), Some(&i));
+                            }
+                            left_pending += batch.refreshes.len();
+                        } else {
+                            batch.title_written_at(dst, n);
+                            assert!(batch.refreshes.is_empty(), "the whole flush leaves none");
+                        }
+                        for i in 0..n {
+                            unsafe { ((dst + i) as *mut u8).write_volatile(random.below(256) as u8) };
+                        }
+                        crate::watch::wrote(dst, n);
+                    }
+                }
+            }
+            batch.flush();
+            assert!(batch.refreshes.is_empty() && batch.index.is_empty());
+            crate::watch::ask_once_end();
+            for (c, at, n) in waiting.drain(..) {
+                want.push((c, at, n, (0..n).map(|i| byte(at + i)).collect()));
+            }
+            // Each byte holds what the last add that covered it read, in the order of the whole flush.
+            let mut expected: Vec<Vec<Option<u8>>> = copies.iter().map(|c| vec![None; c.0.span().1 as usize]).collect();
+            for (c, at, n, bytes) in &want {
+                let start = copies[*c].0.span().0 as usize;
+                for i in 0..*n {
+                    expected[*c][at - start + i] = Some(bytes[i]);
+                }
+            }
+            for (c, bytes) in expected.iter().enumerate() {
+                let start = copies[c].0.span().0 as usize;
+                for (i, want) in bytes.iter().enumerate() {
+                    if let Some(want) = want {
+                        // SAFETY: the copy's memory, `bytes.len()` long; the refreshes are done.
+                        let got = unsafe { copies[c].1.add(i).read_volatile() };
+                        assert_eq!(got, *want, "round {round}, partial {partial}: copy {c} at {:#x}", start + i);
+                    }
+                }
+            }
+        }
+    }
+    // (That it was tried: refreshes were left pending.)
+    assert!(copies_done > 0 && left_pending > 0, "{copies_done} copies, {left_pending} refreshes left pending");
 }
 
 /// A copy in the card's memory, with the card's side and the sends to it

@@ -47,6 +47,8 @@ mod by_copy_tests;
 #[cfg(test)]
 mod pieces_tests;
 #[cfg(test)]
+mod refresh3_tests;
+#[cfg(test)]
 mod refresh_tests;
 #[cfg(test)]
 mod batch;

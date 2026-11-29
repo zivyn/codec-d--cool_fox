@@ -952,12 +952,25 @@ impl Batch {
         let mut copies = scratch::Lean::of(&COPIES, self.lean);
         let mut due = Vec::new();
         let mut touches = scratch::Lean::of(&TOUCHES, self.lean);
+        // (`VICTORY_REFRESH_PREFETCH`: the lines of the copy a few steps ahead, which the prune that follows reads.)
+        let prefetch = crate::refresh3::prefetch_on();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
                 touches.push(Touch::Part);
             }
             let mut last = 0;
-            for step in &list.deferred().copies {
+            let mut asked_for = 0;
+            let deferred = list.deferred();
+            for (at_step, step) in deferred.copies.iter().enumerate() {
+                if prefetch
+                    && let Some(Step::Refresh(ahead, ..)) = deferred.copies.get(at_step + crate::refresh3::STEPS_AHEAD)
+                {
+                    let key = std::sync::Arc::as_ptr(ahead) as usize;
+                    if key != asked_for {
+                        ahead.prefetch_gate();
+                        asked_for = key;
+                    }
+                }
                 match step {
                     Step::Refresh(shadow, at, len) => {
                         #[cfg(feature = "diagnostics")]
@@ -1038,7 +1051,8 @@ impl Batch {
         let pruned = pass.spans.len() > FEW;
         let spans: Vec<_> = if pruned {
             let all = pass.spans.len();
-            let kept = unnoted_spans(&pass.copies, &pass.spans, self.lean);
+            let prune = crate::refresh3::Prune::read();
+            let kept = if prune.on() { crate::refresh3::unnoted(&pass.copies, &pass.spans, self.lean, prune) } else { unnoted_spans(&pass.copies, &pass.spans, self.lean) };
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - kept.len()) as u64, Ordering::Relaxed);
             kept.into_iter().map(|i| (pass.copies[pass.spans[i].0 as usize].clone(), pass.spans[i].1, pass.spans[i].2)).collect()
@@ -1081,6 +1095,8 @@ impl Batch {
         const FEW: usize = 256;
         let mut spans = spans;
         let spans_in = spans.len();
+        // (`VICTORY_REFRESH_PRUNE`, `VICTORY_REFRESH_PREFETCH`: read once, for the whole flush.)
+        let prune = crate::refresh3::Prune::read();
         #[cfg(feature = "diagnostics")]
         let mut lap = std::time::Instant::now();
         if spans.len() > FEW && !pruned {
@@ -1088,7 +1104,11 @@ impl Batch {
             // touched since, need no thread (nor asking ahead).
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            retain_unnoted(&mut spans, self.lean);
+            if prune.on() {
+                crate::refresh3::retain_spans(&mut spans, self.lean, prune, |shadow, from, to| shadow.nothing_new_noted(from, to - from));
+            } else {
+                retain_unnoted(&mut spans, self.lean);
+            }
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
@@ -1096,7 +1116,11 @@ impl Batch {
         if !many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if prune.on() {
+                crate::refresh3::retain_spans(&mut spans, self.lean, prune, |shadow, from, to| shadow.nothing_new(from, to - from));
+            } else {
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
@@ -1361,13 +1385,19 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
+        // (`VICTORY_REFRESH_PRUNE`, `VICTORY_REFRESH_PREFETCH`: read once, for the whole flush.)
+        let prune = crate::refresh3::Prune::read();
         #[cfg(feature = "diagnostics")]
         let mut lap = std::time::Instant::now();
         if light && self.refreshes.len() > FEW {
             // (As in `refresh_front`.)
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            retain_unnoted(&mut self.refreshes, self.lean);
+            if prune.on() {
+                crate::refresh3::retain_spans(&mut self.refreshes, self.lean, prune, |shadow, from, to| shadow.nothing_new_noted(from, to - from));
+            } else {
+                retain_unnoted(&mut self.refreshes, self.lean);
+            }
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
@@ -1375,7 +1405,11 @@ impl Batch {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if prune.on() {
+                crate::refresh3::retain_spans(&mut self.refreshes, self.lean, prune, |shadow, from, to| shadow.nothing_new(from, to - from));
+            } else {
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);

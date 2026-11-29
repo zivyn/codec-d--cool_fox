@@ -30,6 +30,7 @@ use current::Current;
 mod overlap;
 mod own;
 pub(crate) mod patch;
+mod prefetch;
 mod promote;
 mod rearm;
 mod small;
@@ -5874,7 +5875,7 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
-        self.looked.store(crate::frame::current() + 1, Ordering::Relaxed);
+        self.note_looked();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5928,7 +5929,7 @@ impl Shadow {
         if self.place.is_some() {
             return true;
         }
-        self.looked.store(crate::frame::current() + 1, Ordering::Relaxed);
+        self.note_looked();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {

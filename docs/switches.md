@@ -234,6 +234,7 @@ switch is read.
 | `VICTORY_LOCK_ASIDE` | off | yes | The tables the recording threads read all at once (loose windows of shadow memory, staging buffers of textures, placed textures) are made to grow with their lock let go, a claim on the key in its place; the queue of retired host resources is one per thread. Off: made under the lock, one queue. |
 | `VICTORY_LOCK_STATS` | off | no | Counts how often each global lock was taken and waited for, and for how long, in a line every 5 s (with the memory calls'). |
 | `VICTORY_MAPPING_STRIPES` | off | no | The readers' lock of title memory in stripes by address: a read in place and a change of mapping wait for each other only where their bytes can meet. Live in the A/B (perf/map1: while it is named, a change holds both locks). |
+| `VICTORY_EXPOSURE_BIAS` | unset (the title's own) | no | A number of stops from -4 to 4 added to both limits of the title's exposure value (its exposure pass pins them both at -5.5 in the cell), so a pinned exposure moves by exactly that. Live in the A/B; unset or 0 leaves the title's own (EXPO4: the sun-lit surfaces the ambient gain cannot reach). |
 | `VICTORY_LUX` | unset (the title's own) | no | A value from 1 to 1024 forced as the target of the title's lux block (its luminance passes and its composite's bloom scale read it); unset leaves the title's own range. |
 | `VICTORY_MAKE_ASIDE` | on (=0 turns off) | yes | Makes a buffer's copy aside from its lock; =0 makes it under the lock. |
 | `VICTORY_METER_ASIDE` | on (=0 turns off) | yes | The frame meter's lines (every second and every fifth, ~14 and ~25 ms of the thread that presents, 1.4 ms a frame of the lane's critical path in CRIT-D1) are said by a thread of ours, not by the lane (perf/crit2). On since integ/validation-37 (rule 14): CRIT2-M1 on the game, display -2.31 +-0.86 ms/frame, 95th percentile -12 ms. |
@@ -688,6 +689,7 @@ translation of shaders.
 | `VICTORY_LOOP_LIMITS` | off | list | yes |  |  | Table of per-program, per-stage iteration limits for translated loops. |
 | `VICTORY_LOOP_NOTES` | off | flag | yes |  |  | Translated loops that hit their iteration limit leave a note in the faults buffer. |
 | `VICTORY_LOOP_WHY` | off | flag | yes |  |  | Prints one stderr line per translated loop, saying why it has its limit. |
+| `VICTORY_EXPOSURE_BIAS` | unset | number |  | live |  | A number of stops from -4 to 4 added to both limits of the title's exposure value; unset or 0 leaves the title's own. |
 | `VICTORY_LUX` | unset | number |  | live |  | A value from 1 to 1024 forced as the target of the title's lux block; unset leaves the title's own range. |
 | `VICTORY_MAKE_ASIDE` | on (=0 turns off) | flag |  | live |  | Makes a buffer's copy aside from its lock; =0 makes it under the lock. |
 | `VICTORY_MAPPED_BY_PAGE` | off | flag |  |  |  | Reads which pages of a texture are mapped by page, without the walk. |

@@ -68,6 +68,9 @@ pub(crate) struct Shader {
     /// Whether it is the program that moves the title's lux block (`crate::lux`).
     #[cfg(windows)]
     pub(crate) lux: bool,
+    /// Whether it is the title's exposure pass (`crate::exposure`).
+    #[cfg(windows)]
+    pub(crate) exposure: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// What its code stores to buffers, by descriptor ([`Shader::footprint`]), made when first asked.
@@ -131,6 +134,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 lux: stage == "compute" && crate::lux::program(bytes),
+                #[cfg(windows)]
+                exposure: stage == "pixel" && crate::exposure::program(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]

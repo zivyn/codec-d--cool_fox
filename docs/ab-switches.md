@@ -547,3 +547,7 @@ changes hands is told written at the next asking whole (`watch/private.rs`, `tit
 | switch | read by | what a flip changes | tests |
 |---|---|---|---|
 | `VICTORY_WATCH2` (`=<n>`; name it with its value, `VICTORY_AB=10,VICTORY_WATCH2=3`) | `watch::private::level` | where the title's hot, unaliased view blocks are tracked: the kernel's dirty bit (B) or write faults and guards (A) | `watch::private_tests`, `xmem::private_tests` |
+
+## What fix/expo4 adds to the A/B (2026-11-29)
+
+One live entry in `ab/registry.rs` (`LIVE`): `VICTORY_EXPOSURE_BIAS=<stops, -4 to 4>` (`exposure::bias`, read at each draw of the title's exposure pass; A is the unset variable, no bias; B is the value, so name it with one: `VICTORY_AB=12,VICTORY_EXPOSURE_BIAS=0.35`). It adds the stops to both limits of the exposure value in the constants the pass reads (the title pins both at -5.5 in the cell), from the title's own value each time, never to its own earlier result. To flip it together with the ambient gain use the bundle: `VICTORY_AB=12,VICTORY_EXPOSURE_BIAS=0.35,VICTORY_AMBIENT_GAIN=1.2` with `VICTORY_AB_BUNDLE=1` (A: no bias and gain 1.6, B: both). The stand-in also says its gain in the log (`ambient stand-in: the light it puts in is multiplied by the gain`) at the start and at each change, so a run's log shows the gain that applied, in either mode.

@@ -4052,6 +4052,31 @@ impl State {
         }
     }
 
+    /// `VICTORY_EXPOSURE_BIAS` (`crate::exposure`): before the title's exposure pass draws, both limits of its exposure
+    /// value are moved by the bias, in the constants its pixel stage reads.
+    fn force_exposure(&self, p: &HostPipeline, bias: f32) {
+        let Some(stage) = p.stages.iter().find(|s| s.shader.stage == "pixel") else {
+            return;
+        };
+        for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table) {
+            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
+                continue;
+            };
+            let needs = crate::exposure::NEEDS;
+            if size >= needs && crate::texture::committed(address as *const u8, needs as usize) {
+                // SAFETY: the constants are committed title memory of at least NEEDS bytes.
+                if unsafe { crate::exposure::apply(address, bias) } {
+                    once!(bias, "VICTORY_EXPOSURE_BIAS: the limits of the title's exposure value are moved by the bias");
+                    return;
+                }
+            }
+        }
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
@@ -5112,6 +5137,12 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if let Some(bias) = crate::exposure::bias()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.stages.iter().any(|s| s.shader.exposure)
+        {
+            self.force_exposure(p, bias);
+        }
         if crate::streamline::hudless_wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }

@@ -61,6 +61,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_DSP_REVERB_LEVEL", Kind::Float),
     ("VICTORY_DYNAMIC_CHUNK", Kind::Count),
     ("VICTORY_EPOCH_TARGETED", Kind::Flag),
+    ("VICTORY_EXPOSURE_BIAS", Kind::Float),
     ("VICTORY_FAULT_AROUND", Kind::Count),
     ("VICTORY_FAULT_SPIN", Kind::Count),
     ("VICTORY_FOLD_VIEWS", Kind::Flag),

@@ -1858,9 +1858,9 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let size = layout.bytes_from(from) as usize;
     // `VICTORY_UPLOAD_RANGES`: a texture with levels on demand was hashed by the levels the title holds
     // (what the views say now; the same bytes and the same levels give the same digest).
-    if ranges::on() && from == 0 && crate::resource::host_tiled(resource).is_some() {
+    if ranges::on() && crate::resource::host_tiled(resource).is_some() {
         let judged = ranges::judgement_of(memory, layout);
-        let levels = ranges::held_of(memory, layout, judged) & (u32::MAX << copy.base.min(31));
+        let levels = ranges::held_of(memory, layout, judged) & (u32::MAX << from.min(31));
         let spans = ranges::ranges_of(layout, levels, size);
         return with_read(size, |read| {
             let mut there = 0;

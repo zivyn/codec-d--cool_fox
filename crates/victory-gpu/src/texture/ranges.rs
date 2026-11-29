@@ -345,13 +345,15 @@ mod tests {
                         layout
                             .detile(&partial, level, 0, &mut b, pitch, pitch * rows)
                             .expect("detiled ranges");
-                        assert!(
-                            a == b
-                                || a.iter().zip(&b).enumerate().all(|(i, (x, y))| x == y
-                                    || i % pitch >= m.pitch as usize * element as usize),
-                            "mode {} {width}x{height} {mips} mips element {element} block {block}: level {level} of held {held:#b} differs (ranges {ranges:?})",
-                            swizzle.0
-                        );
+                        // (What is compared is the texels: the padding of a row is not written.)
+                        let row = m.width as usize * element as usize;
+                        for y in 0..m.height as usize {
+                            assert!(
+                                a[y * pitch..][..row] == b[y * pitch..][..row],
+                                "mode {} {width}x{height} {mips} mips element {element} block {block}: level {level} row {y} of held {held:#b} differs (ranges {ranges:?})",
+                                swizzle.0
+                            );
+                        }
                     }
                 }
             }

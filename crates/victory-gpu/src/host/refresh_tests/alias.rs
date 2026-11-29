@@ -237,6 +237,7 @@ impl Shared {
     fn refresh(
         &self,
         random: &mut Random,
+        copy: bool,
         check: impl Fn(&Shared, &[(Arc<Shadow>, usize, usize)], &[Vec<bool>]) -> Option<String>,
     ) -> Option<String> {
         use super::super::merge_under_try_first;

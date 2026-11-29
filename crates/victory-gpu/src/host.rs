@@ -304,6 +304,8 @@ struct Aside {
     fence: ID3D12Fence,
     event: windows::Win32::Foundation::HANDLE,
     value: u64,
+    /// Events of round trips that ran out, with the value each waits for.
+    stale: Vec<(u64, windows::Win32::Foundation::HANDLE)>,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
 }
 // SAFETY: D3D12 objects are free-threaded, the event is waited on by one
@@ -377,6 +379,12 @@ static RESIDENT_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// on a queue of ours, waited for. (The body of [`mapped`] as it was.)
 fn map_round_trip(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+    // Asked before anything is sent (`crate::degrade`): with the breaker open the round trip is not made, and the
+    // memory that needed it is not made either.
+    let start = crate::degrade::begin(crate::degrade::Site::Mapped);
+    if matches!(start, crate::degrade::Start::Refused) {
+        return Err(bounded::refused());
+    }
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
@@ -418,16 +426,45 @@ fn map_round_trip(device: &ID3D12Device) -> windows::core::Result<()> {
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 event: CreateEventW(None, false, false, None)?,
                 value: 0,
+                stale: Vec::new(),
                 _keep: (allocator, [from, to]),
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
+        // The events of round trips that ran out, once the system is through with them.
+        let done = a.fence.GetCompletedValue();
+        a.stale.retain(|&(value, event)| {
+            let over = done >= value;
+            if over {
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+            }
+            !over
+        });
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
         if a.fence.GetCompletedValue() < a.value {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+            match start {
+                crate::degrade::Start::Wait(ticket) => {
+                    let ms = ticket.allowed().as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                    if WaitForSingleObject(a.event, ms) == windows::Win32::Foundation::WAIT_OBJECT_0 {
+                        ticket.finish(true);
+                    } else {
+                        ticket.finish(false);
+                        // The system's copy is still on its way and will set this event: it is not used again for
+                        // another value (it would end that wait early), and is closed when the copy is done.
+                        let fresh = CreateEventW(None, false, false, None)?;
+                        a.stale.push((a.value, std::mem::replace(&mut a.event, fresh)));
+                        return Err(bounded::refused());
+                    }
+                }
+                _ => {
+                    WaitForSingleObject(a.event, INFINITE);
+                }
+            }
+        } else if let crate::degrade::Start::Wait(ticket) = start {
+            ticket.finish(true);
         }
     }
     Ok(())
@@ -450,20 +487,20 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
         RESIDENT_GROUP.join(Pageable(object), |items| {
             RESIDENT_BATCHES.fetch_add(1, Ordering::Relaxed);
             let all: Vec<Option<ID3D12Pageable>> = items.iter().map(|(_, o)| Some(o.0.clone())).collect();
-            // SAFETY: live heaps and resources of the device's.
-            if items.len() == 1 || unsafe { device.MakeResident(&all) }.is_err() {
+            // (Bounded, `crate::degrade`: past the bound the set is not resident and every item of it says so;
+            // the ones that follow are refused at once while the breaker is open, so that one that is refused
+            // does not make this a call for each.)
+            if items.len() == 1 || bounded::make_resident(device, &all).is_err() {
                 // Alone, or the set was refused: each says for itself.
                 return items
                     .iter()
-                    // SAFETY: as above.
-                    .filter_map(|(id, o)| unsafe { device.MakeResident(&[Some(o.0.clone())]) }.err().map(|e| (*id, e)))
+                    .filter_map(|(id, o)| bounded::make_resident(device, &[Some(o.0.clone())]).err().map(|e| (*id, e)))
                     .collect();
             }
             Vec::new()
         })
     } else {
-        // SAFETY: a live heap or resource of the device's.
-        unsafe { device.MakeResident(&[Some(object)]) }
+        bounded::make_resident(device, &[Some(object)])
     };
     let us = started.elapsed().as_micros() as u64;
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
@@ -3884,6 +3921,7 @@ pub(crate) fn settle_for_fence() {
 pub(crate) mod aside;
 mod askaside;
 pub(crate) mod waits;
+mod bounded;
 mod combine;
 pub(crate) mod awake;
 pub(crate) mod ours;
@@ -7305,7 +7343,11 @@ impl Host {
                 Some((buffer, data.cast()))
             }
             Err(e) => {
-                tracing::warn!(error = %e, size, "no shared buffer");
+                // (Said once a second, with how many more there were: a card at its budget refuses them in bursts.)
+                static SAID: crate::degrade::Limited = crate::degrade::Limited::new();
+                if let Some(more) = SAID.take() {
+                    tracing::warn!(error = %e, size, more, "no shared buffer");
+                }
                 None
             }
         }
@@ -7394,7 +7436,11 @@ impl Host {
                 Some((buffer, data.cast()))
             }
             Err(e) => {
-                tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
+                // (Said once a second, with how many more there were: a card at its budget refuses them in bursts.)
+                static SAID: crate::degrade::Limited = crate::degrade::Limited::new();
+                if let Some(more) = SAID.take() {
+                    tracing::warn!(error = %e, size, more, "no buffer in card memory the CPU maps");
+                }
                 None
             }
         }
@@ -7451,7 +7497,11 @@ impl Host {
                 buffer
             }
             Err(e) => {
-                tracing::warn!(error = %e, size, "no unordered-access buffer");
+                // (Said once a second, with how many more there were: a card at its budget refuses them in bursts.)
+                static SAID: crate::degrade::Limited = crate::degrade::Limited::new();
+                if let Some(more) = SAID.take() {
+                    tracing::warn!(error = %e, size, more, "no unordered-access buffer");
+                }
                 None
             }
         }

@@ -612,6 +612,52 @@ pub(crate) fn let_go_idle_slice(most: usize) -> bool {
     !more
 }
 
+impl Staging {
+    /// The block of staging memory its piece lies in (none: a buffer of its own).
+    fn block(&self) -> Option<usize> {
+        self._piece.as_ref().map(crate::pool::StagingPiece::block)
+    }
+}
+
+/// `VICTORY_STAGING_DRAIN` ([`crate::pool::drain_on`]): lets go of the staging buffers that lie in `blocks` (blocks of
+/// staging being emptied), that no list holds and that no list recorded a use of for `DRAIN_IDLE_MS`, at most
+/// `DRAIN_MOST` a call; they go through [`crate::host::retire`] as the idle ones do. The texture makes a staging
+/// again, in another block, at its next sample, detiles and uploads it once more: its host copy on the card is as it was
+/// and nothing is read from the staging buffer but by the upload that follows its detiling. How many went and their bytes.
+pub(crate) fn drain_staging(blocks: &std::collections::BTreeSet<usize>) -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    /// Not used for this long (at least four frames as well).
+    const DRAIN_IDLE_MS: u64 = 3_000;
+    /// A second's worth: each costs a detiling and an upload when its texture is sampled again.
+    const DRAIN_MOST: usize = 64;
+    let gone: Vec<Arc<Staging>> = {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_mut() else {
+            return [0, 0];
+        };
+        let keys: Vec<usize> = map
+            .iter()
+            .filter(|(_, s)| {
+                Arc::strong_count(s) == 1
+                    && s.block().is_some_and(|b| blocks.contains(&b))
+                    && crate::host::long_ago(s.used.load(Relaxed), DRAIN_IDLE_MS, 4)
+            })
+            .map(|(key, _)| *key)
+            .take(DRAIN_MOST)
+            .collect();
+        keys.into_iter().filter_map(|key| map.remove(&key)).collect()
+    };
+    let bytes: u64 = gone.iter().map(|s| s.bytes).sum();
+    let count = gone.len() as u64;
+    if count > 0 {
+        crate::host::trail(|| format!("sweep: {count} staging buffers of textures let go ({} KiB) from blocks being emptied", bytes >> 10));
+    }
+    for staging in gone {
+        crate::host::retire(staging);
+    }
+    [count, bytes]
+}
+
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);

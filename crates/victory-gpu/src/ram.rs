@@ -30,6 +30,14 @@
 //!
 //! Nothing here runs while the free memory is plenty, and none of it is on a frame's path then:
 //! the thread sleeps, and the admission is one load.
+//!
+//! `VICTORY_RAM_IDLE=1` (RAM3; off by default, read once) is the other half, for a PC that has the memory: what is kept
+//! for reuse is let go of when nothing was made for a while, whatever the PC has free. At rest in the dayroom
+//! (LEV41-0, 22.0 GB private, 9 GB free of 40) the host held 448 MB of memory the submissions send up with, 156 MB of
+//! scratch chunks no list held and 2 empty blocks of staging beside 6 that hold 47 MB of pieces: 0.5-0.7 GB that
+//! nothing used for minutes (`upload buffers made` did not move from the first minute on). Past `idle_after_ms`
+//! without a buffer made the caps of [`IDLE_CAPS`] apply (and the empties are let go), and the first buffer made
+//! takes them off again, so a burst finds what it finds today. The thread runs for this switch too.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -43,6 +51,59 @@ pub(crate) const FREE_BLOCKS: u64 = 8;
 /// Whether the governor runs (`VICTORY_RAM_GOVERN=1`).
 pub(crate) fn on() -> bool {
     crate::ab::live_flag!("VICTORY_RAM_GOVERN")
+}
+
+/// Whether what is kept for reuse is let go of while nothing is made (`VICTORY_RAM_IDLE=1`; read once).
+pub(crate) fn idle_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAM_IDLE").is_some_and(|v| v == "1"))
+}
+
+/// How long no upload buffer is made before the caches count as idle, in milliseconds (`VICTORY_RAM_IDLE_S`, 20).
+fn idle_after_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_RAM_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(20_000, |s| s.saturating_mul(1000))
+    })
+}
+
+/// What is kept for reuse while the caches are idle: scratch chunks no list holds and memory the submissions send up
+/// with, 128 MB each (one of the 100 MB buffers the sends are made in stays: a buffer made again costs 25,000
+/// first-touch faults), and one empty block of staging.
+pub(crate) const IDLE_CAPS: Caps = Caps {
+    scratch: 128 * MIB,
+    send: 128 * MIB,
+    staging_blocks: 1,
+};
+
+/// The caps a level and the idle state ask for together: the smaller of each.
+pub(crate) fn both(level: Caps, idle: Caps) -> Caps {
+    Caps {
+        scratch: level.scratch.min(idle.scratch),
+        send: level.send.min(idle.send),
+        staging_blocks: level.staging_blocks.min(idle.staging_blocks),
+    }
+}
+
+/// Whether nothing was made for long enough: fed the count of upload buffers made and the time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Quiet {
+    made: u64,
+    since: u64,
+}
+
+impl Quiet {
+    /// Whether no buffer was made in the last `after` milliseconds, as of `now` with `made` made so far.
+    pub(crate) fn feed(&mut self, now: u64, made: u64, after: u64) -> bool {
+        if made != self.made {
+            self.made = made;
+            self.since = now;
+        }
+        now.saturating_sub(self.since) >= after
+    }
 }
 
 /// How short the PC is of memory.
@@ -205,6 +266,10 @@ static TRIMMED: AtomicU64 = AtomicU64::new(0);
 static OS_SIGNALS: AtomicU64 = AtomicU64::new(0);
 static AT_LEVEL_MS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static LOWEST_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
+/// `VICTORY_RAM_IDLE`: milliseconds spent idle, trims made while idle and the bytes they let go.
+static IDLE_MS: AtomicU64 = AtomicU64::new(0);
+static IDLE_TRIMS: AtomicU64 = AtomicU64::new(0);
+static IDLE_TRIMMED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the system said the memory is low at the last look.
 static OS_LOW: AtomicBool = AtomicBool::new(false);
@@ -251,7 +316,7 @@ pub(crate) fn admit_buffer(bytes: u64, speculative: bool, baking: bool) -> bool 
 /// later starts it too).
 pub(crate) fn ensure_started() {
     static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.load(Relaxed) || !on() || STARTED.swap(true, Relaxed) {
+    if STARTED.load(Relaxed) || !(on() || idle_on()) || STARTED.swap(true, Relaxed) {
         return;
     }
     let _ = std::thread::Builder::new()
@@ -288,6 +353,9 @@ fn run() {
     let mut applied = caps(Level::Plenty);
     let mut last_trim = 0u64;
     let mut stamp = crate::host::now_ms();
+    let mut quiet = Quiet::default();
+    let mut idle = false;
+    let mut idle_trim = 0u64;
     loop {
         // While the system says low memory its event stays signaled, and a wait on it would return at once: it is
         // waited on only while it is not, so that the first signal is met when it comes.
@@ -301,15 +369,22 @@ fn run() {
             std::thread::sleep(std::time::Duration::from_millis(u64::from(TICK_MS)));
         }
         let now = crate::host::now_ms();
-        AT_LEVEL_MS[level as usize].fetch_add(now.saturating_sub(stamp), Relaxed);
+        let tick = now.saturating_sub(stamp);
+        AT_LEVEL_MS[level as usize].fetch_add(tick, Relaxed);
         stamp = now;
+        let was_idle = idle;
+        idle = idle_on() && quiet.feed(now, crate::host::MADE[0].load(Relaxed), idle_after_ms());
+        if idle {
+            IDLE_MS.fetch_add(tick, Relaxed);
+        }
         if !on() {
             // Turned off in the A/B: what was capped is let go of its caps.
             if level != Level::Plenty {
                 level = Level::Plenty;
                 LEVEL.store(0, Relaxed);
-                applied = apply(caps(level), applied);
             }
+            applied = apply(wanted(level, idle), applied);
+            idle_step(idle, was_idle, now, &mut idle_trim);
             continue;
         }
         let low = low || handle.is_some_and(signaled);
@@ -342,12 +417,29 @@ fn run() {
         }
         // The pressure state the old code keeps (and its log lines) follows at this pace too.
         crate::residency::refresh();
-        applied = apply(caps(level), applied);
+        applied = apply(wanted(level, idle), applied);
         // While the level holds, what came back since is let go once a second.
         if level >= Level::Soft && (level > was || now.saturating_sub(last_trim) >= 1000) {
             last_trim = now;
             trim(caps(level));
         }
+        idle_step(idle, was_idle, now, &mut idle_trim);
+    }
+}
+
+/// The caps for the level, and the idle ones too while the caches are idle.
+fn wanted(level: Level, idle: bool) -> Caps {
+    if idle { both(caps(level), IDLE_CAPS) } else { caps(level) }
+}
+
+/// While the caches are idle: at once when they became so and every 5 seconds after, lets go of what is kept past the idle
+/// caps (the empties of staging come back by themselves while the pool's own cap stays what it was).
+fn idle_step(idle: bool, was_idle: bool, now: u64, last: &mut u64) {
+    if idle && (!was_idle || now.saturating_sub(*last) >= 5000) {
+        *last = now;
+        let bytes = trim(IDLE_CAPS);
+        IDLE_TRIMS.fetch_add(1, Relaxed);
+        IDLE_TRIMMED.fetch_add(bytes, Relaxed);
     }
 }
 
@@ -361,14 +453,16 @@ fn apply(now: Caps, was: Caps) -> Caps {
 }
 
 /// Lets go of what is kept past the caps now.
-fn trim(caps: Caps) {
+fn trim(caps: Caps) -> u64 {
     let mut bytes = crate::host::trim_spare_to(caps.scratch);
     bytes += crate::host::trim_send_to(caps.send);
     bytes += crate::pool::trim_staging(caps.staging_blocks);
-    if bytes > 0 {
+    // (What the idle trim lets go is counted apart, by its caller.)
+    if bytes > 0 && caps != IDLE_CAPS {
         TRIMS.fetch_add(1, Relaxed);
         TRIMMED.fetch_add(bytes, Relaxed);
     }
+    bytes
 }
 
 /// For the memory line.
@@ -398,6 +492,26 @@ pub(crate) fn line() -> String {
         TRIMS.load(Relaxed),
         TRIMMED.load(Relaxed) >> 20,
         if lowest == u64::MAX { 0 } else { lowest >> 20 },
+    )
+}
+
+/// For the memory line (RAM3): what the two switches let go, and what the staging is now: blocks alive against the bytes of
+/// staging buffers alive (the gap is what the drain is for).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line_ram3() -> String {
+    let [drained_blocks, drained, drained_bytes] = [0, 1, 2].map(|i| crate::pool::DRAINED[i].load(Relaxed));
+    format!(
+        "memory, ram3 (VICTORY_RAM_IDLE={}, VICTORY_STAGING_DRAIN={}): idle {} s, {} idle trims let go {} MB; staging          drain: {} blocks chosen, {} staging buffers let go ({} MB of pieces); staging now {} MB of blocks beside {} MB          of staging buffers alive",
+        u8::from(idle_on()),
+        u8::from(crate::pool::drain_on()),
+        IDLE_MS.load(Relaxed) / 1000,
+        IDLE_TRIMS.load(Relaxed),
+        IDLE_TRIMMED.load(Relaxed) >> 20,
+        drained_blocks,
+        drained,
+        drained_bytes >> 20,
+        crate::pool::staging_bytes() >> 20,
+        crate::texture::live_staging_bytes() >> 20,
     )
 }
 
@@ -585,5 +699,34 @@ mod tests {
         assert!(admit_growth(1000, GIB, true, false));
         assert!(admit_buffer(GIB, false, false));
         assert_eq!(level(), Level::Plenty);
+    }
+
+    #[test]
+    fn the_caches_are_idle_when_no_buffer_was_made_for_the_time() {
+        let mut q = Quiet::default();
+        // Buffers made up to 5 s; asked after 20 s of none.
+        assert!(!q.feed(1_000, 10, 20_000));
+        assert!(!q.feed(5_000, 12, 20_000));
+        assert!(!q.feed(24_999, 12, 20_000));
+        assert!(q.feed(25_000, 12, 20_000));
+        assert!(q.feed(90_000, 12, 20_000));
+        // One made: busy again, and 20 s from then.
+        assert!(!q.feed(90_250, 13, 20_000));
+        assert!(!q.feed(110_000, 13, 20_000));
+        assert!(q.feed(110_250, 13, 20_000));
+    }
+
+    #[test]
+    fn idle_and_level_caps_together_are_the_smaller_of_each() {
+        // Plenty keeps what the code keeps: the idle caps rule.
+        assert_eq!(both(caps(Level::Plenty), IDLE_CAPS), IDLE_CAPS);
+        // Tight and Critical are under the idle caps already.
+        assert_eq!(both(caps(Level::Tight), IDLE_CAPS), Caps { scratch: 64 * MIB, send: 32 * MIB, staging_blocks: 1 });
+        assert_eq!(both(caps(Level::Critical), IDLE_CAPS), caps(Level::Critical));
+        // Soft: the level's staging cap (2) and scratch (256) give way to the idle ones; its send cap (128) too.
+        assert_eq!(both(caps(Level::Soft), IDLE_CAPS), IDLE_CAPS);
+        // Not idle: the level's own.
+        assert_eq!(wanted(Level::Soft, false), caps(Level::Soft));
+        assert_eq!(wanted(Level::Soft, true), IDLE_CAPS);
     }
 }

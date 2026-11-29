@@ -28,8 +28,10 @@ use crate::{HleModule, hle_export};
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod capture;
+pub mod denormal;
 pub mod live;
 pub mod stats;
+pub mod wav;
 use stats::COUNTERS;
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
@@ -353,6 +355,8 @@ struct Trace {
     ended_ms: Option<u128>,
     /// When the title last made room in the ring, until it is full again.
     room_since: Option<Instant>,
+    /// How long the ring lasts after the title's last take.
+    playout: stats::Playout,
 }
 
 struct Xma {
@@ -427,6 +431,11 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        note_ring(
+            context.field(0, 22, 5),
+            context.channels(),
+            sample_rate(context),
+        );
         *slot = Some(Voice {
             decoder: None,
             pcm: VecDeque::new(),
@@ -443,6 +452,7 @@ impl Xma {
                 peak: 0,
                 ended_ms: None,
                 room_since: None,
+                playout: Default::default(),
             },
         });
         drop(slot);
@@ -484,6 +494,13 @@ impl Xma {
         // The decoder writes the same words.
         let mut slot = lock(&self.voices[index as usize]);
         let size = context.field(0, 22, 5).max(1);
+        // What the ring held before this take, for the health counters.
+        let ready = stats::blocks_ready(
+            size,
+            context.field(0, 27, 5),
+            context.field(9, 0, 5),
+            context.field(1, 31, 1) == 1,
+        );
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
@@ -497,6 +514,22 @@ impl Xma {
             t.partial_takes += u32::from(blocks < size);
             if blocks > 0 && !voice.ended {
                 voice.trace.room_since.get_or_insert_with(Instant::now);
+                // What the take left covers the title's next takes for a
+                // while; the block that refills the ring has to come before.
+                let now = Instant::now();
+                let left = voice.trace.playout.taken(now, ready, blocks.min(size));
+                stats::both(|c| {
+                    if left.drained {
+                        c.drained();
+                    }
+                    if left.short {
+                        c.short_take();
+                    }
+                });
+                note_take(now);
+            } else if blocks == 0 && ready == 0 && !voice.ended {
+                // The title looked and found nothing to take.
+                stats::both(|c| c.short_take());
             }
             let samples = blocks.min(size) as usize * SAMPLES_PER_BLOCK / context.channels();
             COUNTERS.taken(
@@ -565,6 +598,9 @@ fn pump(context: Context, voice: &mut Voice) {
             .peak
             .max(i16::try_from(block_peak).unwrap_or(i16::MAX));
         COUNTERS.block_out(block_peak);
+        if let Some(late) = voice.trace.playout.written(Instant::now()) {
+            stats::both(|c| c.underrun(late.as_micros() as u64));
+        }
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
@@ -576,10 +612,45 @@ fn pump(context: Context, voice: &mut Voice) {
             // Full: nothing more until the title advances its read block.
             context.set_field(1, 31, 1, 0);
             if let Some(since) = voice.trace.room_since.take() {
-                COUNTERS.refilled(since.elapsed());
+                stats::both(|c| c.refilled(since.elapsed()));
             }
         }
     }
+}
+
+/// The title's mixer took blocks from a ring now: counts the time since its
+/// last take (it wakes every 5.3 ms, so a gap of 8 ms or more is a late wake
+/// of its thread, which no ring of ours can make up).
+fn note_take(now: Instant) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = lock(&LAST);
+    let gap = last
+        .and_then(|at| now.checked_duration_since(at))
+        .filter(|gap| *gap < stats::MIXER_IDLE);
+    *last = Some(now);
+    drop(last);
+    stats::both(|c| c.mixer_tick(gap));
+}
+
+/// Says the shape of the first rings of each kind a title sets up (blocks,
+/// channels, rate): how long a ring lasts is how long a late refill can be
+/// made up by it.
+fn note_ring(blocks: u32, channels: usize, rate: u32) {
+    static SEEN: Mutex<Vec<(u32, usize, u32)>> = Mutex::new(Vec::new());
+    let mut seen = lock(&SEEN);
+    if seen.len() >= 16 || seen.contains(&(blocks, channels, rate)) {
+        return;
+    }
+    seen.push((blocks, channels, rate));
+    drop(seen);
+    let frames = u64::from(blocks) * (SAMPLES_PER_BLOCK / channels.max(1)) as u64;
+    tracing::info!(
+        blocks,
+        channels,
+        rate,
+        ring_ms = frames * 1000 / u64::from(rate.max(1)),
+        "XMA ring of a voice (the first of its kind)"
+    );
 }
 
 /// A context's sample rate.
@@ -616,6 +687,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             }
             voice.ended = true;
             voice.trace.room_since = None;
+            voice.trace.playout.ended();
             COUNTERS.input_ended();
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
@@ -742,6 +814,68 @@ fn raise_priority() {
 #[cfg(not(windows))]
 fn raise_priority() {}
 
+/// `VICTORY_XMA_MMCSS=1` (live in an A/B): the decoding thread joins the
+/// "Pro Audio" task of the multimedia scheduler, which keeps it running
+/// ahead of threads of ordinary priority even when every core is busy (the
+/// title's own threads sit at the same level as the thread's `highest`).
+/// Taken back when the switch goes off.
+#[cfg(windows)]
+mod mmcss {
+    use std::ffi::c_void;
+
+    #[link(name = "avrt")]
+    unsafe extern "system" {
+        fn AvSetMmThreadCharacteristicsW(task: *const u16, index: *mut u32) -> *mut c_void;
+        fn AvSetMmThreadPriority(handle: *mut c_void, priority: i32) -> i32;
+        fn AvRevertMmThreadCharacteristics(handle: *mut c_void) -> i32;
+    }
+
+    const AVRT_PRIORITY_CRITICAL: i32 = 2;
+
+    /// The calling thread's membership of the task.
+    pub struct Task(*mut c_void);
+
+    impl Task {
+        pub fn join() -> Option<Task> {
+            let name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+            let mut index = 0u32;
+            // SAFETY: a NUL-terminated name and a place for the task index.
+            let handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index) };
+            if handle.is_null() {
+                return None;
+            }
+            // SAFETY: the handle just returned, for this thread.
+            unsafe { AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL) };
+            Some(Task(handle))
+        }
+
+        pub fn leave(self) {
+            // SAFETY: the handle `join` returned, left once.
+            unsafe { AvRevertMmThreadCharacteristics(self.0) };
+        }
+    }
+}
+
+/// Follows `VICTORY_XMA_MMCSS` for the decoding thread: joins or leaves the
+/// multimedia scheduler's task when the switch changes.
+#[cfg(windows)]
+fn follow_mmcss(task: &mut Option<mmcss::Task>) {
+    let want = live::live_flag!("VICTORY_XMA_MMCSS");
+    if want == task.is_some() {
+        return;
+    }
+    if want {
+        *task = mmcss::Task::join();
+        tracing::info!(
+            done = task.is_some(),
+            "XMA decoder thread: multimedia scheduler task Pro Audio joined"
+        );
+    } else if let Some(task) = task.take() {
+        task.leave();
+        tracing::info!("XMA decoder thread: multimedia scheduler task left");
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -754,10 +888,14 @@ fn wake_decoder() {
                     raise_priority();
                     let (mut last, mut window) = (Instant::now(), Instant::now());
                     let mut stats = DecodeStats::new();
+                    #[cfg(windows)]
+                    let mut task = None;
                     loop {
+                        #[cfg(windows)]
+                        follow_mmcss(&mut task);
                         let start = Instant::now();
                         let (active, took) = xma().pump();
-                        COUNTERS.pass(start - last, start.elapsed());
+                        stats::both(|c| c.pass(start - last, start.elapsed()));
                         last = start;
                         stats::tick(&mut window, active as usize);
                         stats.pass(active, took);
@@ -805,13 +943,37 @@ impl DecodeStats {
         if elapsed.as_secs() < 5 {
             return;
         }
+        let health = stats::HEALTH.take();
         if self.voices > 0 && std::env::var_os("VICTORY_STREAM_STATS").is_none_or(|v| v != "0") {
+            // Milliseconds to a tenth.
+            let ms = |us: u64| (us as f64 / 100.0).round() / 10.0;
             tracing::info!(
                 voices = self.voices,
                 cores = format_args!("{:.3}", self.busy.as_secs_f64() / elapsed.as_secs_f64()),
                 passes = self.passes,
                 longest_ms = format_args!("{:.1}", self.longest.as_secs_f64() * 1e3),
                 over_4_ms = self.slow,
+                // A ring that ran dry before its refill came (the title had
+                // nothing to read), for how long in all and at the worst;
+                // takes that emptied a ring, or found it empty or short.
+                // Passes that started 8 ms or more after the last, and the
+                // longest gap between two.
+                pass_stalls = health.pass_stalls,
+                pass_gap_max_ms = ms(health.gap_max_us),
+                underruns = health.underruns,
+                underrun_ms = ms(health.underrun_us),
+                underrun_max_ms = ms(health.underrun_max_us),
+                drained = health.drained,
+                short_takes = health.short_takes,
+                // Rings refilled later than one mixer block after the take,
+                // and the longest wait.
+                refill_late = health.refill_late,
+                refill_max_ms = ms(health.refill_max_us),
+                // The title's own mixer: takes, and those 8 ms or more
+                // after the last one (it wakes every 5.3 ms).
+                mixer_takes = health.mixer_ticks,
+                mixer_late = health.mixer_late,
+                mixer_gap_max_ms = ms(health.mixer_gap_max_us),
                 "XMA decoder: last {:.1} s (VICTORY_STREAM_STATS)",
                 elapsed.as_secs_f64()
             );
@@ -1478,6 +1640,7 @@ mod tests {
                 peak: 0,
                 ended_ms: None,
                 room_since: None,
+                playout: Default::default(),
             },
         };
         let mut step = |expect_next: u32| {

@@ -35,11 +35,17 @@
 //!   input spectra, as large as the response, exists only while its input
 //!   has not been silent for a whole response.
 //! - A tail whose energy is below 1e-9 of the response's (-90 dB) is dropped.
+//! - Floats below 1e-18 (-360 dB) are taken to zero in the input, in the
+//!   response and in the output (`audio::denormal`): a fade the title never
+//!   cuts would otherwise end in denormals, a hundred times slower to
+//!   multiply, and keep the ring of a silent stream alive.
 //! - A response that does not look like the layout above (the windows do
 //!   not agree with their neighbours in the time domain) is refused, with
 //!   a line in the log, so a wrong guess gives silence and not noise.
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use crate::modules::audio::denormal::flush;
 
 #[cfg(test)]
 pub(super) mod reference;
@@ -309,7 +315,7 @@ impl Spectra {
         if blocks == 0 {
             return Err("a response of zeros");
         }
-        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let finite = |v: f32| if v.is_finite() { flush(v) } else { 0.0 };
         // `VICTORY_DSP_CONVOLVE_CHECK=0`: take the response as it is.
         let check = std::env::var_os("VICTORY_DSP_CONVOLVE_CHECK").is_none_or(|v| v != "0");
         if check && !agrees(plan(), &ir[..blocks * N], blocks) {
@@ -547,6 +553,7 @@ impl Convolver {
         let (mut block, mut in_peak, mut repaired) = ([0f32; B], 0f32, false);
         for (d, &s) in block.iter_mut().zip(input) {
             if s.is_finite() {
+                let s = flush(s);
                 *d = s;
                 in_peak = in_peak.max(s.abs());
             } else {
@@ -589,7 +596,11 @@ impl Convolver {
             gains,
         };
         let windows = run(simd, job);
-        let out_peak = output.iter().fold(0f32, |p, v| p.max(v.abs()));
+        let mut out_peak = 0f32;
+        for v in output.iter_mut() {
+            *v = flush(*v);
+            out_peak = out_peak.max(v.abs());
+        }
         Block {
             skipped: false,
             repaired,
@@ -1098,6 +1109,124 @@ mod tests {
                 first / vector.min(scalar)
             );
         }
+    }
+
+    /// An impulse in, the response out: one at the first sample of a block
+    /// and one at its last (the response then crosses the block edge
+    /// at once), with the vector code and without.
+    #[test]
+    fn an_impulse_gives_the_response_across_the_block_edges() {
+        let ir = smooth(&decaying(81, 3 * B + 300, 900.0));
+        let windows = layout(&ir);
+        for at in [0usize, B - 1] {
+            for simd in [false, true] {
+                if simd && !super::simd() {
+                    continue;
+                }
+                let mut c = Convolver::new(&windows).unwrap();
+                let mut input = vec![0f32; 5 * B];
+                input[at] = 1.0;
+                let out = run_blocks(&mut c, simd, &input, [1.0, 1.0]);
+                let peak = ir.iter().fold(0f32, |p, v| p.max(v.abs()));
+                for (n, &want) in ir.iter().enumerate() {
+                    assert!(
+                        (out[at + n] - want).abs() < 1e-3 * peak,
+                        "impulse at {at}, sample {n} (simd {simd}): {} against {want}",
+                        out[at + n]
+                    );
+                }
+                // Nothing before the impulse, nothing after the response.
+                assert!(out[..at].iter().all(|v| v.abs() < 1e-3 * peak));
+                assert!(
+                    out[at + ir.len() + 1..]
+                        .iter()
+                        .all(|v| v.abs() < 1e-3 * peak),
+                    "the tail ends with the response"
+                );
+            }
+        }
+    }
+
+    /// A steady tone through a smooth response, block after block: the jump
+    /// between neighbouring samples at a block's edge is no larger than
+    /// those inside the blocks (a missed overlap or a ring that is off by a
+    /// block would click there).
+    #[test]
+    fn a_steady_tone_has_no_discontinuity_at_the_block_edges() {
+        // A one-sided exponential: a low-pass, smooth at every edge.
+        let ir: Vec<f32> = (0..2 * B)
+            .map(|n| 0.01 * (-(n as f32) / 60.0).exp())
+            .collect();
+        let blocks = 24;
+        let tone: Vec<f32> = (0..blocks * B)
+            .map(|n| 0.5 * (n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin())
+            .collect();
+        for simd in [false, true] {
+            if simd && !super::simd() {
+                continue;
+            }
+            let mut c = Convolver::new(&layout(&ir)).unwrap();
+            let out = run_blocks(&mut c, simd, &tone, [1.0, 1.0]);
+            let (mut inside, mut edge) = (0f32, 0f32);
+            for (n, w) in out.windows(2).enumerate().skip(4 * B) {
+                let jump = (w[1] - w[0]).abs();
+                if (n + 1) % B == 0 {
+                    edge = edge.max(jump);
+                } else {
+                    inside = inside.max(jump);
+                }
+            }
+            assert!(
+                inside > 0.0 && edge <= inside * 1.05,
+                "simd {simd}: edge {edge}, inside {inside}"
+            );
+        }
+    }
+
+    /// A fade the title never cuts, ending in the denormals, is silence for
+    /// the convolution (the ring is let go), and a response with denormals
+    /// in it gives no denormal in the output.
+    #[test]
+    fn denormals_neither_come_in_nor_go_out() {
+        use crate::modules::audio::denormal::count_denormals;
+        let ir = smooth(&decaying(91, 4 * B, 700.0));
+        let mut windows = layout(&ir);
+        let mut seed = 5;
+        // The top bins of every window (above 22.5 kHz, where the response
+        // has next to nothing) are denormal.
+        for k in 0..windows.len() / N - 1 {
+            for bin in 960..B {
+                windows[k * N + 2 * bin] = 1e-41;
+                windows[k * N + 2 * bin + 1] = -1e-41;
+            }
+        }
+        assert!(count_denormals(&windows) > 100);
+        let mut c = Convolver::new(&windows).expect("the layout still reads");
+        assert_eq!(count_denormals(&c.spectra.h), 0);
+        let mut input = noise(&mut seed, B);
+        let mut out = vec![0f32; B];
+        let b = c.process(&input, &mut out, [1.0, 1.0]);
+        assert!(!b.skipped && out.iter().all(|v| v.is_finite()));
+        assert_eq!(count_denormals(&out), 0);
+        // The input fades by half per sample into the denormals and on.
+        for (n, v) in input.iter_mut().enumerate() {
+            *v = 0.5f32.powi(n as i32 / 4);
+        }
+        assert!(count_denormals(&input) > 0);
+        let b = c.process(&input, &mut out, [1.0, 1.0]);
+        assert!(!b.skipped);
+        assert_eq!(count_denormals(&out), 0);
+        // Nothing but denormals in: silence, and the ring is let go after
+        // the response's length, as for zeros.
+        let tiny = vec![1e-40f32; B];
+        for _ in 0..c.windows() + 1 {
+            let b = c.process(&tiny, &mut out, [1.0, 1.0]);
+            assert_eq!(count_denormals(&out), 0);
+            assert_eq!(b.in_peak, 0.0);
+        }
+        let b = c.process(&tiny, &mut out, [1.0, 1.0]);
+        assert!(b.skipped && out.iter().all(|&v| v == 0.0));
+        assert_eq!(c.ring_bytes(), 0);
     }
 
     const GOLDEN_SUMS: [f32; 5] = [184.60, 30.86, -42.73, -139.37, 119.62];

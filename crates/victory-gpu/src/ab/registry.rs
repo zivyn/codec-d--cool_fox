@@ -161,6 +161,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_WAIT_ORDER", Kind::Flag),
     ("VICTORY_WIDE_SPIN", Kind::Count),
     ("VICTORY_WIDE_WHOLE", Kind::Flag),
+    ("VICTORY_XMA_MMCSS", Kind::Flag),
     ("VICTORY_YIELD_EASE", Kind::Flag),
 ];
 

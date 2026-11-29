@@ -1086,6 +1086,36 @@ mod heap_range_tests {
         }
     }
 
+    /// What joining runs saves: the spans of 72,000 slots whose copies come in runs of 1, 4, 16 and 64 slots, slot by slot and
+    /// joined, nanoseconds a slot. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn spans_joined_by_runs_of_slots() {
+        use std::sync::Arc;
+        let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
+        let key = |c: &Arc<u64>| Arc::as_ptr(c) as usize;
+        for run in [1usize, 4, 16, 64] {
+            let slots: Vec<(Arc<u64>, u64, u64)> = (0..72_000usize)
+                .map(|slot| {
+                    let copy = &copies[(slot / run) * 7919 % 4400];
+                    (copy.clone(), slot as u64, slot as u64 + 64)
+                })
+                .collect();
+            let time = |runs: bool| {
+                let began = std::time::Instant::now();
+                let mut copies = 0;
+                for _ in 0..50 {
+                    copies += spans_by_copy(std::hint::black_box(slots.iter()), key, runs).0.len();
+                }
+                (began.elapsed().as_nanos() as f64 / (50.0 * slots.len() as f64), copies)
+            };
+            let (alone, a) = time(false);
+            let (joined, b) = time(true);
+            assert_eq!(a, b);
+            println!("runs of {run:>2} slots: {alone:.2} ns a slot slot by slot, {joined:.2} ns joined ({:.2}x)", alone / joined);
+        }
+    }
+
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
     /// makes them, by slot and from the table they were in. Run with
     /// `--ignored --nocapture`.

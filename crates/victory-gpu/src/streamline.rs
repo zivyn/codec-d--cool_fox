@@ -407,10 +407,17 @@ fn lock_within<T>(mutex: &Mutex<T>, limit: std::time::Duration) -> Option<std::s
             Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
             Err(TryLockError::WouldBlock) => {}
         }
-        if began.elapsed() >= limit {
+        let waited = began.elapsed();
+        if waited >= limit {
             return None;
         }
-        std::thread::sleep(std::time::Duration::from_micros(100));
+        // (A lock that frees within a few hundred us, as the healthy runs' do, is taken on the next try as a blocking lock would have:
+        // only one that stands is looked at every 100 us.)
+        if waited < std::time::Duration::from_micros(300) {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
     }
 }
 

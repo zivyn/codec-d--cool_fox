@@ -464,7 +464,9 @@ impl ListMarks {
     /// A draw, dispatch or indirect execution was recorded.
     pub(crate) fn drew(&self) {
         if cfg!(feature = "diagnostics") {
-            self.drawn.fetch_add(1, Ordering::Relaxed);
+            // (One thread records a list at a time and the count is read at its reset: a load and a store, not a locked add,
+            // for the thousands of draws a frame; a lost count would only blur an estimate.)
+            self.drawn.store(self.drawn.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
         }
     }
 

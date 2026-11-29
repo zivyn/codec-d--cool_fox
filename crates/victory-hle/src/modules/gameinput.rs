@@ -35,6 +35,9 @@ mod playstation;
 #[cfg(any(windows, test))]
 mod joystick;
 
+#[cfg(any(windows, test))]
+mod ready;
+
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
 pub(crate) fn stop_rumble() {
@@ -1586,7 +1589,40 @@ mod host {
             .map(|&(_, _, vk)| vk)
             .collect();
         held.extend(file_keys());
+        if autostart(now) {
+            // Enter, which is also the stand-in pad's A (`FALLBACK_BUTTONS`).
+            held.push(0x0D);
+        }
         held
+    }
+
+    /// `VICTORY_AUTOSTART=1`: Enter while the title waits for it, as
+    /// [`super::ready`] decides from the streaming's reads and the title's
+    /// first 3D frame. `now` is the time since the first poll, as for the
+    /// scripted keys.
+    fn autostart(now: Duration) -> bool {
+        use super::ready::{Plan, Press, Ready};
+        static AUTO: LazyLock<Option<Mutex<Ready>>> = LazyLock::new(|| {
+            super::ready::wanted().then(|| Mutex::new(Ready::new(Plan::from_env())))
+        });
+        let Some(auto) = &*AUTO else {
+            return false;
+        };
+        let read = crate::modules::dstorage::stats::source_total();
+        let drawing = crate::modules::fidelityfx::drawing();
+        match lock(auto).poll(now, read, drawing) {
+            Press::Began(n) => {
+                tracing::info!(
+                    press = n,
+                    after_s = format_args!("{:.1}", now.as_secs_f64()),
+                    streamed_mb = read >> 20,
+                    "autostart (VICTORY_AUTOSTART): the title waits, Enter pressed"
+                );
+                true
+            }
+            Press::Held => true,
+            Press::Up => false,
+        }
     }
 
     /// The keys held by `VICTORY_KEYS_FILE`, read at most every 10 ms (the

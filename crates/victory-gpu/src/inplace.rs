@@ -752,6 +752,28 @@ pub(crate) fn any_aliases() -> bool {
     views().pages_twice > 0
 }
 
+/// What the title's views are now, for the census of WATCH2 (is the memory that faults aliased?): views, physical pages
+/// shown, pages shown at more than one address, and how many pages are shown at 2, 3, 4, 5-8, 9-64 and more addresses.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census() -> (usize, usize, usize, Vec<usize>) {
+    let v = views();
+    let mut by = vec![0usize; 6];
+    for shown in v.pages.values() {
+        let n = shown.len();
+        let slot = match n {
+            0 | 1 => continue,
+            2 => 0,
+            3 => 1,
+            4 => 2,
+            5..=8 => 3,
+            9..=64 => 4,
+            _ => 5,
+        };
+        by[slot] += 1;
+    }
+    (v.views.len(), v.pages.len(), v.pages_twice, by)
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {

@@ -32,7 +32,10 @@ use std::sync::{Condvar, Mutex, RwLock};
 
 mod faultstat;
 mod lean;
+mod private;
 mod stripes;
+
+pub use private::{PrivateBacker, set_private_backer, title_memory_private, title_memory_unprivate};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -95,6 +98,18 @@ impl Journal {
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     let j = journal();
     pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
+}
+
+/// For the tests of the runtime's crate: [`writes`] of view or private memory, guarding what it can.
+#[doc(hidden)]
+pub fn title_memory_asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes(start, end, true)
+}
+
+/// For the tests of the runtime's crate: [`parts_written`].
+#[doc(hidden)]
+pub fn title_memory_parts(pages: &[(usize, u64)]) -> Vec<u16> {
+    parts_written(pages)
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
@@ -333,7 +348,9 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 /// thread and by block, and who held the stripes the title's faults waited for.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn fault_lines(frames: f64) -> Vec<String> {
-    faultstat::lines(frames)
+    let mut lines = faultstat::lines(frames);
+    lines.extend(private::lines(frames));
+    lines
 }
 
 /// The page ranges some thread is asking about: asking forgets what it
@@ -1125,6 +1142,11 @@ pub(crate) fn writes_with(start: usize, end: usize, guarded: bool, list: bool) -
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
+    // Some of it is private memory the runtime made of hot views (WATCH2): the kernel for those blocks, the guards for
+    // the rest.
+    if private::any(first, last) {
+        return private::writes_mixed(first, last, guarded, list);
+    }
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
@@ -1576,7 +1598,7 @@ pub(crate) fn nothing_put(block: usize) -> bool {
 pub(crate) fn opened_for_writing(at: usize) {
     let mut g = guards_to_open(at / BLOCK, at / BLOCK + 1, false);
     if open(&mut g, at, at + 1) != 0 {
-        opened_block(at / BLOCK);
+        opened_block(at / BLOCK, false);
     }
 }
 
@@ -2081,13 +2103,17 @@ fn clock_ns() -> u64 {
 }
 
 /// A write fault opened `block`.
-fn opened_block(block: usize) {
+fn opened_block(block: usize, aliased: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     put_count(block).store(0, Relaxed);
     OPENED[block % OPENED_SLOTS].store(clock_ns(), Relaxed);
-    if !hot_rest().is_zero() {
+    let watch2 = private::level() != 0;
+    if !hot_rest().is_zero() || watch2 {
         let slot = &HOTRUN[block % OPENED_SLOTS];
-        slot.store(hot_after(slot.load(Relaxed), crate::frame::current()), Relaxed);
+        let frame = crate::frame::current();
+        let entry = hot_after(slot.load(Relaxed), frame);
+        slot.store(entry, Relaxed);
+        private::consider(block, entry, frame, aliased);
     }
 }
 
@@ -3622,7 +3648,8 @@ fn readable_view(at: usize) -> bool {
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0
         && info.State == MEM_COMMIT
-        && info.Type == MEM_MAPPED
+        // (Private memory that was a view a moment ago: a run the runtime made private, WATCH2.)
+        && (info.Type == MEM_MAPPED || private::PRIVATE.contains(at / BLOCK))
         && matches!(info.Protect & !PAGE_GUARD, PAGE_READONLY | PAGE_READWRITE)
 }
 
@@ -4167,10 +4194,11 @@ pub(crate) fn install() {
             let mut g = guards_to_open(first, past, false);
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
+            let aliased_here = g.aliased.contains(block);
             let opened = open(&mut g, first * BLOCK, past * BLOCK);
             if opened != 0 {
                 for opened_here in first..past {
-                    opened_block(opened_here);
+                    opened_block(opened_here, aliased_here && opened_here == block);
                 }
                 drop(g);
                 let before = lean::faulted(block, frame);
@@ -4229,6 +4257,9 @@ fn writable(at: usize) -> bool {
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
 }
+
+#[cfg(test)]
+mod private_tests;
 
 #[cfg(test)]
 mod parts_tests {

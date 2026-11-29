@@ -13,15 +13,47 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn GetCurrentProcess() -> Handle;
     fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
-    fn GetWriteWatch(flags: u32, base: *mut c_void, size: usize, addrs: *mut *mut c_void, count: *mut usize, gran: *mut u32) -> u32;
+    fn GetWriteWatch(
+        flags: u32,
+        base: *mut c_void,
+        size: usize,
+        addrs: *mut *mut c_void,
+        count: *mut usize,
+        gran: *mut u32,
+    ) -> u32;
     fn ResetWriteWatch(base: *mut c_void, size: usize) -> u32;
     fn QueryPerformanceCounter(n: *mut i64) -> i32;
     fn QueryPerformanceFrequency(n: *mut i64) -> i32;
-    fn CreateFileMappingW(file: Handle, attrs: *mut c_void, protect: u32, hi: u32, lo: u32, name: *const u16) -> Handle;
+    fn CreateFileMappingW(
+        file: Handle,
+        attrs: *mut c_void,
+        protect: u32,
+        hi: u32,
+        lo: u32,
+        name: *const u16,
+    ) -> Handle;
 }
 
-type VirtualAlloc2 = unsafe extern "system" fn(Handle, *mut c_void, usize, u32, u32, *mut c_void, u32) -> *mut c_void;
-type MapViewOfFile3 = unsafe extern "system" fn(Handle, Handle, *mut c_void, u64, usize, u32, u32, *mut c_void, u32) -> *mut c_void;
+type VirtualAlloc2 = unsafe extern "system" fn(
+    Handle,
+    *mut c_void,
+    usize,
+    u32,
+    u32,
+    *mut c_void,
+    u32,
+) -> *mut c_void;
+type MapViewOfFile3 = unsafe extern "system" fn(
+    Handle,
+    Handle,
+    *mut c_void,
+    u64,
+    usize,
+    u32,
+    u32,
+    *mut c_void,
+    u32,
+) -> *mut c_void;
 type UnmapViewOfFile2 = unsafe extern "system" fn(Handle, *mut c_void, u32) -> i32;
 
 const MEM_COMMIT: u32 = 0x1000;
@@ -45,16 +77,27 @@ fn now() -> i64 {
 fn main() {
     unsafe {
         let k = LoadLibraryA(c"kernelbase.dll".as_ptr().cast());
-        let va2: VirtualAlloc2 = std::mem::transmute(GetProcAddress(k, c"VirtualAlloc2".as_ptr().cast()));
-        let mv3: MapViewOfFile3 = std::mem::transmute(GetProcAddress(k, c"MapViewOfFile3".as_ptr().cast()));
-        let unmap2: UnmapViewOfFile2 = std::mem::transmute(GetProcAddress(k, c"UnmapViewOfFile2".as_ptr().cast()));
+        let va2: VirtualAlloc2 =
+            std::mem::transmute(GetProcAddress(k, c"VirtualAlloc2".as_ptr().cast()));
+        let mv3: MapViewOfFile3 =
+            std::mem::transmute(GetProcAddress(k, c"MapViewOfFile3".as_ptr().cast()));
+        let unmap2: UnmapViewOfFile2 =
+            std::mem::transmute(GetProcAddress(k, c"UnmapViewOfFile2".as_ptr().cast()));
         let me = GetCurrentProcess();
         let mut freq = 0;
         QueryPerformanceFrequency(&mut freq);
         let us = |t: i64| t as f64 * 1e6 / freq as f64;
 
         let whole = |len: usize| -> usize {
-            let p = va2(me, std::ptr::null_mut(), len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) as usize;
+            let p = va2(
+                me,
+                std::ptr::null_mut(),
+                len,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
             assert_ne!(p, 0, "placeholder");
             p
         };
@@ -62,28 +105,68 @@ fn main() {
         let placeholder = |n: usize| -> usize {
             let p = whole(n * B);
             for i in 0..n - 1 {
-                assert_ne!(VirtualFree((p + i * B) as *mut c_void, B, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0, "split");
+                assert_ne!(
+                    VirtualFree(
+                        (p + i * B) as *mut c_void,
+                        B,
+                        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+                    ),
+                    0,
+                    "split"
+                );
             }
             p
         };
         let ww_count = |at: usize, len: usize, reset: bool| -> (u32, usize) {
             let mut found = [std::ptr::null_mut::<c_void>(); 4096];
             let (mut count, mut gran) = (found.len(), 0u32);
-            let r = GetWriteWatch(u32::from(reset), at as *mut c_void, len, found.as_mut_ptr(), &mut count, &mut gran);
-            if r == 0 { (0, count) } else { (GetLastError(), usize::MAX) }
+            let r = GetWriteWatch(
+                u32::from(reset),
+                at as *mut c_void,
+                len,
+                found.as_mut_ptr(),
+                &mut count,
+                &mut gran,
+            );
+            if r == 0 {
+                (0, count)
+            } else {
+                (GetLastError(), usize::MAX)
+            }
         };
-        let replace = |at: usize, len: usize, flags: u32| -> *mut c_void { va2(me, at as *mut c_void, len, flags | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0) };
+        let replace = |at: usize, len: usize, flags: u32| -> *mut c_void {
+            va2(
+                me,
+                at as *mut c_void,
+                len,
+                flags | MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
 
         // Q1: replace a placeholder with committed write-watched private memory.
         let p = placeholder(8);
         let q1 = replace(p, B, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH);
         let e1 = GetLastError();
-        println!("Q1 replace placeholder with RESERVE|COMMIT|WRITE_WATCH: {} (error {})", if q1.is_null() { "REFUSED" } else { "ok" }, if q1.is_null() { e1 } else { 0 });
+        println!(
+            "Q1 replace placeholder with RESERVE|COMMIT|WRITE_WATCH: {} (error {})",
+            if q1.is_null() { "REFUSED" } else { "ok" },
+            if q1.is_null() { e1 } else { 0 }
+        );
         let q1b = replace(p + 4 * B, B, MEM_RESERVE | MEM_WRITE_WATCH);
         let e1b = GetLastError();
-        println!("Q1b replace placeholder with RESERVE|WRITE_WATCH (no commit): {} (error {})", if q1b.is_null() { "REFUSED" } else { "ok" }, if q1b.is_null() { e1b } else { 0 });
+        println!(
+            "Q1b replace placeholder with RESERVE|WRITE_WATCH (no commit): {} (error {})",
+            if q1b.is_null() { "REFUSED" } else { "ok" },
+            if q1b.is_null() { e1b } else { 0 }
+        );
         let q1c = replace(p + 5 * B, B, MEM_RESERVE | MEM_COMMIT);
-        println!("Q1c control, no WRITE_WATCH: {}", if q1c.is_null() { "REFUSED" } else { "ok" });
+        println!(
+            "Q1c control, no WRITE_WATCH: {}",
+            if q1c.is_null() { "REFUSED" } else { "ok" }
+        );
         let mut watched = false;
         if !q1.is_null() {
             let b = q1 as *mut u8;
@@ -109,7 +192,9 @@ fn main() {
                 *(q as *mut u8).add(3 * 4096) = 1;
                 *(p as *mut u8).add(4096) = 1;
                 let (e, n) = ww_count(p, 2 * B, false);
-                println!("Q3 one GetWriteWatch over two adjacent replaced allocations: error {e} pages {n} (want 2)");
+                println!(
+                    "Q3 one GetWriteWatch over two adjacent replaced allocations: error {e} pages {n} (want 2)"
+                );
                 let r = ResetWriteWatch(p as *mut c_void, 2 * B);
                 println!("Q3 ResetWriteWatch over both: {r}");
                 let (e, n) = ww_count(p, 2 * B, false);
@@ -117,13 +202,40 @@ fn main() {
             }
             // Q4: back to a placeholder, then a section view in its place.
             let r = VirtualFree(p as *mut c_void, B, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-            println!("Q4 VirtualFree(MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER) of a write-watched replaced block: {} (error {})", r != 0, if r == 0 { GetLastError() } else { 0 });
-            let sec = CreateFileMappingW(INVALID, std::ptr::null_mut(), PAGE_READWRITE, 0, (4 * B) as u32, std::ptr::null());
-            let v = mv3(sec, me, p as *mut c_void, 0, B, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
-            println!("Q4 section view over the freed placeholder: {}", if v.is_null() { "REFUSED" } else { "ok" });
+            println!(
+                "Q4 VirtualFree(MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER) of a write-watched replaced block: {} (error {})",
+                r != 0,
+                if r == 0 { GetLastError() } else { 0 }
+            );
+            let sec = CreateFileMappingW(
+                INVALID,
+                std::ptr::null_mut(),
+                PAGE_READWRITE,
+                0,
+                (4 * B) as u32,
+                std::ptr::null(),
+            );
+            let v = mv3(
+                sec,
+                me,
+                p as *mut c_void,
+                0,
+                B,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            println!(
+                "Q4 section view over the freed placeholder: {}",
+                if v.is_null() { "REFUSED" } else { "ok" }
+            );
             if !v.is_null() {
                 *(v as *mut u8) = 9;
-                println!("Q4 GetWriteWatch over a view (want refusal): {:?}", ww_count(p, B, false));
+                println!(
+                    "Q4 GetWriteWatch over a view (want refusal): {:?}",
+                    ww_count(p, B, false)
+                );
                 unmap2(me, v, MEM_PRESERVE_PLACEHOLDER);
             }
         }
@@ -131,21 +243,44 @@ fn main() {
         // Q5: a big write-watched replaced allocation, carved: can a piece be freed to a placeholder?
         let big = whole(8 * B);
         let g = replace(big, 8 * B, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH);
-        println!("Q5 replace a whole 8-block placeholder with write-watched memory: {}", if g.is_null() { "REFUSED" } else { "ok" });
+        println!(
+            "Q5 replace a whole 8-block placeholder with write-watched memory: {}",
+            if g.is_null() { "REFUSED" } else { "ok" }
+        );
         if !g.is_null() {
-            let r = VirtualFree((big + 3 * B) as *mut c_void, B, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-            println!("Q5 carve one middle block back to a placeholder: {} (error {})", r != 0, if r == 0 { GetLastError() } else { 0 });
+            let r = VirtualFree(
+                (big + 3 * B) as *mut c_void,
+                B,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            );
+            println!(
+                "Q5 carve one middle block back to a placeholder: {} (error {})",
+                r != 0,
+                if r == 0 { GetLastError() } else { 0 }
+            );
             if r != 0 {
                 *((big + 5 * B) as *mut u8) = 1;
-                println!("Q5 write watch after carving: left part {:?} right part {:?}", ww_count(big, 3 * B, false), ww_count(big + 4 * B, 4 * B, false));
+                println!(
+                    "Q5 write watch after carving: left part {:?} right part {:?}",
+                    ww_count(big, 3 * B, false),
+                    ww_count(big + 4 * B, 4 * B, false)
+                );
             }
         }
 
         // Q6: cost of the migration calls on this machine (per 64 KiB block).
         let p6 = placeholder(2);
-        let sec = CreateFileMappingW(INVALID, std::ptr::null_mut(), PAGE_READWRITE, 0, (2 * B) as u32, std::ptr::null());
+        let sec = CreateFileMappingW(
+            INVALID,
+            std::ptr::null_mut(),
+            PAGE_READWRITE,
+            0,
+            (2 * B) as u32,
+            std::ptr::null(),
+        );
         let n = 2000;
-        let (mut t_priv, mut t_free, mut t_map, mut t_unmap, mut t_copy) = (0i64, 0i64, 0i64, 0i64, 0i64);
+        let (mut t_priv, mut t_free, mut t_map, mut t_unmap, mut t_copy) =
+            (0i64, 0i64, 0i64, 0i64, 0i64);
         let src = vec![7u8; B];
         let mut rounds = 0;
         for _ in 0..n {
@@ -162,7 +297,17 @@ fn main() {
             VirtualFree(p6 as *mut c_void, B, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
             t_free += now() - t;
             let t = now();
-            let v = mv3(sec, me, p6 as *mut c_void, 0, B, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
+            let v = mv3(
+                sec,
+                me,
+                p6 as *mut c_void,
+                0,
+                B,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
             t_map += now() - t;
             let t = now();
             unmap2(me, v, MEM_PRESERVE_PLACEHOLDER);
@@ -170,7 +315,14 @@ fn main() {
             rounds += 1;
         }
         let r = rounds.max(1) as f64;
-        println!("Q6 per 64 KiB block over {rounds} rounds, microseconds: private replace {:.1}, 64 KiB copy+fault-in {:.1}, free to placeholder {:.1}, section map {:.1}, section unmap {:.1}", us(t_priv) / r, us(t_copy) / r, us(t_free) / r, us(t_map) / r, us(t_unmap) / r);
+        println!(
+            "Q6 per 64 KiB block over {rounds} rounds, microseconds: private replace {:.1}, 64 KiB copy+fault-in {:.1}, free to placeholder {:.1}, section map {:.1}, section unmap {:.1}",
+            us(t_priv) / r,
+            us(t_copy) / r,
+            us(t_free) / r,
+            us(t_map) / r,
+            us(t_unmap) / r
+        );
 
         // Q7: GetWriteWatch cost (one 64 KiB block).
         let p7 = placeholder(1);
@@ -187,7 +339,9 @@ fn main() {
                 ww_count(p7, B, true);
             }
             let dirty = us(now() - t) / 10000.0;
-            println!("Q7 GetWriteWatch+reset of one block: clean {clean:.2} us, one page dirty (with the write) {dirty:.2} us");
+            println!(
+                "Q7 GetWriteWatch+reset of one block: clean {clean:.2} us, one page dirty (with the write) {dirty:.2} us"
+            );
         }
     }
 }

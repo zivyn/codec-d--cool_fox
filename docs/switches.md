@@ -292,6 +292,7 @@ switch is read.
 | `VICTORY_VIEW_CACHE` | 0 (off) | yes | Keeps buffer views from one recording to the next; 2 also compares each with one made again. |
 | `VICTORY_WAIT_ADDR` | off | yes | The title's wait loops (`monitorx`/`mwaitx`) block on the address they watch after a few passes instead of spinning; woken at once by our writes (live in the A/B since syscall1). |
 | `VICTORY_WAIT_ORDER` | off | yes | Gives a flush's copy refreshes to the threads costliest first. |
+| `VICTORY_WATCH2` | off | yes | Hot view memory (blocks the title writes in each of the last n frames, default 3) shown at no other address is made private write-watched memory in place of its views, so the GPU side learns what the title wrote from the kernel's dirty bit and the title takes no write faults there; put back to views when the title maps or unmaps any of its pages. Refused with `VICTORY_ZEROCOPY` and `VICTORY_INPLACE`. Off puts every run back. |
 | `VICTORY_WIDE_SPIN` | 0 | yes | Microseconds a wide wait spins awake before sleeping; 0 does not spin. |
 | `VICTORY_WIDE_WHOLE` | on (=0 turns off) | no | Copies a long unwatched range whole on several threads. |
 | `VICTORY_YIELD_EASE` | off | no | A thread that yields (`Sleep(0)`, `SwitchToThread`) over and over sleeps 1 ms instead after 48 in a row (live in the A/B since syscall1). |
@@ -917,6 +918,7 @@ translation of shaders.
 | `VICTORY_WAIT_BOOST` | off | flag |  | live |  | The relay thread and the heap-sync thread run at the highest priority while the lane waits for them (perf/lanewait1). |
 | `VICTORY_WAIT_NICE` | off | flag |  | live |  | Replaces the title's busy-wait loops with eased waits. |
 | `VICTORY_WAIT_ORDER` | off | flag |  | live |  | Gives a flush's copy refreshes to the threads costliest first. |
+| `VICTORY_WATCH2` | off | number |  | live |  | Frames in a row (1: 3) a block must fault for it to be made private write-watched memory in place of its views (0 and unset: off, which puts every run back). |
 | `VICTORY_WAIT_RESIDENT` | on (=0 turns off) | flag |  |  |  | Waits for named heaps or blocks to be resident on the card. |
 | `VICTORY_WALLS_TRACE` | off | number |  |  |  | Logs read requests that fail (1) or all requests (2). |
 | `VICTORY_WARM_SECONDS` | n/a (no limit) | number |  |  |  | Tool parameter: the shader warm-up stops taking new shaders after this many seconds. |

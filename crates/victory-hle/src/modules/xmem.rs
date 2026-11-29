@@ -498,6 +498,9 @@ const PAGE: usize = 64 << 10;
 // `VICTORY_SECTION_MB` MiB (off unless set).
 mod section_mb;
 
+// Hot runs of views made private, write-watched memory (`VICTORY_WATCH2`).
+mod private;
+
 // A change of many pages of mapping done by groups, told by runs
 // (`VICTORY_REMAP_BATCH`).
 mod remap_batch;
@@ -917,6 +920,8 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    // (A run made private is not made, or put back, while its pages are written: `private::DS`.)
+    let _ds = private::ds_read();
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
@@ -933,6 +938,7 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
             };
             view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
         }
+        private::sync_after_write(slice, *n, within, k);
         (within, done) = (0, done + k);
     }
     true
@@ -945,6 +951,17 @@ pub(crate) struct PageWindow {
     view: Window,
     within: usize,
     len: usize,
+    /// The pages, to be copied into the private memory of those that are one when the window is let go
+    /// (`VICTORY_WATCH2`), and the lock that keeps runs from changing meanwhile.
+    pages: (Slice, usize),
+    _ds: std::sync::RwLockReadGuard<'static, ()>,
+}
+
+impl Drop for PageWindow {
+    fn drop(&mut self) {
+        // (A window's bytes are written through the section: what a private run holds of them is made the same.)
+        private::sync_after_write(&self.pages.0, self.pages.1, self.within, self.len);
+    }
 }
 
 enum Window {
@@ -972,6 +989,7 @@ impl PageWindow {
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+    let ds = private::ds_read();
     let runs = runs(pages, offset, len)?;
     let [(slice, n)] = runs.as_slice() else {
         return None;
@@ -984,6 +1002,8 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         view,
         within: offset % PAGE,
         len,
+        pages: (slice.clone(), *n),
+        _ds: ds,
     })
 }
 
@@ -1194,15 +1214,24 @@ pub extern "system" fn XMemMapPhysicalPages(
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`). Pages mapped
     // where no view is make no gap (`fresh_maps`).
+    // Runs made private that this call touches (the pages it unmaps, or a physical page of one it maps elsewhere) go back
+    // to views first (`VICTORY_WATCH2`).
+    let slices: Vec<Option<Slice>> = match &pages {
+        Some(pages) => {
+            let table = page_table();
+            pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+        }
+        None => Vec::new(),
+    };
+    if private::any() {
+        let sources: Vec<(Slice, usize)> = slices.iter().flatten().map(|slice| (slice.clone(), 1)).collect();
+        private::prepare(&mut physical, &[(base, n * PAGE)], &sources);
+    }
     let fresh = pages.is_some() && fresh_maps() && no_view(&physical, base, n * PAGE);
     let _changing = changing(fresh, &physical, || vec![(base, n * PAGE)]);
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
-    };
-    let slices: Vec<Option<Slice>> = {
-        let table = page_table();
-        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
     let mut i = 0;
     while i < n {
@@ -1352,6 +1381,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let asked = std::time::Instant::now();
     let mut physical = physical();
     calls::waited_for_views(asked.elapsed());
+    if private::any() {
+        private::prepare(&mut physical, &[(to, len), (from, if from != 0 { len } else { 0 })], &[]);
+    }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = changing(from != 0 && fresh_maps() && no_view(&physical, to, len), &physical, || vec![(to, len)]);
     unmap(&mut physical, to, len);
@@ -1404,6 +1436,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             // from: after it.
             if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
                 break;
+            }
+            if private::any() {
+                private::prepare(&mut physical, &[(to, PAGE), (from.unwrap_or(0), if from.is_some() { PAGE } else { 0 })], &[]);
             }
             let slice = from.map(|from| physical.slice_at(from));
             ok &= !matches!(slice, Some(None));
@@ -1498,6 +1533,11 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         }
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
+        }
+        if private::any() {
+            let ranges: Vec<(usize, usize)> = ops.iter().map(|op| (op.at, PAGE)).collect();
+            let sources: Vec<(Slice, usize)> = ops.iter().filter_map(|op| op.slice.clone()).map(|slice| (slice, 1)).collect();
+            private::prepare(&mut physical, &ranges, &sources);
         }
         let _changing = changing(fresh_maps() && ops.iter().all(|op| no_view(&physical, op.at, PAGE)), &physical, || {
             ops.iter().map(|op| (op.at, PAGE)).collect()
@@ -2182,6 +2222,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 }
 
 pub(crate) fn module() -> HleModule {
+    private::register();
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],

@@ -1,0 +1,410 @@
+//! WATCH2: view memory the title writes every frame, tracked by the kernel's dirty bit instead of by faults.
+//!
+//! The title's memory that is mapped as views of one pagefile section (the pages of `XMemMapPhysicalPages`) cannot be
+//! write-watched by Windows, so a copy of it leaves each 64 KiB block read-only and the title's first write to the block
+//! faults (`super::install`): 316-480 faults a frame, most of them waiting for a stripe of the guards, in nearly the same
+//! blocks every frame. Private memory (`VirtualAlloc2` with `MEM_WRITE_WATCH`) is tracked with no fault at all, to the 4 KiB
+//! page, and Windows takes such memory in place of a placeholder (probe `tools/probes/ww.rs`).
+//!
+//! The runtime (`victory-hle` xmem) therefore makes private, in place of their views, runs of blocks that the title writes
+//! every frame and whose physical pages are shown nowhere else (an alias needs shared memory, which only a section is), and
+//! tells us ([`title_memory_private`]): from then on those blocks are asked about as any private memory is, one kernel
+//! asking for each run, and the guards never touch them. The runtime puts a run back to views when the title maps one of its
+//! pages elsewhere or unmaps part of it ([`title_memory_unprivate`]).
+//!
+//! Nothing is missed:
+//! - a block that changes hands is counted written at the next asking (the new private memory is written whole by the copy
+//!   that fills it, and the dirty bits are not reset after it; a block put back to views is made not clean as any remapped
+//!   block is), so what the title wrote before the change and was not yet asked about is told;
+//! - the change is made with the title's accesses to the range held back (`super::came_back`) and the readers of title
+//!   memory in place held off (the runtime's `Remapping`), so no write lands in the old memory after its content was
+//!   copied;
+//! - a range that holds both kinds is asked about in segments ([`writes_mixed`]): the kernel for a run, the guards for the
+//!   rest, and every page either finds is noted in the journal in one asking; if the kernel refuses a run (it is gone) all of
+//!   its pages are told written.
+//!
+//! `VICTORY_WATCH2=<n>`: 0 and unset off (and live in the A/B: off puts every run back to views), 1 on with a block counting as
+//! hot after 3 frames in a row of faults, n >= 2 after n.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{OnceLock, RwLock};
+
+use super::{Asking, BLOCK, Blocks, KERNEL_PAGE, PAGE, WHOLE, kernel_written};
+
+/// The blocks that are private memory (a run of them is one allocation).
+pub(super) static PRIVATE: Blocks = Blocks::new();
+
+/// The runs, first block to the block past the last.
+static RUNS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+/// Blocks that faulted in enough frames in a row, for the promoter to look at.
+pub(super) static CANDIDATES: Blocks = Blocks::new();
+
+/// What the runtime is asked to do, and what it did.
+pub trait PrivateBacker: Sync + Send {
+    /// Makes private the runs around these blocks (block numbers) that can be; the number of blocks made private.
+    fn promote(&self, blocks: &[usize]) -> usize;
+    /// Puts every run back to views; the number of runs.
+    fn demote_all(&self) -> usize;
+}
+
+static BACKER: OnceLock<&'static dyn PrivateBacker> = OnceLock::new();
+
+/// Counters, since the start: runs made, runs given back, blocks in them; kernel askings of runs, pages they found
+/// written, askings the kernel refused (all told written); candidates seen; faults on blocks with other views and
+/// without; blocks the runtime could not make private (why: alias, small, held, other).
+pub(super) static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+mod count {
+    pub(super) const MADE: usize = 0;
+    pub(super) const GIVEN: usize = 1;
+    pub(super) const ASKS: usize = 2;
+    pub(super) const FOUND: usize = 3;
+    pub(super) const REFUSED: usize = 4;
+    pub(super) const CANDIDATES: usize = 5;
+    pub(super) const FAULT_ALIASED: usize = 6;
+    pub(super) const FAULT_PLAIN: usize = 7;
+    pub(super) const ASK_US: usize = 8;
+}
+
+fn tally(what: usize, n: u64) {
+    COUNTS[what].fetch_add(n, Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`level`], for what this thread does.
+    pub(super) static LEVEL_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `VICTORY_WATCH2`: 0 off; 1 on, 3 frames in a row; n on, n frames (at most 64). Live in the A/B.
+pub(crate) fn level() -> u64 {
+    #[cfg(test)]
+    {
+        LEVEL_IN_TEST.get()
+    }
+    #[cfg(not(test))]
+    {
+        crate::ab::live_value!("VICTORY_WATCH2", u64, |v| v
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(64))
+    }
+}
+
+/// Whether the switch can ever be on: named in the environment or in `VICTORY_AB`.
+fn possible() -> bool {
+    if std::env::var_os("VICTORY_WATCH2").is_some_and(|v| v != "0") {
+        return true;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::ab::bit("VICTORY_WATCH2").is_some()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        false
+    }
+}
+
+/// Frames in a row a block must have faulted in before it is a candidate.
+fn streak_wanted() -> u32 {
+    match level() {
+        0 | 1 => super::HOT_STREAK,
+        n => n as u32,
+    }
+}
+
+/// A write fault opened `block` (its [`super::HOTRUN`] entry is `entry` now): a candidate once it did so in each of the
+/// last frames. Called from the handler of a title thread: nothing but a few atomic operations.
+pub(super) fn consider(block: usize, entry: u32, frame: u64, aliased: bool) {
+    tally(
+        if aliased {
+            count::FAULT_ALIASED
+        } else {
+            count::FAULT_PLAIN
+        },
+        1,
+    );
+    if level() == 0 || PRIVATE.contains(block) || BACKER.get().is_none() {
+        return;
+    }
+    let f = frame.wrapping_add(1) as u32 & super::HOT_FRAME_MASK;
+    if (entry & 0xFF) >= streak_wanted()
+        && (f.wrapping_sub(entry >> 8) & super::HOT_FRAME_MASK) <= 1
+        && CANDIDATES.insert(block)
+    {
+        tally(count::CANDIDATES, 1);
+    }
+}
+
+/// The runtime's way to make runs private and put them back; starts the thread that asks for it.
+pub fn set_private_backer(backer: &'static dyn PrivateBacker) {
+    if BACKER.set(backer).is_err() || !possible() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("victory-watch2".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if level() == 0 {
+                    if !RUNS.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                        backer.demote_all();
+                    }
+                    let stale: Vec<usize> = CANDIDATES.range(..).collect();
+                    stale.into_iter().for_each(|block| {
+                        CANDIDATES.remove(block);
+                    });
+                    continue;
+                }
+                let blocks: Vec<usize> = CANDIDATES.range(..).take(8192).collect();
+                if blocks.is_empty() {
+                    continue;
+                }
+                for &block in &blocks {
+                    CANDIDATES.remove(block);
+                }
+                backer.promote(&blocks);
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "the thread that makes hot view memory private did not start");
+    }
+}
+
+/// Whether any block of `[first, last)` is private memory.
+pub(super) fn any(first: usize, last: usize) -> bool {
+    PRIVATE.0.any(first, last)
+}
+
+/// Blocks in private runs now.
+pub(crate) fn blocks_now() -> usize {
+    RUNS.read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(a, b)| b - a)
+        .sum()
+}
+
+/// The runtime made `[at, at + len)` private memory (a whole run, one allocation, write-watched, filled with what the
+/// views showed, the dirty bits as the fill left them) while it holds the change of mapping ([`super::Remapping`]).
+pub fn title_memory_private(at: usize, len: usize) {
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if first >= last {
+        return;
+    }
+    {
+        let g = super::guards_for(first, last, false);
+        for block in first..last {
+            g.protected.remove(block);
+            g.clean.remove(block);
+            g.absent.remove(block);
+            g.held.remove(block);
+            g.aliased.remove(block);
+            g.foreign.remove(block);
+            super::unpublish(block);
+            super::PROTECTED.clear(block);
+        }
+    }
+    RUNS.write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(first, last);
+    for block in first..last {
+        PRIVATE.insert(block);
+    }
+    tally(count::MADE, 1);
+}
+
+/// The runtime is about to put the private run at `[at, at + len)` back to views (or free it): what the title wrote in it
+/// since it was last asked about is told written now, and the blocks are private no more.
+pub fn title_memory_unprivate(at: usize, len: usize) {
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if first >= last {
+        return;
+    }
+    let _range = Asking::hold(first, last);
+    let found = private_written(first, last);
+    if !found.is_empty() {
+        let mut j = super::journal_mut();
+        let now = super::next_asking();
+        for &(page, parts) in &found {
+            j.note(page, parts, now);
+        }
+    }
+    {
+        let mut runs = RUNS.write().unwrap_or_else(|e| e.into_inner());
+        let inside: Vec<usize> = runs.range(first..last).map(|(&a, _)| a).collect();
+        inside.into_iter().for_each(|a| {
+            runs.remove(&a);
+        });
+    }
+    for block in first..last {
+        PRIVATE.remove(block);
+    }
+    tally(count::GIVEN, 1);
+}
+
+/// Splits `[first, last)` into segments in order, each a part of one private run (`true`) or no private block (`false`).
+fn segments(first: usize, last: usize) -> Vec<(bool, usize, usize)> {
+    let runs = RUNS.read().unwrap_or_else(|e| e.into_inner());
+    let mut inside: Vec<(usize, usize)> = runs
+        .range(..last)
+        .rev()
+        .take_while(|(_, past)| **past > first)
+        .map(|(&a, &b)| (a.max(first), b.min(last)))
+        .collect();
+    inside.reverse();
+    let mut out = Vec::with_capacity(2 * inside.len() + 1);
+    let mut at = first;
+    for (a, b) in inside {
+        if at < a {
+            out.push((false, at, a));
+        }
+        out.push((true, a, b));
+        at = b;
+    }
+    if at < last {
+        out.push((false, at, last));
+    }
+    out
+}
+
+/// The pages of the private blocks `[first, last)` the kernel says were written since it was last asked, with their parts;
+/// every page of them, whole, if the kernel refuses (the memory is gone or is not what it was): told written is never
+/// wrong. The caller holds the range.
+fn private_written(first: usize, last: usize) -> Vec<(usize, u16)> {
+    let mut pages = Vec::new();
+    for (private, a, b) in segments(first, last) {
+        if !private {
+            continue;
+        }
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        match kernel_written(a, b) {
+            Some(found) => {
+                tally(count::ASKS, 1);
+                tally(
+                    count::FOUND,
+                    found.iter().map(|f| f.1.count_ones() as u64).sum(),
+                );
+                pages.extend(found);
+            }
+            None => {
+                tally(count::REFUSED, 1);
+                pages.extend((a..b).map(|page| (page, WHOLE)));
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        tally(count::ASK_US, started.elapsed().as_micros() as u64);
+    }
+    pages
+}
+
+/// [`super::writes_with`] for a range that has private blocks in it, held by the caller: the kernel is asked about each
+/// run, the guards about the blocks between, and everything found is noted in the journal in one asking. A range that has
+/// blocks neither kind can answer for (`guarded` false and a view; memory that is not the title's) is answered `None` after
+/// the pages found are noted, as an asking that found nothing it could use is not allowed to lose them.
+pub(super) fn writes_mixed(
+    first: usize,
+    last: usize,
+    guarded: bool,
+    list: bool,
+) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut pages: Vec<(usize, u16)> = Vec::new();
+    let mut guarded_pages: Vec<usize> = Vec::new();
+    let mut unwatched = false;
+    for (private, a, b) in segments(first, last) {
+        if private {
+            pages.extend(private_written(a, b));
+            continue;
+        }
+        let refused = guarded && super::light() && super::PROTECTED.any(a, b);
+        match if refused { None } else { kernel_written(a, b) } {
+            Some(found) => pages.extend(found),
+            None if !guarded => unwatched = true,
+            None => match super::guard(a * PAGE, b * PAGE) {
+                Some(found) => {
+                    guarded_pages.extend(&found);
+                    pages.extend(found.into_iter().map(|page| (page, WHOLE)));
+                }
+                None => unwatched = true,
+            },
+        }
+    }
+    let of = |j: &super::Journal| -> Vec<(usize, u64)> {
+        if list {
+            j.written
+                .range(first..last)
+                .map(|(&p, &w)| (p, w))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let answer = if pages.is_empty() {
+        let j = super::journal();
+        (super::next_asking(), of(&j))
+    } else {
+        let mut j = super::journal_mut();
+        let now = super::next_asking();
+        for &(page, parts) in &pages {
+            j.note(page, parts, now);
+        }
+        (now, of(&j))
+    };
+    // (Noted: what the guards made clean of it is known by its bits from now on.)
+    if !guarded_pages.is_empty() && super::light() {
+        super::publish(&guarded_pages);
+    }
+    (!unwatched).then_some(answer)
+}
+
+/// A line for the log of a diagnostics build, per frame.
+#[cfg(feature = "diagnostics")]
+pub(super) fn lines(frames: f64) -> Vec<String> {
+    let c: Vec<u64> = COUNTS.iter().map(|c| c.load(Relaxed)).collect();
+    let blocks = blocks_now();
+    let (views, pages, twice, mut by) = crate::inplace::census();
+    let faults = (c[count::FAULT_ALIASED] + c[count::FAULT_PLAIN]).max(1) as f64;
+    by.truncate(6);
+    let _ = frames;
+    vec![format!(
+        "hot view memory made private (VICTORY_WATCH2={}), since the start: {} runs made, {} given back, {} blocks private now ({} MiB); kernel askings of runs {} ({} 4 KiB pages found written, {} refused and told whole, {:.1} us each); candidates {}; faults of the title on blocks with another view {:.0}%; the views now: {} views, {} physical pages shown, {} shown at more than one address (by number of views: {:?})",
+        level(),
+        c[count::MADE],
+        c[count::GIVEN],
+        blocks,
+        blocks * BLOCK >> 20,
+        c[count::ASKS],
+        c[count::FOUND],
+        c[count::REFUSED],
+        c[count::ASK_US] as f64 / c[count::ASKS].max(1) as f64,
+        c[count::CANDIDATES],
+        100.0 * c[count::FAULT_ALIASED] as f64 / faults,
+        views,
+        pages,
+        twice,
+        by,
+    )]
+}
+
+/// Only for tests: forget the runs (the memory is the test's own).
+#[cfg(test)]
+pub(super) fn forget_all() {
+    let all: Vec<(usize, usize)> = RUNS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(&a, &b)| (a, b))
+        .collect();
+    for (a, b) in all {
+        for block in a..b {
+            PRIVATE.remove(block);
+        }
+    }
+    RUNS.write().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+const _: () = assert!(PAGE == BLOCK && KERNEL_PAGE == 4096);

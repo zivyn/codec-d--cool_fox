@@ -415,3 +415,16 @@ One live switch, `VICTORY_GUARD_HOT=<ms>` (`ab/registry.rs`, a number; the A pha
 |---|---|---|---|
 | `VICTORY_GUARD_HOT` (`=<ms>`; name it with its value, `VICTORY_AB=10,VICTORY_GUARD_HOT=150`) | `watch::rests`, `watch::opened_block` | the rest of hot blocks: write faults a frame (CPU5's counters), blocks compared at each asking | `a_block_that_faulted_in_three_frames_in_a_row_is_hot_for_a_frame_or_two`, `a_hot_block_rests_longer_and_the_others_as_before` |
 | `VICTORY_PLACE=6` | `place::Placer::apply` | the process's heavy threads leave the siblings of the critical title threads' processors | `the_heavy_threads_keep_off_the_siblings_and_keep_room` |
+
+## What perf/watch2 adds to the A/B (2026-11-29)
+
+One live switch, `VICTORY_WATCH2=<n>` (`ab/registry.rs`, a number; the A phase is 0). Read by `watch::private::level` (the fault handler's
+candidate test and the promoter thread). B: blocks that faulted in each of the last n frames (1 means 3) are made private,
+write-watched memory in place of their views by the runtime (`victory-hle` xmem `private.rs`) when no other view shows their
+pages; A: the promoter puts every run back to views (about a hundred milliseconds after the flip) and makes none. A flip is safe at any
+instant: a run changes hands with the title's accesses held back and the readers of title memory in place held off, and a block that
+changes hands is told written at the next asking whole (`watch/private.rs`, `title_memory_private`, `title_memory_unprivate`).
+
+| switch | read by | what a flip changes | tests |
+|---|---|---|---|
+| `VICTORY_WATCH2` (`=<n>`; name it with its value, `VICTORY_AB=10,VICTORY_WATCH2=3`) | `watch::private::level` | where the title's hot, unaliased view blocks are tracked: the kernel's dirty bit (B) or write faults and guards (A) | `watch::private_tests`, `xmem::private_tests` |

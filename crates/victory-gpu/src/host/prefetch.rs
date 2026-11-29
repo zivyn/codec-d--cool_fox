@@ -620,8 +620,8 @@ mod copy_tests {
     const N: usize = 16;
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
-    /// The tests ask the write watch, which is the process's one.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// The tests ask the write watch, which is the process's one: the lock of every test that asks (`watch::ASKING_TESTS`).
+    use crate::watch::ASKING_TESTS as ONE_AT_A_TIME;
 
     fn memory() -> usize {
         // SAFETY: memory of ours, released by the test.

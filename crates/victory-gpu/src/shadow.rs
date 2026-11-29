@@ -3723,8 +3723,8 @@ mod narrow_tests {
     use super::{PAGE, Shadow};
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
-    /// The tests ask ahead, which is the process's one.
-    pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// The tests ask ahead, which is the process's one: the lock of every test that asks (`watch::ASKING_TESTS`).
+    pub(super) use crate::watch::ASKING_TESTS as ONE_AT_A_TIME;
 
     /// Refreshing two spans apart, not the range between, loses no write: the
     /// title's write outside them is told by the next refresh that refers to

@@ -171,6 +171,7 @@ fn wwatch1_bench_red_a_run_asked_before_the_ticket_loses_writes() {
 /// The rounds of the test above for `millis` (more while no run has held a piece): how many submissions, and how many
 /// of their pieces a run asked ahead held; or the first write that is in no copy.
 fn stress(millis: u64) -> Result<(usize, u64), String> {
+    let _asking = crate::watch::ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     FORCED.store(true, SeqCst);
     let region = Arc::new(Region::new());
     let cells = PAGES * CELLS;

@@ -992,6 +992,9 @@ extern "system" fn present(
     let _ = this;
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
+    // The title's frame as the thread that presents it sees it (`VICTORY_TITLE_STATS`).
+    #[cfg(windows)]
+    let _title_frame = crate::titlestat::present();
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();

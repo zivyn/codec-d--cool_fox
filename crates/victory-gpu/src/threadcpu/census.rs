@@ -512,6 +512,8 @@ pub(crate) fn line() {
         rows.len(),
         busiest(&rows, &was, wall)
     );
+    // Where the title's own frame goes (`VICTORY_TITLE_STATS`).
+    crate::titlestat::line(&rows, &was, wall, frames);
 }
 
 #[cfg(test)]

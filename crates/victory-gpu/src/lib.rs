@@ -143,6 +143,10 @@ pub mod syncshim;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
+pub mod titlecpu;
+#[cfg(windows)]
+mod titlestat;
+#[cfg(windows)]
 mod upload;
 #[cfg(windows)]
 mod threadcpu;

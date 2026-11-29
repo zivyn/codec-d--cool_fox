@@ -532,6 +532,31 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     made
 }
 
+/// [`resident`] for a buffer (`upload_buffer`, `shared_buffer`, `uav_buffer`) that no slot of a descriptor heap names
+/// until its maker puts it in one. With `VICTORY_RESIDENT_ASYNC=1` the system is asked without waiting for it
+/// (`resq`): `true` says the memory is on its way and every queue waits for it, so the caller does not wait for the
+/// mapping either ([`mapped`]); `false`, as always, says it is resident when this returns.
+pub(crate) fn resident_buffer(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<bool> {
+    if resq::on() && wait_resident() {
+        let _time = crate::opcost::time(crate::opcost::Op::Resident);
+        let object: ID3D12Pageable = object.cast()?;
+        if resq::resident(device, object)? {
+            return Ok(true);
+        }
+    }
+    resident(device, object).map(|()| false)
+}
+
+/// A queue that runs our lists, made: it waits for the memory `VICTORY_RESIDENT_ASYNC=1` asks for (`resq`).
+pub(crate) fn resq_register(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    resq::register(device, queue);
+}
+
+/// A queue made for a moment: it waits for the memory asked for so far, and is not kept (`resq`).
+pub(crate) fn resq_catch_up(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    resq::catch_up(device, queue);
+}
+
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -1300,6 +1325,8 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?,
         };
+        // (Memory made resident without a thread waiting for it is waited for by this queue: `resq`.)
+        resq::register(&device, &queue);
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -4049,6 +4076,7 @@ mod askaside;
 pub(crate) mod waits;
 mod bounded;
 mod combine;
+mod resq;
 pub(crate) mod awake;
 pub(crate) mod bus;
 pub(crate) mod ours;
@@ -6553,7 +6581,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_buffer(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -7317,8 +7345,9 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if !resident_buffer(&self.device, b)? {
+                        mapped(&self.device)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -7482,7 +7511,9 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made
+            .and_then(|()| buffer.as_ref().map_or(Ok(false), |b| resident_buffer(&self.device, b)))
+            .and_then(|deferred| if deferred { Ok(()) } else { mapped(&self.device) });
         match made {
             Ok(()) => {
                 if let Some(b) = &buffer {

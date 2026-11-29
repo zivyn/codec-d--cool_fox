@@ -497,8 +497,11 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Lanes> {
                 ..Default::default()
             })
         };
+        let compute = queue(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+        // (Memory made resident without a thread waiting for it is waited for by the queues that run our lists: `resq`.)
+        super::resq::register(device, &compute);
         Ok(Lanes {
-            compute: queue(D3D12_COMMAND_LIST_TYPE_COMPUTE)?,
+            compute,
             order: queue(D3D12_COMMAND_LIST_TYPE_COPY)?,
             fences: [
                 device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,

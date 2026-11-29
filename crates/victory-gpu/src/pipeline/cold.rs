@@ -83,6 +83,44 @@ pub(super) fn extra_may_take(waiters: u64, cold: bool, queued: u64, general: u64
     waiters > 0 || (cold && queued > general)
 }
 
+/// Whether a machine with 32 GB of memory or less also gets extra workers while the start is cold, and every machine's
+/// extras rest once the title no longer stalls on pipelines (`VICTORY_COLD_WORKERS`, automatic: on unless
+/// `VICTORY_COLD_START=0`; `=0` is the behaviour before: extras only where memory is plentiful, and no resting).
+///
+/// Why: the general workers are two thirds (three quarters, with little memory) of the logical processors so that the
+/// title's frames keep theirs. A start that compiles has no frames to keep them for: the title stands in its waits
+/// (the first launch on an 8-processor box: 6 workers for 290 s with 2 processors idle, 408 s of waits inside the
+/// burst). The extras exist for that, but a PC with 32 GB (the common one) had none at all.
+pub(super) fn cold_workers_wanted(forced: Option<bool>) -> bool {
+    forced.unwrap_or_else(enabled)
+}
+
+/// How long after a draw or dispatch asked for a pipeline that was not made the title counts as stalled on
+/// pipelines: the extra workers keep taking for that long, then rest so the title's frames keep the processors.
+pub(super) const STALL_HOLD_MS: u64 = 8_000;
+
+/// Whether the title is stalled on pipelines: a thread waits for a compute pipeline now, or a draw or dispatch asked
+/// for one that was not made within the last [`STALL_HOLD_MS`], or none has yet (`last_unmade_ms` 0: the title is
+/// still loading and nothing draws; the cold queue is the early list's then).
+pub(super) fn title_stalled(waiters: u64, last_unmade_ms: u64, now_ms: u64) -> bool {
+    waiters > 0 || last_unmade_ms == 0 || now_ms.saturating_sub(last_unmade_ms) < STALL_HOLD_MS
+}
+
+/// [`extra_may_take`] with `VICTORY_COLD_WORKERS` on: the cold part (a deeper queue than the general workers) only
+/// while the title is `stalled`, and on a machine with little memory (`limited`, where the extras are new) only that
+/// part: a warm start's single waits keep the processors for the title as they did.
+pub(super) fn extra_may_take_scaled(
+    waiters: u64,
+    cold: bool,
+    queued: u64,
+    general: u64,
+    stalled: bool,
+    limited: bool,
+) -> bool {
+    let deep = cold && queued > general && stalled;
+    if limited { deep } else { waiters > 0 || deep }
+}
+
 /// Fewer pipelines queued than this are not a batch worth saying anything about.
 const BATCH: u64 = 8;
 /// How long a batch has run before the first line, and between lines.
@@ -310,6 +348,47 @@ mod tests {
         assert!(!extra_may_take(0, true, 8, 8));
         // Not cold, nobody waits: they sleep.
         assert!(!extra_may_take(0, false, 1000, 8));
+    }
+
+    #[test]
+    fn the_cold_workers_follow_the_cold_start_group_unless_named() {
+        assert!(cold_workers_wanted(Some(true)));
+        assert!(!cold_workers_wanted(Some(false)));
+        // (Unnamed: the group's own switch, on in a test.)
+        assert!(cold_workers_wanted(None));
+    }
+
+    #[test]
+    fn the_title_is_stalled_while_it_waits_or_asked_lately_or_has_not_drawn() {
+        // Nothing has asked for an unmade pipeline yet: still loading.
+        assert!(title_stalled(0, 0, 500_000));
+        // A thread waits for a compute pipeline now.
+        assert!(title_stalled(1, 1, 500_000));
+        // Asked 2 s ago: stalled; asked 8 s ago or more: the frames matter again.
+        assert!(title_stalled(0, 498_000, 500_000));
+        assert!(title_stalled(0, 492_001, 500_000));
+        assert!(!title_stalled(0, 492_000, 500_000));
+        assert!(!title_stalled(0, 100, 500_000));
+        // A clock that went back is not a reason to rest.
+        assert!(title_stalled(0, 600_000, 500_000));
+    }
+
+    #[test]
+    fn the_extras_of_a_cold_start_work_only_while_the_title_stalls() {
+        // Cold, deep queue, stalled: all machines.
+        assert!(extra_may_take_scaled(0, true, 9, 8, true, false));
+        assert!(extra_may_take_scaled(0, true, 9, 8, true, true));
+        // The title draws without waiting: they rest, a thread that waits for a compute pipeline excepted (a PC with
+        // memory to spare, as before).
+        assert!(!extra_may_take_scaled(0, true, 1000, 8, false, false));
+        assert!(extra_may_take_scaled(1, false, 0, 8, false, false));
+        // Not deeper than the general workers, or not cold: nothing to add.
+        assert!(!extra_may_take_scaled(0, true, 8, 8, true, false));
+        assert!(!extra_may_take_scaled(0, false, 1000, 8, true, false));
+        // A machine with little memory: a waiting thread alone does not wake them (a warm start as it was).
+        assert!(!extra_may_take_scaled(5, false, 1000, 6, true, true));
+        assert!(!extra_may_take_scaled(5, true, 6, 6, true, true));
+        assert!(extra_may_take_scaled(5, true, 7, 6, true, true));
     }
 
     #[test]

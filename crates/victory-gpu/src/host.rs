@@ -49,6 +49,8 @@ mod refresh_tests;
 mod batch;
 #[cfg(test)]
 mod join_tests;
+#[cfg(test)]
+mod ask_ahead_race_tests;
 use self::frame_line::{card_clock_line, late_line};
 #[cfg(feature = "diagnostics")]
 use self::frame_line::{lines_aside, split_line};

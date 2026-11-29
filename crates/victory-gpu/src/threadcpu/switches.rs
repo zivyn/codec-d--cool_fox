@@ -30,18 +30,18 @@ pub(crate) fn query() -> Option<Query> {
     })
 }
 
-const SYSTEM_PROCESS_INFORMATION: u32 = 5;
-const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+pub(crate) const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+pub(crate) const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 /// The layout of `SYSTEM_PROCESS_INFORMATION` and `SYSTEM_THREAD_INFORMATION` on x64 (checked against a live call).
-const PROCESS_THREADS: u32 = 4;
-const PROCESS_PID: usize = 0x50;
-const PROCESS_FIRST_THREAD: usize = 0x100;
-const THREAD_SIZE: usize = 0x50;
-const THREAD_ID: usize = 0x30;
-const THREAD_SWITCHES: usize = 0x40;
-const THREAD_STATE: usize = 0x44;
+pub(crate) const PROCESS_THREADS: u32 = 4;
+pub(crate) const PROCESS_PID: usize = 0x50;
+pub(crate) const PROCESS_FIRST_THREAD: usize = 0x100;
+pub(crate) const THREAD_SIZE: usize = 0x50;
+pub(crate) const THREAD_ID: usize = 0x30;
+pub(crate) const THREAD_SWITCHES: usize = 0x40;
+pub(crate) const THREAD_STATE: usize = 0x44;
 /// The most the buffer grows to (bytes): a machine with this many threads is not one the census reads.
-const MOST_BYTES: usize = 64 << 20;
+pub(crate) const MOST_BYTES: usize = 64 << 20;
 
 /// What the system says of a thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

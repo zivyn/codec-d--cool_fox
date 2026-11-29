@@ -792,6 +792,7 @@ fn ask_into(ranges: &[(usize, usize)], more: bool, since: u64) {
     // asking too, with no kernel call (`VICTORY_ASK_AHEAD`).
     let mut seen = Vec::new();
     let covered = preask::split(&mut pieces, since, &mut seen);
+    let wanted = preask::union_len(&pieces);
     let gap = ask_gap();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut i = 0;
@@ -810,6 +811,7 @@ fn ask_into(ranges: &[(usize, usize)], more: bool, since: u64) {
         i = k;
     }
     note_hot(&written);
+    preask::count_walk(wanted, asked.iter().map(|&(a, b)| b - a).sum());
     if preask::on() {
         seen.extend(asked.iter().copied());
         preask::remember(&seen);

@@ -214,6 +214,25 @@ impl Table {
     }
 }
 
+/// The pages that pieces (page ranges, sorted) cover, each counted once.
+pub(super) fn union_len(pieces: &[(usize, usize)]) -> usize {
+    let (mut total, mut upto) = (0, 0);
+    for &(first, last) in pieces {
+        let first = first.max(upto);
+        if last > first {
+            total += last - first;
+            upto = last;
+        }
+    }
+    total
+}
+
+/// A submission's own asking walked `walked` pages for pieces that cover `wanted`.
+pub(super) fn count_walk(wanted: usize, walked: usize) {
+    STATS[WANTED].fetch_add(wanted as u64, Relaxed);
+    STATS[WALKED].fetch_add(walked as u64, Relaxed);
+}
+
 /// The ranges asked about lately, as the runs of the kernel's askings (and the runs a submission found asked), with
 /// when.
 static HOT: Mutex<VecDeque<(std::time::Instant, Vec<(usize, usize)>)>> = Mutex::new(VecDeque::new());
@@ -262,8 +281,9 @@ fn hot_runs() -> Vec<(usize, usize, Vec<(usize, usize)>)> {
 
 /// Since the last frame line: stamped submissions, those that could not be (a wait stood before them), askings with a
 /// stamp, their pieces, the pieces a run held, passes of the thread, runs it asked, kernel calls, those refused,
-/// microseconds, pages found written, and the passes that had nothing to do.
-static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// microseconds, pages found written, the passes that had nothing to do, and the pages the submissions' own kernel calls
+/// walked and the pages of the pieces they were for (the difference is what the gaps between pieces cost).
+static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 const STAMPED: usize = 0;
 const POISONED: usize = 1;
 const ASKS: usize = 2;
@@ -276,6 +296,8 @@ const REFUSED: usize = 8;
 const MICROS: usize = 9;
 const FOUND: usize = 10;
 const IDLE: usize = 11;
+const WANTED: usize = 12;
+const WALKED: usize = 13;
 
 /// One run of the pass: asked with the range held, noted, recorded; if the kernel refuses it, the pieces it was made of
 /// one by one.
@@ -360,13 +382,15 @@ fn start() {
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
-    if !on() && s[STAMPED] == 0.0 && s[ASKS] == 0.0 {
+    if !on() && s[STAMPED] == 0.0 && s[ASKS] == 0.0 && s[WALKED] == 0.0 {
         return;
     }
+    // (A page of ours is 64 KiB.)
+    let mb = |pages: f64| pages * (PAGE >> 10) as f64 / 1024.0;
     tracing::info!(
         "the write watch asked ahead per frame (VICTORY_ASK_AHEAD, every {} ms): {:.1} submissions stamped, {:.1} could not be (a wait stood before them); \
          their askings {:.1}, {:.0} pieces, {:.0} of them held by a run asked after the stamp ({:.0} %); the thread: {:.1} passes ({:.1} with nothing to do), {:.1} runs \
-         in {:.1} kernel calls ({:.1} refused), {:.2} ms, {:.0} pages found written",
+         in {:.1} kernel calls ({:.1} refused), {:.2} ms, {:.0} pages found written; the submissions' own askings walked {:.0} MB for pieces of {:.0} MB (the rest is gaps, VICTORY_ASK_GAP_MB)",
         period().as_millis(),
         s[STAMPED] / frames,
         s[POISONED] / frames,
@@ -381,6 +405,8 @@ pub(crate) fn line(frames: f64) {
         s[REFUSED] / frames,
         s[MICROS] / 1000.0 / frames,
         s[FOUND] / frames,
+        mb(s[WALKED]) / frames,
+        mb(s[WANTED]) / frames,
     );
 }
 

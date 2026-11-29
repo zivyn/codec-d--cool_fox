@@ -155,6 +155,8 @@ mod sampler_table_tests;
 #[cfg(all(test, windows))]
 mod view_index_tests;
 #[cfg(all(test, windows))]
+mod memory_checks_tests;
+#[cfg(all(test, windows))]
 mod bindless_tests;
 #[cfg(all(test, windows))]
 mod overlay_tests;

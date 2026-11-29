@@ -26,6 +26,12 @@ use windows_sys::Win32::System::Memory::{
 
 const BLOCK: usize = 64 << 10;
 
+/// (Scratch loop: each run of the program draws its own seeds from the clock; a failure names its seed, and
+/// `VICTORY_ALIAS_BASE=<seed - 1> VICTORY_ALIAS_SEEDS=1` plays it again.)
+fn clock_base() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| (d.as_nanos() as u64 >> 8) & 0xFFFF_FF00)
+}
+
 fn env_number(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -392,9 +398,9 @@ fn say(log: &mut std::collections::VecDeque<String>, text: String) {
 fn schedules_of_the_steps_of_a_flight_hold_title_memory() {
     assert!(crate::safecopy::on());
     let (seeds, steps, base) = (
-        env_number("VICTORY_ALIAS_SEEDS", 6),
-        env_number("VICTORY_ALIAS_STEPS", 2500) as usize,
-        env_number("VICTORY_ALIAS_BASE", 0),
+        env_number("VICTORY_ALIAS_SEEDS", 40),
+        env_number("VICTORY_ALIAS_STEPS", 4000) as usize,
+        env_number("VICTORY_ALIAS_BASE", clock_base()),
     );
     for seed in base + 1..=base + seeds {
         let world = Shared::new(24 * BLOCK, [1, 3, 20][seed as usize % 3]);
@@ -503,8 +509,8 @@ fn schedules_of_the_steps_of_a_flight_hold_title_memory() {
 fn alias_writers_landings_and_refreshes_never_lose_a_write() {
     assert!(crate::safecopy::on());
     let (rounds, base) = (
-        env_number("VICTORY_TEST_ROUNDS", 150) as usize,
-        env_number("VICTORY_ALIAS_BASE", 0),
+        env_number("VICTORY_TEST_ROUNDS", 1500) as usize,
+        env_number("VICTORY_ALIAS_BASE", clock_base()),
     );
     let world = Shared::new(24 * BLOCK, env_number("VICTORY_ALIAS_VIEWS", 3) as usize);
     let len = world.len;

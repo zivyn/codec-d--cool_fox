@@ -804,6 +804,7 @@ translation of shaders.
 | `VICTORY_SHADER_SWITCHES` | n/a | list |  |  |  | Compile-time list of the VICTORY_ names found in translator source, set by build.rs. |
 | `VICTORY_SHOW_AFTER` | on (=0 turns off) | flag |  |  |  | Shows a stand-in texture until the submission with its upload has finished. |
 | `VICTORY_SKIP_BVH_SKINNING` | off | path |  |  |  | Leaves out skinning dispatches listed in a hash file (=1 beside the exe, =@path elsewhere). |
+| `VICTORY_SKIP_BINK` | off (`1` skips the movies that play once, `all` those that loop too) | text |  |  |  | (ext/victory-nvidia, by C-GDev and CuteBooty) The title's own Bink DLL still opens each movie, but a skipped movie is put on its last frame before its first is shown, so the title's own end-of-movie check ends it at once (logos, intros; looping menu backgrounds stay dark with `all`). Unset: no import is rebound. |
 | `VICTORY_SKIP_CPU_CHECK` | off | flag |  |  |  | Bypasses the start-up check that the CPU supports AVX2. |
 | `VICTORY_SKIP_PIPELINES` | off | list |  |  | diag | Skips draws and dispatches of pipelines using the listed 16-digit shader hashes. |
 | `VICTORY_SLOT_CHECK` | off | flag |  |  | diag | Starts a thread that walks the view heap and reports slots left stale. |

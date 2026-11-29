@@ -57,7 +57,7 @@ fn now_ms() -> u64 {
 /// Whether the layer counts against the low level of the budget when DLSS is in the run (`VICTORY_DLSS_ROOM=0`: not).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DLSS_ROOM").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::ab::on_unless_zero(std::env::var_os("VICTORY_DLSS_ROOM").as_deref()))
 }
 
 /// How far back the low level looks, in milliseconds (`VICTORY_DLSS_ROOM_WINDOW_S`, 90; 10 to 120).
@@ -286,6 +286,18 @@ pub(crate) fn line(os_budget: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_DLSS_ROOM` is on unless its variable is `0` (integ47: on by default).
+    #[test]
+    fn the_dlss_room_is_on_by_default_and_off_with_zero() {
+        use std::ffi::OsStr;
+        assert!(crate::ab::on_unless_zero(None));
+        assert!(crate::ab::on_unless_zero(Some(OsStr::new("1"))));
+        assert!(!crate::ab::on_unless_zero(Some(OsStr::new("0"))));
+        if std::env::var_os("VICTORY_DLSS_ROOM").is_none() {
+            assert!(on());
+        }
+    }
 
     const HIGH: u64 = 6976 * MB;
     const LOW_LEVEL: u64 = 6791 * MB;

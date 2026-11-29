@@ -534,6 +534,7 @@ fn defaults_line() -> String {
         tex_onscreen: crate::texprio::on(),
         room_prio: crate::roomprio::on(),
         recheck_late: crate::draw::changed::late_every_frames(),
+        dlss_room: crate::lowbudget::on(),
     })
 }
 
@@ -551,12 +552,14 @@ struct Defaults {
     room_prio: bool,
     /// Frames between the looks of a slot found changed late; 0: off.
     recheck_late: u64,
+    /// Since integ47: the layer counts against the lowest budget of the last 90 s while DLSS is in the run.
+    dlss_room: bool,
 }
 
 /// [`defaults_line`]'s text for the given states. Grep: `switches on by default in this build`.
 fn defaults_text(d: &Defaults) -> String {
     format!(
-        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={}, VICTORY_HEAP_PRIVATE={}, VICTORY_UPLOAD_LEVELS={}, VICTORY_TEX_ONSCREEN={}, VICTORY_ROOM_PRIO={}, VICTORY_TEX_RECHECK_LATE={} (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN)",
+        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={}, VICTORY_HEAP_PRIVATE={}, VICTORY_UPLOAD_LEVELS={}, VICTORY_TEX_ONSCREEN={}, VICTORY_ROOM_PRIO={}, VICTORY_TEX_RECHECK_LATE={}, VICTORY_DLSS_ROOM={} (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN)",
         u8::from(d.heaps_early),
         u8::from(d.land_unwatch),
         d.page_refresh,
@@ -565,7 +568,8 @@ fn defaults_text(d: &Defaults) -> String {
         u8::from(d.upload_levels),
         u8::from(d.tex_onscreen),
         u8::from(d.room_prio),
-        d.recheck_late
+        d.recheck_late,
+        u8::from(d.dlss_room)
     )
 }
 
@@ -842,10 +846,11 @@ mod tests {
             tex_onscreen: true,
             room_prio: true,
             recheck_late: 120,
+            dlss_room: true,
         };
         assert_eq!(
             defaults_text(&on),
-            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1, VICTORY_HEAP_PRIVATE=1, VICTORY_UPLOAD_LEVELS=1, VICTORY_TEX_ONSCREEN=1, VICTORY_ROOM_PRIO=1, VICTORY_TEX_RECHECK_LATE=120 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN)"
+            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1, VICTORY_HEAP_PRIVATE=1, VICTORY_UPLOAD_LEVELS=1, VICTORY_TEX_ONSCREEN=1, VICTORY_ROOM_PRIO=1, VICTORY_TEX_RECHECK_LATE=120, VICTORY_DLSS_ROOM=1 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN)"
         );
         let off = Defaults {
             heaps_early: false,
@@ -856,9 +861,10 @@ mod tests {
             tex_onscreen: false,
             room_prio: false,
             recheck_late: 0,
+            dlss_room: false,
             ..on
         };
-        assert!(defaults_text(&off).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0, VICTORY_HEAP_PRIVATE=0, VICTORY_UPLOAD_LEVELS=0, VICTORY_TEX_ONSCREEN=0, VICTORY_ROOM_PRIO=0, VICTORY_TEX_RECHECK_LATE=0"));
+        assert!(defaults_text(&off).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0, VICTORY_HEAP_PRIVATE=0, VICTORY_UPLOAD_LEVELS=0, VICTORY_TEX_ONSCREEN=0, VICTORY_ROOM_PRIO=0, VICTORY_TEX_RECHECK_LATE=0, VICTORY_DLSS_ROOM=0 (as read"));
     }
 
     #[test]

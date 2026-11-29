@@ -60,6 +60,7 @@ pub(super) fn late_line(frames: f64) {
     sendq::frame_line(frames);
     whole::frame_line(frames);
     window::frame_line(frames);
+    ordered::frame_line(frames);
     plan::frame_line(frames);
     askaside::line(frames);
     askaside::front_line(frames);

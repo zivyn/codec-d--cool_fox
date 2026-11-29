@@ -935,15 +935,22 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     list.defer_texture(staging.clone());
     // RED1: an upload of the pass ahead of a decoration bake gives its levels by the bake's line.
     let bake = crate::resource::in_bake_room();
-    list.defer_host(crate::host::relax::Kind::TilesGiven, move || {
-        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64, bake);
-        staging.waiting_cap.store(waiting.unwrap_or(0), Relaxed);
-        staging.waiting.store(if waiting.is_some() { crate::host::moment().max(1) } else { 0 }, Relaxed);
-        // A texture picked by index has no staging buffer after this
-        // upload: its slots are made due again by the texture pass.
-        if let Some(cap) = waiting {
-            crate::descriptor::host::levels_waiting(staging.memory as u64, cap, on_demand.weak());
-        }
+    let on_demand = std::sync::Arc::new(on_demand);
+    // (The call on the host queue is made by the lane at its take when a thread of stage A does the entry's steps: what the step
+    // reads is taken when it runs, where it ran before, `crate::host::ordered`.)
+    list.defer_host_ordered(crate::host::relax::Kind::TilesGiven, move || {
+        let held = staging.detiled.load(Relaxed);
+        let (on_demand, staging) = (on_demand.clone(), staging.clone());
+        Box::new(move || {
+            let waiting = on_demand.uploaded(held, staging.memory as u64, bake);
+            staging.waiting_cap.store(waiting.unwrap_or(0), Relaxed);
+            staging.waiting.store(if waiting.is_some() { crate::host::moment().max(1) } else { 0 }, Relaxed);
+            // A texture picked by index has no staging buffer after this
+            // upload: its slots are made due again by the texture pass.
+            if let Some(cap) = waiting {
+                crate::descriptor::host::levels_waiting(staging.memory as u64, cap, on_demand.weak());
+            }
+        })
     });
 }
 
@@ -1072,15 +1079,15 @@ fn fill_plane(
 /// and what its write does not cover would be what the tiles' last owner
 /// left.
 struct Claimed {
-    on_demand: crate::resource::OnDemand,
+    on_demand: std::sync::Arc<crate::resource::OnDemand>,
     fresh: u32,
-    ran: std::sync::atomic::AtomicBool,
+    ran: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for Claimed {
     fn drop(&mut self) {
         if self.fresh != 0
-            && !*self.ran.get_mut()
+            && !self.ran.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(tiled) = self.on_demand.tiled()
         {
             tiled.unclaim(self.fresh);
@@ -1209,13 +1216,18 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
     }
     let memory = crate::resource::texture_memory(resource).map_or(0, |(memory, _)| memory as u64);
     let step = Claimed {
-        on_demand,
+        on_demand: std::sync::Arc::new(on_demand),
         fresh: fresh & !unzeroed,
-        ran: std::sync::atomic::AtomicBool::new(false),
+        ran: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
-    list.defer_host(crate::host::relax::Kind::TilesClaimed, move || {
-        step.ran.store(true, std::sync::atomic::Ordering::Relaxed);
-        step.on_demand.card_wrote(levels, memory);
+    // (Made by the lane at its take when a thread of stage A does the entry's steps, `crate::host::ordered`; the claim is given up
+    // by `Claimed`'s drop as long as the call was not made.)
+    list.defer_host_ordered(crate::host::relax::Kind::TilesClaimed, move || {
+        let (on_demand, ran) = (step.on_demand.clone(), step.ran.clone());
+        Box::new(move || {
+            ran.store(true, std::sync::atomic::Ordering::Relaxed);
+            on_demand.card_wrote(levels, memory);
+        })
     });
 }
 

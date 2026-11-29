@@ -278,7 +278,9 @@ switch is read.
 | `VICTORY_STAGE_A_RELAX` | 0 (off) | yes | (integ/validation-23) Bits of what stage A's thread may also do: note-only host steps, reads, planes, bounded waits for flights. |
 | `VICTORY_STAGE_A_STEPS` | off | yes | Has a thread of ours prepare the next submission's whole front part while the previous one is sent. |
 | `VICTORY_STAGE_A_WHOLE` (with `VICTORY_STAGE_A_FRONT2`, `VICTORY_STAGE_A_LOOKAHEAD`, `VICTORY_ASK_TOKENS=1`) | off | yes | (perf/stage6) The second thread of stage A does the whole stage A of the entry after the next (ask, refreshes, steps, number) when its footprint leaves the next's alone, by grain; the thread of stage A is not asked for it. |
-| `VICTORY_STAGE_A_WHOLE_GPU` (with `VICTORY_STAGE_A_WHOLE`) | off | yes | (perf/stage6) Also for entries that declare what shaders write or place on a copy. |
+| `VICTORY_STAGE_A_WHOLE_GPU` (with `VICTORY_STAGE_A_WHOLE` or `VICTORY_STAGE_A_DEPTH`) | on (`=0` turns off) | yes | (perf/stage10) Also for entries that declare what shaders write or place on a copy; the footprint says what each declares (the range), what an entry may meet, and entries that declare the same range declare in the order of the line. |
+| `VICTORY_STAGE_A_GPU_RANGES` | on (`=0` turns off) | yes | (perf/stage10) A declared shader write is the range it names in the footprint, not the whole host copy it is in. |
+| `VICTORY_STAGE_A_TILES_AT_TAKE` | on (`=0` turns off) | yes | (perf/stage10) The steps that give tiles to a texture (calls on the host queue) are held by the thread of stage A and made by the lane at its take of the entry, so entries with them are prepared ahead. |
 | `VICTORY_STAGING_HOLD_MS` | 0 (off) | yes | Milliseconds an empty texture-staging block is held before being let go. |
 | `VICTORY_STEPS_MERGE_READS` | off | yes | Records each list's reads in one go, whole or joined. |
 | `VICTORY_STORE_BESIDE` | off | no | Writes title stores to a second place beside the title memory. |
@@ -830,7 +832,9 @@ translation of shaders.
 | `VICTORY_STAGE_A_RELAX` | 0 (off) | number |  | live |  | (integ/validation-23) Bits of what stage A's thread may also do: note-only host steps, reads, planes, bounded waits for flights. |
 | `VICTORY_STAGE_A_STEPS` | off | flag |  | live |  | Has a thread of ours prepare the next submission's whole front part while the previous one is sent. |
 | `VICTORY_STAGE_A_WHOLE` | off | flag |  | live |  | (perf/stage6) The second thread of stage A does the whole stage A of the entry after the next when its footprint leaves the next's alone. |
-| `VICTORY_STAGE_A_WHOLE_GPU` | off | flag |  | live |  | (perf/stage6) Also for entries that declare what shaders write. |
+| `VICTORY_STAGE_A_WHOLE_GPU` | on (`=0` turns off) | flag |  | live |  | (perf/stage10) Also for entries that declare what shaders write (declared ranges, in the order of the line). |
+| `VICTORY_STAGE_A_GPU_RANGES` | on (`=0` turns off) | flag |  | live |  | (perf/stage10) A declared shader write is its range in the footprint, not the whole host copy. |
+| `VICTORY_STAGE_A_TILES_AT_TAKE` | on (`=0` turns off) | flag |  | live |  | (perf/stage10) Tiles given to textures: the call on the host queue is made by the lane at its take. |
 | `VICTORY_STAGING_HOLD_MS` | 0 (off) | number |  | live |  | Milliseconds an empty texture-staging block is held before being let go. |
 | `VICTORY_STAGING_SPARE` | 8; lean 2 | number |  |  |  | Number of empty texture-staging blocks kept. |
 | `VICTORY_STALE_TEXTURES` | on (start-of-block rule; =0 off) | text |  |  |  | Rule for when a view the title writes makes older views of other memory stale. |

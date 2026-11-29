@@ -204,6 +204,9 @@ pub(super) struct Front {
     /// the line they were planned against: the list that does them goes in front of the submission's.
     taken: Option<card_steps::Taken>,
     generation: u64,
+    /// The calls on the host queue the entry's steps would have made (tiles given to textures), held by the thread that did the
+    /// stage and made by the lane at its take, in the order the steps ran ([`ordered`]).
+    ordered: Vec<ordered::Job>,
     /// The lane used it (its number is a flight's now); else the number is given up when this is dropped.
     spent: bool,
 }
@@ -697,6 +700,11 @@ impl Front {
         &self.parts
     }
 
+    /// The calls on the host queue the steps held for the lane: the lane makes them at its take, before the entry's lists are sent.
+    pub(super) fn take_ordered(&mut self) -> Vec<ordered::Job> {
+        std::mem::take(&mut self.ordered)
+    }
+
     /// The lane uses it: what the steps placed, and the number is the lane's from here.
     pub(super) fn into_placed(mut self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)> {
         self.spent = true;
@@ -762,7 +770,10 @@ fn start() {
                 }));
                 match result {
                     Ok(Ok(front)) => {
+                        let entry = front.entry;
                         *DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
+                        // (The entries of the window that declare what this one does wait for this to be over.)
+                        window::front_done(entry);
                         STATS[DONE_OK].fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(Err(why)) => {
@@ -806,6 +817,8 @@ impl Host {
         // (The writes into title memory that the steps of this entry announce are not someone else's: the window marks the others.)
         let _doing = window::doing(asked.entry);
         let mut own_foot: Option<whole::Foot> = None;
+        // The entries before it, still doing their stage, that declare a range it declares: it declares after them.
+        let mut order_after: Vec<u64> = Vec::new();
         // What it may do beyond the first version: read once, and what is decided is for this submission alone.
         let bits = relax::bits();
         let mut seen = relax::Seen::default();
@@ -826,6 +839,7 @@ impl Host {
             if let Some(why) = beside.refuse(&foot) {
                 return Err(why.into());
             }
+            order_after = beside.declare_after(&foot);
             own_foot = Some(foot);
         }
         if !late() || !relay_exact() || !pending_flights() {
@@ -1113,10 +1127,19 @@ impl Host {
         }
         let air = line().written.clone();
         batch.refresh_front_skipping(lists, &parts, Some(&certified));
+        // What this entry declares shaders write, and an entry before it that is still doing its stage declares too: the serial lane
+        // declares them in the order of the line, so this entry's steps wait until those are over (they have their numbers, and
+        // nothing of theirs waits for this one).
+        if !order_after.is_empty() {
+            window::wait_staged(&order_after);
+        }
+        // The calls on the host queue that the steps make (tiles given to textures) are the lane's to make at its take.
+        let holding = ordered::hold();
         for list in lists {
             // (The steps the card does are left out, as the thread of submissions does with its own plan.)
             list.run_deferred(&mut batch, &air, |i| ahead.as_ref().is_some_and(|planned| planned.chosen.takes(list, i)), None);
         }
+        let held = holding.finish();
         batch.fill();
         batch.flush();
         end(&mut asking);
@@ -1132,6 +1155,7 @@ impl Host {
             placed: std::mem::take(&mut batch.placed),
             taken,
             generation,
+            ordered: held,
             spent: false,
         })
     }
@@ -1151,9 +1175,12 @@ impl Host {
         ask_for_submission(&ranges, &mut asking);
         let air = line().written.clone();
         batch.refresh_front_skipping(&runs, &front.parts, None);
+        // (The calls the first time held are dropped with the front; these are made by the lane at its take.)
+        let holding = ordered::hold();
         for list in &runs {
             list.run_deferred(&mut batch, &air, |_| false, None);
         }
+        let held = holding.finish();
         batch.fill();
         batch.flush();
         match asking.take() {
@@ -1170,6 +1197,7 @@ impl Host {
             placed: std::mem::take(&mut batch.placed),
             taken: None,
             generation: 0,
+            ordered: held,
             spent: false,
         }
     }
@@ -1284,14 +1312,32 @@ mod tests {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The calls on the host queue that a thread's steps held for the lane are handed over once, in order, and the thread made none.
+    #[test]
+    fn a_front_hands_its_held_calls_to_the_lane_once() {
+        let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut front = made(31, vec![0x40]);
+        for n in 0..3 {
+            let log = log.clone();
+            front.ordered.push(Box::new(move || log.lock().unwrap().push(n)));
+        }
+        let jobs = front.take_ordered();
+        assert_eq!(jobs.len(), 3);
+        assert!(front.take_ordered().is_empty(), "handed over once");
+        assert!(log.lock().unwrap().is_empty(), "the thread that did the stage made no call");
+        ordered::run(jobs);
+        assert_eq!(*log.lock().unwrap(), vec![0, 1, 2], "the lane makes them in the order the steps ran");
+        front.spent = true;
+    }
+
     fn made(entry: u64, lists: Vec<usize>) -> Front {
-        Front { lists, parts: Vec::new(), entry, number: BIG + entry, placed: Vec::new(), taken: None, generation: 0, spent: false }
+        Front { lists, parts: Vec::new(), entry, number: BIG + entry, placed: Vec::new(), taken: None, generation: 0, ordered: Vec::new(), spent: false }
     }
 
     /// The lists the thread prepared must be those the thread of submissions runs, in the same order and parts.
     #[test]
     fn what_was_prepared_is_for_the_same_lists_in_the_same_parts() {
-        let front = Front { lists: vec![0x10, 0x20, 0x30], parts: vec![2], entry: 1, number: BIG + 5, placed: Vec::new(), taken: None, generation: 0, spent: false };
+        let front = Front { lists: vec![0x10, 0x20, 0x30], parts: vec![2], entry: 1, number: BIG + 5, placed: Vec::new(), taken: None, generation: 0, ordered: Vec::new(), spent: false };
         let (a, b, c) = (0x10usize, 0x20usize, 0x30usize);
         assert!(same(&front, &[a, b, c], &[2]));
         assert!(!same(&front, &[a, c, b], &[2]), "another order");

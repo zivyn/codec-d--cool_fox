@@ -1073,7 +1073,7 @@ mod copy_tests {
             }
             // E1: what the thread may do of it, by the bits of the round. (Judged twice, the second time from the kinds.)
             let mut seen = relax::Seen::default();
-            seen.steps(real[0].iter());
+            seen.steps_with(real[0].iter(), false);
             let never = real[0].iter().any(|s| match s {
                 Step::Run(_) => true,
                 Step::Host(_, _, kind) => matches!(kind.class(), Class::Unproven(_)),

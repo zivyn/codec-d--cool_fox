@@ -3926,6 +3926,7 @@ mod window;
 mod watermark;
 mod plan;
 pub(crate) mod relax;
+pub(crate) mod ordered;
 mod scratch;
 mod send;
 mod stage;
@@ -5534,6 +5535,14 @@ impl HostList {
     /// ([`relax`], `VICTORY_STAGE_A_RELAX`).
     pub(crate) fn defer_host(&self, kind: relax::Kind, work: impl Fn() + Send + 'static) {
         self.deferred().copies.push(Step::Host(Box::new(work), (0, 0), kind));
+    }
+
+    /// As [`HostList::defer_host`], for a step whose work calls the host queue (`relax::Kind::at_take`): `capture` is run when the
+    /// step runs and takes what the work reads; the job it returns is the call on the queue and what is noted after it. The
+    /// thread that does the entry's steps for the lane holds the job ([`ordered`]) and the lane makes it at its take of the
+    /// entry; wherever nothing holds, the job is made at once, which is what the step did.
+    pub(crate) fn defer_host_ordered(&self, kind: relax::Kind, capture: impl Fn() -> ordered::Job + Send + 'static) {
+        self.deferred().copies.push(Step::Host(Box::new(move || ordered::run_or_hold(capture())), (0, 0), kind));
     }
 
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title

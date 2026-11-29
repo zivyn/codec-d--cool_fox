@@ -439,6 +439,9 @@ impl Host {
             None
         };
         let staged_number = staged.as_ref().map(front::Front::number);
+        // The calls on the host queue the thread's steps held for the lane (tiles given to textures, `ordered`): made below, in the
+        // place the steps would have made them, before this entry's lists go.
+        let held_calls = staged.as_mut().map(front::Front::take_ordered).unwrap_or_default();
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -728,6 +731,7 @@ impl Host {
         let takes: Option<Vec<Vec<usize>>> = (front_pass && own.is_some()).then(|| own.as_ref().map(|own| own.by_list(runs)).unwrap_or_default());
         // What the lists' preludes ask of the drawing queue when the lists are of the compute type.
         let mut hand: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        ordered::run(held_calls);
         for (n, list) in runs.iter().enumerate() {
             if staged_number.is_none() {
                 let cursor = if front_pass { pass.as_ref().and_then(|pass| pass.cursor(n)) } else { None };
@@ -753,6 +757,12 @@ impl Host {
             } else {
                 spans::lap::TITLE
             });
+        }
+        if staged_number.is_none() {
+            // (An entry the lane did itself, numbered in the window: the entries after it that declare what it declares may now.)
+            if let Some(entry) = crate::queue::doing_entry() {
+                window::front_done(entry);
+            }
         }
         if let Some(route) = route.as_mut() {
             route.hand(hand);

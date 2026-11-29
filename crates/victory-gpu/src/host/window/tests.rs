@@ -34,6 +34,8 @@ enum Op {
     Refresh { at: usize },
     /// What the step observes of cell `src`.
     Fill { src: usize },
+    /// The entry declares that shaders write cell `at` (STAGE10): the declaration is made in the order of the line.
+    Declare { at: usize },
 }
 
 impl Op {
@@ -49,6 +51,7 @@ impl Op {
                 cell(at) + G,
             )],
             Op::Fill { src } => vec![whole::Access::Read(cell(src), cell(src) + G)],
+            Op::Declare { at } => vec![whole::Access::Decl(cell(at), cell(at) + G)],
         }
     }
 
@@ -57,6 +60,7 @@ impl Op {
             Op::Copy { dst, src } => vec![dst, src],
             Op::Refresh { at } => vec![at],
             Op::Fill { src } => vec![src],
+            Op::Declare { at } => vec![at],
         }
     }
 }
@@ -86,13 +90,15 @@ fn random_ops(rng: &mut Rng) -> Vec<Op> {
     (0..1 + rng.below(5))
         .map(|_| {
             let pick = |rng: &mut Rng| rng.below(CELLS as u64) as usize;
-            match rng.below(3) {
+            match rng.below(5) {
                 0 => Op::Copy {
                     dst: pick(rng),
                     src: pick(rng),
                 },
                 1 => Op::Refresh { at: pick(rng) },
-                _ => Op::Fill { src: pick(rng) },
+                2 => Op::Fill { src: pick(rng) },
+                // (A few cells: entries that declare the same range are common, which is what the order is for.)
+                _ => Op::Declare { at: rng.below(6) as usize },
             }
         })
         .collect()
@@ -167,9 +173,13 @@ struct World {
     seen: Mutex<Vec<Vec<u64>>>,
     numbers: Mutex<Vec<Option<u64>>>,
     counter: AtomicU64,
+    /// The entries that declared each cell, in the order they did.
+    declared: Mutex<Vec<Vec<usize>>>,
+    /// Entries that waited for the stage of an entry before them that declares what they declare.
+    ordered: AtomicUsize,
 }
 
-type State = (Vec<u64>, Vec<u64>, Vec<Vec<u64>>);
+type State = (Vec<u64>, Vec<u64>, Vec<Vec<u64>>, Vec<Vec<usize>>);
 
 impl World {
     fn new(rng: &mut Rng, entries: usize) -> World {
@@ -181,6 +191,8 @@ impl World {
             seen: Mutex::new(vec![Vec::new(); entries]),
             numbers: Mutex::new(vec![None; entries]),
             counter: AtomicU64::new(100),
+            declared: Mutex::new(vec![Vec::new(); CELLS]),
+            ordered: AtomicUsize::new(0),
         }
     }
 
@@ -194,6 +206,7 @@ impl World {
             Op::Fill { src } => {
                 self.seen.lock().unwrap()[entry].push(self.memory[src].load(SeqCst))
             }
+            Op::Declare { at } => self.declared.lock().unwrap()[at].push(entry),
         }
     }
 
@@ -212,6 +225,7 @@ impl World {
             self.memory.iter().map(|v| v.load(SeqCst)).collect(),
             self.host.iter().map(|v| v.load(SeqCst)).collect(),
             self.seen.lock().unwrap().clone(),
+            self.declared.lock().unwrap().clone(),
         )
     }
 }
@@ -238,34 +252,37 @@ fn work(world: &World, window: &Window<u64>, items: &[Item], claim: Claim) {
         window.finish_err(claim.entry);
         return;
     };
-    if claim.before.conflicts(foot).is_some() {
-        window.finish_err(claim.entry);
+    let (entry, lists, parts, after) = (claim.entry, claim.lists, claim.parts, claim.after);
+    let ctx = whole::Ctx { before: claim.before, after, window: true, running: claim.running };
+    if ctx.refuse_with(foot, true).is_some() {
+        window.finish_err(entry);
         return;
     }
+    // (What it declares that an entry before it, still doing its stage, declares too: it declares after that stage is over.)
+    let waits = ctx.declare_after(foot);
     // (Before its number the thread says so: the lane may have taken the entry back from a thread that was slow.)
-    if !window.confirm(claim.entry) {
-        window.finish_err(claim.entry);
+    if !window.confirm(entry) {
+        window.finish_err(entry);
         return;
     }
     if world
         .counter
-        .compare_exchange(claim.after, claim.after + 1, SeqCst, SeqCst)
+        .compare_exchange(after, after + 1, SeqCst, SeqCst)
         .is_err()
     {
-        window.finish_err(claim.entry);
+        window.finish_err(entry);
         return;
     }
-    let number = claim.after + 1;
+    let number = after + 1;
     world.numbers.lock().unwrap()[idx] = Some(number);
-    window.committed(
-        claim.entry,
-        &claim.lists,
-        &claim.parts,
-        foot.clone(),
-        number,
-    );
+    window.committed(entry, &lists, &parts, foot.clone(), number);
+    if !waits.is_empty() {
+        world.ordered.fetch_add(1, SeqCst);
+        let (over, _) = window.wait_staged_within(&waits, std::time::Duration::from_secs(20));
+        assert!(over, "the entries {waits:?} before entry {entry} finished their stage");
+    }
     world.run(idx, ops);
-    let _ = window.finish_ok(claim.entry, number);
+    let _ = window.finish_ok(entry, number);
 }
 
 /// What the run counted.
@@ -277,6 +294,7 @@ struct Seen {
     redone: usize,
     dirty_kept: usize,
     lane_numbered: usize,
+    ordered: usize,
 }
 
 /// The pipeline: the lane (this thread) goes through the line, naming the chain at each submission, offering it, taking what was
@@ -343,6 +361,7 @@ fn run(seed: u64, flip: bool) -> Seen {
                         world.numbers.lock().unwrap()[p] = Some(number);
                         window.committed(p as u64, &[p], &[], foot.clone(), number);
                         world.run(p, ops);
+                        window.front_done(p as u64);
                     })
                     .join()
                     .unwrap();
@@ -370,6 +389,7 @@ fn run(seed: u64, flip: bool) -> Seen {
                         }
                     }
                     world.run(p, ops);
+                    window.front_done(p as u64);
                     false
                 };
                 // The title wrote into what it read since its number was taken: done again if that gives what once does.
@@ -399,6 +419,8 @@ fn run(seed: u64, flip: bool) -> Seen {
     assert_eq!(got.0, want.0, "seed {seed}: title memory");
     assert_eq!(got.1, want.1, "seed {seed}: host copies");
     assert_eq!(got.2, want.2, "seed {seed}: what each step observed");
+    assert_eq!(got.3, want.3, "seed {seed}: the order the entries declared each range in");
+    seen.ordered = world.ordered.load(SeqCst);
     let numbers = world.numbers.lock().unwrap().clone();
     let numbered: Vec<u64> = numbers.iter().flatten().copied().collect();
     assert!(
@@ -423,6 +445,7 @@ fn the_window_makes_the_state_of_the_serial_lane_whatever_the_line_the_queues_an
         all.redone += seen.redone;
         all.dirty_kept += seen.dirty_kept;
         all.lane_numbered += seen.lane_numbered;
+        all.ordered += seen.ordered;
     }
     assert!(
         all.by_window > 100,
@@ -439,6 +462,10 @@ fn the_window_makes_the_state_of_the_serial_lane_whatever_the_line_the_queues_an
     assert!(
         all.lane_numbered > 0,
         "entries the lane does itself are numbered in the window, and the chain goes on from them: {all:?}"
+    );
+    assert!(
+        all.ordered > 0,
+        "entries that declare what an entry before them declares waited for its stage: {all:?}"
     );
 }
 
@@ -941,4 +968,83 @@ fn a_thread_that_confirmed_is_waited_for_past_the_claim_limit() {
     assert!(w.finish_ok(two.entry, 12).is_ok());
     let taken = lane.join().unwrap();
     assert_eq!((taken.front, taken.revoked), (Some(12), 0));
+}
+
+
+/// A window of entries that declare shaders write ranges (STAGE10): an entry that declares a range an entry before it declares, and
+/// that entry's stage is not over, is told to wait for it; entries that declare other ranges, or whose stage is over, are not.
+#[test]
+fn an_entry_waits_for_the_stage_of_the_entries_that_declare_what_it_declares() {
+    let w: Arc<Window<u64>> = Arc::new(Window::new());
+    w.name(&chain(&[1, 2, 3]));
+    assert_eq!(w.offer_first(1, &[101], &[]), Offer::Front);
+    let decl = |lo: usize, hi: usize| foot(&[whole::Access::Decl(cell(lo), cell(hi))]);
+    // `victory-front` has entry 1's number and is doing its steps.
+    w.committed(1, &[101], &[], decl(4, 6), 11);
+    let two = w.claim(3, true).expect("entry 2");
+    assert_eq!(two.running.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1], "entry 1 has not finished its stage");
+    let mine = decl(5, 8);
+    let ctx = whole::Ctx { before: two.before, after: two.after, window: true, running: two.running };
+    assert_eq!(ctx.refuse_with(&mine, true), None, "ranges that overlap are not a conflict in the window");
+    assert_eq!(ctx.declare_after(&mine), vec![1], "but they are declared in the order of the line");
+    assert!(ctx.declare_after(&decl(20, 22)).is_empty(), "other ranges wait for nobody");
+    assert!(ctx.refuse_with(&foot(&[whole::Access::Read(cell(5), cell(5) + 8)]), true).is_some(), "a read of a declared range is a conflict");
+    // It waits until `victory-front` says its stage is over.
+    let waiter = {
+        let w = w.clone();
+        std::thread::spawn(move || w.wait_staged_within(&[1], std::time::Duration::from_secs(10)))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(!waiter.is_finished(), "entry 1's stage is not over");
+    w.front_done(1);
+    let (over, waited) = waiter.join().unwrap();
+    assert!(over && waited >= 30_000_000, "{over} {waited}");
+    // A window thread's entry is over when it finishes, and a wait that runs out says so.
+    w.committed(2, &[102], &[], decl(20, 21), 12);
+    assert!(!w.wait_staged_within(&[2], std::time::Duration::from_millis(30)).0, "entry 2 is still doing its steps");
+    assert!(w.finish_ok(2, 12).is_ok());
+    assert!(w.wait_staged_within(&[2], std::time::Duration::from_millis(30)).0);
+    // An entry the window does not have any more is over, and entries that declare nothing are not waited for.
+    assert!(w.wait_staged_within(&[99], std::time::Duration::from_millis(30)).0);
+    let w: Window<u64> = Window::new();
+    w.name(&chain(&[1, 2]));
+    w.offer_first(1, &[101], &[]);
+    w.committed(1, &[101], &[], foot(&[whole::Access::Write(cell(0), cell(0) + 8)]), 11);
+    assert!(w.claim(3, true).expect("entry 2").running.is_empty(), "entry 1 declares nothing");
+}
+
+/// The lane does an entry itself and numbers it in the window: the entries after it that declare what it declares wait until the
+/// lane says its steps are over.
+#[test]
+fn the_lane_s_own_entry_is_waited_for_until_its_steps_are_over() {
+    let w: Window<u64> = Window::new();
+    w.name(&chain(&[1, 2]));
+    // (Entry 1 was named, nobody claimed it: the lane takes it, finds it its own, numbers it in the window.)
+    let taken = w.take(&[101], &[], Some(1));
+    assert_eq!((taken.front, taken.unclaimed), (None, 1), "named and never claimed is counted");
+    assert!(w.wants_number(1, &[101], &[]));
+    let decl = foot(&[whole::Access::Decl(cell(3), cell(4))]);
+    assert!(w.lane_numbered(1, &[101], &[], decl, 11));
+    assert!(!w.wait_staged_within(&[1], std::time::Duration::from_millis(30)).0, "the lane is at the start of its steps");
+    let two = w.claim(3, true).expect("entry 2 follows the lane's number");
+    assert_eq!(two.running.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1]);
+    w.front_done(1);
+    assert!(w.wait_staged_within(&[1], std::time::Duration::from_millis(30)).0);
+    // Asked again, the same entry is not unclaimed twice.
+    assert_eq!(w.take(&[101], &[], Some(1)).unclaimed, 0);
+}
+
+/// Entries with declarations in a random line, done by real threads beside `victory-front` and the lane, declare each range in the
+/// order of the line (what the model keeps beside the steps' effects): the same as the serial lane, whatever the threads do.
+#[test]
+fn declaring_entries_are_let_through_and_ordered_whatever_the_threads_do() {
+    let mut declaring = 0usize;
+    let mut ordered = 0usize;
+    for seed in 1..=200u64 {
+        let seen = run(seed ^ 0x77d1, seed % 3 == 0);
+        ordered += seen.ordered;
+        declaring += seen.by_window;
+    }
+    assert!(declaring > 100, "{declaring} entries were done by the window");
+    assert!(ordered > 0, "{ordered} entries waited for an entry before them that declares what they declare");
 }

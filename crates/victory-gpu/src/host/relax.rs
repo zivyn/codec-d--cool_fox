@@ -131,6 +131,14 @@ impl Kind {
         Kind::MemoryLanded,
     ];
 
+    /// Whether the call on the host queue the step makes can be left to the lane (`ordered`, `VICTORY_STAGE_A_TILES_AT_TAKE`):
+    /// the thread that does the stage captures what the call needs (the step's closure, `HostList::defer_host_ordered`) and the lane
+    /// makes it at its take of the entry, in the order of the line and after the sends of the entries before it, as it is when the
+    /// lane does the whole stage itself.
+    pub(crate) fn at_take(self) -> bool {
+        matches!(self, Kind::TilesGiven | Kind::TilesClaimed)
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Kind::Other => "Host: a step nobody named",
@@ -224,6 +232,11 @@ impl Seen {
 
     /// Looks at the steps of one list.
     pub(super) fn steps<'a>(&mut self, steps: impl Iterator<Item = &'a Step>) {
+        self.steps_with(steps, ordered::on());
+    }
+
+    /// [`Seen::steps`] with the switch for the calls the lane makes at its take said (`at_take`).
+    pub(super) fn steps_with<'a>(&mut self, steps: impl Iterator<Item = &'a Step>, at_take: bool) {
         for step in steps {
             match step {
                 Step::Run(_) => self.never("Run: a title buffer copy that may write anywhere"),
@@ -231,6 +244,8 @@ impl Seen {
                 Step::Host(_, _, kind) => match kind.class() {
                     Class::Bookkeeping => self.needs(BOOKKEEPING, kind.name()),
                     Class::ReadsTitle => self.needs(HOST_READS, kind.name()),
+                    // (Done by the lane at its take: the thread needs no bit for it.)
+                    Class::Unproven(_) if at_take && kind.at_take() => {}
                     Class::Unproven(_) => self.never(kind.name()),
                 },
                 Step::Copy(..) | Step::Fill(..) | Step::Refresh(..) | Step::GpuWrite(..) | Step::Texture(_) | Step::Placed(_) => {}
@@ -312,8 +327,35 @@ mod tests {
 
     fn seen(steps: &[Step]) -> Seen {
         let mut seen = Seen::default();
-        seen.steps(steps.iter());
+        seen.steps_with(steps.iter(), false);
         seen
+    }
+
+    fn seen_at_take(steps: &[Step]) -> Seen {
+        let mut seen = Seen::default();
+        seen.steps_with(steps.iter(), true);
+        seen
+    }
+
+    /// With the lane making the tiles' calls at its take, the two kinds that call the queue for tiles ask the thread for nothing
+    /// (not even a bit), and every other kind that is never done on the thread still is not.
+    #[test]
+    fn the_tiles_steps_are_let_through_when_the_lane_makes_their_calls_at_its_take() {
+        for kind in [Kind::TilesGiven, Kind::TilesClaimed] {
+            assert!(kind.at_take());
+            let s = seen_at_take(&list(&[kind]));
+            assert_eq!((s.need, s.hard, s.kinds.len()), (0, None, 0), "{kind:?}");
+            assert_eq!(seen(&list(&[kind])).hard, Some(kind.name()), "{kind:?} without it");
+        }
+        for kind in [Kind::MemoryLanded, Kind::Other, Kind::SlotFlip, Kind::RectVertices] {
+            assert!(!kind.at_take(), "{kind:?}");
+        }
+        for kind in [Kind::MemoryLanded, Kind::Other] {
+            assert_eq!(seen_at_take(&list(&[kind])).hard, Some(kind.name()), "{kind:?} is never done on the thread");
+        }
+        let mixed = list(&[Kind::SlotFlip, Kind::TilesGiven, Kind::TilesClaimed]);
+        let s = seen_at_take(&mixed);
+        assert_eq!((s.need, s.hard), (BOOKKEEPING, None));
     }
 
     /// Every kind is one of the three answers, and the answer is the one the bit table says.

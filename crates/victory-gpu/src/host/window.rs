@@ -111,6 +111,9 @@ struct Slot<F> {
     /// The thread that claimed it has said it is about to take its number ([`Window::confirm`]): from there the lane waits for it,
     /// before it the lane may take the entry back ([`CLAIM_LIMIT`]).
     confirmed: bool,
+    /// Its stage A is over (its steps are all done: a thread of the window finished it, `victory-front` did, or the lane did it
+    /// itself): an entry after it that declares what it declares may declare now ([`Window::wait_staged`]).
+    staged: bool,
 }
 
 impl<F> Slot<F> {
@@ -159,6 +162,9 @@ pub(super) struct Claim {
     pub(super) before: whole::Foot,
     /// The number of the entry before it in the chain: the one it takes after.
     pub(super) after: u64,
+    /// The entries that have their number and have not finished their stage, with what each does (only those that declare a
+    /// range: what an entry that declares the same must wait for, [`whole::Ctx::declare_after`]).
+    pub(super) running: Vec<(u64, whole::Foot)>,
 }
 
 /// Who prepares the entry the lane offers.
@@ -186,6 +192,9 @@ pub(super) struct Taken<F> {
     pub(super) slow: u64,
     /// Times the lane took the entry back from a thread that had claimed it and not yet said it would number it.
     pub(super) revoked: u64,
+    /// The entry was named and nobody claimed it before the lane's turn (the depth was full, the chain waited for a number, the
+    /// threads were busy): the lane does it itself.
+    pub(super) unclaimed: u64,
 }
 
 /// How long the lane waits for a slot of the window before it says so (once for each wait).
@@ -265,6 +274,7 @@ impl<F> Window<F> {
                         done: None,
                         dirty: false,
                         confirmed: false,
+                        staged: false,
                     });
                     added = true;
                 }
@@ -308,6 +318,7 @@ impl<F> Window<F> {
                     done: None,
                     dirty: false,
                     confirmed: false,
+                    staged: false,
                 });
                 w.slots.sort_by_key(|s| s.entry);
                 Offer::Front
@@ -370,6 +381,12 @@ impl<F> Window<F> {
                 .filter(|s| s.number.is_some())
                 .filter_map(|s| s.foot.as_ref()),
         );
+        let running: Vec<(u64, whole::Foot)> = w
+            .slots
+            .iter()
+            .filter(|s| s.number.is_some() && !s.staged)
+            .filter_map(|s| s.foot.as_ref().filter(|f| f.declares()).map(|f| (s.entry, f.clone())))
+            .collect();
         let s = &mut w.slots[at];
         s.st = St::Claimed;
         s.confirmed = false;
@@ -379,6 +396,7 @@ impl<F> Window<F> {
             parts: s.parts.clone(),
             before,
             after,
+            running,
         })
     }
 
@@ -423,6 +441,7 @@ impl<F> Window<F> {
                 s.number = Some(number);
                 s.foot = Some(foot);
                 s.st = St::Running;
+                s.staged = false;
             }
             None => {
                 w.slots.push(Slot {
@@ -437,6 +456,7 @@ impl<F> Window<F> {
                     done: None,
                     dirty: false,
                     confirmed: true,
+                    staged: false,
                 });
                 w.slots.sort_by_key(|s| s.entry);
             }
@@ -455,6 +475,7 @@ impl<F> Window<F> {
             Some(s) => {
                 s.st = St::Ready;
                 s.done = Some(front);
+                s.staged = true;
                 Ok(())
             }
             None => Err(front),
@@ -474,6 +495,47 @@ impl<F> Window<F> {
             s.st = St::Gone;
         }
         self.settle(&w);
+    }
+
+    /// `victory-front` finished the stage of `entry` (its steps are all done): the entries after it that declare what it declares
+    /// may declare now.
+    pub(super) fn front_done(&self, entry: u64) {
+        let mut w = self.lock();
+        if let Some(s) = w.slots.iter_mut().find(|s| s.entry == entry && s.by_front) {
+            s.staged = true;
+        }
+        self.settle(&w);
+    }
+
+    /// Whether the stage of every entry of `entries` is over (an entry that is not in the window any more is over: the lane took
+    /// it and went on to a later one).
+    fn staged_locked(w: &Win<F>, entries: &[u64]) -> bool {
+        entries.iter().all(|e| match w.slots.iter().find(|s| s.entry == *e) {
+            Some(s) => s.staged || s.st == St::Gone,
+            None => true,
+        })
+    }
+
+    /// Waits until the stage of every entry of `entries` is over, at most `most`: whether it is, and the nanoseconds it waited.
+    /// (The entries have their numbers and are before the caller in the line: nothing they do waits for the caller, so this ends
+    /// when their steps do.)
+    pub(super) fn wait_staged_within(&self, entries: &[u64], most: std::time::Duration) -> (bool, u64) {
+        let began = std::time::Instant::now();
+        let mut w = self.lock();
+        loop {
+            if Self::staged_locked(&w, entries) {
+                return (true, began.elapsed().as_nanos() as u64);
+            }
+            let left = most.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return (false, began.elapsed().as_nanos() as u64);
+            }
+            w = self
+                .changed
+                .wait_timeout(w, left.min(std::time::Duration::from_millis(2)))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
 
     /// The lane's turn for the lists `lists` and `parts` of the line's entry `entry` (when it is known: a slot of the same lists
@@ -508,6 +570,7 @@ impl<F> Window<F> {
             waited: 0,
             slow: 0,
             revoked: 0,
+            unclaimed: 0,
         };
         let Some(entry) = w
             .slots
@@ -546,12 +609,19 @@ impl<F> Window<F> {
                     out.redoable = s.foot.as_ref().is_some_and(whole::Foot::redoable);
                     s.st = St::Taken;
                 }
-                St::Named | St::Gone => s.st = St::Gone,
+                St::Named | St::Gone => {
+                    if s.st == St::Named && !s.by_front {
+                        out.unclaimed += 1;
+                    }
+                    s.st = St::Gone;
+                }
                 // (`victory-front`'s: the lane takes what it did from `front::DONE`, the slot is taken for the order of releases, and
                 // says whether the title wrote into it since. Parked: the work is `front::PARKED`'s, the lane takes it from there.)
                 St::Running | St::Parked => {
                     out.dirty = s.dirty;
                     out.redoable = s.foot.as_ref().is_some_and(whole::Foot::redoable);
+                    // (`victory-front` was joined before the lane's take: its stage is over.)
+                    s.staged = true;
                     s.st = St::Taken;
                 }
                 St::Taken | St::Claimed => {}
@@ -588,6 +658,7 @@ impl<F> Window<F> {
                 St::Claimed | St::Running if !s.by_front => i += 1,
                 St::Running | St::Ready if s.number.is_some() => {
                     out.strays.extend(s.done.take());
+                    s.staged = true;
                     s.st = St::Parked;
                     i += 1;
                 }
@@ -665,6 +736,9 @@ impl<F> Window<F> {
         s.foot = Some(foot);
         s.st = St::Taken;
         s.by_front = true;
+        // (The lane is at the start of its own stage: entries after it that declare what it declares wait for [`front_done`], which
+        // the lane calls when its steps are over.)
+        s.staged = false;
         self.settle(&w);
         true
     }
@@ -878,6 +952,9 @@ pub(super) fn take(
     if taken.revoked != 0 {
         STATS[REVOKED].fetch_add(taken.revoked, Ordering::Relaxed);
     }
+    if taken.unclaimed != 0 {
+        STATS[UNCLAIMED].fetch_add(taken.unclaimed, Ordering::Relaxed);
+    }
     if taken.waited != 0 {
         STATS[WAITED].fetch_add(taken.waited / 1000, Ordering::Relaxed);
         waits::note(waits::Wait::StageA, taken.waited);
@@ -931,8 +1008,8 @@ fn redo(front: front::Front) -> front::Front {
 }
 
 /// Entries whose stage A was done by the window's threads since the last frame line, and the rest of the counts.
-static STATS: [std::sync::atomic::AtomicU64; 18] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+static STATS: [std::sync::atomic::AtomicU64; 22] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 22];
 const NAMED: usize = 0;
 const POOL_OFFERS: usize = 1;
 const CLAIMED: usize = 2;
@@ -955,14 +1032,80 @@ const SLOW: usize = 15;
 const LANE_NUMBERED: usize = 16;
 /// Entries the lane took back from a thread that had claimed them and did not take their number in time.
 const REVOKED: usize = 17;
+/// Entries that declare what an entry before them declares, which waited for that entry's stage to be over before their steps.
+const ORDERED_WAITS: usize = 18;
+/// The microseconds they waited, and the times the wait ran out ([`ORDER_LIMIT`]).
+const ORDERED_US: usize = 19;
+const ORDERED_TIMEOUT: usize = 20;
+/// Entries named in a chain that nobody claimed before the lane's turn.
+const UNCLAIMED: usize = 21;
 static WHY: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+/// The same reasons by class, since the last frame line.
+static CLASSES: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// The class a reason for giving an entry back falls in: what the next step would be (STAGE10).
+fn class_of(why: &str) -> &'static str {
+    let any = |parts: &[&str]| parts.iter().any(|p| why.contains(p));
+    if any(&["shaders write", "leaves to shaders", "left to shaders"]) {
+        "meets what the shaders of an entry before it write (a read, a write or a place of the one, a declared range of the other)"
+    } else if any(&["both write title memory", "reads what the one before writes", "writes what the one before reads", "both refresh a copy"]) {
+        "meets what an entry before it reads, writes or refreshes"
+    } else if any(&["may touch anything"]) {
+        "a step that may do anything"
+    } else if any(&["flights", "in the air"]) {
+        "flights in the air (it reads what they write, or title bytes wait under their writes)"
+    } else if any(&["no bit lets through", "RELAX"]) {
+        "a step the bits of VICTORY_STAGE_A_RELAX do not let through"
+    } else if any(&["number", "the lane took the entry back"]) {
+        "its number (taken by another, or the lane took the entry back)"
+    } else if any(&["relay", "refreshes are not made", "cut", "check of copies", "sweep", "asking is not"]) {
+        "the switches or the line it needs are not as it needs"
+    } else {
+        "another reason"
+    }
+}
 
 fn gave_back(why: &str) {
     STATS[GAVE_BACK].fetch_add(1, Ordering::Relaxed);
-    let mut all = WHY.lock().unwrap_or_else(|e| e.into_inner());
-    match all.iter_mut().find(|w| w.0 == why) {
+    {
+        let mut all = WHY.lock().unwrap_or_else(|e| e.into_inner());
+        match all.iter_mut().find(|w| w.0 == why) {
+            Some(w) => w.1 += 1,
+            None => all.push((why.to_string(), 1)),
+        }
+    }
+    let class = class_of(why);
+    let mut all = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter_mut().find(|w| w.0 == class) {
         Some(w) => w.1 += 1,
-        None => all.push((why.to_string(), 1)),
+        None => all.push((class, 1)),
+    }
+}
+
+/// How long an entry waits, after its number, for an entry before it that declares what it declares to finish its stage. (A thread
+/// that does not answer is not waited for for ever: past this the entry declares anyway and the time is counted.)
+const ORDER_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// An entry that has its number waits until the stage of each of `entries` is over: what both declare is declared in the order of
+/// the line, as the serial lane does. The entries are before it in the chain and have their numbers: nothing they do waits for it.
+pub(super) fn wait_staged(entries: &[u64]) {
+    let (ok, ns) = WINDOW.wait_staged_within(entries, ORDER_LIMIT);
+    STATS[ORDERED_WAITS].fetch_add(1, Ordering::Relaxed);
+    STATS[ORDERED_US].fetch_add(ns / 1000, Ordering::Relaxed);
+    if !ok {
+        STATS[ORDERED_TIMEOUT].fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            "an entry of the window waited {} ms for the stage of entries {:?} (which declare what it declares) and went on: the declarations are not in the order of the line",
+            ns / 1_000_000,
+            entries
+        );
+    }
+}
+
+/// `victory-front` finished the stage of `entry` (or the lane, for an entry it did itself: [`lane_numbered`]).
+pub(super) fn front_done(entry: u64) {
+    if WINDOW.any.load(Ordering::Acquire) {
+        WINDOW.front_done(entry);
     }
 }
 
@@ -982,7 +1125,7 @@ fn start() {
                     crate::sched::front_sync();
                     let began = std::time::Instant::now();
                     let _span = crate::timeline::span("stage A of an entry ahead (the window)");
-                    let ctx = whole::Ctx { before: claim.before, after: claim.after, window: true };
+                    let ctx = whole::Ctx { before: claim.before, after: claim.after, window: true, running: claim.running };
                     let (entry, lists, parts) = (claim.entry, claim.lists, claim.parts);
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| front::whole_stage(entry, lists.clone(), parts.clone(), &ctx)));
                     match result {
@@ -1016,6 +1159,7 @@ pub(super) fn frame_line(frames: f64) {
         .map(|s| s.swap(0, Ordering::Relaxed) as f64)
         .collect();
     let mut why = std::mem::take(&mut *WHY.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut classes = std::mem::take(&mut *CLASSES.lock().unwrap_or_else(|e| e.into_inner()));
     let mismatches = front::mismatches_taken();
     let marks = watermark::MARKS.counts();
     let expired = front::expired_taken();
@@ -1045,6 +1189,24 @@ pub(super) fn frame_line(frames: f64) {
         s[UNREPAIRED] / frames,
         s[STRAYS] / frames,
         mismatches as f64 / frames
+    );
+    classes.sort_by_key(|c| std::cmp::Reverse(c.1));
+    let classes: Vec<String> = classes.iter().map(|(text, n)| format!("{:.2} {text}", *n as f64 / frames)).collect();
+    // The share of the entries named behind the first that the window took (STAGE10): done / (done + given back + never claimed).
+    let (done, back, unclaimed) = (s[DONE], s[GAVE_BACK], s[UNCLAIMED]);
+    let all = done + back + unclaimed;
+    tracing::info!(
+        "stage A, the window, why entries were not done by it (VICTORY_STAGE_A_WHOLE_GPU={}, VICTORY_STAGE_A_GPU_RANGES={}), per frame: {:.2} done, {:.2} given back by class [{}], {:.2} never claimed before the lane's turn (the depth was full or the chain waited for a number); share done by the window {:.0} %; {:.2} entries declared after an entry before them that declares the same (waited {:.2} ms, {:.2} times the wait ran out)",
+        u8::from(whole::gpu_allowed()),
+        u8::from(whole::gpu_ranges_on()),
+        done / frames,
+        back / frames,
+        classes.join("; "),
+        unclaimed / frames,
+        if all > 0.0 { 100.0 * done / all } else { 0.0 },
+        s[ORDERED_WAITS] / frames,
+        s[ORDERED_US] / 1000.0 / frames,
+        s[ORDERED_TIMEOUT] / frames
     );
     let _ = s[BEHIND];
     tracing::info!(

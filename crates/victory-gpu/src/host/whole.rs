@@ -82,11 +82,35 @@ pub(super) fn on() -> bool {
         && !crate::picked::on()
 }
 
-/// Whether a submission that declares what shaders write (or places on a copy) may be done whole
-/// (`VICTORY_STAGE_A_WHOLE_GPU=1`): the declaration is counted for the submission's own number (a thread of its own), and the
-/// copy is whole its footprint's.
+/// Whether a submission that declares what shaders write (or places on a copy) may be done whole: on unless
+/// `VICTORY_STAGE_A_WHOLE_GPU=0` (STAGE10; it was off by default and refused every such entry, which is most of the title's
+/// lists, so the window did nothing).
+///
+/// Why it is safe (the argument is in `tasks\stage10.md` section 1): what a declaration does is bookkeeping on the host copy it
+/// names (`Shadow::writing`: the range joins the copy's pending ranges, the flights count it for the submission's own number, the
+/// bytes no declared range holds yet are noted for a snapshot), and what a declared range may meet is decided by the footprint:
+/// no step of another entry that has its number reads, writes or places on the range ([`Foot::conflicts`]), and what flights
+/// in the air write is looked at by `Host::front_with` as for any entry. Entries whose declared ranges only overlap each other
+/// declare in the order of the line ([`Ctx::declare_after`]).
 fn gpu_ok() -> bool {
-    crate::ab::live_flag!("VICTORY_STAGE_A_WHOLE_GPU")
+    gpu_allowed()
+}
+
+/// [`gpu_ok`], for the frame line.
+pub(super) fn gpu_allowed() -> bool {
+    crate::ab::live_value!("VICTORY_STAGE_A_WHOLE_GPU", bool, crate::ab::unless_zero)
+}
+
+/// Whether a declared write is the range it declares in the footprint, not the whole host copy it is in
+/// (`VICTORY_STAGE_A_GPU_RANGES`, on unless `=0`): two lists that write different ranges of the title's big buffer are then not
+/// refused for each other.
+fn gpu_ranges() -> bool {
+    gpu_ranges_on()
+}
+
+/// [`gpu_ranges`], for the frame line.
+pub(super) fn gpu_ranges_on() -> bool {
+    crate::ab::live_value!("VICTORY_STAGE_A_GPU_RANGES", bool, crate::ab::unless_zero)
 }
 
 /// One thing a step does, for [`Foot`]; title memory by address.
@@ -100,6 +124,9 @@ pub(super) enum Access {
     Refresh(usize, usize, usize),
     /// What shaders write, or a copy a list places on: the whole span `[from, to)` of the host copy.
     Gpu(usize, usize),
+    /// A range `[from, to)` a list declares shaders write (`Step::GpuWrite`): bookkeeping on the copy it is in. Two entries may
+    /// declare ranges that overlap (in the order of the line); nothing else may touch a declared range.
+    Decl(usize, usize),
     /// A step that may do anything (`Step::Run`, a host step).
     Unknown,
 }
@@ -113,6 +140,10 @@ pub(super) struct Foot {
     writes: Vec<(usize, usize)>,
     /// The spans of the copies shaders write or a list places on, sorted and joined.
     gpu: Vec<(usize, usize)>,
+    /// The ranges the list's declarations say shaders write, sorted and joined (STAGE10: the range, not the copy).
+    decl: Vec<(usize, usize)>,
+    /// `gpu` and `decl` together, sorted and joined: what is left to shaders, whichever way it was said.
+    shaded: Vec<(usize, usize)>,
     /// (copy, from, to): the ranges of host copies refreshed, sorted and joined.
     refreshed: Vec<(usize, usize, usize)>,
     /// A step that may do anything.
@@ -181,6 +212,7 @@ impl Foot {
                 self.refreshed.push((copy, from, to));
             }
             Access::Gpu(from, to) if from < to => self.gpu.push(widen(from, to)),
+            Access::Decl(from, to) if from < to => self.decl.push(widen(from, to)),
             Access::Unknown => self.unknown = true,
             _ => {}
         }
@@ -188,10 +220,14 @@ impl Foot {
 
     /// Sorted and joined: what [`Foot::conflicts`] needs.
     pub(super) fn finish(mut self) -> Foot {
-        for ranges in [&mut self.reads, &mut self.writes, &mut self.gpu] {
+        for ranges in [&mut self.reads, &mut self.writes, &mut self.gpu, &mut self.decl] {
             let more = std::mem::take(ranges);
             join_ranges(ranges, more);
         }
+        let mut shaded = self.gpu.clone();
+        shaded.extend_from_slice(&self.decl);
+        self.shaded = Vec::new();
+        join_ranges(&mut self.shaded, shaded);
         self.refreshed.sort_unstable();
         let mut joined: Vec<(usize, usize, usize)> = Vec::with_capacity(self.refreshed.len());
         for (copy, from, to) in std::mem::take(&mut self.refreshed) {
@@ -215,6 +251,7 @@ impl Foot {
             out.reads.extend_from_slice(&foot.reads);
             out.writes.extend_from_slice(&foot.writes);
             out.gpu.extend_from_slice(&foot.gpu);
+            out.decl.extend_from_slice(&foot.decl);
             out.refreshed.extend_from_slice(&foot.refreshed);
             out.unknown |= foot.unknown;
         }
@@ -226,13 +263,15 @@ impl Foot {
     pub(super) fn touches(&self, at: usize, len: usize) -> bool {
         let (from, to) = widen(at, at.saturating_add(len.max(1)));
         let one = [(from, to)];
+        // (A declared range is not here: a write into it that the steps did not read cannot change what they did, and the card's
+        // result is merged over what the title holds then, as it is when the title writes while a flight runs.)
         overlaps(&self.reads, &one) || overlaps(&self.writes, &one) || overlaps(&self.gpu, &one)
     }
 
     /// Whether doing the steps again, over title memory some bytes of which changed since, makes what doing them once over the
     /// changed memory would: no step reads what a step writes, nothing is left to shaders, no step may do anything.
     pub(super) fn redoable(&self) -> bool {
-        !self.selfdep && self.gpu.is_empty() && !self.unknown
+        !self.selfdep && self.gpu.is_empty() && self.decl.is_empty() && !self.unknown
     }
 
     /// What `accesses` do.
@@ -253,9 +292,14 @@ impl Foot {
                 *at,
                 *at + *len,
             )),
-            Step::GpuWrite(shadow, ..) => {
-                let (start, len) = shadow.span();
-                self.push(Access::Gpu(start as usize, (start + len) as usize));
+            Step::GpuWrite(shadow, address, len) => {
+                if gpu_ranges() {
+                    // The range the declaration names: what it does to the copy is bookkeeping of that range (`Shadow::writing`).
+                    self.push(Access::Decl(*address, address.saturating_add(*len)));
+                } else {
+                    let (start, len) = shadow.span();
+                    self.push(Access::Gpu(start as usize, (start + len) as usize));
+                }
             }
             Step::Placed(p) => {
                 let (start, len) = p.shadow.span();
@@ -275,7 +319,14 @@ impl Foot {
                 self.push(Access::Read(at, at.saturating_add(len)));
             }
             &Step::Plane((at, len), _) => self.push(Access::Read(at, at.saturating_add(len))),
-            Step::Run(_) | Step::Host(..) => self.push(Access::Unknown),
+            Step::Run(_) => self.push(Access::Unknown),
+            Step::Host(_, (from, to), kind) => match kind.class() {
+                // (Notes for later with the entry's number, flags of its own, and what it reads of title memory.)
+                relax::Class::Bookkeeping | relax::Class::ReadsTitle => self.push(Access::Read(*from, *to)),
+                // (The call on the host queue is made by the lane at its take, `ordered`: nothing of it is done beside others.)
+                relax::Class::Unproven(_) if kind.at_take() && ordered::on() => {}
+                relax::Class::Unproven(_) => self.push(Access::Unknown),
+            },
         }
     }
 
@@ -307,7 +358,13 @@ impl Foot {
 
     /// Whether shaders write something of it (a declaration, a place, a read back).
     pub(super) fn declares(&self) -> bool {
-        !self.gpu.is_empty()
+        !self.gpu.is_empty() || !self.decl.is_empty()
+    }
+
+    /// Whether a range this footprint declares written by shaders meets one `later` declares: not a conflict, but the two
+    /// entries must declare in the order of the line ([`Ctx::declare_after`]).
+    pub(super) fn order_overlap(&self, later: &Foot) -> bool {
+        overlaps(&self.decl, &later.decl)
     }
 
     /// Why a submission with this footprint and the one after it with `later` cannot be prepared at the same time, if so: an
@@ -327,11 +384,14 @@ impl Foot {
         if overlaps(&b.writes, &a.reads) {
             return Some("it writes what the one before reads");
         }
-        if overlaps(&a.gpu, &b.reads) || overlaps(&a.gpu, &b.writes) || overlaps(&a.gpu, &b.gpu) {
+        if overlaps(&a.shaded, &b.reads) || overlaps(&a.shaded, &b.writes) {
+            return Some("it reads or writes what the shaders of an entry before it write");
+        }
+        if overlaps(&a.gpu, &b.shaded) || overlaps(&a.decl, &b.gpu) {
             return Some("it touches what the one before leaves to shaders");
         }
-        if overlaps(&b.gpu, &a.reads) || overlaps(&b.gpu, &a.writes) {
-            return Some("it leaves to shaders what the one before touches");
+        if overlaps(&b.shaded, &a.reads) || overlaps(&b.shaded, &a.writes) {
+            return Some("its shaders write what the entry before it reads or writes");
         }
         if overlaps_by_copy(&a.refreshed, &b.refreshed) {
             return Some("both refresh a copy in the same grain");
@@ -347,15 +407,40 @@ pub(super) struct Ctx {
     pub(super) after: u64,
     /// The entry is one of the window's (`VICTORY_STAGE_A_DEPTH`, [`window`]): its number and footprint are told to it.
     pub(super) window: bool,
+    /// The entries that have their number and whose stage A is not over, with what each does (the window only: it knows when
+    /// an entry's stage A is over, [`window::wait_staged`]).
+    pub(super) running: Vec<(u64, Foot)>,
 }
 
 impl Ctx {
     /// Why the entry with footprint `foot` is not done whole beside the submission before, if so.
     pub(super) fn refuse(&self, foot: &Foot) -> Option<&'static str> {
-        if foot.declares() && !gpu_ok() {
-            return Some("it declares what shaders write (VICTORY_STAGE_A_WHOLE_GPU is off)");
+        self.refuse_with(foot, gpu_ok())
+    }
+
+    /// [`Ctx::refuse`] with the switch for declarations said.
+    pub(super) fn refuse_with(&self, foot: &Foot, gpu_ok: bool) -> Option<&'static str> {
+        if foot.declares() && !gpu_ok {
+            return Some("it declares what shaders write (VICTORY_STAGE_A_WHOLE_GPU=0)");
         }
-        self.before.conflicts(foot)
+        if let Some(why) = self.before.conflicts(foot) {
+            return Some(why);
+        }
+        // Declared ranges that overlap are bookkeeping of one copy done in the order of the line: where nobody can say that an
+        // entry before this one has finished declaring (not the window), they are a conflict.
+        if !self.window && self.before.order_overlap(foot) {
+            return Some("its declared shader writes overlap the one before's and nothing orders the two declarations");
+        }
+        None
+    }
+
+    /// The entries before this one, whose stage A is not over, that declare a range this entry declares too: it declares after
+    /// they are done ([`window::wait_staged`]), as the serial lane would.
+    pub(super) fn declare_after(&self, foot: &Foot) -> Vec<u64> {
+        if !self.window || foot.decl.is_empty() {
+            return Vec::new();
+        }
+        self.running.iter().filter(|(_, other)| other.order_overlap(foot)).map(|(entry, _)| *entry).collect()
     }
 }
 
@@ -581,7 +666,8 @@ mod tests {
                 ],
                 Op::Refresh { copy, at } => vec![Access::Refresh(copy, cell(at), cell(at) + G)],
                 Op::Fill { src } => vec![Access::Read(cell(src), cell(src) + G)],
-                Op::Declare { copy } => vec![Access::Gpu(
+                // (The whole copy is the range the model declares: what the model's lane does for it is copy-wide.)
+                Op::Declare { copy } => vec![Access::Decl(
                     cell(copy * CELLS_PER_COPY),
                     cell((copy + 1) * CELLS_PER_COPY),
                 )],
@@ -595,7 +681,7 @@ mod tests {
                 Op::Refresh { copy, at } => Step::Refresh(copies[copy].clone(), cell(at), G),
                 Op::Fill { src } => Step::Fill(0, cell(src), G, None),
                 Op::Declare { copy } => {
-                    Step::GpuWrite(copies[copy].clone(), cell(copy * CELLS_PER_COPY), G)
+                    Step::GpuWrite(copies[copy].clone(), cell(copy * CELLS_PER_COPY), CELLS_PER_COPY * G)
                 }
             }
         }
@@ -1093,17 +1179,82 @@ mod tests {
     #[test]
     fn a_submission_that_declares_is_refused_unless_the_switch_for_them_is_on() {
         let before = Foot::from_accesses([Access::Read(cell(0), cell(1))]);
-        let ctx = Ctx { before, after: 41, window: false };
+        let ctx = Ctx { before, after: 41, window: false, running: Vec::new() };
         let plain = Foot::from_accesses([Access::Read(cell(5), cell(6))]);
         assert_eq!(ctx.refuse(&plain), None);
         let declares = Foot::from_accesses([Access::Gpu(cell(8), cell(16))]);
         assert!(declares.declares());
-        if !gpu_ok() {
-            assert!(ctx.refuse(&declares).is_some());
-        }
+        assert!(ctx.refuse_with(&declares, false).is_some());
+        assert_eq!(ctx.refuse_with(&declares, true), None, "declaring is let through when the switch is on (the default)");
         // (A conflict is a conflict whatever the switch says.)
         let meets = Foot::from_accesses([Access::Write(cell(0), cell(0) + 4)]);
         assert!(ctx.refuse(&meets).is_some());
+    }
+
+    /// A declared range (STAGE10) is not the whole copy: what meets the range is a conflict, in either order, what is in another
+    /// grain is not, and two entries that only declare ranges that overlap are not in conflict but are to be ordered.
+    #[test]
+    fn a_declared_range_leaves_other_ranges_alone_and_orders_the_overlaps() {
+        let f = |accesses: &[Access]| Foot::from_accesses(accesses.iter().copied());
+        let (a, b, c) = (3 * G, 4 * G, 9 * G);
+        let decl = f(&[Access::Decl(a, a + G)]);
+        let same_grain = f(&[Access::Decl(a + 8, a + 16)]);
+        let next_grain = f(&[Access::Decl(b, b + G)]);
+        assert_eq!((decl.conflicts(&next_grain), decl.order_overlap(&next_grain)), (None, false), "other grains leave each other alone");
+        assert_eq!(decl.conflicts(&same_grain), None, "declaring the same range is bookkeeping, not a conflict");
+        assert!(decl.order_overlap(&same_grain) && same_grain.order_overlap(&decl), "but the two are ordered");
+        for other in [Access::Read(a + 1, a + 2), Access::Write(a + 1, a + 2), Access::Refresh(7, a, a + G), Access::Gpu(a, a + G)] {
+            let o = f(&[other]);
+            assert!(decl.conflicts(&o).is_some(), "{other:?} after a declaration");
+            assert!(o.conflicts(&decl).is_some(), "{other:?} before a declaration");
+        }
+        for other in [Access::Read(c, c + 4), Access::Write(c, c + 4), Access::Refresh(7, c, c + G), Access::Gpu(c, c + G)] {
+            let o = f(&[other]);
+            assert_eq!(decl.conflicts(&o), None, "{other:?} elsewhere");
+            assert_eq!(o.conflicts(&decl), None, "{other:?} elsewhere, before");
+        }
+        // A declaration is not what a late write of the title dirties, nor something a step can be done again over.
+        assert!(!decl.touches(a, 4));
+        assert!(!decl.redoable() && decl.declares());
+        // The union of footprints keeps the ranges.
+        let union = Foot::union_of([&decl, &next_grain]);
+        assert!(union.order_overlap(&same_grain) && !union.order_overlap(&f(&[Access::Decl(c, c + 4)])));
+        // The whole copy is still what a place or a read back leaves to shaders: it conflicts with a declaration over it.
+        let place = f(&[Access::Gpu(2 * G, 6 * G)]);
+        assert!(place.conflicts(&decl).is_some() && decl.conflicts(&place).is_some());
+        // Declared ranges that overlap are a conflict only where nothing orders the declarations (not the window).
+        let window = Ctx { before: decl.clone(), after: 1, window: true, running: vec![(5, decl.clone())] };
+        assert_eq!(window.refuse_with(&same_grain, true), None);
+        assert_eq!(window.declare_after(&same_grain), vec![5]);
+        assert!(window.declare_after(&next_grain).is_empty());
+        let second = Ctx { before: decl.clone(), after: 1, window: false, running: Vec::new() };
+        assert!(second.refuse_with(&same_grain, true).is_some() && second.declare_after(&same_grain).is_empty());
+        assert_eq!(second.refuse_with(&next_grain, true), None);
+        // An entry that declares is refused only when the switch for declarations says so.
+        assert!(window.refuse_with(&next_grain, false).is_some());
+    }
+
+    /// What a `Host` step does to the footprint is told by its kind: notes for later touch nothing, a read of title memory is a
+    /// read, the tiles' calls are the lane's (nothing of the thread's), and every kind that is not proven may touch anything.
+    #[test]
+    fn a_host_step_is_known_by_its_kind_and_only_the_unproven_ones_may_touch_anything() {
+        use relax::Kind;
+        let step = |kind: Kind, range: (usize, usize)| Step::Host(Box::new(|| {}), range, kind);
+        let plain = Foot::from_accesses([Access::Read(cell(1), cell(2))]);
+        let notes = [step(Kind::SlotFlip, (0, 0)), step(Kind::UploadNoted, (0, 0)), step(Kind::BudgetNotes, (0, 0)), step(Kind::Diagnostics, (0, 0))];
+        let foot = Foot::of_steps(notes.iter());
+        assert_eq!(foot, Foot::from_accesses([]), "notes for later touch nothing");
+        assert_eq!(foot.conflicts(&plain), None);
+        let reads = Foot::of_steps([step(Kind::RectVertices, (cell(4), cell(4) + 100))].iter());
+        assert_eq!(reads, Foot::from_accesses([Access::Read(cell(4), cell(4) + 100)]));
+        for kind in [Kind::MemoryLanded, Kind::Other] {
+            let foot = Foot::of_steps([step(kind, (0, 0))].iter());
+            assert!(foot.conflicts(&plain).is_some(), "{kind:?} may touch anything");
+        }
+        for kind in [Kind::TilesGiven, Kind::TilesClaimed] {
+            let foot = Foot::of_steps([step(kind, (0, 0))].iter());
+            assert_eq!(foot.conflicts(&plain).is_none(), ordered::on(), "{kind:?}: the lane's call when it is on, else anything");
+        }
     }
 
     /// What the second thread did is kept for the entry it was done for, and handed over only to the lists it was done for;

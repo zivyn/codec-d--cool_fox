@@ -254,7 +254,8 @@ jobs:
   test-rest:
     if: ${{ inputs.test_rest }}
     runs-on: windows-latest
-    timeout-minutes: 60
+    # A run takes ~10 min; a test that blocks forever (46242241300 hung until cancelled) must not hold the job for an hour.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install

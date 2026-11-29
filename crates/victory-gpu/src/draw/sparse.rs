@@ -51,6 +51,26 @@ pub(super) fn fresh(compute: bool, span: u32, named: usize, sparse: bool) {
     c[3].fetch_add(u64::from(sparse), Relaxed);
 }
 
+/// Tables made afresh, by why they are (a constant buffer only 0, past the host's slots only 1, both 2): how many, the
+/// slots of their spans, the entries their programs name, the constant buffers among those (the census that
+/// scopes the bindless level 2: a table that needs no snapshot is read in place already).
+static WHY: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
+
+/// A table was made afresh because of a constant buffer (`cbv`) and/or because it reaches past the host's slots
+/// (`past`): the `span` slots, `named` entries of which `cbvs` are constant buffers.
+#[cfg(feature = "diagnostics")]
+pub(super) fn why(cbv: bool, past: bool, span: u32, named: usize, cbvs: usize) {
+    let c = &WHY[match (cbv, past) {
+        (_, false) => 0,
+        (false, true) => 1,
+        (true, true) => 2,
+    }];
+    c[0].fetch_add(1, Relaxed);
+    c[1].fetch_add(u64::from(span), Relaxed);
+    c[2].fetch_add(named as u64, Relaxed);
+    c[3].fetch_add(cbvs as u64, Relaxed);
+}
+
 /// A table was made sparse: `made` entries of a span of `span` slots.
 pub(super) fn made(made: u64, span: u64) {
     COUNTS[0].fetch_add(1, Relaxed);
@@ -79,6 +99,25 @@ pub(crate) fn line(frames: f64) {
             "fresh tables per frame by call: graphics {}; dispatches {}",
             part(&f[0]),
             part(&f[1])
+        );
+    }
+    let w: Vec<[u64; 4]> = WHY.iter().map(|k| std::array::from_fn(|i| k[i].swap(0, Relaxed))).collect();
+    if w.iter().any(|k| k[0] > 0) && frames > 0.0 {
+        let part = |name: &str, k: &[u64; 4]| {
+            let n = k[0].max(1) as f64;
+            format!(
+                "{name} {:.0} ({:.1} slots, {:.1} entries named, {:.1} of them constant buffers)",
+                k[0] as f64 / frames,
+                k[1] as f64 / n,
+                k[2] as f64 / n,
+                k[3] as f64 / n
+            )
+        };
+        tracing::info!(
+            "fresh tables per frame by why (the scope of bindless level 2): {}; {}; {}",
+            part("a constant buffer only", &w[0]),
+            part("past the host's slots only", &w[1]),
+            part("both", &w[2])
         );
     }
     let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();

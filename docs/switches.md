@@ -192,6 +192,7 @@ switch is read.
 | `VICTORY_DSP_CONVOLVE` | off | no | Computes the audio DSP's mono 1024-frame convolutions (TVs, phone calls, reverb) from the title's own impulse responses; those streams were silence (`VICTORY_DSP_REVERB` stands in only where this does not apply). From VIctory-NVIDIA#77 (Yve), with a faster convolver. |
 | `VICTORY_DSP_REVERB` | off | no | Runs convolution audio streams through a stand-in algorithmic reverb. |
 | `VICTORY_DSP_REVERB_LEVEL` | 1.0 | no | Output level of the stand-in reverb. |
+| `VICTORY_EPOCH_TARGETED` | off | yes | A note a list keeps of what it brought up to date for a view (the `VICTORY_TABLE_READY` memo, the records of the list's tables, overlay entries, tables found again) holds while no global change moved (the list's reset, a deferred step or copy of title memory) and no texture it depends on changed (its own host copy, the one it aliases): the first use of another texture or a change of its state no longer ends it. Off: any change in the list ends every note, as before. |
 | `VICTORY_FAULT_AROUND` | 0 (off) | yes | A write fault opens, with its block, up to n-1 hot blocks beside it (opened by a fault this frame or the last) in one change of protection; 1 only batches the blocks an opening has. |
 | `VICTORY_FAULT_SPIN` | 0 (off) | yes | Microseconds a title thread in the write-fault handler looks for a busy guard stripe before it sleeps on it. |
 | `VICTORY_FOLD_VIEWS` | off | yes | Folds view heap indexing into raw user data in draws and shaders. |
@@ -481,6 +482,7 @@ translation of shaders.
 | `VICTORY_F32_FTZ` | on since integ/validation-24 (off before; `=0` off) | flag | yes |  |  | Asks the driver for the console float mode: 32-bit denormals flushed to zero (shader model 6.2). |
 | `VICTORY_FAIL_DUMP` | n/a | path |  |  |  | Directory where the first containers of each failure reason are dumped. |
 | `VICTORY_FAST_CORES` | 2 | number |  |  |  | Stage of asking the system to put threads on fast cores; 0 none, 1, 2. |
+| `VICTORY_EPOCH_TARGETED` | off | flag |  | live |  | The readiness notes of a list hold by the textures they depend on and a global epoch (`host/gens.rs`) instead of one epoch every change moves. |
 | `VICTORY_FAULT_AROUND` | 0 (off) | number |  | live |  | A write fault opens, with its block, up to n-1 hot blocks beside it (opened by a fault this frame or the last) in one change of protection; 1 only batches the blocks an opening has; at most 64. |
 | `VICTORY_FAULT_BOOK` | off | path |  |  | diag | File that receives the fault book's report of blocks and timing. |
 | `VICTORY_FAULT_BOOK_AT` | 150,210,270 | list |  |  | diag | Seconds after start at which the fault book is written. |

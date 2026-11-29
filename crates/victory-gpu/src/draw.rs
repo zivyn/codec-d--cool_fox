@@ -4580,16 +4580,18 @@ impl State {
         let memo = memo && u.kind == ResourceType::Srv;
         if memo
             && let Some(key) = host.mirror_known(index, handle)
-            && let Some(depth) = self.ready.hit(handle, key, &ready::Now::of(list), true)
+            && let Some(hit) = self.ready.hit(handle, key, &ready::Now::of(list), true)
         {
-            State::ready_depth(depth);
+            State::ready_depth(hit.depth);
             return;
         }
         // (Before the asks it stamps.)
         let world = crate::shadow::world();
         if let Some(view) = host.mirror(index, handle, true) {
             match memo.then(|| host.mirror_known(index, handle)).flatten() {
-                Some(key) => self.readable_noted(list, u, &view, (handle, key, world), true),
+                Some(key) => {
+                    self.readable_noted(list, u, &view, (handle, key, world), true);
+                }
                 None => readable(list, u.kind, &view, Some(u)),
             }
             // Up to date by this draw: not the texture pass's to make.
@@ -4647,6 +4649,10 @@ impl State {
             }
         }
         let memo = ready::on();
+        // The rule the list's notes hold by, and whether the textures a table's entries depend on are worked out
+        // (`VICTORY_EPOCH_TARGETED`; also for the census).
+        let targeted = crate::host::gens::targeted();
+        let want = ready::want_deps();
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
@@ -4745,17 +4751,21 @@ impl State {
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
-                if once
-                    && known.epoch == list.epoch()
-                    && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
-                {
-                    if *depth {
-                        TESTED_DEPTH.set((reader.3, true));
+                if once && let Some(&(_, depth)) = known.ready.iter().find(|(r, _)| *r == reader) {
+                    if list.gens().table_holds(&known.stamp, targeted) {
+                        if targeted {
+                            list.gens().table_kept(&known.stamp);
+                        }
+                        if depth {
+                            TESTED_DEPTH.set((reader.3, true));
+                        }
+                        self.ready.count(7, 1);
+                        made.push((slot, first * 32));
+                        continue;
                     }
-                    self.ready.count(7, 1);
-                    made.push((slot, first * 32));
-                    continue;
+                    list.gens().table_lost(&known.stamp, targeted);
                 }
+                let mut deps = crate::host::gens::TableDeps::default();
                 self.ready.count(6, 1);
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
@@ -4768,18 +4778,22 @@ impl State {
                         && let Some(words) = crate::descriptor::record_at(handle)
                     {
                         let key = State::record_key(words);
-                        if let Some(depth) = self.ready.hit(handle, key, &ready::Now::of(list), false) {
-                            State::ready_depth(depth);
+                        if let Some(hit) = self.ready.hit(handle, key, &ready::Now::of(list), false) {
+                            State::ready_depth(hit.depth);
+                            deps.add(hit.deps);
                             continue;
                         }
                         let world = crate::shadow::world();
                         if let Some(view) = crate::descriptor::view(handle) {
-                            self.readable_noted(list, u, &view, (handle, key, world), false);
+                            deps.add(self.readable_noted(list, u, &view, (handle, key, world), false));
                         }
                         continue;
                     }
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view, Some(u));
+                        if want {
+                            deps.add(ready::view_deps(&view));
+                        }
                     }
                 }
                 for k in selected {
@@ -4796,12 +4810,14 @@ impl State {
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
-                    // (The epoch as it is now: what this changed itself it
-                    // need not do again.)
-                    let epoch = list.epoch();
-                    if known.epoch != epoch {
-                        known.epoch = epoch;
+                    // (The clocks as they are now: what this changed itself it need not do again. A note that
+                    // holds still also covers what this reader read.)
+                    let gens = list.gens();
+                    if !gens.table_holds(&known.stamp, targeted) {
+                        known.stamp = gens.table_stamp(want.then_some(&deps), targeted);
                         known.ready.clear();
+                    } else if want {
+                        gens.table_extend(&mut known.stamp, &deps);
                     }
                     if known.ready.len() < 16 {
                         known.ready.push((reader, depth));
@@ -4824,7 +4840,7 @@ impl State {
             }
             self.ready.count(4, 1);
             self.ready.count(5, u64::from(n));
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(key, FreshTable { first, stamp: crate::host::gens::TableStamp::NEVER, ready: Vec::new() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
@@ -4863,6 +4879,14 @@ impl State {
                 dense,
             };
             sparse::fresh(compute, n, group.by_descriptor.len(), group.sparse && selected.is_empty());
+            #[cfg(feature = "diagnostics")]
+            sparse::why(
+                group.has_cbv,
+                group.last_slot(heap, table).is_some_and(|i| i >= host.count()),
+                n,
+                group.by_descriptor.len(),
+                group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).count(),
+            );
             if named_only {
                 for &(k, _) in &group.by_descriptor {
                     overlay::fill_entry(&fill, k, first + k);
@@ -5785,11 +5809,10 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
-    /// The list's epoch ([`HostList::epoch`]) at which all its entries that
+    /// The list's clocks ([`crate::host::gens`]) when all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
-    /// tested depth target) read were brought up to date, and whether that read the
-    /// tested depth target.
-    epoch: u64,
+    /// tested depth target) read were brought up to date, with the textures they depend on.
+    stamp: crate::host::gens::TableStamp,
     ready: Vec<((usize, usize, bool, usize), bool)>,
 }
 

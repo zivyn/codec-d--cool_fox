@@ -57,7 +57,7 @@ pub(crate) static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 const ALIGN: u64 = 16;
 
 /// What a chunk is: upload memory is created and mapped once, in this size.
-const CHUNK: u64 = if cfg!(test) { 1 << 20 } else { 16 << 20 };
+const CHUNK: u64 = if cfg!(test) { 4 << 20 } else { 16 << 20 };
 
 /// What goes through upload memory at the refresh: at least this many bytes (less are the pairs' or a copy of their own, as
 /// before), and at most this many (a longer range, copied whole by many threads, is taken from the CPU side).

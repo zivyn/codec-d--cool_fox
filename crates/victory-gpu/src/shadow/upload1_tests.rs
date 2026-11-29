@@ -233,7 +233,7 @@ fn run_modes(runs: &[direct::Run]) -> (usize, usize) {
 
 /// One history of the title's writes, refreshes, takings and runs of flights, with the switch on or off; the card's side of
 /// every copy after each flight ran, and how many runs were read from records.
-fn script(seed: u64, on: bool, rounds: usize) -> (Vec<Vec<u8>>, usize) {
+fn script(seed: u64, on: bool, rounds: usize) -> (Vec<u64>, usize) {
     assert!(crate::safecopy::on());
     const N: usize = 24;
     let at = region(N);
@@ -252,10 +252,16 @@ fn script(seed: u64, on: bool, rounds: usize) -> (Vec<Vec<u8>>, usize) {
         held(at + PAGE / 2, 12 * PAGE, 1, false),
     ];
     let mut flights: VecDeque<Flight> = VecDeque::new();
-    let mut images: Vec<Vec<u8>> = Vec::new();
+    let mut images: Vec<u64> = Vec::new();
     let (mut sent_as, mut ring_runs, mut byte) = (0u64, 0usize, 0u8);
-    let image = |copies: &[Held]| -> Vec<u8> {
-        copies.iter().flat_map(|c| c.card.iter().copied()).collect()
+    // (A hash of the card's side of every copy: the two histories are compared step by step without keeping their bytes.)
+    let image = |copies: &[Held]| -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        for c in copies {
+            c.card.hash(&mut hasher);
+        }
+        hasher.finish()
     };
     for round in 0..rounds {
         // The title writes, a few places, a few bytes at times more than a dword.
@@ -342,7 +348,7 @@ fn script(seed: u64, on: bool, rounds: usize) -> (Vec<Vec<u8>>, usize) {
 
 /// The bytes that reach the card's side are the same with the switch on and off, step by step, in the three modes of
 /// `VICTORY_PAGE_REFRESH` and with spans refreshed in pieces, with other writers noting ranges, and the chunks are used up
-/// and made again many times over (a chunk is a megabyte in the tests) without a flight finding its bytes changed.
+/// and made again many times over (a chunk is 4 MiB in the tests) without a flight finding its bytes changed.
 #[test]
 fn the_card_is_sent_the_same_bytes_whether_the_refreshes_wrote_them_ahead_or_not() {
     let _one = super::narrow_tests::ONE_AT_A_TIME

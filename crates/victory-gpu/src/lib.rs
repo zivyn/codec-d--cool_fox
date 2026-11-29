@@ -42,6 +42,8 @@ mod capture_window;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(windows)]
+pub mod commit;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]

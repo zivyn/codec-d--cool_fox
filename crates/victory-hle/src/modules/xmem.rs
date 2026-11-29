@@ -523,6 +523,9 @@ const PAGE: usize = 64 << 10;
 // `VICTORY_SECTION_MB` MiB (off unless set).
 mod section_mb;
 
+// Sections backed by a file, which the PC's commit is not charged for (`VICTORY_SECTION_FILE`).
+mod section_file;
+
 // Hot runs of views made private, write-watched memory (`VICTORY_WATCH2`).
 mod private;
 
@@ -536,6 +539,9 @@ struct Section {
     /// Made committed whole (`SEC_COMMIT`): its pages need no commit call, and the GPU side can open it as one heap
     /// (`VICTORY_ZEROCOPY`, on Wine always).
     whole: bool,
+    /// The file that holds the pages (`VICTORY_SECTION_FILE`), or null: the pages are the file's, and the PC's commit
+    /// is charged for none of them, so none is committed by a call.
+    file: HANDLE,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
@@ -580,12 +586,10 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !self.whole && !commit(base + page * PAGE, run * PAGE) {
+            if self.charges_commit() && !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
-            for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
-            }
+            self.mark_committed(page, run);
             page += run;
         }
         Some(base + index * PAGE)
@@ -593,6 +597,38 @@ impl Section {
 }
 
 impl Section {
+    /// Whether a page of this section needs a commit call: not one made whole (committed at its making), and not one
+    /// a file holds (never charged).
+    fn charges_commit(&self) -> bool {
+        !self.whole && self.file.is_null()
+    }
+
+    /// What the census counts this section as ([`victory_gpu::commit`]).
+    fn kind(&self) -> usize {
+        if !self.file.is_null() {
+            victory_gpu::commit::FILE
+        } else if self.whole {
+            victory_gpu::commit::WHOLE
+        } else {
+            victory_gpu::commit::RESERVED
+        }
+    }
+
+    /// Notes `n` pages from `index` on as committed (once each).
+    fn mark_committed(&self, index: usize, n: usize) {
+        use std::sync::atomic::Ordering;
+        let mut new = 0u64;
+        for p in index..(index + n).min(self.pages) {
+            let bit = 1 << (p % 64);
+            if self.committed[p / 64].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                new += PAGE as u64;
+            }
+        }
+        if new != 0 {
+            victory_gpu::commit::section_touched(self.kind(), new);
+        }
+    }
+
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
@@ -608,13 +644,10 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if !self.whole && !counted(Call::Commit, || commit(base, len)) {
+        if self.charges_commit() && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
-        for p in pages {
-            let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
-        }
+        self.mark_committed(pages.start, pages.len());
         true
     }
 }
@@ -638,8 +671,14 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
+        let touched: u64 = self.committed.iter().map(|w| u64::from(w.load(std::sync::atomic::Ordering::Acquire).count_ones())).sum();
+        victory_gpu::commit::section_gone(self.kind(), (self.pages * PAGE) as u64, touched * PAGE as u64);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
+        if !self.file.is_null() {
+            // SAFETY: our handle to the file; it goes with the file (deleted when the last view of it goes).
+            unsafe { CloseHandle(self.file) };
+        }
     }
 }
 
@@ -916,10 +955,12 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !slice.section.whole && !commit(at.Value as usize, len) {
+        if slice.section.charges_commit() && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
+        // (Committed for every view of the section: noted, so that the next ask for them is not made again.)
+        slice.section.mark_committed(slice.index, n);
         Some(view)
     }
 

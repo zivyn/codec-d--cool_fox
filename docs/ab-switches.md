@@ -711,7 +711,7 @@ integ/validation-41d (a85031742) plus, all `--no-ff`: perf/smt1, perf/title4, pe
 
 `VICTORY_TEX_WATCH_PARK` stays read once (not live).
 
-## What perf/title5 adds to the A/B (2026-11-29, tasks	itle5.md)
+## What perf/title5 adds to the A/B (2026-11-29, tasks\title5.md)
 
 On integ/validation-42 (cabca70cb). `ab/registry.rs` gets two live switches, both numbers, both off (the A phase is 0). Neither changes what the guards know of a block or what a copy reads: a block that a pin leaves open is told written at every asking, as every block that rests (`VICTORY_GUARD_REST`, `VICTORY_GUARD_HOT`), and a thread that looked at its block and found it open goes on as after any open.
 

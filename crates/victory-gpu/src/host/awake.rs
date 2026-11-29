@@ -21,18 +21,45 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::Interface;
 
-/// About 2 ms at full clocks: 500 sends a second.
+/// One dispatch: the loop runs as many times as the root constant says (`ITERS` is about 2 ms at full clocks: 500
+/// sends a second).
 const COUNT: &str = r#"
-#define RS "UAV(u0)"
+#define RS "RootConstants(num32BitConstants=1, b0), UAV(u0)"
+cbuffer Loop : register(b0) { uint iterations; };
 RWByteAddressBuffer sum : register(u0);
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint x = id.x;
-    [loop] for (uint i = 0; i < 400000u; i++) x = x * 1664525u + 1013904223u;
+    [loop] for (uint i = 0; i < iterations; i++) x = x * 1664525u + 1013904223u;
     sum.Store(id.x * 4u, x);
 }
 "#;
+
+/// Iterations of one dispatch of the loop by default.
+const ITERS: u32 = 400_000;
+
+/// The most iterations a dispatch may be asked for (about 200 ms): a longer one would keep the card past the quiet
+/// time, and a title that stops submitting would see the loop run on.
+const ITERS_MOST: u32 = 40_000_000;
+
+/// [`iterations`] from the text of `VICTORY_CARD_AWAKE_ITERS`: a number from 1 to [`ITERS_MOST`], else the default.
+fn iters_of(text: Option<&str>) -> u32 {
+    text.and_then(|v| v.parse::<u32>().ok())
+        .filter(|n| (1..=ITERS_MOST).contains(n))
+        .unwrap_or(ITERS)
+}
+
+/// How long one dispatch of the loop runs (`VICTORY_CARD_AWAKE_ITERS=<n>`; 400,000 is about 2 ms). A longer one is sent
+/// less often for the same time on the card: the loop's sends were 54 a frame, each an `ExecuteCommandLists`, a
+/// `Signal` and a wait (0.08 core, 5.6 of the 8.4 ms a frame in the kernel, PROF1-P1). In `VICTORY_AB=..,VICTORY_CARD_AWAKE_ITERS=<n>`
+/// the phases with its bit run `<n>`, the others the default.
+fn iterations() -> u32 {
+    crate::ab::live_value!("VICTORY_CARD_AWAKE_ITERS", u32, iters_of)
+}
+
+/// The most lengths of dispatch the loop keeps lists for.
+const SETS_MOST: usize = 4;
 
 /// Quiet this long after the last submission.
 const QUIET_MS: u64 = 250;
@@ -53,6 +80,9 @@ fn wanted() -> bool {
         // (Only while the card has nothing of ours to run: it needs no help to stay awake otherwise, and the loop's
         // dispatch holds a wave slot and a queue of its own beside the title's work.)
         && (mode() != Mode::Idle || super::card_idle())
+        // (`VICTORY_AB=..,VICTORY_CARD_AWAKE_IDLE`: the same, as a switch of the A/B: in the phases with its bit the loop
+        // is sent only while the card has run everything sent to it; the other phases are the default.)
+        && (!crate::ab::pick("VICTORY_CARD_AWAKE_IDLE").unwrap_or(false) || super::card_idle())
         // (`VICTORY_AB=..,VICTORY_CARD_AWAKE`: off in the phases without its bit.)
         && crate::ab::pick("VICTORY_CARD_AWAKE").unwrap_or(true)
 }
@@ -174,16 +204,23 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
         )?;
         let sum = sum.ok_or_else(windows::core::Error::empty)?;
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
-        let mut lists = Vec::new();
-        for _ in 0..2 {
-            let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pso)?;
-            list.SetComputeRootSignature(&root);
-            list.SetComputeRootUnorderedAccessView(0, sum.GetGPUVirtualAddress());
-            list.Dispatch(1, 1, 1);
-            list.Close()?;
-            lists.push(Some(list.cast::<ID3D12CommandList>()?));
-        }
+        // Two closed lists for each length of dispatch asked for so far, sent in turn (the one of a parity was last
+        // sent two sends ago, which has run: see below).
+        let make = |iterations: u32| -> windows::core::Result<Vec<Option<ID3D12CommandList>>> {
+            let mut lists = Vec::new();
+            for _ in 0..2 {
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pso)?;
+                list.SetComputeRootSignature(&root);
+                list.SetComputeRoot32BitConstant(0, iterations, 0);
+                list.SetComputeRootUnorderedAccessView(1, sum.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                list.Close()?;
+                lists.push(Some(list.cast::<ID3D12CommandList>()?));
+            }
+            Ok(lists)
+        };
+        let mut sets: Vec<(u32, Vec<Option<ID3D12CommandList>>)> = vec![(ITERS, make(ITERS)?)];
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let mut value = 0u64;
@@ -202,7 +239,19 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
                 }
                 continue;
             }
-            queue.ExecuteCommandLists(&lists[(value % 2) as usize..][..1]);
+            let wanted_iters = iterations();
+            let at = match sets.iter().position(|(n, _)| *n == wanted_iters) {
+                Some(at) => at,
+                None if sets.len() < SETS_MOST => match make(wanted_iters) {
+                    Ok(lists) => {
+                        sets.push((wanted_iters, lists));
+                        sets.len() - 1
+                    }
+                    Err(_) => 0,
+                },
+                None => 0,
+            };
+            queue.ExecuteCommandLists(&sets[at].1[(value % 2) as usize..][..1]);
             value += 1;
             result = queue.Signal(&fence, value);
         }
@@ -258,5 +307,46 @@ mod tests {
         };
         assert!(read.iter().enumerate().all(|(i, &b)| b == (i * 7 + i / 251) as u8));
         drop(awake);
+    }
+
+    /// The length of a dispatch is a whole number from 1 to the most, else the default.
+    #[test]
+    fn the_length_of_a_dispatch_is_a_number_in_range_or_the_default() {
+        assert_eq!(iters_of(None), ITERS);
+        assert_eq!(iters_of(Some("1600000")), 1_600_000);
+        assert_eq!(iters_of(Some("1")), 1);
+        assert_eq!(iters_of(Some("0")), ITERS);
+        assert_eq!(iters_of(Some("-5")), ITERS);
+        assert_eq!(iters_of(Some("x")), ITERS);
+        assert_eq!(iters_of(Some("")), ITERS);
+        assert_eq!(iters_of(Some("40000000")), ITERS_MOST);
+        assert_eq!(iters_of(Some("40000001")), ITERS);
+        // The default is what the loop has always been: about 2 ms.
+        assert_eq!(ITERS, 400_000);
+    }
+
+    /// The loop's source compiles, with its length in a root constant before the unordered view.
+    #[test]
+    fn the_loop_compiles_with_its_length_in_a_root_constant() {
+        let code = crate::host::compile(COUNT, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the loop compiles");
+        assert!(!code.is_empty());
+        assert!(COUNT.contains("RootConstants(num32BitConstants=1, b0), UAV(u0)"));
+    }
+
+    /// The loop runs on the card, and ends when it is told to, with every length of dispatch it keeps lists for.
+    #[test]
+    fn the_loop_runs_on_the_card_and_ends_when_told() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let stop = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                stop.store(true, Ordering::Relaxed);
+            });
+            run(&host.device, &|| true, &stop)
+        });
+        assert!(result.is_ok(), "{result:?}");
     }
 }

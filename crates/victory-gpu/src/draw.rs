@@ -895,6 +895,70 @@ pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
 
+/// [`heap_round`] from the text of `VICTORY_HEAP_ROUND`: 1 to 1,024 passes, else [`HEAP_ROUND`].
+fn round_of(text: Option<&str>) -> u64 {
+    text.and_then(|v| v.parse::<u64>().ok()).filter(|n| (1..=1024).contains(n)).unwrap_or(HEAP_ROUND)
+}
+
+/// Passes after which every buffer slot of the heap was looked at again, whatever was written (`VICTORY_HEAP_ROUND=<n>`;
+/// 16). Each pass looks at the slots the title wrote since the last one and at a sixteenth of the others, a safety net
+/// for a view of a released resource, which goes stale without a write, and for a slot written before its memory had a
+/// host copy (PROF1-P1: a pass a frame, 20 to 26 ms of looking at slots across the aside thread and the views' pool, 9 to 14 ms of
+/// it waited for at the lists' close). A longer round looks at fewer of the others a pass and leaves such a slot
+/// stale for longer. Any value covers every slot within that many passes, also when it changes between two passes (the
+/// A/B: `VICTORY_AB=..,VICTORY_HEAP_ROUND=64`, the phases without its bit run 16).
+fn heap_round() -> u64 {
+    crate::ab::live_value!("VICTORY_HEAP_ROUND", u64, round_of)
+}
+
+/// The span `[from, to)` that the ranges show of each host copy, by the copy's address (`key`), and how many ranges there
+/// were. Slots next to one another mostly show the same copy (a title writes the views of one buffer together), so with
+/// `runs` a run of equal keys is joined before the table is asked: once for the run, not once for each slot. The same
+/// spans either way (`VICTORY_SPANS_RUN=1`).
+fn spans_by_copy<'a, T: Clone + 'a>(
+    ranges: impl Iterator<Item = &'a (T, u64, u64)>,
+    key: impl Fn(&T) -> usize,
+    runs: bool,
+) -> (crate::host::ByCopy<(T, u64, u64)>, u32) {
+    fn put<T: Clone>(spans: &mut crate::host::ByCopy<(T, u64, u64)>, key: usize, copy: &T, from: u64, to: u64) {
+        let span = spans.entry(key).or_insert_with(|| (copy.clone(), from, to));
+        span.1 = span.1.min(from);
+        span.2 = span.2.max(to);
+    }
+    let mut spans: crate::host::ByCopy<(T, u64, u64)> = Default::default();
+    let mut views = 0u32;
+    // The run being joined: its key, the copy, and its span.
+    let mut run: Option<(usize, &T, u64, u64)> = None;
+    for (copy, from, to) in ranges {
+        views += 1;
+        let id = key(copy);
+        if !runs {
+            put(&mut spans, id, copy, *from, *to);
+            continue;
+        }
+        if let Some((at, _, low, high)) = run.as_mut()
+            && *at == id
+        {
+            *low = (*low).min(*from);
+            *high = (*high).max(*to);
+            continue;
+        }
+        if let Some((at, held, low, high)) = run.take() {
+            put(&mut spans, at, held, low, high);
+        }
+        run = Some((id, copy, *from, *to));
+    }
+    if let Some((at, held, low, high)) = run {
+        put(&mut spans, at, held, low, high);
+    }
+    (spans, views)
+}
+
+/// Whether the pass joins runs of slots that show one copy before it makes their spans (`VICTORY_SPANS_RUN=1`; off).
+fn spans_run() -> bool {
+    crate::ab::live_flag!("VICTORY_SPANS_RUN")
+}
+
 /// Whether the slots looked at again for no write are a part of them at
 /// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
 /// them at every sixteenth pass, as before).
@@ -952,12 +1016,18 @@ impl<T> HeapRanges<T> {
 
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges};
+    use super::{HEAP_ROUND, HeapRanges, round_of, spans_by_copy};
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
+        for round in [HEAP_ROUND, 1, 5, 64, 1024] {
+            every_slot_in(round);
+        }
+    }
+
+    fn every_slot_in(round: u64) {
         const SLOTS: u32 = 1000;
         let mut ranges = HeapRanges(Vec::new());
         ranges.set(7, None);
@@ -965,19 +1035,101 @@ mod heap_range_tests {
         for slot in (0..SLOTS).step_by(3) {
             ranges.set(slot, Some(((), 0, 1)));
         }
-        let parts = HEAP_ROUND as u32;
-        for pass in 1..=HEAP_ROUND {
-            let part = (pass % HEAP_ROUND) as u32;
+        let parts = round as u32;
+        for pass in 1..=round {
+            let part = (pass % round) as u32;
             ranges.forget_part(part, parts);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
+                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten (round {round})");
                 ranges.set(slot, Some(((), pass, pass)));
             }
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
         }
-        assert!(ranges.ranges().all(|r| r.1 != 0), "a slot not looked at in a round");
+        assert!(ranges.ranges().all(|r| r.1 != 0), "a slot not looked at in a round of {round}");
         ranges.set(3, None);
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
+    }
+
+    /// A round is a whole number from 1 to 1,024, else the default.
+    #[test]
+    fn a_round_is_a_number_in_range_or_the_default() {
+        assert_eq!(round_of(None), HEAP_ROUND);
+        assert_eq!(round_of(Some("64")), 64);
+        assert_eq!(round_of(Some("1")), 1);
+        assert_eq!(round_of(Some("1024")), 1024);
+        assert_eq!(round_of(Some("1025")), HEAP_ROUND);
+        assert_eq!(round_of(Some("0")), HEAP_ROUND);
+        assert_eq!(round_of(Some("-3")), HEAP_ROUND);
+        assert_eq!(round_of(Some("many")), HEAP_ROUND);
+        assert_eq!(HEAP_ROUND, 16);
+    }
+
+    /// Joining runs of slots that show one copy makes the same spans, whatever the runs are like: long, short, none, the same
+    /// copy again after others, the first and the last slot in a run of their own.
+    #[test]
+    fn joined_runs_make_the_spans_that_slot_by_slot_makes() {
+        use std::sync::Arc;
+        let copies: Vec<Arc<u64>> = (0..40).map(Arc::new).collect();
+        let key = |c: &Arc<u64>| Arc::as_ptr(c) as usize;
+        for seed in [1u64, 7, 99, 12345] {
+            let mut state = seed;
+            let mut next = move |most: u64| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 33) % most
+            };
+            for length in [0usize, 1, 2, 3, 500, 5000] {
+                let mut slots: Vec<(Arc<u64>, u64, u64)> = Vec::new();
+                let mut copy = 0usize;
+                for _ in 0..length {
+                    // Runs of up to 40 slots of one copy, now and then a jump to another.
+                    if next(9) == 0 {
+                        copy = next(40) as usize;
+                    }
+                    let from = next(1 << 20);
+                    slots.push((copies[copy].clone(), from, from + next(4096) + 1));
+                }
+                let (alone, views_alone) = spans_by_copy(slots.iter(), key, false);
+                let (joined, views_joined) = spans_by_copy(slots.iter(), key, true);
+                assert_eq!(views_alone as usize, length);
+                assert_eq!(views_joined as usize, length);
+                assert_eq!(alone.len(), joined.len());
+                for (k, (copy, from, to)) in &alone {
+                    let (other, low, high) = joined.get(k).expect("a copy of the one table is in the other");
+                    assert!(Arc::ptr_eq(copy, other));
+                    assert_eq!((from, to), (low, high), "seed {seed}, {length} slots");
+                }
+            }
+        }
+    }
+
+    /// What joining runs saves: the spans of 72,000 slots whose copies come in runs of 1, 4, 16 and 64 slots, slot by slot and
+    /// joined, nanoseconds a slot. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn spans_joined_by_runs_of_slots() {
+        use std::sync::Arc;
+        let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
+        let key = |c: &Arc<u64>| Arc::as_ptr(c) as usize;
+        for run in [1usize, 4, 16, 64] {
+            let slots: Vec<(Arc<u64>, u64, u64)> = (0..72_000usize)
+                .map(|slot| {
+                    let copy = &copies[(slot / run) * 7919 % 4400];
+                    (copy.clone(), slot as u64, slot as u64 + 64)
+                })
+                .collect();
+            let time = |runs: bool| {
+                let began = std::time::Instant::now();
+                let mut copies = 0;
+                for _ in 0..50 {
+                    copies += spans_by_copy(std::hint::black_box(slots.iter()), key, runs).0.len();
+                }
+                (began.elapsed().as_nanos() as f64 / (50.0 * slots.len() as f64), copies)
+            };
+            let (alone, a) = time(false);
+            let (joined, b) = time(true);
+            assert_eq!(a, b);
+            println!("runs of {run:>2} slots: {alone:.2} ns a slot slot by slot, {joined:.2} ns joined ({:.2}x)", alone / joined);
+        }
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -1225,13 +1377,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
-    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let round = heap_round();
+    let all = *passes == 0 || (*passes % round == 0 && !heap_spread());
     let slots = if all {
         ranges.0.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+        let (part, parts) = ((*passes % round) as u32, round as u32);
         ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
@@ -1310,15 +1463,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
-    }
+    let (spans, views) = spans_by_copy(ranges.ranges(), |shadow| std::sync::Arc::as_ptr(shadow) as usize, spans_run());
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
@@ -3292,6 +3437,7 @@ impl State {
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
+        crate::resource::set_entry_backlog(on_time >= 1024);
         if baking {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);

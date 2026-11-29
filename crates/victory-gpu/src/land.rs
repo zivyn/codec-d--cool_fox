@@ -904,7 +904,7 @@ impl Notes {
                     if equal {
                         let held = copy_ref.landed(block, before, now, clean);
                         TAKEN[1].fetch_add(u64::from(held), Ordering::Relaxed);
-                        if held {
+                        if held && mode != 0 {
                             told.push(copy);
                         }
                     }

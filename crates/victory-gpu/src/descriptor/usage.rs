@@ -489,13 +489,11 @@ mod tests {
         }
         let n = u.numbers(host);
         assert_eq!(n.positions, 6, "five ring positions and the one before");
-        let mut seen = n.positions_seen;
+        let seen = n.positions_seen;
         assert_eq!(seen.iter().take_while(|&&p| p != u32::MAX).count(), 6);
-        seen.sort_unstable();
-        assert_eq!(
-            &seen[..6],
-            &[1_200_100 % BLOCK, 3862, 3994, 3995, 3996, 3997]
-        );
+        // Lowest first; the odd one (1,200,100 modulo 4,096) is the highest.
+        assert_eq!(1_200_100 % BLOCK, 4068);
+        assert_eq!(&seen[..6], &[3862, 3994, 3995, 3996, 3997, 4068]);
         assert_eq!(n.api_top, 741_277, "found bytes never move the call top");
         // More than the list holds: the lowest are listed, all are counted.
         for at in 0..20u32 {

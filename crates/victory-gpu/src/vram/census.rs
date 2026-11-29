@@ -343,7 +343,7 @@ pub(crate) fn log(used: u64) {
         tail[3],
     );
     if targets_on() {
-        let t = crate::resource::targets_census();
+        let t = crate::resource::target_overlay_census();
         tracing::info!(
             "vram census, targets (VICTORY_VRAM_TARGETS=1): {} host copies of render targets, depth and unordered access              textures with memory of their own ({} MB); {} of them ({} MB) lie in title memory that another one's does, one              allocation for each such cluster would give back {} MB; not asked for in 10 s: {} ({} MB), 30 s: {} ({} MB), 60 s: {} ({} MB)",
             t.count,

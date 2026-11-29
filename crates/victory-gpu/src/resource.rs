@@ -2777,10 +2777,10 @@ pub(crate) fn alive_kinds() -> [(u64, u64); 4] {
     std::array::from_fn(|i| (ALIVE_KINDS[2 * i].load(Relaxed), ALIVE_KINDS[2 * i + 1].load(Relaxed)))
 }
 
-/// What [`targets_census`] found (VRAM3).
+/// What [`target_overlay_census`] found (VRAM3).
 #[cfg(windows)]
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TargetCensus {
+pub(crate) struct TargetOverlay {
     /// Host copies of render targets, depth and unordered access textures that have memory of their own, and their bytes.
     pub(crate) count: u64,
     pub(crate) bytes: u64,
@@ -2828,10 +2828,10 @@ fn overlap_clusters(rows: &mut [(u64, u64, u64)], slack: u64) -> (u64, u64, u64)
 /// title overlays such textures on the console, in time; we give each its own committed memory) and how long they have
 /// gone unused (a target of a scene left behind keeps its memory: only the textures the title fills are let go idle).
 #[cfg(windows)]
-pub(crate) fn targets_census() -> TargetCensus {
+pub(crate) fn target_overlay_census() -> TargetOverlay {
     use std::sync::atomic::Ordering::Relaxed;
     const TARGET_DEPTH_UNORDERED: u32 = 0x7;
-    let mut out = TargetCensus::default();
+    let mut out = TargetOverlay::default();
     let mut rows: Vec<(u64, u64, u64)> = Vec::new();
     let all = textures();
     for &at in all.iter() {

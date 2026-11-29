@@ -1265,10 +1265,10 @@ fn own_landed_pages_lose_no_write_of_the_title_whatever_the_interleaving() {
     assert!(own_after[0] > own_before[0], "no block was ever told held: the test did not reach the skip it tests ({own_before:?} -> {own_after:?})");
 }
 
-/// `VICTORY_LAND_UNWATCH` is on unless its variable is `0` (it won its screen: LEV41-SCR, integ41d).
+/// `VICTORY_LAND_UNWATCH` is off unless its variable is `1` (integ41d had it on; integ41e is back, STALE41).
 #[test]
-fn the_landing_that_takes_its_pages_off_the_watch_is_on_by_default() {
+fn the_landing_that_takes_its_pages_off_the_watch_is_off_by_default() {
     if std::env::var_os("VICTORY_LAND_UNWATCH").is_none() {
-        assert!(unwatch_on());
+        assert!(!unwatch_on());
     }
 }

@@ -209,7 +209,7 @@ switch is read.
 | `VICTORY_GUARD_HOT` | off | no | Milliseconds a block that a write fault opened in each of the last 3 frames stays open (counted written at each asking), instead of the 3 ms of `VICTORY_GUARD_REST`: fewer write faults of the title's threads, more compare reads. |
 | `VICTORY_GUARD_REST` | on, 3000 (=0 turns off) | no | Microseconds guard takers rest; value must be above 1. |
 | `VICTORY_GUARD_SHARDS` | 0 (one lock) | yes | Number of stripes the write guards are divided in, at most STRIPES. |
-| `VICTORY_HEAPS_EARLY` | on (=0 turns off) | yes | Asks for a descriptor round ahead of a submission's preparing (on by default since integ41d: LEV41-SCR frame -1.36 +-1.0 ms, lane -3.39). |
+| `VICTORY_HEAPS_EARLY` | off | yes | Asks for a descriptor round ahead of a submission's preparing (LEV41-SCR frame -1.36 +-1.0 ms, lane -3.39; it was on by default in integ41d only, off again in integ41e after a stale host copy was seen, STALE41). |
 | `VICTORY_HEAP_FENCE` | off | yes | The card's queue, not the submitting thread, waits for the heaps' records of a submission sent ahead (a fence the heap-sync thread signals); a round is also asked for as the submission comes into the line. |
 | `VICTORY_HEAP_ROUND` | 16 | yes | Passes after which every buffer slot of the view heap is looked at again for no write (1 to 1,024): each pass looks at the written slots and a 1/round of the others; a longer round is less work a pass and leaves a stale view for longer (perf/bg1). |
 | `VICTORY_HEAP_SYNC_BACKOFF` | 2 | yes | Doublings of the wait between early sync rounds after quiet rounds. |
@@ -587,7 +587,7 @@ translation of shaders.
 | `VICTORY_GUARD_REST` | on, 3000 (=0 turns off) | number |  | live |  | Microseconds guard takers rest; value must be above 1. |
 | `VICTORY_GUARD_SHARDS` | 0 (one lock) | number |  | live |  | Number of stripes the write guards are divided in, at most STRIPES. |
 | `VICTORY_HALF_EXIT` | on (=0 turns off) | flag | yes |  |  | Exchanging host waves clear their exchange dword when leaving a loop. |
-| `VICTORY_HEAPS_EARLY` | on (=0 turns off) | flag |  | live |  | Asks for a descriptor round ahead of a submission's preparing (on by default since integ41d, LEV41-SCR; in `VICTORY_AB` the A phase is off and the B phase on). |
+| `VICTORY_HEAPS_EARLY` | off | flag |  | live |  | Asks for a descriptor round ahead of a submission's preparing (it was on by default in integ41d only, off again in integ41e, STALE41). |
 | `VICTORY_HEAP_PASS_ASIDE` | on (=0 turns off) | flag |  |  |  | Heap pass is done aside where possible instead of where needed. |
 | `VICTORY_HEAP_RECHECK` | on (=0 turns off) | flag |  |  |  | Uploaded textures are looked at again for changes. |
 | `VICTORY_HEAP_RECHECK_EVERY` | off | number |  |  |  | Frames between looks at an uploaded texture; diagnostic. |
@@ -678,7 +678,7 @@ translation of shaders.
 | `VICTORY_LAND_TAIL_THREADS` | off | number |  | live |  | Threads for the tail of a landing; 0 uses the ordinary landing threads (max 16). |
 | `VICTORY_LAND_TAKEN` | on (=0 turns off) | flag |  |  |  | Counts a block with one landed copy as taken so the next refresh does not copy it again. |
 | `VICTORY_LAND_THREADS` | cores/4, 1 to 4 | number |  |  |  | Number of landing threads (1 to 16). |
-| `VICTORY_LAND_UNWATCH` | on (=0 turns off) | flag |  | live |  | (perf/landown2; on by default since integ41d, LEV41-SCR lane -2.43 ms; in `VICTORY_AB` the A phase is off and the B phase on) Takes the pages a landing wrote through the title's address off the kernel's write watch, in the journal's hold, and tells the copy it holds them only after comparing its CPU side with title memory: the refresh then reads none of them. A write of the title's before the reset is found by the compare, one after it by the bit. |
+| `VICTORY_LAND_UNWATCH` | off | flag |  | live |  | (perf/landown2; it was on by default in integ41d only, off again in integ41e after a stale host copy was seen, STALE41) Takes the pages a landing wrote through the title's address off the kernel's write watch, in the journal's hold, and tells the copy it holds them only after comparing its CPU side with title memory: the refresh then reads none of them. A write of the title's before the reset is found by the compare, one after it by the bit. |
 | `VICTORY_LANE_ALLOC` | off | flag |  | live |  | (perf/lane7) A thread cache in front of the process heap for the lane and its helper threads: a block under 4 KiB that one lets go of is the next of its size it asks for. |
 | `VICTORY_LANE_CORE` | off | flag |  | live |  | Pins the lane thread to one logical processor of one core and moves others off it. |
 | `VICTORY_LANE_HIGH` | off | flag |  | live |  | Gives the lane thread the highest priority of the process. |

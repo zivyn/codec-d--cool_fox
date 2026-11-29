@@ -466,8 +466,9 @@ pub(crate) fn start() {
     }
 }
 
-/// The line that says, once, what the switches that became the default in integ41d are as read (the environment
-/// included: `=0` shows as 0), so that a log proves them on or off.
+/// The line that says, once, what the switches that were made the default in integ41d are as read (the environment
+/// included), so that a log proves them on or off. In integ41e HEAPS_EARLY and LAND_UNWATCH are off by default again
+/// (they read 0 unless a row sets them to 1).
 #[cfg(windows)]
 fn defaults_line() -> String {
     defaults_text(
@@ -481,7 +482,7 @@ fn defaults_line() -> String {
 /// [`defaults_line`]'s text for the given states. Grep: `switches on by default in this build`.
 fn defaults_text(heaps_early: bool, land_unwatch: bool, page_refresh: u8, room_govern: bool) -> String {
     format!(
-        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={} (=0 turns each off)",
+        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={} (as read, 1 is on; PAGE_REFRESH is its mode; =0 turns PAGE_REFRESH and ROOM_GOVERN off; HEAPS_EARLY and LAND_UNWATCH are OFF by default in integ41e, =1 turns them on)",
         u8::from(heaps_early),
         u8::from(land_unwatch),
         page_refresh,
@@ -754,7 +755,7 @@ mod tests {
     fn the_line_of_defaults_says_each_state_as_read() {
         assert_eq!(
             defaults_text(true, true, 2, true),
-            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1 (=0 turns each off)"
+            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1 (as read, 1 is on; PAGE_REFRESH is its mode; =0 turns PAGE_REFRESH and ROOM_GOVERN off; HEAPS_EARLY and LAND_UNWATCH are OFF by default in integ41e, =1 turns them on)"
         );
         assert!(defaults_text(false, true, 0, false).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0"));
     }

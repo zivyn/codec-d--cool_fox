@@ -388,7 +388,7 @@ pub(super) fn stamp() -> u64 {
 }
 
 /// Whether a round of the heaps' records is asked for as a submission comes
-/// into the line (`VICTORY_HEAPS_EARLY`; on by default since integ41d, `=0` turns it off): it is made while
+/// into the line (`VICTORY_HEAPS_EARLY=1`; off by default again in integ41e, see STALE41): it is made while
 /// the thread prepares what is before it, and the submission's own preparing
 /// waits for it at its end as for one begun then. Not for one that waited
 /// for flights ([`crate::host`] begins another after the wait).
@@ -398,9 +398,9 @@ pub(super) fn heaps_early() -> bool {
     heaps_early_switch() || crate::descriptor::fence_on()
 }
 
-/// The state of `VICTORY_HEAPS_EARLY` itself (on unless `=0`), for the line that says what is on by default.
+/// The state of `VICTORY_HEAPS_EARLY` itself, for the line that says what the switches of integ41d are as read.
 pub(super) fn heaps_early_switch() -> bool {
-    crate::ab::live_flag_on!("VICTORY_HEAPS_EARLY")
+    crate::ab::live_flag!("VICTORY_HEAPS_EARLY")
 }
 
 /// See the module's text.
@@ -1950,16 +1950,12 @@ mod tests {
 
     type Log = Arc<Mutex<Vec<String>>>;
 
-    /// `VICTORY_HEAPS_EARLY` is on unless its variable is `0` (it won its screen: LEV41-SCR, integ41d).
+    /// `VICTORY_HEAPS_EARLY` is off unless its variable is `1` (integ41d had it on; integ41e is back, STALE41).
     #[test]
-    fn the_heaps_round_ahead_is_on_by_default_and_off_with_zero() {
-        use std::ffi::OsStr;
-        assert!(crate::ab::on_unless_zero(None));
-        assert!(crate::ab::on_unless_zero(Some(OsStr::new("1"))));
-        assert!(!crate::ab::on_unless_zero(Some(OsStr::new("0"))));
+    fn the_heaps_round_ahead_is_off_by_default() {
         // (The tests run with the variable unset and no A/B list: the switch reads its default.)
         if std::env::var_os("VICTORY_HEAPS_EARLY").is_none() && std::env::var_os("VICTORY_HEAP_FENCE").is_none() {
-            assert!(heaps_early());
+            assert!(!heaps_early());
         }
     }
 

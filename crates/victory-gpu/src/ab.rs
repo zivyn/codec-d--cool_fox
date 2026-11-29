@@ -448,6 +448,8 @@ macro_rules! live_flag_on {
         }
     }};
 }
+// (No switch is read this way in integ41e: the two of integ41d are off by default again. Kept for the next default.)
+#[allow(unused_imports)]
 pub(crate) use live_flag_on;
 
 /// A switch with a value of type `$ty` that `$parse` (a `fn(Option<&str>) -> $ty`, the text of the variable or `None`

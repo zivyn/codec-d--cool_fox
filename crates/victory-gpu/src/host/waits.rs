@@ -78,6 +78,9 @@ pub(crate) enum Wait {
 }
 
 const KINDS: usize = 23;
+/// How many kinds there are (`crate::crit` keeps a table of them: a test holds the two together).
+#[cfg(test)]
+pub(crate) const KIND_COUNT: usize = KINDS;
 /// The first idle kind.
 const IDLE_FROM: usize = Wait::IdleTitle as usize;
 
@@ -219,7 +222,8 @@ fn on() -> bool {
     *ON.get_or_init(|| match std::env::var("VICTORY_LANE_WAITS").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ => cfg!(any(test, feature = "diagnostics")),
+        // (The critical-path trace reads the lane's waits: `VICTORY_CRIT` turns them on.)
+        _ => cfg!(any(test, feature = "diagnostics")) || crate::crit::on(),
     })
 }
 
@@ -259,6 +263,7 @@ pub(crate) fn note_part(what: Wait, who: Who, ns: u64, count: u64) {
     NS[at].fetch_add(ns, Ordering::Relaxed);
     COUNT[at].fetch_add(count, Ordering::Relaxed);
     TOTAL[k].fetch_add(ns, Ordering::Relaxed);
+    crate::crit::lane_wait(k, who as usize, ns);
     if count > 0 {
         HIST[k * BUCKETS + bucket(ns)].fetch_add(count, Ordering::Relaxed);
         LONGEST[k].fetch_max(ns, Ordering::Relaxed);

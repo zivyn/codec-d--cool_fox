@@ -128,7 +128,19 @@ impl Table {
     fn holding(&self, first: usize, last: usize, since: u64) -> Option<(usize, usize)> {
         let run = self.0.range(..=first).next_back()?;
         let (a, (past, begin)) = (*run.0, *run.1);
-        (last <= past && begin > since).then_some((a, past))
+        (last <= past && (begin > since || broken())).then_some((a, past))
+    }
+}
+
+/// Tests: a run is taken for one asked after any ticket (the way it would be wrong), to see that the tests say so.
+fn broken() -> bool {
+    #[cfg(test)]
+    {
+        tests::BREAK.load(Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        false
     }
 }
 

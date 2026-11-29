@@ -5,6 +5,8 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, P
 /// Set by the test that needs the switch on, for the rest of the process (what the switch changes is which kernel calls
 /// are made, so the tests that run beside it do not mind).
 pub(super) static FORCED: AtomicBool = AtomicBool::new(false);
+/// Set by the test that proves the others can fail: a run counts as asked after every ticket.
+pub(super) static BREAK: AtomicBool = AtomicBool::new(false);
 
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// The cells of a page, one in each of the kernel's pages.
@@ -122,22 +124,24 @@ fn round_kind(round: usize) -> usize {
 }
 
 /// Every cell of the pages of `ranges` holds at least what the title had written before the ticket.
-fn verify(region: &Region, held: &[Held], ranges: &[(usize, usize)], seen: &[u64], round: usize) {
+fn verify(region: &Region, held: &[Held], ranges: &[(usize, usize)], seen: &[u64], round: usize) -> Result<(), String> {
     for &(first, last) in ranges {
         for page in first..last {
             let (_, bytes) = held[page].expect("refreshed");
             for (k, &byte) in bytes.iter().enumerate() {
                 let cell = page * CELLS + k;
-                assert!(
-                    byte >= seen[cell],
-                    "round {round} (kind {}): page {page} cell {cell} holds {byte} where {} was written before the ticket (base {:#x})",
-                    round_kind(round),
-                    seen[cell],
-                    region.base
-                );
+                if byte < seen[cell] {
+                    return Err(format!(
+                        "round {round} (kind {}): page {page} cell {cell} holds {byte} where {} was written before the ticket (base {:#x})",
+                        round_kind(round),
+                        seen[cell],
+                        region.base
+                    ));
+                }
             }
         }
     }
+    Ok(())
 }
 
 /// The title writes from three threads while a thread asks ahead (`pass`, as the thread of the switch does), and
@@ -147,6 +151,26 @@ fn verify(region: &Region, held: &[Held], ranges: &[(usize, usize)], seen: &[u64
 /// submissions interleave with the writes, and with copies that stay and are refreshed again and again.
 #[test]
 fn no_write_before_a_ticket_is_lost_whoever_asks() {
+    let (rounds, covered) = stress(2500).unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("no_write_before_a_ticket_is_lost: {rounds} submissions, {covered} pieces held by a run asked ahead");
+    assert!(covered > 0, "the run held nothing in {rounds} submissions: the way that skips the kernel was not exercised");
+}
+
+/// The same, with a run taken for one asked after every ticket: a write the title made after the run's call and before
+/// the ticket is then in no copy, and the test says so (the red of the one above).
+#[test]
+#[ignore = "run by the job bench-wwatch, alone: it breaks the rule the other tests keep"]
+fn wwatch1_bench_red_a_run_asked_before_the_ticket_loses_writes() {
+    BREAK.store(true, SeqCst);
+    let lost = stress(8000);
+    BREAK.store(false, SeqCst);
+    eprintln!("wwatch1_bench red: {lost:?}");
+    assert!(lost.is_err(), "the test did not see a write lost with a run taken for one asked after every ticket");
+}
+
+/// The rounds of the test above for `millis` (more while no run has held a piece): how many submissions, and how many
+/// of their pieces a run asked ahead held; or the first write that is in no copy.
+fn stress(millis: u64) -> Result<(usize, u64), String> {
     FORCED.store(true, SeqCst);
     let region = Arc::new(Region::new());
     let cells = PAGES * CELLS;
@@ -186,8 +210,10 @@ fn no_write_before_a_ticket_is_lost_whoever_asks() {
     let mut random = Random(0xdead_beef_cafe_f00d);
     let began = std::time::Instant::now();
     let mut rounds = 0;
-    while began.elapsed() < std::time::Duration::from_millis(2500)
-        || (STATS[COVERED].load(Relaxed) == covered_before && began.elapsed() < std::time::Duration::from_secs(8))
+    let mut lost = None;
+    while lost.is_none()
+        && (began.elapsed() < std::time::Duration::from_millis(millis)
+            || (STATS[COVERED].load(Relaxed) == covered_before && began.elapsed() < std::time::Duration::from_secs(8)))
     {
         rounds += 1;
         // The title: what it wrote, then the submission comes into the line.
@@ -215,7 +241,7 @@ fn no_write_before_a_ticket_is_lost_whoever_asks() {
                     refresh(&region, &mut held, range);
                 }
                 end_standing(standing);
-                verify(&region, &held, &ranges, &seen, rounds);
+                lost = verify(&region, &held, &ranges, &seen, rounds).err();
                 continue;
             }
         }
@@ -223,14 +249,15 @@ fn no_write_before_a_ticket_is_lost_whoever_asks() {
             refresh(&region, &mut held, range);
         }
         ask_once_end();
-        verify(&region, &held, &ranges, &seen, rounds);
+        lost = verify(&region, &held, &ranges, &seen, rounds).err();
     }
     stop.store(true, Relaxed);
     helper.join().unwrap();
     for t in threads {
         t.join().unwrap();
     }
-    let covered = STATS[COVERED].load(Relaxed) - covered_before;
-    eprintln!("no_write_before_a_ticket_is_lost: {rounds} submissions, {covered} pieces held by a run asked ahead");
-    assert!(covered > 0, "the run held nothing in {rounds} submissions: the way that skips the kernel was not exercised");
+    match lost {
+        Some(lost) => Err(lost),
+        None => Ok((rounds, STATS[COVERED].load(Relaxed) - covered_before)),
+    }
 }

@@ -36,6 +36,7 @@ mod private;
 pub(crate) mod preask;
 mod stripes;
 pub(crate) mod texblocks;
+pub(crate) mod told;
 
 pub use private::{Frozen, PrivateBacker, freeze_others, set_private_backer, title_memory_private, title_memory_unprivate};
 pub(crate) use private::{heap_created, heap_dropped, heap_switch};
@@ -4026,6 +4027,22 @@ pub fn title_memory_remapping() -> Remapping {
     remapping(None)
 }
 
+/// Whether [`title_memory_land_first`] has anything to do now (`VICTORY_LAND_URGENT=1` and something owed): what the runtime
+/// asks before it builds the ranges.
+pub fn title_memory_land_first_wanted() -> bool {
+    crate::land::urgent::wanted()
+}
+
+/// What shaders wrote into the pages of `ranges` (address, length) and is owed lands now, before the change of mapping
+/// that is about to take the readers' lock for them: the landing is done with the readers going on, and the calls
+/// inside the lock find nothing. Only with `VICTORY_LAND_URGENT=1` and something owed; it changes when a unit lands, never
+/// whether (a unit armed after it is landed inside the lock as before).
+pub fn title_memory_land_first(ranges: &[(usize, usize)]) {
+    if crate::land::urgent::wanted() {
+        crate::land::urgent::before_the_change(ranges);
+    }
+}
+
 /// [`title_memory_remapping`] of the bytes of `ranges` (address, length) alone, with `VICTORY_MAPPING_STRIPES=1`:
 /// reads in place of other bytes go on, and what waits for the change is a read that could meet it. The ranges are
 /// every byte whose mapping the change may take away for a moment: the pages it changes and the whole of every view
@@ -4322,11 +4339,15 @@ pub mod mapping_stats {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    let _told = told::begin(told::Kind::Remapped);
     // (Told of what was unmapped before, as well: nothing owed is left to
     // land over the new memory.)
     crate::land::owed::land_range(at, len);
+    told::mark(told::Step::Tickets);
     crate::texback::remapped(at, len);
-    open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+    let mut changed = title_memory_changed(at, len);
+    told::mark(told::Step::Open);
+    open(&mut changed, at, at.saturating_add(len));
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4335,10 +4356,13 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    let _told = told::begin(told::Kind::Unmapping);
     // What shaders wrote there and is owed lands while it is the same memory.
     crate::land::owed::land_range(at, len);
+    told::mark(told::Step::Tickets);
     crate::texback::remapped(at, len);
     let g = title_memory_changed(at, len);
+    told::mark(told::Step::Open);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
@@ -4441,17 +4465,23 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> Guards {
+    told::mark(told::Step::Asked);
     preask::invalidate(at, len);
     quiet_touched(at, len);
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
+    told::mark(told::Step::Descriptor);
     crate::descriptor::host::remapped(at, len);
     // The views the runtime told us of there are no longer what it shows.
+    told::mark(told::Step::Views);
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
+    told::mark(told::Step::Freeing);
     crate::inplace::title_memory_freeing(at, len);
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    told::mark(told::Step::Guards);
     let g = guards_for(range.start, range.end, false);
+    told::mark(told::Step::Sets);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);

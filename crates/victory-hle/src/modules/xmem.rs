@@ -1517,10 +1517,21 @@ fn changing(fresh: bool, physical: &Physical, ranges: impl FnOnce() -> Vec<(usiz
     if fresh {
         return None;
     }
-    if !victory_gpu::title_memory_striped() {
+    let striped = victory_gpu::title_memory_striped();
+    // (`VICTORY_LAND_URGENT=1`, with something owed: what shaders wrote over these pages lands before the readers' lock is
+    // taken, so that the readers are not held off for it. Counted as the told phase, which is where it was.)
+    let land_first = victory_gpu::title_memory_land_first_wanted();
+    if !striped && !land_first {
         return Some(calls::timed(calls::Phase::Readers, victory_gpu::title_memory_remapping));
     }
-    let ranges = with_their_views(physical, ranges());
+    let ranges = ranges();
+    if land_first {
+        calls::timed(calls::Phase::Told, || victory_gpu::title_memory_land_first(&ranges));
+    }
+    if !striped {
+        return Some(calls::timed(calls::Phase::Readers, victory_gpu::title_memory_remapping));
+    }
+    let ranges = with_their_views(physical, ranges);
     Some(calls::timed(calls::Phase::Readers, || victory_gpu::title_memory_remapping_of(&ranges)))
 }
 

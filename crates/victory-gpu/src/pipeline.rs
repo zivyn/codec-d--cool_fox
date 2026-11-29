@@ -1174,6 +1174,8 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
+mod budget;
+#[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod make;

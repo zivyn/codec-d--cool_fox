@@ -60,6 +60,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_FOLD_VIEWS", Kind::Flag),
     ("VICTORY_FRAMEGEN_HUDLESS", Kind::OnByDefault),
     ("VICTORY_FRAMEGEN_LIVE", Kind::Flag),
+    ("VICTORY_FRAME_BUDGET", Kind::OnByDefault),
     ("VICTORY_FRONT_HIGH", Kind::Flag),
     ("VICTORY_FUSE_RUNS", Kind::Flag),
     ("VICTORY_GPU_RO_SKIP", Kind::Flag),

@@ -483,6 +483,8 @@ translation of shaders.
 | `VICTORY_FIRST_HALF` | on (=0 turns off) | flag | yes |  |  | Removes first-half interpolants only the second half reads before lowering. |
 | `VICTORY_FOLD_VIEWS` | off | flag | yes | live |  | Folds view heap indexing into raw user data in draws and shaders. |
 | `VICTORY_FOOTPRINT_STATS` | off | flag |  |  |  | Runs the store footprint analysis on every program and prints stats to stderr. |
+| `VICTORY_FRAME_BUDGET` | on (=0 turns off) | flag |  | live |  | The most a title frame waits for host pipelines, all threads and kinds together (`VICTORY_FRAME_BUDGET_MS`): past it the draw or dispatch whose pipeline is not made is dropped at once and the frame goes on (log line `frame proceeded without pipeline`). Added by `fix/wdog2`. |
+| `VICTORY_FRAME_BUDGET_MS` | 5000 | number |  |  |  | Length of that window in ms, from the first wait of a title frame (`0`: as the switch off). |
 | `VICTORY_FRAME_STATS` | on (=0 turns off; a file name also writes every frame there) | text |  |  |  | Says the time of each presented frame every 5 s: p50, p95, p99, max, the frames over 100, 200 and 500 ms; given a file, also one line of time (ms since 1970) and frame time for every frame. |
 | `VICTORY_FULL_CARD_PASS` | on (=0 turns off) | flag |  |  |  | Texture pass puts back every slot needing a new host copy. |
 | `VICTORY_FUSE_DISPATCH` | off | flag | yes |  | key (text) | `1`: compute programs are translated in the form of a member of a run of dispatches (they read user data and group id from a record of a table, the root CBV `SLOT_FUSE`); a run of one when nothing joins. Off: the emitted code is the same as without the switch (checked on the corpus, integ/validation-26). |

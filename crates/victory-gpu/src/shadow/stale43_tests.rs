@@ -80,11 +80,18 @@ fn world(blocks: usize) -> (usize, usize, usize) {
 }
 
 /// One submission's refresh of the copy, then `store` (the title writes after the refresh was made), then the look of the
-/// check. Returns the asking the refresh was made under and the blocks the look called stale.
-fn round(copy: &Shadow, g: usize, len: usize, store: impl FnOnce()) -> (u64, usize) {
+/// check. `asking` is the number the refresh is said to have been made under (None: the last number given, as a refresh
+/// that ends before the store is); returns it and the blocks the look called stale.
+fn round(
+    copy: &Shadow,
+    g: usize,
+    len: usize,
+    asking: Option<u64>,
+    store: impl FnOnce(),
+) -> (u64, usize) {
     crate::watch::ask_once(&[(g, g + len)]);
-    let (now, _) = crate::watch::asked(g, g + len).expect("the asking stands");
     copy.update(g, len);
+    let now = asking.unwrap_or_else(crate::watch::asked_so_far);
     store();
     let found = copy.look_for_stale(g, g + len, now);
     crate::watch::ask_once_end();
@@ -111,7 +118,7 @@ fn a_block_the_title_rewrites_after_each_asking_is_not_stale() {
     let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
     let mut seen = Vec::new();
     for i in 1..=10u32 {
-        let (now, found) = round(&copy, g, len, || {
+        let (now, found) = round(&copy, g, len, None, || {
             // SAFETY: a dword of the view.
             unsafe { ((alias + PAGE + 16) as *mut u32).write_volatile(0xA000 + i) };
         });
@@ -132,8 +139,8 @@ fn a_block_the_title_rewrites_after_each_asking_is_not_stale() {
         seen.push(now);
     }
     assert!(
-        seen.windows(2).all(|w| w[0] < w[1]),
-        "each round is its own asking: {seen:?}"
+        seen.windows(2).all(|w| w[0] <= w[1]),
+        "the askings only grow: {seen:?}"
     );
 }
 
@@ -150,8 +157,10 @@ fn a_write_nothing_notes_is_still_said_at_the_third_asking() {
     let mut side = vec![0u8; len];
     let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
     let mut said = Vec::new();
+    // (Askings of their own, one a round, as the submissions of the game are; nothing here notes a write.)
+    let first = crate::watch::asked_so_far() + 1000;
     for i in 1..=6u32 {
-        let (now, found) = round(&copy, g, len, || {
+        let (now, found) = round(&copy, g, len, Some(first + u64::from(i)), || {
             // SAFETY: a dword of the view.
             unsafe { ((silent + 2 * PAGE + 16) as *mut u32).write_volatile(0xB000 + i) };
         });

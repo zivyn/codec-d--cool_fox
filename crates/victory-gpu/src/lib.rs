@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
+mod background;
+#[cfg(windows)]
 mod lux;
 #[cfg(windows)]
 mod bufscan;

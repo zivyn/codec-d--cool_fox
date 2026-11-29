@@ -93,8 +93,9 @@ impl Random {
     }
 }
 
-/// One submission at a time, as the lane prepares them (the asking is one for the process).
-pub(super) static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One submission at a time, as the lane prepares them (the asking is one for the process): the lock of every test that asks
+/// (`watch::ASKING_TESTS`).
+pub(super) use crate::watch::ASKING_TESTS as ONE;
 
 /// Prepares as a submission does: one asking for all the ranges, the
 /// refreshes in several flushes, the asking's end.

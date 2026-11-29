@@ -13,6 +13,8 @@
 //!   the refreshing thread), and the check is a floor: a write that was done when a refresh began is held by the copy
 //!   when it ends, or something later is.
 //!
+//! Both run ALONE in a process of their own ([`alone`]): they end and begin the process-wide standing asking at every step.
+//!
 //! `VICTORY_ALIAS_SEEDS` (default 6) and `VICTORY_ALIAS_STEPS` (default 2500) size the first, `VICTORY_TEST_ROUNDS`
 //! (default 150) the second; `VICTORY_ALIAS_BASE` moves the seeds of both (the CI loop gives each run its own).
 
@@ -25,6 +27,80 @@ use windows_sys::Win32::System::Memory::{
 };
 
 const BLOCK: usize = 64 << 10;
+
+/// Runs `body` (the test `name` of this module) ALONE IN A PROCESS OF ITS OWN: the test program is started again with this one
+/// test selected, and the parent fails with the child's output if it did not report `1 passed`, or kills it after five minutes.
+///
+/// Why (FLAKY9): these tests call `ask_once` and `ask_once_end` at every step, from several threads, and the standing asking
+/// they make and end is the PROCESS's (`watch`'s journal: `kept`, `ahead`), as are the views they register
+/// (`title_memory_section`, `title_memory_remapped`) and the CPU of the runner (two writers and a landing thread spin).
+/// [`super::ONE`] serialised only the host refresh tests (it is now the one lock of all the tests that ask, but these tests hold
+/// the standing asking for minutes), so every test of the suite that looks at the standing asking (`shadow::refresh1_tests`,
+/// `watch`) or is timed (`host::sendq`) ran beside them, under their CPU: in four runs of integ46, each had a different test
+/// of the suite fail once. Nothing in these tests needs the others' company.
+fn alone(name: &str, body: fn()) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    const KEY: &str = "VICTORY_TEST_ALONE";
+    if std::env::var_os(KEY).is_some_and(|v| v == name) {
+        return body();
+    }
+    let path = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_, rest)| rest);
+    let mut child = Command::new(std::env::current_exe().expect("the test program's path"))
+        .args([
+            format!("{path}::{name}").as_str(),
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(KEY, name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the test program starts again");
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    }
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let limit = Instant::now() + Duration::from_secs(300);
+    let status = loop {
+        match child.try_wait().expect("the test program is waited for") {
+            Some(status) => break Some(status),
+            None if Instant::now() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let (out, err) = (
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    );
+    let passed = status.is_some_and(|s| s.success()) && out.contains("1 passed");
+    let how = if status.is_none() {
+        String::from("killed after 300 s")
+    } else {
+        format!("{status:?}")
+    };
+    assert!(
+        passed,
+        "{name} alone: {how}
+{out}
+{err}"
+    );
+}
 
 fn env_number(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -390,6 +466,13 @@ fn say(log: &mut std::collections::VecDeque<String>, text: String) {
 /// that depend on the seed alone; after every refresh each copy holds title memory in the pages no flight holds.
 #[test]
 fn schedules_of_the_steps_of_a_flight_hold_title_memory() {
+    alone(
+        "schedules_of_the_steps_of_a_flight_hold_title_memory",
+        schedules_body,
+    );
+}
+
+fn schedules_body() {
     assert!(crate::safecopy::on());
     let (seeds, steps, base) = (
         env_number("VICTORY_ALIAS_SEEDS", 6),
@@ -501,6 +584,13 @@ fn schedules_of_the_steps_of_a_flight_hold_title_memory() {
 /// something later is).
 #[test]
 fn alias_writers_landings_and_refreshes_never_lose_a_write() {
+    alone(
+        "alias_writers_landings_and_refreshes_never_lose_a_write",
+        writers_body,
+    );
+}
+
+fn writers_body() {
     assert!(crate::safecopy::on());
     let (rounds, base) = (
         env_number("VICTORY_TEST_ROUNDS", 150) as usize,

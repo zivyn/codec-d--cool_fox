@@ -7871,6 +7871,15 @@ mod lifetimes_tests {
         Some(host()?.shared_buffer(256)?.0)
     }
 
+    /// One test at a time uses the process's registry of shown resources (FLAKY9): a sweep of the registry that another test
+    /// makes between this one's `register` and its store of the slot lets go of the resource and takes the hold again
+    /// ("one hold for eight slots": the retired hold is still counted), as it may for the title (`Core::show` repairs it).
+    static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn registry_alone() -> std::sync::MutexGuard<'static, ()> {
+        REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A heap made as `VICTORY_LIST_LIFETIMES=1` makes it, and two buffers.
     fn heap_and_buffers() -> Option<(HostHeap, ID3D12Resource, ID3D12Resource)> {
         lifetimes::force_enabled(Some(true));
@@ -7885,6 +7894,7 @@ mod lifetimes_tests {
     /// written, and the hold is the process's, let go of when no slot of any heap shows it.
     #[test]
     fn slots_take_no_hold_of_their_own() {
+        let _alone = registry_alone();
         let Some((heap, a, b)) = heap_and_buffers() else {
             return; // no host GPU
         };
@@ -7925,6 +7935,7 @@ mod lifetimes_tests {
     /// Threads that write the same slots while a sweep runs over and over: what a slot shows is always held.
     #[test]
     fn slots_written_by_threads_while_the_sweep_runs_stay_held() {
+        let _alone = registry_alone();
         let Some((heap, a, b)) = heap_and_buffers() else {
             return; // no host GPU
         };

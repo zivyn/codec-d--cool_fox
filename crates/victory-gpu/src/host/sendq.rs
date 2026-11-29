@@ -135,6 +135,12 @@ impl Sender {
         true
     }
 
+    /// How many threads wait in [`Sender::drain`] now (the tests).
+    #[cfg(test)]
+    pub(super) fn waiting(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).waiting
+    }
+
     /// How many jobs were given and run so far (the tests).
     #[cfg(test)]
     pub(super) fn counts(&self) -> (u64, u64) {
@@ -399,6 +405,17 @@ mod tests {
                 waited
             })
         };
+        // The gate opens only when the drain is in its wait (a fixed sleep let a thread that a loaded runner had not
+        // scheduled yet call it after the job was over, which returns at once: "it waited" failed, FLAKY9), and the
+        // drain is then given time to wrongly return.
+        let began = std::time::Instant::now();
+        while sender.waiting() == 0 {
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(30),
+                "the drain never began to wait"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         std::thread::sleep(std::time::Duration::from_millis(30));
         assert!(
             !drained.load(Ordering::SeqCst),

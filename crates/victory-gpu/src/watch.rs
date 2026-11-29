@@ -710,6 +710,13 @@ pub(crate) fn before_hold(hook: Box<dyn FnOnce()>) {
     BEFORE_HOLD.with(|h| h.set(Some(hook)));
 }
 
+/// The standing asking (`kept`, `ahead`, `ahead_asked`) and the journal are the PROCESS's, and `ask_once` and `ask_once_end` of
+/// one test end and replace those of another: a test that makes or ends an asking, or that looks at what the asking covers
+/// (the gates of the refreshes), holds this for its whole length (FLAKY9). One lock for all of them, so that two groups with
+/// locks of their own cannot meet; it is taken first and nothing that holds another lock of the tests takes it after.
+#[cfg(test)]
+pub(crate) static ASKING_TESTS: Mutex<()> = Mutex::new(());
+
 /// The journal's standing state, for a failing test's message.
 #[cfg(test)]
 pub(crate) fn state_line() -> String {
@@ -5176,6 +5183,7 @@ mod tests {
     /// copied.
     #[test]
     fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
+        let _asking = crate::watch::ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -5199,6 +5207,7 @@ mod tests {
     /// own ranges, ending one leaves the other, and a replaced one is gone.
     #[test]
     fn askings_that_stand_side_by_side_end_alone() {
+        let _asking = crate::watch::ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 12 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -5233,6 +5242,7 @@ mod tests {
     /// two stands: an older asking's refresh copies it again, never skips it.
     #[test]
     fn a_later_asking_finds_what_is_written_after_an_earlier_one_that_stands() {
+        let _asking = crate::watch::ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -5261,6 +5271,7 @@ mod tests {
     /// asking stands, and not otherwise.
     #[test]
     fn our_writes_are_noted_while_an_asking_stands() {
+        let _asking = crate::watch::ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -7541,6 +7552,7 @@ mod ask_pass_tests {
     /// writes came before and between.
     #[test]
     fn what_is_written_before_an_asking_is_in_the_copies_whichever_way_it_asks() {
+        let _asking = crate::watch::ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut memory = Memory::new(96);
         let mut held: Vec<Held> = vec![None; memory.pages];
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
@@ -7604,6 +7616,7 @@ mod ask_pass_tests {
     /// The runs of the one pass hold what they ask about, and what is asked more is held with it.
     #[test]
     fn what_is_asked_more_stands_with_what_was_asked_first() {
+        let _asking = crate::watch::ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let memory = Memory::new(64);
         let at = |first: usize, last: usize| memory.bytes((first, last));
         let holds = |ahead: &[(usize, usize)], (start, end): (usize, usize)| {

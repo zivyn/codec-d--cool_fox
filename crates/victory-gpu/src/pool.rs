@@ -478,6 +478,16 @@ impl<B: Clone> Pool<B> {
         self.blocks.iter().flatten().count()
     }
 
+    /// Lets go of the empty blocks past `keep` now, whatever the hold says (the pieces that rested long enough are made
+    /// free first); how many blocks went.
+    fn trim(&mut self, now: u64, keep: usize) -> usize {
+        let before = self.blocks();
+        let hold = std::mem::replace(&mut self.hold, 0);
+        self.reclaim(now, keep, true);
+        self.hold = hold;
+        before - self.blocks()
+    }
+
     /// Chooses blocks to empty, and marks them: no piece is cut from them
     /// from now on, and [`Pool::victims`] names the textures that lie in them.
     /// Returns how many blocks are being emptied.
@@ -690,6 +700,19 @@ pub(crate) fn staging_bytes() -> u64 {
     lock(&STAGING).blocks() as u64 * BLOCK
 }
 
+/// Lets go of the empty blocks of staging past `keep` now (the pieces that rested long enough are made free first),
+/// whatever the hold says; the bytes of the blocks let go. For [`crate::ram`], from its own thread: a pool in use is not
+/// waited for.
+pub(crate) fn trim_staging(keep: usize) -> u64 {
+    if keep == usize::MAX {
+        return 0;
+    }
+    let Ok(mut pool) = STAGING.try_lock() else {
+        return 0;
+    };
+    pool.trim(now(), keep) as u64 * BLOCK
+}
+
 /// For the memory line: the blocks of staging buffers, and of them how many
 /// are empty (kept for the next ask).
 #[cfg(feature = "diagnostics")]
@@ -722,12 +745,17 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
+    // `VICTORY_RAM_GOVERN`: the blocks alive, to say whether the PC has room for one more ([`crate::ram`]).
+    let alive = if crate::ram::on() { lock(&STAGING).blocks() as u64 } else { 0 };
     let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
         let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
         if speculative && !crate::residency::allow_staging_growth(false) {
+            return None;
+        }
+        if !crate::ram::admit_growth(alive, BLOCK, speculative, crate::texture::BAKING.get()) {
             return None;
         }
         let (buffer, data) = host.upload_buffer(BLOCK)?;
@@ -967,6 +995,36 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    /// What the governor trims ([`crate::ram`]): empty blocks past the ones kept go at once even with a hold, the
+    /// blocks with a piece in use stay, and a piece that rested long enough frees its block.
+    #[test]
+    fn a_trim_lets_go_of_empty_blocks_past_the_kept_ones_at_once() {
+        let mut pool: Pool<u32> = Pool::new(STAGING_KEPT);
+        pool.hold = 60_000;
+        let (held, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        let (resting, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(2)).unwrap();
+        assert_eq!(held.block, 0);
+        pool.give(resting, 0);
+        for i in 0..6 {
+            pool.add(10 + i, 0);
+        }
+        assert_eq!(pool.blocks(), 7);
+        // The hold keeps the empty ones (the same pass without the trim).
+        pool.reclaim(1, 2, true);
+        assert_eq!(pool.blocks(), 7);
+        // The trim lets four of the six empty blocks go at once (two are kept, besides the block of the held piece).
+        assert_eq!(pool.trim(1, 2), 4);
+        assert_eq!(pool.blocks(), 3);
+        // The hold is as it was.
+        assert_eq!(pool.hold, 60_000);
+        // The resting piece is free after REST, and its block is not empty while the held piece lives in it.
+        assert_eq!(pool.trim(REST, 0), 2);
+        assert_eq!(pool.blocks(), 1);
+        pool.give(held, REST);
+        assert_eq!(pool.trim(2 * REST, 0), 1);
+        assert_eq!(pool.blocks(), 0);
     }
 
     #[test]

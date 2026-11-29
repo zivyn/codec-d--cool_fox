@@ -1104,6 +1104,8 @@ fn log_memory() {
         mb(crate::shadow::window_cover()),
         lists[3],
     );
+    // RAM2: the governor's level, what it refused and let go.
+    tracing::info!("{}", crate::ram::line());
     // Round 4: which lines of code hold the PC's memory the card reaches,
     // and what is kept for reuse (what `VICTORY_RAM_LEAN` caps).
     let totals = crate::sites::totals();

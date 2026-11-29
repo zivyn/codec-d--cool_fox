@@ -2091,6 +2091,7 @@ fn make_staging(
             let speculative = PICKING.get().is_some() && !BAKING.get();
             if crate::residency::upload_refused()
                 || (speculative && !crate::residency::allow_staging_growth(false))
+                || !crate::ram::admit_buffer(total, speculative, BAKING.get())
             {
                 crate::residency::note_staging_deferred();
                 return None;

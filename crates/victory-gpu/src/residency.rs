@@ -18,6 +18,9 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The free physical memory of the last sample ([`sample_commit`], and the
+/// governor's thread, [`crate::ram`]).
+static AVAILABLE_PHYS: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -51,8 +54,34 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_PHYS.store(status.ullAvailPhys, Ordering::Relaxed);
+        crate::ram::sampled();
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
+}
+
+/// The free physical memory as of the last sample, at most 32 ms old when the
+/// texture passes run (they sample it for the commit), and
+/// [`crate::ram`]'s thread keeps it fresh when it runs. `None` before the
+/// first sample.
+pub(crate) fn avail_phys_fast() -> Option<u64> {
+    sample_commit(crate::host::coarse_ms());
+    let bytes = AVAILABLE_PHYS.load(Ordering::Relaxed);
+    (bytes != u64::MAX).then_some(bytes)
+}
+
+/// The governor's thread stores what it read, so that it is there between
+/// the texture passes.
+pub(crate) fn store_sample(physical: u64, commit: u64) {
+    AVAILABLE_PHYS.store(physical, Ordering::Relaxed);
+    AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
+}
+
+/// The one reading of the PC's memory: free physical memory, free commit and
+/// the PC's physical memory as the host takes it.
+pub(crate) fn read_memory() -> Option<(u64, u64, u64)> {
+    let status = memory_status()?;
+    Some((status.ullAvailPhys, status.ullAvailPageFile, crate::lean::total_physical(status.ullTotalPhys)))
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -97,7 +126,7 @@ pub(crate) fn limited_host_ram() -> bool {
 
 /// `VICTORY_PRESSURE_LEGACY=1`: the bounds of a PC of 32 GiB ([`physical_bounds`])
 /// on every PC.
-fn legacy_bounds() -> bool {
+pub(crate) fn legacy_bounds() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRESSURE_LEGACY").is_some_and(|v| v == "1"))
 }
@@ -115,7 +144,7 @@ fn legacy_bounds() -> bool {
 /// given back on demand: the system pages only when it is near an end.) The
 /// bounds grow with the PC from 2 and 3 GiB at 40 GiB (5 % and 7.5 % of it)
 /// to the old ones at 64 GiB.
-fn physical_bounds(total: u64, legacy: bool) -> (u64, u64) {
+pub(crate) fn physical_bounds(total: u64, legacy: bool) -> (u64, u64) {
     if legacy || total <= 32 * GIB {
         (3 * GIB, 5 * GIB)
     } else {
@@ -133,6 +162,7 @@ fn next_pressure(was: bool, physical: u64, commit: u64, (enter, leave): (u64, u6
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    crate::ram::ensure_started();
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);

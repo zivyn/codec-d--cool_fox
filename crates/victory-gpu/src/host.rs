@@ -2062,6 +2062,44 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// The most bytes of scratch chunks kept while the PC is short of memory ([`crate::ram`]); `u64::MAX`: as the code says.
+static SPARE_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+pub(crate) fn set_spare_cap(bytes: u64) {
+    SPARE_CAP.store(bytes, Ordering::Relaxed);
+}
+
+/// Lets go of kept scratch chunks until at most `bytes` are kept (the newest stay); the bytes let go.
+pub(crate) fn trim_spare_to(bytes: u64) -> u64 {
+    if bytes == u64::MAX {
+        return 0;
+    }
+    let freed: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        // The oldest go first: `take` takes the one given last.
+        while spare.bytes > bytes && !spare.kept.is_empty() {
+            let (chunk, size) = spare.kept.remove(0);
+            spare.bytes -= size;
+            out.push((chunk, size));
+        }
+        out
+    };
+    if freed.is_empty() {
+        return 0;
+    }
+    let count = freed.len() as u64;
+    let size: u64 = freed.iter().map(|(_, s)| *s).sum();
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+    drop(freed);
+    size
+}
+
+pub(crate) use send::{set_send_cap, trim_send_to};
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -2101,6 +2139,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                 };
                 // (`VICTORY_SCRATCH_SPARE_MB`, `VICTORY_RAM_LEAN`: less.)
                 let limit = crate::lean::scratch_spare_mb(limit >> 20) << 20;
+                let limit = limit.min(SPARE_CAP.load(Ordering::Relaxed));
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)

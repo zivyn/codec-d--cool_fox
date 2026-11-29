@@ -649,6 +649,10 @@ translation of shaders.
 | `VICTORY_NOTES` | on, 2 | number |  |  |  | How many notes a copy keeps; clamped 1..64. |
 | `VICTORY_NOTES_VOID` | off | text |  |  |  | With range, void only the notes in the written range instead of all of the copy. |
 | `VICTORY_ONE_PAD` | on (=0 turns off) | flag |  |  |  | Present all host pads as one player instead of each as its own. |
+| `VICTORY_DUALSENSE` | auto | text |  |  |  | PlayStation pads (DualShock 4, DualSense) read over HID: unset reads them only while XInput lists no pad, `1` beside XInput's pads, `0` neither them nor generic joysticks (feat/input1, tasks\input1.md). Ported from VIctory-NVIDIA. |
+| `VICTORY_JOYSTICK` | on (=0 turns off) | flag |  |  |  | Generic DirectInput pads (the joystick API) read as a console pad while XInput and the PlayStation pads list none; mapping of the common generic layout, not tried on hardware (feat/input1). |
+| `VICTORY_MOUSE_CAPTURE` | off | flag |  |  |  | While the title's window has focus the pointer is hidden and kept in it, and the mouse reaches the title as a GameInput mouse device. Ported from VIctory-NVIDIA#989; whether the title reads a mouse is not known. |
+| `VICTORY_MOUSE_WARP` | off | flag |  |  |  | With `VICTORY_MOUSE_CAPTURE`: puts the pointer back at the window's centre after each sample. |
 | `VICTORY_ONE_CALL` | off | flag |  | live |  | A submission joined of several parts is given to the queue in one call of `ExecuteCommandLists`, not one for each part. |
 | `VICTORY_ONE_PASS` | off | flag |  | live |  | Prepare a submission from one pass over the steps instead of four walks. |
 | `VICTORY_OPEN_ONE_VIEW` | on (=0 turns off) | flag |  | live |  | Open only the guarded block a write faults on instead of all views of it. |
@@ -876,7 +880,7 @@ translation of shaders.
 | `VICTORY_TRAIL` | on (=0 turns off) | flag |  |  |  | Keeps and reports a trail of recent events; =0 keeps and says nothing. |
 | `VICTORY_TRANSLATE_ONLY` | n/a (all containers) | list |  |  | diag | Tool parameter: comma list of hash prefixes, translates only those shader containers. |
 | `VICTORY_TRANSLATOR` | n/a | text |  |  |  | Compile-time stamp (hash of translator sources) set by build.rs and hashed into the shader cache key. |
-| `VICTORY_TRIGGER_RUMBLE` | on (=0 turns off) | flag |  |  |  | Sends trigger motor rumble to the pad; =0 folds the trigger motors into the main ones. |
+| `VICTORY_TRIGGER_RUMBLE` | on (=0 turns off) | flag |  |  |  | The trigger motors' level also drives the main motor on its side at half level (the host pads have no trigger motors); =0 drops the trigger motors. |
 | `VICTORY_UNDER_THREADS` | 6 (clamped 1 to 16) | number |  |  |  | Threads in the pool that makes landings under the title's memory. |
 | `VICTORY_UNDER_TRY` | off | flag |  | live |  | Copies whose locks are free go first, copies a landing holds go last. |
 | `VICTORY_UNDER_WIDE` | on (=0 turns off) | flag |  | live |  | Compares pages of merged under-writes on several threads instead of the submitting thread. |

@@ -107,6 +107,22 @@ generation off and on again (the key is read, not taken: the game sees every key
 `VICTORY_TEXTURE_ROOM_PERCENT=90` put one setting back and keep frame generation. `VICTORY_FRAMEGEN=1` asks for plain frame
 generation as before (without the mode's memory settings).
 
+### Controls
+
+- **Xbox pads** (XInput, wired or wireless, up to four): plug in, nothing to set. Rumble works; the
+  triggers' own motors are folded into the main ones.
+- **DualShock 4, DualSense and DualSense Edge**, USB or Bluetooth, read straight from HID (no
+  Steam Input or DS4Windows needed). Used while XInput lists no pad (`VICTORY_DUALSENSE=1`: beside them).
+  Rumble works. Do not run a remapper and expect both: they would be one pad listed twice.
+- **Other gamepads** that Windows lists as a joystick (DirectInput) are read as the common generic
+  layout (`VICTORY_JOYSTICK=0` turns this off). Not tried on hardware; no rumble.
+- **Keyboard**, always on, merged with any real pad (the game sees one pad): arrows move the D-pad, W/A/S/D the left
+  stick, I/J/K/L the right stick, Z and C the triggers, Enter A, Backspace B, X and Y the same
+  buttons, Q and E the shoulders, F and H the stick clicks, Tab View, Esc Menu. The letters are
+  where a US keyboard has them, so AZERTY and Dvorak keep the same places.
+- **Hot-plug**: pads can be plugged in and out while playing; the game keeps its one pad (`VICTORY_ONE_PAD=0`
+  shows each pad as a player). A mouse reaches the title only with `VICTORY_MOUSE_CAPTURE=1`.
+
 ## Where it stands (2026-11-28)
 
 This describes `integ/validation-28`, the build the next `main` takes. Its parts were checked in the game in builds
@@ -368,6 +384,10 @@ This is a tree of other people's work with more on top; the history is kept.
   the AMD-tuned fork this one comes from, and the people it credits
   (fxceless, DexNom, Belobug, myokex and others).
 - codec_d: the RTX fidelity and 32 GB RAM residency work in the `pareto-residency` build.
+- Input: PlayStation pads (DualSense by Blitzball996 from LooperSalty/AnyXboxX; DualShock 4 and rumble by
+  marquezini in FrancescoGelosoEterea/VIscosity, ported by trustno1-coder), the letters-by-place keyboard
+  (Mericas77) and the mouse capture (superboynick, wike1701), all from
+  [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA).
 - Changes in this fork were made with [Claude Code](https://claude.com/claude-code).
 
 GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not

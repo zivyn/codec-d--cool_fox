@@ -1,6 +1,7 @@
 //! The image and buffer instructions of the lowering (`image`, `cube_direction`, `buffer`), moved out of `lower.rs`, which is at the size the policy allows. A child module of the lowering, for the state it shares.
 
 use super::*;
+use super::lod_feedback;
 
 impl<'a> Lower<'a> {
     pub(super) fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -331,6 +332,8 @@ impl<'a> Lower<'a> {
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
         let mut gathered: Option<[V; 4]> = None;
+        // `VICTORY_LOD_FEEDBACK`: what the sample's level of detail is noted from, once the sample is made.
+        let mut noted: Option<lod_feedback::Sampled> = None;
         let r = if sample {
             let ss = self
                 .descriptors
@@ -444,6 +447,18 @@ impl<'a> Lower<'a> {
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }
                 return Ok(());
+            }
+            if lod_feedback::on() && !uav && matches!(kind, 2 | 4 | 5 | 7) {
+                // (Past the texture's own dimensions the coordinates are undefined, as `CalculateLevelOfDetail`
+                // wants them.)
+                let coords_of_lod = [0, 1, 2].map(|k| if k < spatial { cs[k] } else { fu });
+                noted = Some(lod_feedback::Sampled {
+                    texture: h,
+                    sampler: sh,
+                    coords: coords_of_lod,
+                    op,
+                    level: None,
+                });
             }
             let offsets = if kind == 5 {
                 0
@@ -663,6 +678,10 @@ impl<'a> Lower<'a> {
                     } else {
                         self.s.m.f32(0)
                     };
+                    if let Some(n) = noted.as_mut() {
+                        n.op = 62;
+                        n.level = Some(lod);
+                    }
                     args.extend(&os);
                     args.push(lod);
                     call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
@@ -815,6 +834,11 @@ impl<'a> Lower<'a> {
         }
         for (k, x) in xs.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
+        }
+        if let Some(n) = noted {
+            // Best effort: a texture the note cannot index (chosen by control flow) is left unnoted, and the
+            // host takes no notes for it to say it is sampled (it is then never demoted).
+            let _ = self.lod_note(src, &n, guard);
         }
         Ok(())
     }

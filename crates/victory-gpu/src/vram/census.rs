@@ -332,16 +332,46 @@ pub(crate) fn log(used: u64) {
         rest / MB,
     );
     // The textures that show a lower mip than the title holds because the card had no room, now (the counters of
-    // the tiles line only grow): the quality price of a line of the texture room that is too low (VRAM3).
+    // the tiles line only grow): the quality price of a line of the texture room that is too low (VRAM3). VRAM4:
+    // the textures that show only the packed tail and the tiles they hold (the MB held at tail-only), the share of
+    // the textures shown below level 0, and the floors of `crate::lodfeed`.
     let tail = crate::tiles::tail_now();
+    let share = |n: u64| if tail[0] == 0 { 0.0 } else { n as f64 * 100.0 / tail[0] as f64 };
     tracing::info!(
-        "vram census, textures on the tail: of {} textures made level by level, {} are short (a held level has no tiles,          they lack {} MB of tiles), {} show a mip below level 0, {} show no level yet",
+        "vram census, textures on the tail: of {} textures made level by level, {} are short (a held level has no tiles,          they lack {} MB of tiles), {} show a mip below level 0 ({:.1} % of them), {} show no level yet; {} show only the packed          tail and hold {:.1} MB of tiles (tail-only); {} have a floor above level 0 (VICTORY_TEXTURE_MINLOD) that keeps off {} MB",
         tail[0],
         tail[1],
         tail[4] / MB,
         tail[2],
+        share(tail[2]),
         tail[3],
+        tail[5],
+        tail[6] as f64 / MB as f64,
+        tail[7],
+        tail[8] / MB,
     );
+    if crate::lodfeed::on() {
+        let s: Vec<u64> = crate::lodfeed::STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        tracing::info!(
+            "vram census, lod feedback: {} windows read ({} us each on its own thread, the most noted {} slots), {} textures noted              a window on average ({} slots in all); floors raised {} times, lowered {} times (levels given back)",
+            s[0],
+            s[4].checked_div(s[0]).unwrap_or(0),
+            s[5],
+            s[6].checked_div(s[0]).unwrap_or(0),
+            s[3],
+            s[1],
+            s[2],
+        );
+    }
+    if crate::resource::dead_sweep_on() {
+        let d: Vec<u64> = crate::resource::DEAD_SWEPT.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        tracing::info!(
+            "vram census, dead sweep (VICTORY_TEXTURE_DEAD_SWEEP=1): {} host copies of placed textures whose title memory is not mapped let go so far ({} MB);              {} looks found one unmapped but held by a slot, a list or in use",
+            d[0],
+            d[1] / MB,
+            d[2],
+        );
+    }
     if targets_on() {
         let t = crate::resource::target_overlay_census();
         tracing::info!(

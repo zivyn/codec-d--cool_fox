@@ -26,6 +26,8 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 pub(super) mod intersect;
 #[path = "view_index.rs"]
 pub(super) mod view_index;
+#[path = "lod_feedback.rs"]
+pub(super) mod lod_feedback;
 #[path = "bindless.rs"]
 pub(super) mod bindless;
 #[path = "overlay.rs"]
@@ -9320,6 +9322,7 @@ impl<'a> Lower<'a> {
             let kill = self.s.m.bin(c, Bin::Xor, g, t);
             self.s
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            self.s.early_z_unsafe = true;
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
@@ -9713,6 +9716,7 @@ impl<'a> Lower<'a> {
                     let t = self.s.m.bool(true);
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                    self.s.early_z_unsafe = true;
                 }
                 Term::Ret
             }

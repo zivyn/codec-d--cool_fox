@@ -44,8 +44,9 @@ static HOST: [AtomicU64; 12] = zeros();
 /// Of the changes of mapping done page by page: ns before the host calls
 /// (what is noted and told of each page), in them (the wall time of the
 /// group's host calls), after them; and pages left alone because they showed
-/// what was asked already (`VICTORY_ALIAS_FAST`).
-static PHASES: [AtomicU64; 4] = zeros();
+/// what was asked already (`VICTORY_ALIAS_FAST`); and of the alias maps by runs (`VICTORY_ALIAS_RUNS`): the pages they
+/// mapped, the views those are, the joins of placeholders they made and the runs the host did not give as one view.
+static PHASES: [AtomicU64; 8] = zeros();
 static LAST: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
 /// Of the title thread's time in each kind of call, by what it was spent on ([`Phase`]): ns.
@@ -409,9 +410,37 @@ pub(super) fn left_alone(pages: u64) {
     PHASES[3].fetch_add(pages, Ordering::Relaxed);
 }
 
+/// Pages an alias map by runs mapped, as `views` views (`VICTORY_ALIAS_RUNS`).
+pub(super) fn run_mapped(views: u64, pages: u64) {
+    PHASES[4].fetch_add(pages, Ordering::Relaxed);
+    PHASES[5].fetch_add(views, Ordering::Relaxed);
+}
+
+/// Placeholders were joined (`VirtualFree(MEM_COALESCE_PLACEHOLDERS)`) for a run.
+pub(super) fn run_joined() {
+    PHASES[6].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The host did not give a run as one view; its pages were mapped one by one.
+pub(super) fn run_refused() {
+    PHASES[7].fetch_add(1, Ordering::Relaxed);
+}
+
 fn phases_line(w: &Window) -> String {
+    let runs = if w.phases[5] + w.phases[7] > 0 {
+        format!(
+            "; alias runs: {} pages in {} views ({:.1} a view), {} joins of placeholders, {} runs refused by the host",
+            w.phases[4],
+            w.phases[5],
+            w.phases[4] as f64 / w.phases[5].max(1) as f64,
+            w.phases[6],
+            w.phases[7]
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{:.0} ms noting and telling before the host calls, {:.0} ms in them, {:.0} ms after, {} pages left alone",
+        "{:.0} ms noting and telling before the host calls, {:.0} ms in them, {:.0} ms after, {} pages left alone{runs}",
         ms(w.phases[0]),
         ms(w.phases[1]),
         ms(w.phases[2]),

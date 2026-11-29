@@ -176,6 +176,8 @@ mod sched;
 #[cfg(windows)]
 mod place;
 #[cfg(windows)]
+mod placefirst;
+#[cfg(windows)]
 mod crit;
 #[cfg(windows)]
 mod drvcall;

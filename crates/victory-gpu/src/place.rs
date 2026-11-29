@@ -21,6 +21,7 @@
 //! | 4 | 2 + the title's critical threads each get a whole core, the sibling reserved: the rest runs on what is left (6 logical processors of 12 at two critical threads) |
 //! | 5 | 3 + the helpers the lane waits for run at the normal priority and not above it |
 //! | 6 | 3 + the threads of ours that do memory-bound or heavy work (the helpers, the list translators, the pipeline pool) are kept off the processors that share a core with a critical title thread: its sibling is left to the title's own other threads and to the light ones (`keep_off`) |
+//! | 7 | title first (`placefirst`): no priority is touched. The lane has a core to itself while it is on the path (`VICTORY_SMT_LANE`); the K critical title threads (`VICTORY_PLACE_TITLE`) and the thread that presents share a pool, the first processor of K other cores, whose siblings the heavy threads of ours (helpers, lists, pipelines) never use; the pool shrinks before the heavy threads have fewer than four processors; `VICTORY_SMT_ECO` (live) also marks the list translators and pipeline workers EcoQoS (`ThreadPowerThrottling`). The plan is logged at start-up and at each change; if the system refuses the sets three looks in a row, mode 7 puts everything back and stays off |
 //!
 //! The title's critical threads are found by how much processor time they ran (a moving average over ticks, so one
 //! busy second does not move them), and a thread keeps its place until another is clearly busier (1.5 times) or it falls
@@ -41,6 +42,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
+use crate::placefirst;
 use crate::sched::CpuSet;
 use crate::threadcpu::census::{self, Kind, Row};
 use crate::threadcpu::switches;
@@ -48,9 +50,11 @@ use crate::threadcpu::switches;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessorNumber, GetCurrentThreadId, GetThreadIdealProcessorEx,
-    GetThreadPriority, OpenThread, SetProcessDefaultCpuSets, SetThreadPriority,
-    SetThreadSelectedCpuSets, THREAD_PRIORITY_NORMAL, THREAD_QUERY_INFORMATION,
-    THREAD_SET_LIMITED_INFORMATION,
+    GetThreadPriority, OpenThread, SetProcessDefaultCpuSets, SetThreadInformation,
+    SetThreadPriority, SetThreadSelectedCpuSets, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_NORMAL,
+    THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    ThreadPowerThrottling,
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -407,9 +411,14 @@ pub(crate) fn class_of(group: &str, kind: Kind) -> Class {
     }
 }
 
+/// The mode that puts the title first ([`crate::placefirst`]).
+pub(crate) const TITLE_FIRST: u32 = 7;
+
 /// `VICTORY_PLACE`'s value: a whole number, 0 when it is not one.
 pub(crate) fn parse_mode(text: Option<&str>) -> u32 {
-    text.and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(6)
+    text.and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+        .min(TITLE_FIRST)
 }
 
 /// The mode now (the A/B may flip it).
@@ -506,6 +515,23 @@ fn take_hist(tid: u32) -> Option<([u32; CPUS], Option<u32>)> {
     }
     let last = h.last.load(Relaxed);
     Some((out, (last != u32::MAX).then_some(last)))
+}
+
+/// The thread that calls the title's `Present` (0: none yet): its job-graph waits are the title's frame, so mode 7 gives
+/// it the pool of the critical threads (it runs little, and has to run at once when its wait ends).
+static PRESENT_TID: AtomicU32 = AtomicU32::new(0);
+
+/// The calling thread presents the title's frame (a thread id and one compare each frame).
+pub(crate) fn note_present() {
+    // SAFETY: a plain query.
+    let tid = unsafe { GetCurrentThreadId() };
+    if PRESENT_TID.load(Relaxed) != tid {
+        PRESENT_TID.store(tid, Relaxed);
+    }
+}
+
+fn present_tid() -> u32 {
+    PRESENT_TID.load(Relaxed)
 }
 
 /// Where a thread was seen, most often first: `cpu7 62%, cpu6 30%`.
@@ -727,6 +753,42 @@ fn set_process_default(ids: &[u32]) -> bool {
     unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), ids.as_ptr(), ids.len() as u32) != 0 }
 }
 
+/// EcoQoS (`ThreadPowerThrottling`, execution speed) for a thread of ours: on, or the system's own choice again. False when
+/// the thread is gone or the system does not take the call.
+fn set_eco(tid: u32, on: bool) -> bool {
+    // SAFETY: a thread of this process, opened with the right the call needs.
+    let handle = unsafe {
+        OpenThread(
+            THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION,
+            0,
+            tid,
+        )
+    };
+    if handle.is_null() {
+        return false;
+    }
+    let t = Opened(handle);
+    let bit = if on {
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED
+    } else {
+        0
+    };
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: bit,
+        StateMask: bit,
+    };
+    // SAFETY: a thread handle of ours and the one structure the class takes.
+    unsafe {
+        SetThreadInformation(
+            t.0,
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        ) != 0
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The thread.
 
@@ -770,6 +832,19 @@ struct Placer {
     refused: bool,
     /// The process has default sets from here.
     sets_on: bool,
+    /// Mode 7: the cores the title pool had at the last look (kept while they can be), whether the lane has a core to
+    /// itself (`VICTORY_SMT_LANE`: 0 never, 1 while on the path, 2 always) and the thread that presented.
+    fast_cores: Vec<u8>,
+    lane_own: bool,
+    lane_policy: u8,
+    pt: u32,
+    /// The threads marked EcoQoS (`VICTORY_SMT_ECO`).
+    eco: HashSet<u32>,
+    /// Looks in a row at which the system refused the sets of mode 7; and mode 7 given up for this run.
+    refused7: u32,
+    off7: bool,
+    /// What the last look of mode 7 said (it says it again only when it changes).
+    said7: Option<String>,
 }
 
 impl Placer {
@@ -802,6 +877,46 @@ impl Placer {
             cpu_before: cpu_times().unwrap_or_default(),
             refused: false,
             sets_on: false,
+            fast_cores: Vec::new(),
+            lane_own: true,
+            lane_policy: env_number("VICTORY_SMT_LANE", 1, 0, 2) as u8,
+            pt: 0,
+            eco: HashSet::new(),
+            refused7: 0,
+            off7: false,
+            said7: None,
+        }
+    }
+
+    /// The machine and the plan mode 7 would make for it before any thread has been seen (the log at start-up).
+    fn say_machine(&self) {
+        tracing::info!(
+            "placement at start (VICTORY_PLACE={} in the environment; the A/B may flip it): {}; {} of the cores have a second logical processor, {} kinds of core; critical title threads wanted {} (VICTORY_PLACE_TITLE); the lane's own core {} (VICTORY_SMT_LANE)",
+            // (Not `mode_live`: the A/B may not have started, and the first read of a live value is kept.)
+            parse_mode(std::env::var("VICTORY_PLACE").ok().as_deref()),
+            placefirst::describe_machine(&self.topo),
+            self.smt_cores,
+            self.classes,
+            self.want_crit,
+            ["never", "while on the path", "always"][usize::from(self.lane_policy.min(2))]
+        );
+        match placefirst::plan(&self.topo, self.want_crit, None, self.lane_policy != 0, &[]) {
+            Ok(plan) => tracing::info!(
+                "placement at start: title first (VICTORY_PLACE={}) would be: {}",
+                TITLE_FIRST,
+                placefirst::describe(&self.topo, &plan)
+            ),
+            Err(why) => tracing::info!(
+                "placement at start: title first (VICTORY_PLACE={}) is not possible here ({why}): it would set nothing",
+                TITLE_FIRST
+            ),
+        }
+    }
+
+    /// The EcoQoS the placer set is taken back.
+    fn release_eco(&mut self) {
+        for tid in self.eco.drain() {
+            set_eco(tid, false);
         }
     }
 
@@ -822,6 +937,7 @@ impl Placer {
     /// Everything the placer set is put back.
     fn release(&mut self) {
         self.clear_sets();
+        self.release_eco();
         for (tid, level) in self.lowered.drain() {
             if let Some(t) = Opened::new(tid) {
                 t.set_priority(level);
@@ -833,7 +949,11 @@ impl Placer {
     }
 
     fn tick(&mut self) {
-        let mode = mode_live();
+        // Mode 7 given up (the system refused its sets) reads as no placement from then on.
+        let mode = match mode_live() {
+            TITLE_FIRST if self.off7 => 0,
+            m => m,
+        };
         MODE.store(mode, Relaxed);
         self.ticks += 1;
         let wall_ms = self.at.elapsed().as_secs_f64() * 1e3;
@@ -861,6 +981,7 @@ impl Placer {
         self.ema.retain(|t, _| seen.contains(t));
         self.own_sets.retain(|t| seen.contains(t));
         self.lowered.retain(|t, _| seen.contains(t));
+        self.eco.retain(|t| seen.contains(t));
 
         if mode == 0 {
             if self.engaged {
@@ -902,7 +1023,8 @@ impl Placer {
             }
         }
         let relief = self.ticks < self.relief_until;
-        NICE.store(u32::from(!relief), Relaxed);
+        // (Mode 7 touches no priority: the A/B reads placement alone.)
+        NICE.store(u32::from(!relief && mode != TITLE_FIRST), Relaxed);
 
         // Priorities of the helpers (mode 5): the normal level, and back.
         for r in rows
@@ -925,8 +1047,15 @@ impl Placer {
             }
         }
 
+        if mode != TITLE_FIRST && !self.eco.is_empty() {
+            self.release_eco();
+        }
         if mode < 2 {
             self.clear_sets();
+            return;
+        }
+        if mode == TITLE_FIRST {
+            self.apply7(rows, load, relief);
             return;
         }
         // The title's critical threads.
@@ -1060,6 +1189,176 @@ impl Placer {
         self.crit = crit;
     }
 
+    /// Mode 7, title first (see [`placefirst`]): the lane's core while it is on the path, the pool of the critical title
+    /// threads (the busiest ones and the thread that presents), the heavy threads of ours off the pool's cores, and
+    /// EcoQoS for the threads nothing waits for when `VICTORY_SMT_ECO` is on. No priority is changed.
+    fn apply7(&mut self, rows: &[Row], load: &[(u32, f64)], relief: bool) {
+        let pt = present_tid();
+        let prev: Vec<u32> = self.crit.iter().map(|c| c.0).collect();
+        let workers: Vec<(u32, f64)> = load.iter().copied().filter(|l| l.0 != pt).collect();
+        let picked = pick_critical(&prev, &workers, self.want_crit, 0.15);
+        let lane = rows
+            .iter()
+            .find(|r| class_of(&r.group, r.kind) == Class::Lane);
+        let lane_load = lane
+            .and_then(|r| self.ema.get(&r.tid))
+            .copied()
+            .unwrap_or(0.0);
+        self.lane_own = placefirst::lane_keeps_core(self.lane_own, lane_load, self.lane_policy);
+        let lane_core = lane
+            .and_then(|r| hist_of(r.tid))
+            .map(|h| h.last.load(Relaxed))
+            .filter(|c| *c != u32::MAX)
+            .and_then(|c| core_of(&self.topo, c as u8));
+        let plan = match placefirst::plan(
+            &self.topo,
+            picked.len(),
+            lane_core,
+            self.lane_own,
+            &self.fast_cores,
+        ) {
+            Ok(plan) => plan,
+            Err(why) => {
+                if !self.refused {
+                    self.refused = true;
+                    tracing::info!(
+                        cores = self.cores,
+                        "placement: title first is not possible here ({why}): nothing is set"
+                    );
+                }
+                self.clear_sets();
+                return;
+            }
+        };
+        self.refused = false;
+        let mut default_failed = false;
+        if set_process_default(&plan.rest) {
+            self.sets_on = true;
+        } else {
+            default_failed = true;
+            tracing::warn!(error = %std::io::Error::last_os_error(), "placement: the default sets of the process could not be set");
+        }
+        let mut crit_tids = picked.clone();
+        if pt != 0 && rows.iter().any(|r| r.tid == pt) {
+            crit_tids.push(pt);
+        }
+        let mut wanted: HashMap<u32, &[u32]> = HashMap::new();
+        if !relief {
+            for r in rows.iter().filter(|r| {
+                matches!(
+                    class_of(&r.group, r.kind),
+                    Class::Helper | Class::Lists | Class::Pipelines
+                )
+            }) {
+                wanted.insert(r.tid, plan.heavy.as_slice());
+            }
+        }
+        if !plan.fast.is_empty() {
+            for tid in &crit_tids {
+                wanted.insert(*tid, plan.fast.as_slice());
+            }
+        }
+        if let (Some(r), Some((_, ids))) = (lane, &plan.lane) {
+            wanted.insert(r.tid, ids.as_slice());
+        }
+        let (mut tried, mut failed) = (0usize, 0usize);
+        for (tid, sets) in &wanted {
+            tried += 1;
+            match Opened::new(*tid) {
+                Some(t) if t.set_sets(sets) => {
+                    self.own_sets.insert(*tid);
+                }
+                _ => {
+                    failed += 1;
+                    self.own_sets.remove(tid);
+                }
+            }
+        }
+        let gone: Vec<u32> = self
+            .own_sets
+            .iter()
+            .copied()
+            .filter(|t| !wanted.contains_key(t))
+            .collect();
+        for tid in gone {
+            if let Some(t) = Opened::new(tid) {
+                t.set_sets(&[]);
+            }
+            self.own_sets.remove(&tid);
+        }
+        // The system refusing the sets: three looks in a row and the placement is as the system has it.
+        if default_failed || (tried >= 2 && failed == tried) {
+            self.refused7 += 1;
+            if self.refused7 >= 3 {
+                tracing::warn!(
+                    "placement: the system refused the sets of title first {} looks in a row: everything is put back and VICTORY_PLACE=7 stays off for this run",
+                    self.refused7
+                );
+                self.off7 = true;
+                self.release();
+                return;
+            }
+        } else {
+            self.refused7 = 0;
+        }
+        // The threads nothing waits for, EcoQoS when asked (live in the A/B).
+        let eco_on = crate::ab::live_flag!("VICTORY_SMT_ECO") && !relief;
+        for r in rows
+            .iter()
+            .filter(|r| matches!(class_of(&r.group, r.kind), Class::Lists | Class::Pipelines))
+        {
+            if eco_on && !self.eco.contains(&r.tid) {
+                if set_eco(r.tid, true) {
+                    self.eco.insert(r.tid);
+                }
+            } else if !eco_on && self.eco.remove(&r.tid) {
+                set_eco(r.tid, false);
+            }
+        }
+        let summary = format!(
+            "{}; critical title threads {:?}, presenting thread {}; EcoQoS on {} threads",
+            placefirst::describe(&self.topo, &plan),
+            picked,
+            pt,
+            self.eco.len()
+        );
+        if self.said7.as_deref() != Some(summary.as_str()) {
+            tracing::info!(mode = TITLE_FIRST, "placement (title first): {summary}");
+            self.say_pins(&crit_tids, &plan);
+            self.said7 = Some(summary);
+        }
+        self.fast_cores = plan.fast_cores.clone();
+        self.pt = pt;
+        self.crit = picked.iter().map(|t| (*t, None)).collect();
+    }
+
+    /// Says, once for each plan, which of the pool's threads the title has pinned to processors outside the pool (its own
+    /// affinity then wins over the sets).
+    fn say_pins(&self, tids: &[u32], plan: &placefirst::Plan) {
+        let pool: u64 = plan
+            .fast
+            .iter()
+            .filter_map(|id| {
+                self.topo
+                    .iter()
+                    .flat_map(|c| c.sets.iter())
+                    .find(|s| s.id == *id)
+            })
+            .fold(0u64, |m, s| m | 1u64 << (s.logical & 63));
+        for tid in tids {
+            if let Some(a) = thread_attrs(*tid)
+                && a.affinity != 0
+                && (a.affinity as u64) & pool == 0
+            {
+                tracing::warn!(
+                    tid,
+                    affinity = format!("{:#x}", a.affinity),
+                    "placement: a critical title thread is pinned by the title to processors outside the pool: its own affinity wins"
+                );
+            }
+        }
+    }
+
     /// The diagnostic lines: the lane, the critical threads, the busiest others, the load of each core's processors.
     fn report(&mut self, mode: u32, rows: &[Row]) {
         let times = cpu_times().unwrap_or_default();
@@ -1084,7 +1383,8 @@ impl Placer {
             let (seen, last) = take_hist(r.tid).unwrap_or(([0; CPUS], None));
             let sib = sibling_busy(&self.topo, &seen, &busy)
                 .map_or("-".to_string(), |s| format!("{:.0}%", s * 100.0));
-            let critical = self.crit.iter().any(|c| c.0 == r.tid);
+            let critical =
+                self.crit.iter().any(|c| c.0 == r.tid) || (self.pt != 0 && self.pt == r.tid);
             parts.push(format!(
                 "{} {} {:?}{} {:.2} core, ideal {}, priority {}, last cpu {}, seen on {}, sibling busy {}",
                 r.tid,
@@ -1169,6 +1469,7 @@ pub(crate) fn start() {
                     );
                     return;
                 }
+                placer.say_machine();
                 loop {
                     std::thread::sleep(every);
                     placer.tick();
@@ -1486,12 +1787,13 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_is_a_whole_number_up_to_six() {
+    fn the_mode_is_a_whole_number_up_to_seven() {
         assert_eq!(parse_mode(None), 0);
         assert_eq!(parse_mode(Some("3")), 3);
         assert_eq!(parse_mode(Some(" 4 ")), 4);
         assert_eq!(parse_mode(Some("6")), 6);
-        assert_eq!(parse_mode(Some("9")), 6);
+        assert_eq!(parse_mode(Some("7")), TITLE_FIRST);
+        assert_eq!(parse_mode(Some("9")), TITLE_FIRST);
         assert_eq!(parse_mode(Some("lane")), 0);
         assert_eq!(parse_mode(Some("")), 0);
     }
@@ -1619,5 +1921,37 @@ mod tests {
         assert!(Opened::new(0).is_none());
         done.send(()).unwrap();
         worker.join().unwrap();
+    }
+    #[test]
+    fn ecoqos_is_set_and_taken_back_on_a_thread_of_ours_and_refused_on_none() {
+        let (to_test, from_test) = std::sync::mpsc::channel::<u32>();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: a plain query.
+            to_test.send(unsafe { GetCurrentThreadId() }).unwrap();
+            let _ = wait.recv();
+        });
+        let tid = from_test.recv().unwrap();
+        // (Whether the system takes the class depends on its version: both calls say the same.)
+        let on = set_eco(tid, true);
+        let off = set_eco(tid, false);
+        assert_eq!(on, off, "a system that takes the class takes it both ways");
+        done.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(!set_eco(0, true), "no thread, no call");
+    }
+
+    #[test]
+    fn the_presenting_thread_is_the_last_one_that_said_so() {
+        std::thread::spawn(|| {
+            note_present();
+            // SAFETY: a plain query.
+            assert_eq!(present_tid(), unsafe { GetCurrentThreadId() });
+            note_present();
+            assert_eq!(present_tid(), unsafe { GetCurrentThreadId() });
+        })
+        .join()
+        .unwrap();
+        assert_ne!(present_tid(), 0);
     }
 }

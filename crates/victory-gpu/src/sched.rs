@@ -245,7 +245,10 @@ pub(crate) fn lane_sync() {
     let place = crate::place::mode();
     // `VICTORY_PLACE` from mode 2 gives the lane its core itself (`place::Placer`), and from mode 1 the highest priority.
     let core = u8::from(crate::ab::live_flag!("VICTORY_LANE_CORE") && place < 2);
-    let high = u8::from(crate::ab::live_flag!("VICTORY_LANE_HIGH") || place >= 1);
+    // (Mode 7, title first, touches no priority: the lane keeps the one it has.)
+    let high = u8::from(
+        crate::ab::live_flag!("VICTORY_LANE_HIGH") || (place >= 1 && place != crate::place::TITLE_FIRST),
+    );
     let want = core | (high << 1);
     let had = LANE_APPLIED.get();
     if want == had {

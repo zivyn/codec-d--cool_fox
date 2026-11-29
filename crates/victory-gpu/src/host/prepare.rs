@@ -238,6 +238,7 @@ impl Host {
                             let _card = crate::timeline::card_wait(Some(*submitted));
                             WaitForSingleObject(self.event, INFINITE);
                             stood(waiting);
+                            waits::note(waits::Wait::CardFence, waiting.elapsed().as_nanos() as u64);
                             working(true);
                         }
                         Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
@@ -390,7 +391,14 @@ impl Host {
         // (A submission that is waited for takes its number after the one stage A prepared has taken its own: it gets
         // the lock when stage A is not asked for.)
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let lock = || self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = || {
+            waits::acquire(
+                waits::Wait::SubmitLock,
+                waits::Who::Relay,
+                || self.submitted.try_lock().ok(),
+                || self.submitted.lock().unwrap_or_else(|e| e.into_inner()),
+            )
+        };
         let mut submitted = if late { lock() } else { front::lock_quiet(lock) };
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
@@ -991,6 +999,7 @@ impl Host {
                         let _card = crate::timeline::card_wait(Some(*submitted));
                         WaitForSingleObject(self.event, INFINITE);
                         stood(started);
+                        waits::note(waits::Wait::CardFence, started.elapsed().as_nanos() as u64);
                         working(true);
                     }
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),

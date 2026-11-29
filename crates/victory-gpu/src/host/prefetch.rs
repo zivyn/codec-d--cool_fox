@@ -424,6 +424,7 @@ pub(super) fn join_early() {
     let began = std::time::Instant::now();
     if GATE.join() {
         STATS[EARLY_WAITED].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        waits::note(waits::Wait::StageA, began.elapsed().as_nanos() as u64);
     }
 }
 
@@ -483,6 +484,7 @@ pub(super) fn join() {
     let began = std::time::Instant::now();
     if GATE.join() {
         STATS[WAITED].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        waits::note(waits::Wait::StageA, began.elapsed().as_nanos() as u64);
     }
 }
 

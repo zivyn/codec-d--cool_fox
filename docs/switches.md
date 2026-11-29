@@ -573,6 +573,7 @@ translation of shaders.
 | `VICTORY_LATE_WAIT_WRITES` | on (=0 turns off) | flag |  |  |  | Settles a flight's declared writes lazily; =0 settles them as soon as sent. |
 | `VICTORY_LAZY_PRELUDE` | on (=0 turns off) | flag |  |  |  | Makes a list's prelude lazily instead of together with the list. |
 | `VICTORY_LAZY_TEXTURES` | on (=0 turns off) | flag |  |  |  | Makes host textures when first used instead of when the guest creates them. |
+| `VICTORY_LANE_WAITS` | on in diagnostics builds (=0 off, =1 on) | flag |  |  | diag | Counts the lane's waits by reason and by whom, and logs `lane waits per frame` lines with percentiles (perf/lanewait1). |
 | `VICTORY_LEAN_CARD` | on (=0 turns off) | flag |  | live |  | Finds copies whose CPU side changed through a queue instead of looking at all of them. |
 | `VICTORY_LEAN_STEPS` | on (=0 turns off) | flag |  | live |  | Holds each buffer once for all steps of a table instead of once per step. |
 | `VICTORY_LEGACY_ASSUME` | off | flag | yes |  |  | Writes legacy multiplies as the host product where no factor can be infinity or NaN. |
@@ -591,6 +592,7 @@ translation of shaders.
 | `VICTORY_LIST_POOL` | on (=0 turns off) | flag |  |  |  | Reuses command lists from a pool instead of making and dropping each. |
 | `VICTORY_LIST_SLOTS` | off | list |  |  | diag | Hash prefixes of pixel shaders whose draws get their slots listed in the frame listing. |
 | `VICTORY_LIST_OPS` | off | flag |  |  |  | Diagnostics: per frame, how often and how long each operation of the list translators ran (view_at, shadow lookup, hosted, keep, make_listed, make_twinned, readable, tables, bind). |
+| `VICTORY_LIST_URGENT` | off | flag |  | live |  | The lane, idle at lists not translated yet, has the recordings no translator thread has taken go first in the queue (perf/lanewait1). |
 | `VICTORY_LIST_VIEWS` | on (=0 turns off) | flag |  | live |  | Makes a view its tables hold once per list instead of once per table. |
 | `VICTORY_LOCK_ASIDE` | off | flag |  | live |  | Tables grown by one thread are made with their lock let go (claims); retired host resources queue per thread. |
 | `VICTORY_LOCK_STATS` | off | flag |  |  |  | Per global lock: taken, waited for, ms waited, in a line every 5 s. |
@@ -676,6 +678,7 @@ translation of shaders.
 | `VICTORY_POP_ALL` | off | flag |  |  | diag | Compare every frame for popping textures instead of the asked time ranges. |
 | `VICTORY_POP_FOLDER` | off | path |  |  | diag | Folder for the pictures around a frame where a texture pops. |
 | `VICTORY_POP_WATCH` | off | list |  |  | diag | Time ranges in seconds, from-to, in which presented frames are checked for popping textures. |
+| `VICTORY_POOL_CONCURRENT` | off | flag |  | live |  | Batches of several callers (the lane and the relay) are at a pool of kept threads at once, not one at a time (perf/lanewait1). |
 | `VICTORY_PRECISE_BARRIERS` | off | flag |  | live |  | Hold the title UAV waits as precise barriers. |
 | `VICTORY_PRECISE_LOOK` | off | flag |  | live |  | Make and keep precise write ranges beside the declarations. |
 | `VICTORY_PRECISE_WAITS` | n/a | flag |  |  |  | Names a stage of the precise barrier model. |
@@ -871,6 +874,7 @@ translation of shaders.
 | `VICTORY_WAIT_ADDR` | off | flag |  | live |  | Blocks the title's wait loops on the address they watch (`WaitOnAddress`) after a few passes. |
 | `VICTORY_WAIT_ASK` | off | flag |  |  |  | Asks whether memory is committed before waiting on it. |
 | `VICTORY_WAIT_FORCE` | on (=0 turns off) | flag |  |  |  | Forces the held wait to finish across frames; =0 keeps it held. |
+| `VICTORY_WAIT_BOOST` | off | flag |  | live |  | The relay thread and the heap-sync thread run at the highest priority while the lane waits for them (perf/lanewait1). |
 | `VICTORY_WAIT_NICE` | off | flag |  | live |  | Replaces the title's busy-wait loops with eased waits. |
 | `VICTORY_WAIT_ORDER` | off | flag |  | live |  | Gives a flush's copy refreshes to the threads costliest first. |
 | `VICTORY_WAIT_RESIDENT` | on (=0 turns off) | flag |  |  |  | Waits for named heaps or blocks to be resident on the card. |

@@ -152,6 +152,84 @@ pub(crate) fn this_is_the_lane() {
     IS_LANE.set(true);
 }
 
+/// A helper thread the lane waits for, which may be raised to the highest priority for as long as the lane waits for it
+/// (`VICTORY_WAIT_BOOST`): the lane cannot inherit its priority into a lock or a condition variable, so it lends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Helper {
+    /// The thread that lands flights.
+    Relay,
+    /// The thread that makes the heaps' records.
+    HeapSync,
+}
+
+/// Each helper's handle to itself (0: not there), put there by the thread.
+static HELPERS: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// The calling thread is `helper`: the lane may raise it while it waits for it.
+pub(crate) fn this_is_a_helper(helper: Helper) {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+    let mut own: HANDLE = std::ptr::null_mut();
+    // SAFETY: a duplicate of this thread's own handle (the one `GetCurrentThread` gives stands for it, and means the
+    // caller's own thread to whoever uses it), kept for as long as the process runs.
+    let ok = unsafe {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut own, 0, 0, DUPLICATE_SAME_ACCESS)
+    } != 0;
+    if ok {
+        HELPERS[helper as usize].store(own as usize, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A helper at the highest priority until this is dropped, which puts it back.
+pub(crate) struct Boosted(Option<(usize, i32)>);
+
+impl Boosted {
+    /// Whether a helper was raised.
+    #[cfg(test)]
+    fn raised(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// The lane is about to wait for `helper`: raised to the highest priority of the process (above the lane's own) while the
+/// result lives, if `VICTORY_WAIT_BOOST` is on. Nothing on a thread that is not the lane, or for a helper that is not
+/// there or is already as high.
+pub(crate) fn boost(helper: Helper) -> Boosted {
+    boost_with(crate::ab::live_flag!("VICTORY_WAIT_BOOST"), helper)
+}
+
+fn boost_with(on: bool, helper: Helper) -> Boosted {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    if !on || !IS_LANE.get() {
+        return Boosted(None);
+    }
+    let at = HELPERS[helper as usize].load(std::sync::atomic::Ordering::Relaxed);
+    if at == 0 {
+        return Boosted(None);
+    }
+    // SAFETY: a handle the helper made of itself, never closed; a priority is a number the system checks.
+    unsafe {
+        let before = GetThreadPriority(at as HANDLE);
+        // (The error value is a large number; a thread at the top is left as it is.)
+        if before >= THREAD_PRIORITY_HIGHEST || SetThreadPriority(at as HANDLE, THREAD_PRIORITY_HIGHEST) == 0 {
+            return Boosted(None);
+        }
+        Boosted(Some((at, before)))
+    }
+}
+
+impl Drop for Boosted {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Threading::SetThreadPriority;
+        if let Some((at, before)) = self.0 {
+            // SAFETY: as in `boost_with`.
+            unsafe { SetThreadPriority(at as HANDLE, before) };
+        }
+    }
+}
+
 /// The lane looks at its switches (each submission it serves): sets its priority and its core as they say, and
 /// puts both back when they are off again. Nothing but a look at two words on any other thread.
 pub(crate) fn lane_sync() {
@@ -260,6 +338,47 @@ mod tests {
         assert_eq!(plan(&sets, None).unwrap().core, 5);
         assert_eq!(plan(&sets, Some(40)).unwrap().core, 5);
         assert_eq!(plan(&sets, None).unwrap().lane, 256 + 10);
+    }
+
+    /// A helper is at the highest priority while the lane waits for it, and where it was after; nothing is raised for
+    /// a thread that is not the lane, with the switch off, or for a helper that is not there.
+    #[test]
+    fn a_helper_is_raised_while_the_lane_waits_and_put_back() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        };
+        let (ready_tx, ready) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go) = std::sync::mpsc::channel::<()>();
+        let (seen_tx, seen) = std::sync::mpsc::channel::<i32>();
+        let helper = std::thread::spawn(move || {
+            // SAFETY: this thread's own priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+            this_is_a_helper(Helper::HeapSync);
+            ready_tx.send(()).unwrap();
+            while go.recv().is_ok() {
+                // SAFETY: this thread's own.
+                seen_tx.send(unsafe { GetThreadPriority(GetCurrentThread()) }).unwrap();
+            }
+        });
+        ready.recv().unwrap();
+        // Not the lane: nothing.
+        assert!(!boost_with(true, Helper::HeapSync).raised());
+        let lane = std::thread::spawn(move || {
+            this_is_the_lane();
+            assert!(!boost_with(false, Helper::HeapSync).raised(), "switch off");
+            let boosted = boost_with(true, Helper::HeapSync);
+            assert!(boosted.raised());
+            go_tx.send(()).unwrap();
+            let during = seen.recv().unwrap();
+            drop(boosted);
+            go_tx.send(()).unwrap();
+            let after = seen.recv().unwrap();
+            (during, after)
+        });
+        let (during, after) = lane.join().unwrap();
+        assert_eq!(during, THREAD_PRIORITY_HIGHEST);
+        assert_eq!(after, THREAD_PRIORITY_NORMAL);
+        helper.join().unwrap();
     }
 
     #[test]

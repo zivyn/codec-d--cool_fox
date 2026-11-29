@@ -26,12 +26,15 @@ use super::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Condvar, Mutex};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     /// In the queue, nobody has begun.
     Queued,
-    /// A thread is making the host call.
+    /// A thread that asked for the address is making the host call.
     Doing,
+    /// The worker is making the host call. Such an entry is never dropped while the worker lives: the call may end at
+    /// any moment, and an address mapped again meanwhile would have its new view unmapped.
+    Worker,
 }
 
 #[derive(Default)]
@@ -192,7 +195,7 @@ fn work() {
                         if let Some(entry) = q.entries.get_mut(&at)
                             && entry.1 == State::Queued
                         {
-                            entry.1 = State::Doing;
+                            entry.1 = State::Worker;
                             break at;
                         }
                         // Taken by a thread that needed the address: skipped.
@@ -205,6 +208,8 @@ fn work() {
                 }
             }
         };
+        #[cfg(test)]
+        stall(at);
         unmap_host(at);
         calls::later(calls::Later::ByWorker, 1);
         finish(at);
@@ -228,8 +233,44 @@ fn overlapping(
         .collect()
 }
 
-/// How long a thread waits for a host unmapping that is under way.
+/// How long a thread waits for a host unmapping that is under way before it says so (it goes on waiting: the host call
+/// may end at any moment, and until it does the address is not ours).
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(test)]
+static PATIENCE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(PATIENCE.as_millis() as u64);
+
+fn patience() -> std::time::Duration {
+    #[cfg(test)]
+    return std::time::Duration::from_millis(PATIENCE_MS.load(Ordering::Relaxed));
+    #[cfg(not(test))]
+    return PATIENCE;
+}
+
+/// Tests: the worker, about to unmap `at`, tells `entered` and stands until `release` is sent.
+#[cfg(test)]
+struct Stall {
+    at: usize,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static STALL: Mutex<Option<Stall>> = Mutex::new(None);
+
+#[cfg(test)]
+fn stall(at: usize) {
+    let mut held = STALL.lock().unwrap_or_else(|e| e.into_inner());
+    if held.as_ref().is_some_and(|s| s.at == at) {
+        let Stall {
+            entered, release, ..
+        } = held.take().unwrap();
+        drop(held);
+        entered.send(()).ok();
+        release.recv().ok();
+    }
+}
 
 /// Returns when no view whose host unmapping was handed over lies on a byte of `[at, at + len)` (`len` 0: the whole space
 /// from `at` on): the ones the worker has not begun are unmapped here, the one it is unmapping is waited for.
@@ -244,6 +285,7 @@ pub(super) fn await_range(at: usize, len: usize) {
     };
     let began = std::time::Instant::now();
     let mut blocked = false;
+    let mut said = false;
     loop {
         let mut q = queue();
         let hits = overlapping(&q.entries, at, end);
@@ -258,19 +300,25 @@ pub(super) fn await_range(at: usize, len: usize) {
         if mine.is_empty() {
             // The worker (or another thread) is on it: a host call of tens of microseconds, usually.
             blocked = true;
-            if began.elapsed() > PATIENCE {
-                // A host call that does not end (the worker died inside it?): not waited for any longer.
-                tracing::warn!(
-                    at = format_args!("{at:#x}"),
-                    len,
-                    "gave up waiting for the unmapping of a view handed to the worker"
-                );
-                for (start, _) in hits {
-                    if q.entries.remove(&start).is_some() {
-                        PENDING.fetch_sub(1, Ordering::AcqRel);
+            if began.elapsed() > patience() {
+                // A host call that does not end. An entry the worker is in is NOT dropped: the call may end later, and
+                // if the address was mapped again by then, the worker's unmapping would take the new view. Only if the
+                // worker is dead (it unwound inside the call) is its entry nobody's.
+                if !said {
+                    said = true;
+                    tracing::warn!(
+                        at = format_args!("{at:#x}"),
+                        len,
+                        "still waiting for the unmapping of a view handed to the worker"
+                    );
+                }
+                if !worker_alive() {
+                    for (start, state) in &hits {
+                        if *state == State::Worker && q.entries.remove(start).is_some() {
+                            PENDING.fetch_sub(1, Ordering::AcqRel);
+                        }
                     }
                 }
-                break;
             }
             q.waiting += 1;
             let (mut q, _) = DONE
@@ -352,6 +400,61 @@ mod tests {
         let start = std::time::Instant::now();
         await_range(0x1000, PAGE);
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A worker that stands inside its host call is waited for, however long: the entry is not dropped, so the address is
+    /// not taken for free, and an unmapping that ends late cannot meet a view mapped there meanwhile.
+    #[test]
+    fn a_stalled_worker_is_waited_for_and_its_entry_is_never_dropped() {
+        let (heap, pages) = views(2);
+        let at = heap + PAGE;
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *STALL.lock().unwrap() = Some(Stall {
+            at,
+            entered,
+            release,
+        });
+        PATIENCE_MS.store(30, Ordering::Relaxed);
+        force(2);
+        assert_eq!(
+            XMemMapPhysicalPages(at as *mut c_void, 1, std::ptr::null()),
+            at as *mut c_void
+        );
+        force(0);
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the worker took the view");
+        let returned = std::sync::atomic::AtomicBool::new(false);
+        let (waiting, entry) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                await_range(at, PAGE);
+                returned.store(true, Ordering::SeqCst);
+            });
+            // Many times the patience: the waiter is still waiting, and the entry is still the worker's.
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let seen = (
+                !returned.load(Ordering::SeqCst),
+                queue().entries.get(&at).map(|e| e.1),
+            );
+            // Released before any assert, so that a failure does not leave the scope waiting.
+            release_tx.send(()).unwrap();
+            seen
+        });
+        assert!(
+            waiting,
+            "the wait ended with the worker inside the host call"
+        );
+        assert_eq!(
+            entry,
+            Some(State::Worker),
+            "the entry the worker is in was dropped"
+        );
+        PATIENCE_MS.store(PATIENCE.as_millis() as u64, Ordering::Relaxed);
+        assert!(returned.load(Ordering::SeqCst));
+        assert!(!queue().entries.contains_key(&at));
+        assert_eq!(state(at), MEM_RESERVE);
+        end(heap, &pages);
     }
 
     #[test]

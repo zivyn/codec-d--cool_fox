@@ -919,8 +919,8 @@ fn dump_buffers(frame: u64, folder: &std::path::Path) -> usize {
         let n = len as usize;
         let mapped = crate::texture::mapped_bytes(at as *const u8, n);
         let mut line = format!("{at:#x}\t{len}\t{mapped}");
-        if mapped == len && n.is_multiple_of(4) {
-            // SAFETY: `n` committed bytes of title memory.
+        if mapped == len && n.is_multiple_of(4) && at.is_multiple_of(4) {
+            // SAFETY: `n` committed bytes of title memory, at an address a `u32` may be read at.
             let words = unsafe { std::slice::from_raw_parts(at as *const u32, n / 4) };
             let hash = words.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &w| {
                 (h ^ u64::from(w)).wrapping_mul(0x100_0000_01b3)
@@ -938,7 +938,7 @@ fn dump_buffers(frame: u64, folder: &std::path::Path) -> usize {
                 first.join(" ")
             );
         } else {
-            line += "\tnot all mapped\t-\t-";
+            line += "\tnot all mapped (or not 4-aligned)\t-\t-";
         }
         line += &format!("\t{}\n", crate::shadow::describe_copy(at, len));
         text += &line;

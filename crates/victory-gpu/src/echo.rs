@@ -52,12 +52,23 @@ static PIECES: [std::sync::atomic::AtomicU64; 2] =
 
 /// A submission's compare passes: (copy, first piece, pieces, bytes of the copy) of each. A piece two passes of one
 /// copy hold is read twice.
+///
+/// Only with `VICTORY_PRECISE_LOOK=1`: with it off, nothing here runs (the spans are not even walked, nothing is
+/// locked or allocated).
 pub(crate) fn pieces(spans: impl Iterator<Item = (u64, u32, u32, u64)>) {
+    pieces_into(crate::host::precise::look(), &TRACK, spans);
+}
+
+/// [`pieces`] with the switch and the tracker given: `on` false does nothing at all.
+fn pieces_into(on: bool, track: &std::sync::Mutex<Track>, spans: impl Iterator<Item = (u64, u32, u32, u64)>) {
+    if !on {
+        return;
+    }
     let all: Vec<(u64, u32, u32, u64)> = spans.collect();
     if all.is_empty() {
         return;
     }
-    TRACK.lock().unwrap_or_else(|e| e.into_inner()).submission(&all);
+    track.lock().unwrap_or_else(|e| e.into_inner()).submission(&all);
     let (given, unique) = given_and_unique(all.iter().map(|&(copy, first, n, _)| (copy, first, n)).collect());
     PIECES[0].fetch_add(given, std::sync::atomic::Ordering::Relaxed);
     PIECES[1].fetch_add(unique, std::sync::atomic::Ordering::Relaxed);
@@ -91,6 +102,9 @@ struct Seen {
     bytes: u64,
     /// Since the last line: pieces given, repeats within [`NEAR`], passes.
     window: [u64; 3],
+    /// The submission that last gave the copy a piece (a copy not seen for [`FAR`] submissions holds nothing a repeat
+    /// could count, and is dropped by [`Track::take`]).
+    seen_at: u32,
 }
 
 static TRACK: std::sync::LazyLock<std::sync::Mutex<Track>> = std::sync::LazyLock::new(Default::default);
@@ -103,6 +117,7 @@ impl Track {
         for &(copy, first, n, bytes) in spans {
             let seen = self.copies.entry(copy).or_default();
             seen.bytes = bytes;
+            seen.seen_at = seq;
             let end = first as usize + n as usize;
             if seen.last.len() < end {
                 seen.last.resize(end, 0);
@@ -138,6 +153,9 @@ impl Track {
             .collect();
         rows.sort_by_key(|r| std::cmp::Reverse(r.2[0]));
         rows.truncate(most);
+        // Every age of a piece of a copy not seen for FAR submissions is past FAR: the copy counts for nothing more.
+        let seq = self.seq;
+        self.copies.retain(|_, s| seq - s.seen_at <= FAR);
         (totals, rows)
     }
 }
@@ -184,7 +202,11 @@ pub(crate) fn line(frames: f64) {
             (given - unique) as f64 / frames
         );
     }
-    let (totals, rows) = TRACK.lock().unwrap_or_else(|e| e.into_inner()).take(5);
+    let (totals, rows) = if crate::host::precise::look() {
+        TRACK.lock().unwrap_or_else(|e| e.into_inner()).take(5)
+    } else {
+        Default::default()
+    };
     if totals[0] > 0 {
         let by_copy: Vec<String> = rows
             .iter()
@@ -486,6 +508,52 @@ mod tests {
             assert!(rows.windows(2).all(|w| w[0].2[0] >= w[1].2[0]));
             assert_eq!(track.take(10).0, [0; 3]);
         }
+    }
+
+    #[test]
+    fn the_off_path_records_nothing_and_walks_nothing() {
+        let track = std::sync::Mutex::new(Track::default());
+        let walked = std::cell::Cell::new(0u32);
+        let spans = || {
+            std::iter::repeat_with(|| {
+                walked.set(walked.get() + 1);
+                (1u64, 0u32, 8u32, 1u64 << 20)
+            })
+            .take(5)
+        };
+        pieces_into(false, &track, spans());
+        assert_eq!(walked.get(), 0);
+        let held = track.lock().unwrap();
+        assert_eq!(held.seq, 0);
+        assert!(held.copies.is_empty());
+        assert_eq!(held.totals, [0; 3]);
+        drop(held);
+        // On, the same call records.
+        pieces_into(true, &track, spans());
+        assert_eq!(walked.get(), 5);
+        let mut held = track.lock().unwrap();
+        assert_eq!(held.seq, 1);
+        assert_eq!(held.take(3).0[0], 40);
+    }
+
+    #[test]
+    fn a_copy_not_seen_for_far_submissions_is_dropped() {
+        let mut track = Track::default();
+        track.submission(&[(1, 0, 4, 1 << 20), (2, 0, 4, 1 << 20)]);
+        track.take(3);
+        assert_eq!(track.copies.len(), 2);
+        for _ in 0..FAR {
+            track.submission(&[(2, 0, 1, 1 << 20)]);
+        }
+        track.take(3);
+        // Copy 1 was last seen FAR submissions ago: still counts. One more and it is gone, copy 2 stays.
+        assert_eq!(track.copies.len(), 2);
+        track.submission(&[(2, 0, 1, 1 << 20)]);
+        track.take(3);
+        assert_eq!(track.copies.keys().copied().collect::<Vec<_>>(), vec![2]);
+        // The copy comes back with nothing to repeat.
+        track.submission(&[(1, 0, 4, 1 << 20)]);
+        assert_eq!(track.take(3).0[1], 0);
     }
 
     #[test]

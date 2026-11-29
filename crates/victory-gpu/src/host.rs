@@ -3886,6 +3886,7 @@ mod askaside;
 pub(crate) mod waits;
 mod combine;
 pub(crate) mod awake;
+pub(crate) mod bus;
 pub(crate) mod ours;
 mod card_steps;
 pub(crate) mod indirects;
@@ -4943,6 +4944,13 @@ impl HostList {
         }
     }
 
+    /// Runs `f` over the names of the pipelines the list binds: what the laps call the list by
+    /// (`VICTORY_CARD_SPANS=2`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn with_pipeline_names<R>(&self, f: impl FnOnce(&std::collections::BTreeSet<String>) -> R) -> R {
+        f(&self.pipelines.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
@@ -5084,7 +5092,11 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
+        let fresh = deferred.refreshed.insert(key);
+        if bus::on() {
+            bus::bind(shadow.bus_class(), len as u64, fresh);
+        }
+        if fresh {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
@@ -5104,6 +5116,9 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if bus::on() {
+            bus::write(shadow.bus_class(), len as u64);
+        }
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
             precise::whole(&mut deferred.precise, address, len);
@@ -6398,6 +6413,7 @@ impl Meter {
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
         spans::line(frames);
+        bus::line(frames);
         crate::echo::line(frames);
         crate::shadow::back_line(frames);
         crate::pagedrive::line(frames);

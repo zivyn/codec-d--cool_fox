@@ -4629,6 +4629,20 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Where the card finds the copy and whether it is a window, for the count of what lists bind
+    /// ([`crate::host::bus`], `VICTORY_BUS_USE=1`).
+    pub(crate) fn bus_class(&self) -> crate::host::bus::Class {
+        use crate::host::bus::{Class, Place};
+        let place = if self.card.is_some() || self.mapped {
+            Place::Card
+        } else if self.place.is_some() {
+            Place::InPlace
+        } else {
+            Place::Pc
+        };
+        Class { window: self.window, place }
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)

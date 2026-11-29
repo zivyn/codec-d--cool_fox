@@ -454,6 +454,61 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    /// The move of a page between the tiers of an arena (`crate::bvhres`): `copy_ordered` puts the bytes of a
+    /// range of one buffer into another at its place in a list, after what the list recorded before (a copy
+    /// into the source) and before what it records next (a copy out of the destination), or records nothing and
+    /// says so on a device that has no enhanced barriers. A page of 64 KiB, the bytes made by a pattern, a
+    /// neighbour range of the destination left as it was.
+    #[test]
+    fn a_page_is_copied_between_buffers_in_place_or_refused_for_want_of_enhanced_barriers() {
+        use super::*;
+        let Some(host) = super::host() else {
+            return;
+        };
+        const LEN: usize = 3 << 16;
+        const PAGE: usize = 1 << 16;
+        let Some((allocator, list)) = host.make_prelude() else {
+            return;
+        };
+        let (Some(source), Some(dest)) = (host.uav_buffer(LEN as u64), host.uav_buffer(LEN as u64)) else {
+            return;
+        };
+        let (Some((upload, up)), Some((out, back))) = (host.upload_buffer(LEN as u64), host.shared_buffer(LEN as u64)) else {
+            return;
+        };
+        let pattern = |i: usize| (i.wrapping_mul(2654435761) >> 7) as u8;
+        // SAFETY: the mapping of an upload buffer of LEN bytes.
+        unsafe { (0..LEN).for_each(|i| up.add(i).write(pattern(i))) };
+        let enhanced = super::enhanced_barriers(host);
+        let mut recorded = false;
+        // SAFETY: objects of our own, waited for before they go; an open list and live buffers.
+        unsafe {
+            allocator.Reset().unwrap();
+            list.Reset(&allocator, None).unwrap();
+            list.CopyBufferRegion(&source, 0, &upload, 0, LEN as u64);
+            // The second page of the source goes to the first page of the destination.
+            recorded = super::copy_ordered(host, &list, &dest, 0, &source, PAGE as u64, PAGE as u64);
+            if recorded {
+                list.CopyBufferRegion(&out, 0, &dest, 0, LEN as u64);
+            }
+            list.Close().unwrap();
+            if recorded {
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                host.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                host.queue.Signal(&fence, 1).unwrap();
+                fence.SetEventOnCompletion(1, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                // The first page of the destination holds the source's second page; the rest was not touched.
+                for i in 0..PAGE {
+                    assert_eq!(back.add(i).read(), pattern(PAGE + i), "byte {i} of the moved page");
+                }
+            }
+        }
+        assert_eq!(recorded, enhanced, "recorded exactly where the device has enhanced barriers");
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

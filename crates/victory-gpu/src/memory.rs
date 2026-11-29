@@ -111,6 +111,8 @@ const BACK: u64 = 256 << 10;
 /// sets it (2048: as it was).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 8192;
+/// The limit with `VICTORY_BVH_LEAN` where `VICTORY_MEMORY_FAULT_PAGES` names none (4 GiB).
+const FAULTS_LEAN: usize = 65536;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -119,7 +121,12 @@ const SWEEP: usize = 128;
 fn fault_limit() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        fault_limit_from(std::env::var("VICTORY_MEMORY_FAULT_PAGES").ok().as_deref())
+        let named = std::env::var("VICTORY_MEMORY_FAULT_PAGES").ok();
+        // (The lean builder runs for the length of a session, and 8,192 pages were spent within 20 minutes.)
+        match named.as_deref() {
+            None if bvhres::lean() => FAULTS_LEAN,
+            other => fault_limit_from(other),
+        }
     })
 }
 

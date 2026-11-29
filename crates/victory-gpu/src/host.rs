@@ -67,7 +67,7 @@ use self::batches::{
     front_spans, front_spans_flat, joined_with_gap, longest_first, referenced_bytes, retain_where,
     wide_refresh_enabled, written_spans, written_spans_gap,
 };
-pub(crate) use self::landing::{relay, walls_trace};
+pub(crate) use self::landing::{relay, waiting, walls_trace};
 use self::landing::{
     HELPER_UP, ON_QUEUE, QUEUE_ORDER, RELAY_MOVED, RELAY_STATS, declare_once, declared_writes, hand_back,
     land, late_threads, read_backs, relay_exact, relay_wait,

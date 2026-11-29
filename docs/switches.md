@@ -233,6 +233,7 @@ switch is read.
 | `VICTORY_LAND_OWN_UNTAKEN` | off | yes | With VICTORY_LAND_OWN, also keeps pieces that other copies lie over when none of those copies ever took their bytes. |
 | `VICTORY_LAND_PATCH` | off | yes | The landing threads take landed pages into the other copies over them (`=2` counts only). |
 | `VICTORY_LAND_TAIL_THREADS` | off | yes | Threads for the tail of a landing; 0 uses the ordinary landing threads (max 16). |
+| `VICTORY_LAND_URGENT` | off | yes | What shaders wrote over the pages a title call is about to map or unmap and is still owed lands before the call takes the readers' lock of title memory, not inside it (perf/land3). |
 | `VICTORY_LANE_ALLOC` | off | yes | (perf/lane7) A thread cache in front of the process heap for the lane and its helper threads: a block under 4 KiB that one lets go of is the next of its size it asks for (the heap was 10 % of the lane's CPU). Blocks of every thread are made in the size of their class whether it is on or not. |
 | `VICTORY_LANE_CORE` | off | yes | Pins the lane thread to one logical processor of one core and moves others off it. |
 | `VICTORY_LANE_HIGH` | off | yes | Gives the lane thread the highest priority of the process. |
@@ -701,6 +702,7 @@ translation of shaders.
 | `VICTORY_LAND_TAKEN` | on (=0 turns off) | flag |  |  |  | Counts a block with one landed copy as taken so the next refresh does not copy it again. |
 | `VICTORY_LAND_THREADS` | cores/4, 1 to 4 | number |  |  |  | Number of landing threads (1 to 16). |
 | `VICTORY_LAND_UNWATCH` | on (=0 turns off) | flag |  | live |  | (perf/landown2; on by default since integ41d, LEV41-SCR lane -2.43 ms; in `VICTORY_AB` the A phase is off and the B phase on) Takes the pages a landing wrote through the title's address off the kernel's write watch, in the journal's hold, and tells the copy it holds them only after comparing its CPU side with title memory: the refresh then reads none of them. A write of the title's before the reset is found by the compare, one after it by the bit. |
+| `VICTORY_LAND_URGENT` | off | flag |  | live |  | Lands the owed units (`VICTORY_LAND_LAZY`, `VICTORY_LAND_OWN`) over the pages a title call that maps or unmaps memory is about to change before the call takes the readers' lock, with the readers going on; the calls inside the lock find nothing (perf/land3). |
 | `VICTORY_LANE_ALLOC` | off | flag |  | live |  | (perf/lane7) A thread cache in front of the process heap for the lane and its helper threads: a block under 4 KiB that one lets go of is the next of its size it asks for. |
 | `VICTORY_LANE_CORE` | off | flag |  | live |  | Pins the lane thread to one logical processor of one core and moves others off it. |
 | `VICTORY_LANE_HIGH` | off | flag |  | live |  | Gives the lane thread the highest priority of the process. |
@@ -1057,6 +1059,9 @@ translation of shaders.
 | `VICTORY_TITLE_STATS` | off | text |  |  |  | `1`, or a path (which also writes `<path>.frames.csv` and `<path>.threads.csv`): where the title's own frame goes (the present thread's run, waits in its imports and the rest; every title thread's run, waits, ready share, wake processors and sibling load; page faults; runnable threads; hypervisor and large-page facts; what the title does with its threads' affinity and priority). Binds wrappers to the title's wait and processor imports. |
 | `VICTORY_TITLE_STATS_HZ` | 20 (1 to 200) | number |  |  |  | How often the table of threads is looked at for `VICTORY_TITLE_STATS`' ready shares. |
 | `VICTORY_TITLE_TAIL` | on (=0 turns off) | flag |  |  |  | Descriptor slots past the table read the title's tail data instead of what a table put there. |
+| `VICTORY_TOLD_DUMP_MS` | 400 (0: never) | number |  |  |  | How long a change of title memory told to this side stands before the stacks of the other threads are written (`STUCK` lines; at most 12 a process). |
+| `VICTORY_TOLD_MS` | 100 | number |  |  |  | How long a change of title memory told to this side stands before it is said, with the context that decides what it waits for. |
+| `VICTORY_TOLD_WATCH` | on (=0 turns off) | flag |  |  |  | The record of the steps of each telling of a change of title memory, the line of them every window and the thread that says the ones that stand. |
 | `VICTORY_TRAIL` | on (=0 turns off) | flag |  |  |  | Keeps and reports a trail of recent events; =0 keeps and says nothing. |
 | `VICTORY_TRANSLATE_ONLY` | n/a (all containers) | list |  |  | diag | Tool parameter: comma list of hash prefixes, translates only those shader containers. |
 | `VICTORY_TRANSLATOR` | n/a | text |  |  |  | Compile-time stamp (hash of translator sources) set by build.rs and hashed into the shader cache key. |

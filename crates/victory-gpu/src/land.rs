@@ -245,6 +245,7 @@ pub(crate) mod stat {
 pub(crate) mod owed;
 pub(crate) mod own;
 pub(crate) mod quiet;
+pub(crate) mod urgent;
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
 
@@ -266,6 +267,8 @@ pub(crate) fn log(frames: f64) {
         crate::propcount::line(frames, &peek);
     }
     own::line(frames);
+    urgent::line();
+    crate::watch::told::line();
     crate::shadow::patch::line(frames);
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if t[0] > 0.0 {

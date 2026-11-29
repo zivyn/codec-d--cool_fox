@@ -163,6 +163,7 @@ fn next_pressure(was: bool, physical: u64, commit: u64, (enter, leave): (u64, u6
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     crate::ram::ensure_started();
+    start_hog();
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
@@ -187,6 +188,61 @@ pub(crate) fn refresh() {
             tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
         }
     }
+}
+
+/// `VICTORY_PRESSURE_HOG=<free MiB>,<start s>,<hold s>`, for the pilot: from `start` seconds after the first sweep this
+/// process commits and touches memory, 256 MiB at a time, until the PC's free physical memory is at most `free` MiB
+/// (and never past 2 GiB of commit left), holds it for `hold` seconds and gives it all back. The pressure state is
+/// entered while it holds and must be left, with the frame back at its own, a few seconds after it is given back
+/// (`tasks\press1.md`).
+fn parse_hog(text: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = text.split(',').map(|p| p.trim().parse::<u64>().ok());
+    let (free, start, hold) = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some((free, start, hold))
+}
+
+/// Whether the hog takes another block: the free memory is over its aim, the commit left over the floor it keeps and the
+/// hog under its limit.
+fn hog_wants_more(free: u64, commit_left: u64, aim: u64, held: u64) -> bool {
+    free > aim && commit_left > 2 * GIB + 256 * MIB && held < 24 * GIB
+}
+
+fn start_hog() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let Some((free, start, hold)) = std::env::var("VICTORY_PRESSURE_HOG").ok().and_then(|v| parse_hog(&v)) else {
+            return;
+        };
+        let _ = std::thread::Builder::new().name("victory-hog".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(start));
+            let mut blocks: Vec<usize> = Vec::new();
+            let step = 256 * MIB;
+            while let Some(status) = memory_status() {
+                if !hog_wants_more(status.ullAvailPhys, status.ullAvailPageFile, free * MIB, blocks.len() as u64 * step) {
+                    break;
+                }
+                // SAFETY: memory of ours, touched below and released at the end.
+                let at = unsafe { VirtualAlloc(std::ptr::null(), step as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+                if at == 0 {
+                    break;
+                }
+                for page in (0..step as usize).step_by(4096) {
+                    // SAFETY: inside the block.
+                    unsafe { ((at + page) as *mut u8).write_volatile(1) };
+                }
+                blocks.push(at);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            tracing::warn!(held_mib = blocks.len() as u64 * 256, hold_s = hold, aim_free_mib = free, "VICTORY_PRESSURE_HOG: holding memory on purpose");
+            std::thread::sleep(std::time::Duration::from_secs(hold));
+            for at in &blocks {
+                // SAFETY: the blocks made above.
+                unsafe { VirtualFree(*at as *mut _, 0, MEM_RELEASE) };
+            }
+            tracing::warn!(released_mib = blocks.len() as u64 * 256, "VICTORY_PRESSURE_HOG: memory given back");
+        });
+    });
 }
 
 pub(crate) fn headroom() -> Option<u64> {
@@ -350,6 +406,20 @@ mod tests {
         assert!(next_pressure(false, 7 * GIB, 4 * GIB, bounds));
         assert!(next_pressure(true, 7 * GIB, 6 * GIB - MIB, bounds));
         assert!(!next_pressure(true, 7 * GIB, 7_500 * MIB, bounds));
+    }
+
+    #[test]
+    fn the_pilots_memory_hog_reads_its_text_and_stops_at_its_aim_and_its_floor() {
+        assert_eq!(parse_hog("1500,60,30"), Some((1500, 60, 30)));
+        assert_eq!(parse_hog(" 1500 , 60 , 30 "), Some((1500, 60, 30)));
+        for bad in ["", "1500", "1500,60", "1500,60,30,1", "a,b,c", "1500,60,-1"] {
+            assert_eq!(parse_hog(bad), None, "{bad}");
+        }
+        assert!(hog_wants_more(8 * GIB, 13 * GIB, 1500 * MIB, 0));
+        assert!(!hog_wants_more(1500 * MIB, 13 * GIB, 1500 * MIB, 6 * GIB));
+        // Never past the commit floor, nor the limit.
+        assert!(!hog_wants_more(8 * GIB, 2 * GIB + 256 * MIB, 1500 * MIB, GIB));
+        assert!(!hog_wants_more(30 * GIB, 60 * GIB, 1500 * MIB, 24 * GIB));
     }
 
     #[test]

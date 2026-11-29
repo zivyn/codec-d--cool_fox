@@ -317,10 +317,12 @@ pub(crate) fn line() -> String {
          (direct / compute): free {} / {}, handed back and waiting for their submissions {} / {}, leased now {} / {}, most leased at once {} / {}; \
          made for the pool {}, taken again {}, destroyed over the cap {}, trimmed {}; host lists alive {}, in the pool of lists that ran {} \
          ({} MB of their scratch), let go by the trim {}; title lists without a host side now {}, taken from them so far {}",
+        crate::ram::small(),
         u8::from(prelude_on()),
         u8::from(list_trim_on()),
         u8::from(lazy_list_on()),
         trim_ms() / 1000,
+        crate::ram::pressure(),
         direct[0],
         compute[0],
         direct[1],

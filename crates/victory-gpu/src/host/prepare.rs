@@ -750,6 +750,10 @@ impl Host {
         let takes: Option<Vec<Vec<usize>>> = (front_pass && own.is_some()).then(|| own.as_ref().map(|own| own.by_list(runs)).unwrap_or_default());
         // What the lists' preludes ask of the drawing queue when the lists are of the compute type.
         let mut hand: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        // The lists' preludes folded into one list ahead of all of them (`VICTORY_PRELUDE_FOLD`): only for a submission sent
+        // ahead and not routed to the compute queue (read once: the decision is for the whole submission).
+        let mut fold = (late && route.is_none() && crate::ab::live_flag!("VICTORY_PRELUDE_FOLD"))
+            .then(folded::Fold::<D3D12_RESOURCE_BARRIER>::default);
         for (n, list) in runs.iter().enumerate() {
             if staged_number.is_none() {
                 let cursor = if front_pass { pass.as_ref().and_then(|pass| pass.cursor(n)) } else { None };
@@ -761,7 +765,14 @@ impl Host {
                 }
             }
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&mut hand) {
+            let prelude = match fold.as_mut() {
+                Some(fold) => match list.prelude_folding(n, &mut hand, fold) {
+                    folded::Pre::List(prelude) => Some(prelude),
+                    folded::Pre::Folded | folded::Pre::Nothing => None,
+                },
+                None => list.prelude(&mut hand),
+            };
+            if let Some(prelude) = prelude {
                 lists.push(Some(prelude));
                 #[cfg(feature = "diagnostics")]
                 {
@@ -780,6 +791,19 @@ impl Host {
             });
             #[cfg(feature = "diagnostics")]
             labels.push(if spans::laps_wanted() { list.with_pipeline_names(spans::label_of) } else { 0 });
+        }
+        // The moves the folded preludes made ahead, in the one list that goes first.
+        if let Some(fold) = fold.as_ref()
+            && let Some(donor) = fold.donor()
+        {
+            match runs[donor].fold_record(fold.ahead()) {
+                Some(ahead) => {
+                    folded::put_first(&mut lists, &mut firsts, Some(ahead));
+                    #[cfg(feature = "diagnostics")]
+                    kinds.insert(0, spans::lap::PRELUDE);
+                }
+                None => fail(format_args!("no host list for the folded state preludes")),
+            }
         }
         if let Some(route) = route.as_mut() {
             route.hand(hand);
@@ -997,9 +1021,12 @@ impl Host {
                     let signalled = unsafe {
                         let mut from = 0;
                         for to in cuts.into_iter().chain([lists.len()]) {
+                            crate::drvcall::count(crate::drvcall::K::ExecuteLists, to.saturating_sub(from) as u64);
+                            let _called = crate::drvcall::time(crate::drvcall::K::Execute);
                             queue.ExecuteCommandLists(&lists[from..to]);
                             from = to;
                         }
+                        let _called = crate::drvcall::time(crate::drvcall::K::Signal);
                         queue.Signal(&fence, value)
                     };
                     let Some(host) = host() else {
@@ -1032,9 +1059,12 @@ impl Host {
                     let queue = route.as_ref().map_or(&self.queue, |r| r.queue(self));
                     let mut from = 0;
                     for to in cuts.into_iter().chain([lists.len()]) {
+                        crate::drvcall::count(crate::drvcall::K::ExecuteLists, to.saturating_sub(from) as u64);
+                        let _called = crate::drvcall::time(crate::drvcall::K::Execute);
                         queue.ExecuteCommandLists(&lists[from..to]);
                         from = to;
                     }
+                    let _called = crate::drvcall::time(crate::drvcall::K::Signal);
                     match route.as_mut() {
                         Some(route) => route.signal(self, *submitted),
                         None => self.queue.Signal(&self.fence, *submitted),

@@ -264,6 +264,7 @@ switch is read.
 | `VICTORY_PRECISE_BARRIERS` | off | yes | Hold the title UAV waits as precise barriers. |
 | `VICTORY_PRECISE_LOOK` | off | yes | Make and keep precise write ranges beside the declarations. |
 | `VICTORY_PRECISE_WRITES` | off | yes | Declare buffer views as the precise ranges a shader writes. |
+| `VICTORY_PRELUDE_FOLD` | off | yes | The state preludes of the lists of a submission sent ahead are one list ahead of all of them for the textures no earlier list of the submission names (the rest stay in the list's own prelude): fewer allocator and list resets, closes and entries in the call of `ExecuteCommandLists` (perf/driver1). |
 | `VICTORY_PRESENT_ASIDE` | off | yes | The swap chain's Present, and the markers Streamline is told after it, are made by a thread of its own; the next present waits for it (perf/lane6). |
 | `VICTORY_PROP_COUNT` | off | yes | Counts per frame the bytes landed GPU to title memory, refreshed title memory to copies and their overlap, with CPU estimates (a diagnostics line). |
 | `VICTORY_QUICK_FIND` | on (=0 turns off) | no | Keep the table of found buffers. |
@@ -792,6 +793,7 @@ translation of shaders.
 | `VICTORY_PRECISE_LOOK` | off | flag |  | live |  | Make and keep precise write ranges beside the declarations. |
 | `VICTORY_PRECISE_WAITS` | n/a | flag |  |  |  | Names a stage of the precise barrier model. |
 | `VICTORY_PRECISE_WRITES` | off | flag |  | live |  | Declare buffer views as the precise ranges a shader writes. |
+| `VICTORY_PRELUDE_FOLD` | off | flag |  | live |  | The state preludes of a submission are one list ahead for the textures no earlier list of it names (perf/driver1). |
 | `VICTORY_PROP_COUNT` | off | flag |  |  | diag | Counts per frame the bytes landed GPU to title memory, refreshed title memory to copies and their overlap (landed to be taken by another copy), with the CPU of each from the landing stamps; one line with the frame line. |
 | `VICTORY_PRECOMPILED` | off | text |  |  |  | Answer pipelines from precompiled pieces: 1, fsr or upscaler for the upscaler, all for any. |
 | `VICTORY_PRECOMPILED_CALLER` | n/a | text |  |  |  | Module name (lower case) that marks a call as coming from the upscaler. |
@@ -919,7 +921,7 @@ translation of shaders.
 | `VICTORY_STALE_TEXTURES` | on (start-of-block rule; =0 off) | text |  |  |  | Rule for when a view the title writes makes older views of other memory stale. |
 | `VICTORY_STATE_FILTER` | off | number |  | live |  | Skips telling the host list state it already has (1); 2 tells it always but counts. |
 | `VICTORY_STEPS_MERGE_READS` | off | flag |  | live |  | Records each list's reads in one go, whole or joined. |
-| `VICTORY_STEP_MERGE` | off | flag |  |  |  | Merges neighbouring copies with nothing between into one copy. |
+| `VICTORY_STEP_MERGE` | off | flag |  | live |  | Merges neighbouring copies with nothing between into one copy (live since perf/driver1: read at each list of the card's steps). |
 | `VICTORY_STORE_BESIDE` | off | flag |  | live |  | Writes title stores to a second place beside the title memory. |
 | `VICTORY_STREAM_NOTICE` | on (=0 turns off) | flag |  |  |  | Tells the GPU side which pages a storage read wrote so earlier texture uploads are redone. |
 | `VICTORY_STREAM_PRIORITY` | on (=0 turns off) | flag |  |  |  | Raises a below-normal streaming thread to above-normal priority. |

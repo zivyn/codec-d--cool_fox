@@ -388,6 +388,7 @@ impl Own {
             last.push(transition(staged.buffer(), source_states, D3D12_RESOURCE_STATE_COMMON));
         }
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+            crate::drvcall::count(crate::drvcall::K::CopyBuffer, copy.runs.len() as u64);
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
@@ -412,6 +413,8 @@ impl Own {
             // (`VICTORY_CARD_SPANS=1`: the copies are over, the scatter and the barriers follow.)
             host.pass_stamp(list, stamps, 5);
             if !first.is_empty() {
+                crate::drvcall::count(crate::drvcall::K::BarrierCall, 1);
+                crate::drvcall::count(crate::drvcall::K::Barrier, first.len() as u64);
                 list.ResourceBarrier(&first);
             }
             if let Some(pass) = pass(host)
@@ -435,6 +438,8 @@ impl Own {
                 }
             }
             if !last.is_empty() {
+                crate::drvcall::count(crate::drvcall::K::BarrierCall, 1);
+                crate::drvcall::count(crate::drvcall::K::Barrier, last.len() as u64);
                 list.ResourceBarrier(&last);
             }
         }

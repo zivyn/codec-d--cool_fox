@@ -6196,7 +6196,7 @@ impl Shadow {
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written, mode);
-                self.refresh_check(from, to);
+                self.refresh_check(from, to, now);
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -6538,14 +6538,14 @@ impl Shadow {
     /// destinations make) and the card reads old bytes there: said with
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
-    fn refresh_check(&self, from: usize, to: usize) {
+    fn refresh_check(&self, from: usize, to: usize, now: u64) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
             return;
         }
         const SAMPLE: usize = 256;
         // Blocks found differing: how many refreshes in a row.
-        static DIFFERING: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
+        static DIFFERING: Mutex<Option<std::collections::HashMap<usize, (u32, u64)>>> = Mutex::new(None);
         static SAID: AtomicU64 = AtomicU64::new(0);
         let start = self.start as usize;
         let mut title = [0u8; SAMPLE];
@@ -6561,8 +6561,15 @@ impl Shadow {
                 if copy == &title[..n] {
                     map.remove(&at);
                 } else {
-                    let times = map.entry(at).or_insert(0);
-                    *times += 1;
+                    // Refreshes of one submission share its standing asking (`now`): a write of the title's that comes
+                    // after the asking is in none of them, by design (what a copy holds is title memory as of the asking),
+                    // so only a refresh made under another asking than the one before counts (the same blocks were
+                    // reported at 1 in 3 of the runs of one buffer, by three refreshes of one submission).
+                    let (times, last) = map.entry(at).or_insert((0, 0));
+                    if *last != now {
+                        *times += 1;
+                        *last = now;
+                    }
                     if *times == 3 {
                         let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
                         if said <= 64 || said.is_power_of_two() {
@@ -6575,7 +6582,7 @@ impl Shadow {
                                 refreshed = format_args!("{from:#x}..{to:#x}"),
                                 on_the_card = self.card.is_some(),
                                 window = self.window,
-                                "a host copy of title memory is stale after its refresh, three times in a row:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
+                                "a host copy of title memory is stale after its refresh, three times in a row (under three askings):                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
                             );
                         }
                     }

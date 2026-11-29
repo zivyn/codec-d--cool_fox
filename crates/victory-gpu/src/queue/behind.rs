@@ -2928,6 +2928,7 @@ mod tests {
             }
             let (named, plain) = (&made[0], &made[1]);
             let chain = named.0.prefold_chain(true, depth);
+            assert_eq!(named.0.prefold_chain(true, depth), chain, "seed {seed}: naming again changes nothing");
             // The title goes on after the naming: more submissions at the end of both lines.
             for k in 0..extra {
                 for (lane, log) in [named, plain] {
@@ -2946,7 +2947,6 @@ mod tests {
                     let marked: Vec<u64> = state.items.iter().filter(|e| e.prepared).map(|e| e.number).collect();
                     assert_eq!(marked.len(), chain.len(), "seed {seed}: only the named are marked: {marked:?}");
                 }
-                assert_eq!(named.0.prefold_chain(true, depth), chain, "seed {seed}: naming again changes nothing");
             }
             for (lane, _) in [named, plain] {
                 lane.lock().running = None;

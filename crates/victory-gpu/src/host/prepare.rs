@@ -879,6 +879,7 @@ impl Host {
             } else {
                 self.span_lists()
             };
+            #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = stamps {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));

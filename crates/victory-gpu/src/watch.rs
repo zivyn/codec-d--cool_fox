@@ -2059,6 +2059,155 @@ fn hot_in(entry: u32, frame: u64) -> bool {
     (entry & 0xFF) >= HOT_STREAK && (f.wrapping_sub(entry >> 8) & HOT_FRAME_MASK) <= 1
 }
 
+/// How many frames a block that the title writes in every frame, and that has another view, stays open
+/// (`VICTORY_GUARD_PIN=<frames>`, 0 and off unless given; live in the A/B).
+///
+/// TITLE5. After `VICTORY_HEAP_PRIVATE` the title's threads still take ~300 write faults a frame, 190 of them each on a
+/// block of its own, and 67 % of those blocks have another view (the title writes the pages of its pools through the CPU's
+/// address and the card reads them at the address of the buffer or texture they hold: no private memory can be shown at
+/// two addresses, `watch2.md` 1, so the kernel's dirty bit is no answer). 97 % of the blocks a fault opens were not opened
+/// before in the same frame (the guards ask about a block once between two writes of it), so leaving a block open for the
+/// rest of the frame, or re-guarding it once a frame, saves none of them: only a block that is open over the frame boundary
+/// does not fault at its next write.
+///
+/// That is [`hot_rest`], and what made it lose (TITLE3-A1: the lane +4.5 ms, the period +6.6) is that a block that is open is
+/// told written at every asking, and every copy over it compares its 64 KiB again at every refresh that follows: the
+/// descriptor heap, then, with 17 rounds a frame over all of its blocks. A pinned block costs one compare of up to 64 KiB
+/// (about 12 us of a helper thread: 2 x 64 KiB at 10-15 GB/s) for each asking after the first of the frame; the fault it saves
+/// costs 110 us of a title thread (and, for the lane, the change of protection that guards it again and the stripes held for
+/// it). So this pins only the blocks that can pay: a block is left open for `<frames>` frames after its last fault if a fault
+/// opened it in each of the last 3 frames, its page has another view (`VICTORY_GUARD_PIN_ALL=1`: every block of view memory),
+/// and it has not been asked about more than [`pin_notes`] times in the frame (`VICTORY_GUARD_PIN_NOTES`, 6): a block over that
+/// is guarded again at once and left alone for [`PIN_BAN_FRAMES`] frames. A fault at the end of the time starts a new one: the
+/// streak is kept.
+///
+/// What it does not change: a block that is open is told written at every asking, as with [`rest`], so a write is never
+/// missed; the block is guarded again at the first asking after the time, as every block that rests.
+pub(crate) fn pin_frames() -> u32 {
+    #[cfg(test)]
+    {
+        lean::EXTRA_IN_TEST.get().pin_frames
+    }
+    #[cfg(not(test))]
+    {
+        crate::ab::live_value!("VICTORY_GUARD_PIN", u64, |v| {
+            v.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0).min(600)
+        }) as u32
+    }
+}
+
+/// `VICTORY_GUARD_PIN_NOTES`: the askings a frame a pinned block may be told written again by.
+pub(crate) fn pin_notes() -> u32 {
+    #[cfg(test)]
+    {
+        lean::EXTRA_IN_TEST.get().pin_notes
+    }
+    #[cfg(not(test))]
+    {
+        static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("VICTORY_GUARD_PIN_NOTES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(6).clamp(1, 250)
+        })
+    }
+}
+
+/// `VICTORY_GUARD_PIN_ALL=1`: blocks with no other view are pinned too (the unaliased ones can be private memory,
+/// `VICTORY_WATCH2`, which is exact and costs no compare).
+fn pin_all() -> bool {
+    #[cfg(test)]
+    {
+        lean::EXTRA_IN_TEST.get().pin_all
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_PIN_ALL").is_some_and(|v| v == "1"))
+    }
+}
+
+/// Frames in a row a fault must have opened a block before it is pinned.
+fn pin_streak() -> u32 {
+    #[cfg(test)]
+    {
+        lean::EXTRA_IN_TEST.get().pin_streak
+    }
+    #[cfg(not(test))]
+    {
+        HOT_STREAK
+    }
+}
+
+/// Frames a block asked about too often is left alone for.
+const PIN_BAN_FRAMES: u32 = 30;
+
+/// For the tests: askings that found a pinned block, and blocks banned.
+#[cfg(test)]
+static PINS_SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Per block (a slot is its number modulo [`OPENED_SLOTS`]): in the lower 24 bits the frame (plus one) of the last asking that
+/// found it pinned, in the next 8 how many did in that frame, in the next 24 the frame (plus one) it is banned until, and
+/// in bit 56 whether its page had another view at the last fault that opened it.
+static PIN: [std::sync::atomic::AtomicU64; OPENED_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; OPENED_SLOTS];
+const PIN_ALIASED: u64 = 1 << 56;
+
+/// A frame number as the 24 bits of [`HOTRUN`].
+fn frame24(frame: u64) -> u32 {
+    frame.wrapping_add(1) as u32 & HOT_FRAME_MASK
+}
+
+/// Frames from `then` to `now` (both as [`frame24`]; a `then` in the future is a large number).
+fn frames_since(now: u32, then: u32) -> u32 {
+    now.wrapping_sub(then) & HOT_FRAME_MASK
+}
+
+/// The entry of [`HOTRUN`] after a fault opened a block in `frame`: as [`hot_after`], but a block that was hot keeps its
+/// streak across the frames a pin left it open (up to `pin` and two more).
+fn hot_after_pinned(old: u32, frame: u64, pin: u32) -> u32 {
+    if pin != 0 && old != 0 {
+        let (was, streak) = (old >> 8, old & 0xFF);
+        if streak >= pin_streak() && frames_since(frame24(frame), was) <= pin + 2 {
+            return frame24(frame) << 8 | streak;
+        }
+    }
+    hot_after(old, frame)
+}
+
+/// Whether an asking leaves `block` open, told written, for a pin of `pin` frames (and counts the asking).
+fn pinned(block: usize, frame: u64, pin: u32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let slot = block % OPENED_SLOTS;
+    let (hot, now) = (HOTRUN[slot].load(Relaxed), frame24(frame));
+    // A fault opened it in each of the last frames, the last within the time of a pin.
+    if hot == 0 || (hot & 0xFF) < pin_streak() || frames_since(now, hot >> 8) > pin {
+        return false;
+    }
+    let entry = PIN[slot].load(Relaxed);
+    if entry & PIN_ALIASED == 0 && !pin_all() {
+        return false;
+    }
+    let ban = (entry >> 32 & 0xFF_FFFF) as u32;
+    let until = frames_since(ban, now);
+    if ban != 0 && until != 0 && until < 1 << 23 {
+        return false;
+    }
+    let (at, n) = ((entry & 0xFF_FFFF) as u32, (entry >> 24 & 0xFF) as u32);
+    let n = if at == now { n + 1 } else { 1 };
+    if n > pin_notes() {
+        // Asked about too often: the compares cost more than the faults it saves. Guarded again, and left alone.
+        let ban = (now + PIN_BAN_FRAMES) & HOT_FRAME_MASK;
+        PIN[slot].store(entry & PIN_ALIASED | u64::from(ban) << 32, Relaxed);
+        faultstat::pinned(true);
+        #[cfg(test)]
+        PINS_SEEN[1].fetch_add(1, Relaxed);
+        return false;
+    }
+    PIN[slot].store(entry & !(0xFF_FFFF | 0xFF << 24) | u64::from(now) | u64::from(n) << 24, Relaxed);
+    faultstat::pinned(false);
+    #[cfg(test)]
+    PINS_SEEN[0].fetch_add(1, Relaxed);
+    true
+}
+
 /// What the guards know of the blocks, a bit each: read by anyone without a
 /// lock, changed only by whoever holds the block's stripe ([`Guards`]).
 struct Sets {
@@ -2193,10 +2342,18 @@ fn opened_block(block: usize, aliased: Option<bool>) {
         private::fault(aliased);
     }
     let watch2 = private::level() != 0;
-    if !hot_rest().is_zero() || watch2 {
+    let pin = pin_frames();
+    if pin != 0
+        && let Some(aliased) = aliased
+    {
+        let slot = &PIN[block % OPENED_SLOTS];
+        let old = slot.load(Relaxed);
+        slot.store(if aliased { old | PIN_ALIASED } else { old & !PIN_ALIASED }, Relaxed);
+    }
+    if !hot_rest().is_zero() || watch2 || pin != 0 {
         let slot = &HOTRUN[block % OPENED_SLOTS];
         let frame = crate::frame::current();
-        let entry = hot_after(slot.load(Relaxed), frame);
+        let entry = hot_after_pinned(slot.load(Relaxed), frame, pin);
         slot.store(entry, Relaxed);
         private::consider(block, entry, frame);
     }
@@ -2204,8 +2361,8 @@ fn opened_block(block: usize, aliased: Option<bool>) {
 
 /// Whether `block` is left open for now: the title has just written it.
 fn rests(block: usize, rest: std::time::Duration) -> bool {
-    let hot = hot_rest();
-    if rest.is_zero() && hot.is_zero() {
+    let (hot, pin) = (hot_rest(), pin_frames());
+    if rest.is_zero() && hot.is_zero() && pin == 0 {
         return false;
     }
     let at = OPENED[block % OPENED_SLOTS].load(std::sync::atomic::Ordering::Relaxed);
@@ -2217,6 +2374,7 @@ fn rests(block: usize, rest: std::time::Duration) -> bool {
         || (!hot.is_zero()
             && age < hot.as_nanos() as u64
             && hot_in(HOTRUN[block % OPENED_SLOTS].load(std::sync::atomic::Ordering::Relaxed), crate::frame::current()))
+        || (pin != 0 && pinned(block, crate::frame::current(), pin))
 }
 
 /// The guards' bookkeeping is one set of bits for all of title memory
@@ -4398,13 +4556,36 @@ pub(crate) fn install() {
             let (first, past) = lean::plan(block, frame);
             #[cfg(feature = "diagnostics")]
             let began = std::time::Instant::now();
+            // (`VICTORY_FAULT_WAIT`: with the stripe busy, a thread that wrote a block another thread is opening looks at
+            // the block, not at the stripe, and goes on when it is open.)
+            {
+                let stripe = stripe_of(block, shards());
+                if lean::wait_for_open(stripe, &STRIPE[stripe].0, || !PROTECTED.any(block, block + 1)) && writable(at) {
+                    #[cfg(feature = "diagnostics")]
+                    probe.waited(began.elapsed().as_nanos() as u64);
+                    probe.is(Kind::Seen);
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
             // (Let go again before the next look: the runtime wants the
             // guards to end a change.)
             let mut g = guards_to_open(first, past, false);
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
             let aliased_here = g.aliased.contains(block);
+            #[cfg(feature = "diagnostics")]
+            if aliased_here {
+                // (For the census of the faults by what the block is shown beside.)
+                if let Some(other) = crate::inplace::pages_of(block * BLOCK).into_iter().find(|at| at / BLOCK != block) {
+                    probe.partner(other);
+                }
+            }
             let opened = open(&mut g, first * BLOCK, past * BLOCK);
+            // (A thread that slept on the stripe for a block another thread opened meanwhile: the wait was real.)
+            #[cfg(feature = "diagnostics")]
+            if opened == 0 {
+                probe.waited(waited.as_nanos() as u64);
+            }
             if opened != 0 {
                 for opened_here in first..past {
                     opened_block(opened_here, Some(aliased_here && opened_here == block));
@@ -5803,6 +5984,66 @@ mod tests {
         drop_views(section, &[one, two], BLOCK);
     }
 
+    /// A fault opens `block` in `frame`, with or without another view, as `opened_block` notes it for a pin of `pin` frames.
+    fn fault_in(block: usize, frame: u64, pin: u32, aliased: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let slot = block % OPENED_SLOTS;
+        PIN[slot].store(if aliased { PIN[slot].load(Relaxed) | PIN_ALIASED } else { PIN[slot].load(Relaxed) & !PIN_ALIASED }, Relaxed);
+        HOTRUN[slot].store(hot_after_pinned(HOTRUN[slot].load(Relaxed), frame, pin), Relaxed);
+    }
+
+    #[test]
+    fn a_pin_leaves_a_hot_block_with_another_view_open_for_its_frames_and_bans_one_asked_about_too_often() {
+        use super::lean::{EXTRA_IN_TEST, Extra};
+        let on = Extra { pin_frames: 5, pin_streak: 3, pin_notes: 3, ..Extra::OFF };
+        EXTRA_IN_TEST.set(on);
+        // (Blocks no memory has, in slots no other test uses.)
+        let (a, b, c, d) = (0x7200_0011usize, 0x7200_0022usize, 0x7200_0033usize, 0x7200_0044usize);
+        // Never written by a fault: no.
+        assert!(!pinned(a, 100, 5));
+        // Opened by a fault in frames 98, 99, 100: hot, so it is left open for its frames and no longer; asked about
+        // three times in a frame, the fourth bans it.
+        for f in 98..=100 {
+            fault_in(a, f, 5, true);
+        }
+        assert!(pinned(a, 100, 5) && pinned(a, 100, 5) && pinned(a, 100, 5));
+        assert!(!pinned(a, 100, 5), "the fourth asking of the frame");
+        assert!(!pinned(a, 101, 5), "banned");
+        assert!(!pinned(a, 129, 5), "banned for 30 frames");
+        // The ban over, the block is not hot any more (no fault in 30 frames).
+        assert!(!pinned(a, 130, 5));
+        // A new frame counts anew: three askings each frame are all right.
+        for f in 98..=100 {
+            fault_in(b, f, 5, true);
+        }
+        for frame in 100..=105 {
+            assert!(pinned(b, frame, 5) && pinned(b, frame, 5) && pinned(b, frame, 5), "frame {frame}");
+        }
+        assert!(!pinned(b, 106, 5), "past its five frames");
+        // A fault at the end of the time keeps the streak: pinned again at once.
+        fault_in(b, 107, 5, true);
+        assert!(pinned(b, 107, 5));
+        // ... and one that comes later than that (a block the title stopped writing) does not.
+        fault_in(b, 130, 5, true);
+        assert!(!pinned(b, 130, 5));
+        // A block whose page has no other view is no business of this, but for `VICTORY_GUARD_PIN_ALL`.
+        for f in 98..=100 {
+            fault_in(c, f, 5, false);
+        }
+        assert!(!pinned(c, 100, 5));
+        EXTRA_IN_TEST.set(Extra { pin_all: true, ..on });
+        assert!(pinned(c, 100, 5));
+        // Not hot (two frames only): no.
+        EXTRA_IN_TEST.set(on);
+        fault_in(d, 99, 5, true);
+        fault_in(d, 100, 5, true);
+        assert!(!pinned(d, 100, 5));
+        // A pin of 0 frames is off: `rests` does not even look.
+        EXTRA_IN_TEST.set(Extra::OFF);
+        assert!(!rests(a, std::time::Duration::ZERO));
+        EXTRA_IN_TEST.set(Extra::OFF);
+    }
+
     /// A block the title has just written is not made read-only, and is told
     /// as written at each asking, at every view of it, until it has rested.
     #[test]
@@ -6569,6 +6810,40 @@ mod many_askers_tests {
         writes_to_views_are_not_lost_lean::<3, 12, 4>(0, MIXED, Lean { around: 3, spin_us: 5, batch: false, handoff_us: 200 });
     }
 
+    /// TITLE5: with the faults looking at their block in place of the busy stripe (`VICTORY_FAULT_WAIT`), in the modes of the
+    /// guards, with the writes to views through three addresses and blocks that rest: no write is lost.
+    #[test]
+    fn faults_that_wait_for_their_block_lose_no_write() {
+        use super::lean::{Extra, Lean};
+        for (shards, rest) in [(0, 0), (64, 0), (2, 50)] {
+            let extra = Extra { wait_us: 150, ..Extra::OFF };
+            writes_to_views_are_not_lost_extra::<3, 12, 4>(rest, shards, Lean::OFF, extra);
+            writes_to_views_are_not_lost_extra::<1, 12, 4>(rest, shards, Lean { around: 4, spin_us: 40, batch: true, handoff_us: 0 }, extra);
+        }
+        writes_to_views_are_not_lost_extra::<3, 12, 4>(0, MIXED, Lean::OFF, Extra { wait_us: 60, ..Extra::OFF });
+    }
+
+    /// TITLE5: blocks with another view left open for a number of frames and banned when asked about too often
+    /// (`VICTORY_GUARD_PIN`), in the modes of the guards and with the other switches that leave blocks open: every write
+    /// is told, and the pin was exercised.
+    #[test]
+    fn pinned_blocks_lose_no_write_and_are_pinned() {
+        use super::lean::{Extra, Lean};
+        let before = super::PINS_SEEN[0].load(std::sync::atomic::Ordering::Relaxed);
+        for (shards, rest) in [(0, 0), (64, 0), (2, 50)] {
+            // (A streak of one frame and a cap of 4 askings: in a test the frame does not move, the blocks are written often
+            // and asked about by many.)
+            let extra = Extra { pin_frames: 50, pin_streak: 1, pin_notes: 4, ..Extra::OFF };
+            writes_to_views_are_not_lost_extra::<3, 12, 4>(rest, shards, Lean::OFF, extra);
+            writes_to_views_are_not_lost_extra::<2, 12, 4>(rest, shards, Lean { around: 4, spin_us: 0, batch: true, handoff_us: 0 }, Extra { pin_all: true, wait_us: 100, ..extra });
+        }
+        writes_to_views_are_not_lost_extra::<3, 12, 4>(0, MIXED, Lean::OFF, Extra { pin_frames: 8, pin_streak: 1, pin_notes: 2, ..Extra::OFF });
+        assert!(
+            super::PINS_SEEN[0].load(std::sync::atomic::Ordering::Relaxed) > before,
+            "no asking found a pinned block: the pin was not exercised"
+        );
+    }
+
     /// The mode of the guards that changes with the round (and goes through the gate).
     const MIXED: usize = usize::MAX;
 
@@ -6580,7 +6855,13 @@ mod many_askers_tests {
         } else {
             super::lean::Lean::OFF
         };
-        writes_to_views_are_not_lost_lean::<VIEWS, 12, 3>(rest, mode, lean);
+        // (With the switches of TITLE5 as well: the faults that look at their block, and the pin.)
+        let extra = if lean_on {
+            super::lean::Extra { wait_us: 60, pin_frames: 40, pin_streak: 1, pin_notes: 3, pin_all: false }
+        } else {
+            super::lean::Extra::OFF
+        };
+        writes_to_views_are_not_lost_extra::<VIEWS, 12, 3>(rest, mode, lean, extra);
     }
 
     /// CI only (the `stress_guards` input of build.yml): a case of the tests above run again and again with varied
@@ -6697,6 +6978,16 @@ mod many_askers_tests {
         mode: usize,
         lean: super::lean::Lean,
     ) {
+        writes_to_views_are_not_lost_extra::<VIEWS, PAGES, SPAN>(rest, mode, lean, super::lean::Extra::OFF);
+    }
+
+    /// The same with the switches of TITLE5 (`VICTORY_FAULT_WAIT`, `VICTORY_GUARD_PIN`) as `extra` has them, in every thread.
+    fn writes_to_views_are_not_lost_extra<const VIEWS: usize, const PAGES: usize, const SPAN: usize>(
+        rest: u64,
+        mode: usize,
+        lean: super::lean::Lean,
+        extra: super::lean::Extra,
+    ) {
         tune(mode, 0);
         let rest = std::time::Duration::from_micros(rest);
         let threads = THREADS_IN_TEST.get();
@@ -6729,6 +7020,7 @@ mod many_askers_tests {
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
                     super::lean::LEAN_IN_TEST.set(lean);
+                    super::lean::EXTRA_IN_TEST.set(extra);
                     // (Only the views of this test: the blocks beside them are other tests', under other locks.)
                     super::lean::OWN_IN_TEST.with(|own| *own.borrow_mut() = all.iter().map(|&at| (at / PAGE, at / PAGE + PAGES)).collect());
                     let mut last = [0u64; VIEWS];
@@ -6764,6 +7056,7 @@ mod many_askers_tests {
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
                     super::lean::LEAN_IN_TEST.set(lean);
+                    super::lean::EXTRA_IN_TEST.set(extra);
                     // (Only the views of this test: the blocks beside them are other tests', under other locks.)
                     super::lean::OWN_IN_TEST.with(|own| *own.borrow_mut() = all.iter().map(|&at| (at / PAGE, at / PAGE + PAGES)).collect());
                     let mut last = [[0u64; PAGES]; VIEWS];

@@ -29,6 +29,7 @@ mod asked;
 mod changes;
 pub mod defaults;
 mod degrade;
+mod room;
 pub mod lockstat;
 #[cfg(windows)]
 mod claims;

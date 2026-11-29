@@ -24,12 +24,14 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod cut;
 mod current;
 use current::Current;
 mod overlap;
 mod own;
 pub(crate) mod patch;
 mod promote;
+mod small;
 mod snap;
 pub(crate) mod zero;
 #[cfg(test)]
@@ -452,6 +454,8 @@ fn card_limits() -> (u64, u64) {
             vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
             card_buffers_max_mb = max_bytes >> 20,
+            card_small_mb = small::limits().most >> 20,
+            card_small_below_kb = small::limits().below >> 10,
             "card buffer limits"
         );
         (min_bytes, max_bytes)
@@ -524,7 +528,19 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    let kept = card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed));
+    // (The bytes the small budget holds are not in the cap's: `VICTORY_CARD_SMALL_MB`, `small.rs`. Off, `small::held()` is
+    // 0 and the room is what it was.)
+    let small_held = small::held();
+    let kept = small::kept_room(
+        card_limits().1,
+        SEEN,
+        CARD_BYTES[0]
+            .load(Ordering::Relaxed)
+            .saturating_sub(small_held),
+        CARD_REFUSED[1].load(Ordering::Relaxed),
+        small_held,
+        small::limits(),
+    );
     // (The big ones' too, until one comes: the small ones used up all of the
     // rest before it did.)
     if big_first() {
@@ -606,6 +622,10 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (buffer, _) = host.shared_buffer(size)?;
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+    // (Counted out of the budget its size says when it is dropped.)
+    if small::budget_of(size, small::limits()) == small::Budget::Small {
+        small::counted(size);
+    }
     Some(buffer)
 }
 
@@ -645,8 +665,12 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
     let hundredths = copy_line(size, card_room_kept_on(), big_first());
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
+    // (And, while the layer's budget is lowered, `crate::room`: nothing new that takes the card past it. The buffer is
+    // served from its copy in the PC's memory, which the card reads over the bus.)
+    let memory = host.video_memory();
+    if let Some([budget, used, ..]) = memory
+        && (used + size > budget / 100 * hundredths
+            || crate::room::denies(memory, size, crate::room::Kind::CardCopy))
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
@@ -673,19 +697,53 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
+    // Small copies count against a budget of their own with `VICTORY_CARD_SMALL_MB` (`small.rs`); off, every copy is of the
+    // cap's and `general_held` is what it was.
+    let limits = small::limits();
+    let budget = small::budget_of(size, limits);
+    let is_small = budget == small::Budget::Small;
     let held = CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    if !within_cap(held, size, most) {
+    let small_held = if is_small {
+        small::counted(size)
+    } else {
+        small::held()
+    };
+    let general_held = if is_small {
+        0
+    } else {
+        held.saturating_sub(small_held)
+    };
+    // (Off, the very check that was here before.)
+    let admitted = if limits.most == 0 {
+        within_cap(held, size, most)
+    } else {
+        small::admit(size, general_held, small_held, most, big_copy(), limits)
+    };
+    if !admitted {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        if is_small {
+            small::left(size);
+        }
         // Said: with no line, a buffer left in the PC's memory by the cap
         // looks like any other (the first 16, then every 64th).
         CARD_LEFT[0].fetch_add(size, Ordering::Relaxed);
         let n = CARD_CAPPED.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 16 || n.is_multiple_of(64) {
+            let (held_mb, most_mb) = if is_small {
+                (small_held >> 20, limits.most >> 20)
+            } else {
+                (held >> 20, most >> 20)
+            };
             tracing::info!(
-                "no card copy for a title buffer of {} KiB: the copies made hold {} MB of at most {} MB; {} buffers turned down by the limit so far, frame {}",
+                "no card copy for a title buffer of {} KiB: the copies made hold {} MB of at most {} MB{}; {} buffers turned down by the limit so far, frame {}",
                 size >> 10,
-                held >> 20,
-                most >> 20,
+                held_mb,
+                most_mb,
+                if is_small {
+                    " (the small buffers' budget, VICTORY_CARD_SMALL_MB)"
+                } else {
+                    ""
+                },
                 n,
                 crate::frame::current()
             );
@@ -695,8 +753,25 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        if is_small {
+            small::left(size);
+        }
     } else if size >= big_copy() {
         CARD_BIG[0].fetch_add(size, Ordering::Relaxed);
+    } else if is_small {
+        // (The first 8, then every 256th.)
+        small::made();
+        let (n, held_now) = small::stats();
+        if n <= 8 || n.is_multiple_of(256) {
+            tracing::info!(
+                "card copy of a small title buffer ({} KiB) under its own budget: {} copies so far, {} MB held of {} MB (VICTORY_CARD_SMALL_MB), frame {}",
+                size >> 10,
+                n,
+                held_now >> 20,
+                limits.most >> 20,
+                crate::frame::current()
+            );
+        }
     }
     buffer
 }
@@ -3274,6 +3349,9 @@ impl Drop for Shadow {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                if small::budget_of(card.size, small::limits()) == small::Budget::Small {
+                    small::left(card.size);
+                }
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -6499,7 +6577,8 @@ impl Shadow {
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
-        if crate::watch::light() {
+        // (A piece of a span cut for the threads, `VICTORY_REFRESH_PIECES`, leaves it to the note of its span: `cut`.)
+        if crate::watch::light() && !cut::noted(from, to, now) {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
             ranged[0] = (from, to, now);

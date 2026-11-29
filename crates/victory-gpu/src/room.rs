@@ -1,0 +1,695 @@
+//! What the layer does when the card has no room for what it asks (VRAM2).
+//!
+//! `fix/hang1-vram` (`crate::degrade`) made the waits for new card memory end: a title thread no longer stands for
+//! 30 s in a `MakeResident` that does not come back. What it left alone is the cause: the layer still counts a
+//! budget the system will not honour, keeps asking for memory against it, and every request that runs out is the
+//! title's frame lost for the bound. Run G35-2 (the texture queue's line at 97 % with the card's other users on top)
+//! sat at 7,018 of 7,094 MB with `MakeResident` calls of 380 ms.
+//!
+//! This module closes that loop. It holds a governor of the budget the layer counts against:
+//! - what tells it the card is in trouble ([`distress`]): a wait for new memory that ran out (the bound of
+//!   `crate::degrade`), a `MakeResident` that took [`SLOW_MS`] or more. The system's own budget notifications
+//!   (`RegisterVideoMemoryBudgetChangeNotificationEvent`, `crate::vram`'s `os::start`) are read as well: they say
+//!   when room came back ([`budget_event`]), which closes the breakers at once instead of at their next probe;
+//! - what it does ([`Governor::distress`]): the budget the layer counts ([`govern`], what `Host::video_memory`
+//!   answers) is lowered by a step (3 % of it, 128 MB at least, at most once a second, 25 % in all). Everything
+//!   that decides by that number then degrades by the rules it already has: textures get fewer levels (the tail of
+//!   the chain and no more, `resource::level_cap_within`; the tail zone moves with the budget, [`backoff`], so a
+//!   texture is blurred, not black), host copies of textures the title fills go by the least recently used first
+//!   (`resource::let_go_idle`, asked at once: [`take_sweep_now`]), empty blocks and wholly free heaps of tiles go back
+//!   ([`distressed`]), card copies of title buffers are not made (the buffer is served from its copy in the PC's
+//!   memory, which the card reads over the bus: slower, alive), new heaps and blocks are not made past the lowered
+//!   budget ([`denies`]), and the heaps of tiles are asked to be moved first when the system must move memory
+//!   (`SetResidencyPriority`, `crate::tiles::set_priority`);
+//! - how it ends ([`Governor::tick`]): 20 s without distress and the budget is given back, 128 MB every 5 s.
+//!
+//! While there is room none of it runs: no distress, no back-off, the number is the system's and every decision is
+//! the one it was (`VICTORY_ROOM_GOVERN=0` switches the governor off altogether).
+//!
+//! Two switches make the starvation on purpose, for the pilot: `VICTORY_VRAM_CLAMP_MB` (a budget of that many
+//! megabytes in every place the layer reads it, [`clamped`]: the accounting is starved, the system is not) and
+//! `VICTORY_VRAM_HOG_MB` (that much device memory held by us at maximum priority, which the system really lacks:
+//! another application's share).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+const MB: u64 = 1 << 20;
+
+/// A `MakeResident` (or the batch it joined) that took this long is a card in trouble although it came back in time.
+pub(crate) const SLOW_MS: u64 = 300;
+/// The least a step takes of the budget, in bytes.
+const STEP_MIN: u64 = 128 * MB;
+/// A step, in percent of the budget.
+const STEP_PCT: u64 = 3;
+/// The most the budget is lowered by, in percent of it.
+const MOST_PCT: u64 = 25;
+/// Steps are at least this far apart (ms): the effects of one are seen before the next.
+const SPACING_MS: u64 = 1000;
+/// Without distress for this long (ms) the budget starts to be given back.
+const CALM_MS: u64 = 20_000;
+/// A step back every this many ms, of [`DECAY_BYTES`].
+const DECAY_MS: u64 = 5_000;
+const DECAY_BYTES: u64 = 128 * MB;
+/// While lowered, nothing new is made that would take the card past this share of the lowered budget.
+const DENY_PCT: u64 = 99;
+
+/// Whether the governor runs (`VICTORY_ROOM_GOVERN=0`: not; on by default: it does nothing while no wait ran out).
+pub(crate) fn governing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOM_GOVERN").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_VRAM_CLAMP_MB`: the budget, in bytes, the layer reads in every place, if it is lower than the system's.
+fn clamp_bytes() -> Option<u64> {
+    static CLAMP: OnceLock<Option<u64>> = OnceLock::new();
+    *CLAMP.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_CLAMP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb * MB)
+    })
+}
+
+/// `budget` as the layer reads it: the system's, or `VICTORY_VRAM_CLAMP_MB` if that is lower. Also what the
+/// governor's steps are a share of.
+pub(crate) fn clamped(budget: u64) -> u64 {
+    let budget = clamp_with(budget, clamp_bytes());
+    BUDGET.store(budget, Relaxed);
+    budget
+}
+
+fn clamp_with(budget: u64, clamp: Option<u64>) -> u64 {
+    clamp.map_or(budget, |c| budget.min(c))
+}
+
+/// `VICTORY_VRAM_HOG_MB`: device memory held from the start, in megabytes (0, the default: none).
+pub(crate) fn hog_mb() -> u64 {
+    static VALUE: OnceLock<u64> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_HOG_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(16 * 1024)
+    })
+}
+
+/// Why the card is said to be in trouble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// A wait for new memory ran out (`crate::degrade`).
+    WaitRanOut = 0,
+    /// A `MakeResident` came back, but after [`SLOW_MS`].
+    SlowResident = 1,
+}
+
+impl Cause {
+    fn name(self) -> &'static str {
+        match self {
+            Cause::WaitRanOut => "a wait for new card memory ran out",
+            Cause::SlowResident => "making memory resident took too long",
+        }
+    }
+}
+
+/// What the layer refused to make for lack of room, and from which place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A card copy of a title buffer or window (the PC's copy serves).
+    CardCopy = 0,
+    /// A heap of tiles for texture levels.
+    TileHeap = 1,
+}
+
+/// A change of the back-off, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+}
+
+/// The back-off and when it moves. Times are milliseconds of whatever clock the caller keeps.
+#[derive(Debug)]
+pub(crate) struct Governor {
+    backoff: u64,
+    last_distress: Option<u64>,
+    last_step: Option<u64>,
+    last_decay: Option<u64>,
+}
+
+impl Governor {
+    pub(crate) const fn new() -> Governor {
+        Governor {
+            backoff: 0,
+            last_distress: None,
+            last_step: None,
+            last_decay: None,
+        }
+    }
+
+    /// Bytes of the budget not counted now.
+    #[cfg(test)]
+    pub(crate) fn backoff(&self) -> u64 {
+        self.backoff
+    }
+
+    /// The card is in trouble at `now`, with `budget` bytes of budget: a step down, if one is due.
+    pub(crate) fn distress(&mut self, now: u64, budget: u64) -> Option<Change> {
+        self.last_distress = Some(now);
+        if self.last_step.is_some_and(|at| now < at + SPACING_MS) {
+            return None;
+        }
+        let step = (budget / 100 * STEP_PCT).max(STEP_MIN);
+        let most = budget / 100 * MOST_PCT;
+        let to = self.backoff.saturating_add(step).min(most);
+        self.last_step = Some(now);
+        if to <= self.backoff {
+            return None;
+        }
+        let from = std::mem::replace(&mut self.backoff, to);
+        // The calm is counted from the step too, not only from the distress (a step is a change to wait on).
+        Some(Change { from, to })
+    }
+
+    /// Time passes: a step back after [`CALM_MS`] without distress, then one every [`DECAY_MS`].
+    pub(crate) fn tick(&mut self, now: u64) -> Option<Change> {
+        if self.backoff == 0 {
+            return None;
+        }
+        if self.last_distress.is_some_and(|at| now < at + CALM_MS) {
+            return None;
+        }
+        if self.last_decay.is_some_and(|at| now < at + DECAY_MS) {
+            return None;
+        }
+        self.last_decay = Some(now);
+        let from = self.backoff;
+        self.backoff = from.saturating_sub(DECAY_BYTES);
+        Some(Change {
+            from,
+            to: self.backoff,
+        })
+    }
+}
+
+/// `budget` less `backoff` (never by more than [`MOST_PCT`] of it).
+pub(crate) fn govern_with(budget: u64, backoff: u64) -> u64 {
+    budget - backoff.min(budget / 100 * MOST_PCT)
+}
+
+/// Whether something new of `bytes` would take the card, using `used` of a lowered budget of `budget`, past
+/// [`DENY_PCT`] of it.
+pub(crate) fn denies_for(budget: u64, used: u64, bytes: u64) -> bool {
+    used.saturating_add(bytes) > budget / 100 * DENY_PCT
+}
+
+static GOV: Mutex<Governor> = Mutex::new(Governor::new());
+/// [`Governor::backoff`], for the readers that take no lock.
+static BACKOFF: AtomicU64 = AtomicU64::new(0);
+/// The budget the layer last read from the system (clamped), for the steps.
+static BUDGET: AtomicU64 = AtomicU64::new(0);
+/// Room that the free-room figure of the last budget notification left, to see it grow.
+static FREE: AtomicU64 = AtomicU64::new(0);
+/// The back-off went from none to some or the other way: the priorities of the heaps are to be set again.
+static PRIORITY_CHANGED: AtomicBool = AtomicBool::new(false);
+/// A step down was taken: the sweep of what nothing needs runs at once, not at its second.
+static SWEEP_NOW: AtomicBool = AtomicBool::new(false);
+
+static CAUSES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static STEPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PEAK: AtomicU64 = AtomicU64::new(0);
+static DENIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static EVENTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// What had no memory at all although asked for (no PC copy of a title buffer, no unordered-access buffer):
+/// kept by the places that say it.
+static NONE_MADE: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// The back-off now, in bytes.
+pub(crate) fn backoff() -> u64 {
+    BACKOFF.load(Relaxed)
+}
+
+/// Whether the budget is lowered now.
+pub(crate) fn distressed() -> bool {
+    backoff() != 0
+}
+
+/// The budget the layer counts: `budget` less the back-off.
+pub(crate) fn govern(budget: u64) -> u64 {
+    let backoff = backoff();
+    if backoff == 0 {
+        return budget;
+    }
+    govern_with(budget, backoff)
+}
+
+/// The card is in trouble for `cause`.
+pub(crate) fn distress(cause: Cause) {
+    if !governing() {
+        return;
+    }
+    CAUSES[cause as usize].fetch_add(1, Relaxed);
+    let budget = BUDGET.load(Relaxed);
+    if budget == 0 {
+        return;
+    }
+    let change = GOV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .distress(now_ms(), budget);
+    if let Some(change) = change {
+        applied(change, Some(cause), budget);
+    }
+}
+
+/// Once a second, from the sweep: the back-off goes back with the calm.
+pub(crate) fn tick() {
+    if backoff() == 0 {
+        return;
+    }
+    let change = match GOV.try_lock() {
+        Ok(mut g) => g.tick(now_ms()),
+        Err(_) => None,
+    };
+    if let Some(change) = change {
+        applied(change, None, BUDGET.load(Relaxed));
+    }
+}
+
+fn applied(change: Change, cause: Option<Cause>, budget: u64) {
+    BACKOFF.store(change.to, Relaxed);
+    PEAK.fetch_max(change.to, Relaxed);
+    if (change.from == 0) != (change.to == 0) {
+        PRIORITY_CHANGED.store(true, Relaxed);
+    }
+    if change.to > change.from {
+        STEPS[0].fetch_add(1, Relaxed);
+        SWEEP_NOW.store(true, Relaxed);
+    } else {
+        STEPS[1].fetch_add(1, Relaxed);
+    }
+    match cause {
+        Some(cause) => tracing::warn!(
+            "vram room: {} (frame {}): the layer now counts {} MB less of the card's budget of {} MB (was {} MB less; at most {} MB, \
+             given back after {} s without trouble): textures keep the tail of their levels, the least recently used host copies go, \
+             no new card copies, heaps or blocks past the lowered budget (VICTORY_ROOM_GOVERN=0: off)",
+            cause.name(),
+            crate::frame::current(),
+            change.to / MB,
+            budget / MB,
+            change.from / MB,
+            budget / 100 * MOST_PCT / MB,
+            CALM_MS / 1000,
+        ),
+        None => tracing::info!(
+            "vram room: calm: the layer counts {} MB less of the card's budget of {} MB (was {} MB less)",
+            change.to / MB,
+            budget / MB,
+            change.from / MB,
+        ),
+    }
+}
+
+/// `true` once after a step down: the sweep runs now.
+pub(crate) fn take_sweep_now() -> bool {
+    SWEEP_NOW.swap(false, Relaxed)
+}
+
+/// `Some(lowered)` once after the back-off began or ended: the priorities of the tile heaps are to be set again.
+pub(crate) fn take_priority_change() -> Option<bool> {
+    PRIORITY_CHANGED
+        .swap(false, Relaxed)
+        .then(distressed)
+}
+
+/// Whether something new of `bytes` is refused: the budget is lowered and the card, counted as `memory`
+/// ([`crate::host::Host::video_memory`]'s answer, the lowered budget and the use), has no room for it. While the
+/// budget is not lowered: never.
+pub(crate) fn denies(memory: Option<[u64; 4]>, bytes: u64, kind: Kind) -> bool {
+    if !distressed() {
+        return false;
+    }
+    let Some([budget, used, ..]) = memory else {
+        return false;
+    };
+    let deny = denies_for(budget, used, bytes);
+    if deny {
+        DENIED[kind as usize].fetch_add(1, Relaxed);
+    }
+    deny
+}
+
+/// Something asked for could not be made at all (no PC copy of a title buffer): counted for the line.
+pub(crate) fn none_made() {
+    NONE_MADE.fetch_add(1, Relaxed);
+}
+
+/// A budget notification of the system said the card has `budget` and `used` bytes now: room that came back
+/// closes the breakers of the waits for new memory at once.
+pub(crate) fn budget_event(budget: u64, used: u64) {
+    EVENTS[0].fetch_add(1, Relaxed);
+    let free = budget.saturating_sub(used);
+    let before = FREE.swap(free, Relaxed);
+    if free >= before.saturating_add(64 * MB) {
+        EVENTS[1].fetch_add(1, Relaxed);
+        crate::degrade::room_arrived();
+    }
+}
+
+/// For the vram line: the state and the counts.
+pub(crate) fn line() -> String {
+    let (ran_out, refused) = crate::degrade::room_totals();
+    format!(
+        "vram room (VICTORY_ROOM_GOVERN={}): the layer counts {} MB less of the card's budget (peak {} MB; {} steps down, {} back); \
+         trouble seen: {} waits ran out, {} slow MakeResident; waits for new memory that ran out {} and refused at once {} since the start; \
+         refused for lack of room: {} card copies of title buffers, {} heaps of tiles; {} title buffers or unordered-access buffers \
+         with no memory at all; the system's budget notifications {} ({} with room that came back){}{}",
+        u8::from(governing()),
+        backoff() / MB,
+        PEAK.load(Relaxed) / MB,
+        STEPS[0].load(Relaxed),
+        STEPS[1].load(Relaxed),
+        CAUSES[0].load(Relaxed),
+        CAUSES[1].load(Relaxed),
+        ran_out,
+        refused,
+        DENIED[0].load(Relaxed),
+        DENIED[1].load(Relaxed),
+        NONE_MADE.load(Relaxed),
+        EVENTS[0].load(Relaxed),
+        EVENTS[1].load(Relaxed),
+        clamp_bytes().map_or(String::new(), |c| format!("; the budget is clamped to {} MB (VICTORY_VRAM_CLAMP_MB)", c / MB)),
+        match hog_mb() {
+            0 => String::new(),
+            mb => format!("; {mb} MB held by us as another application's share (VICTORY_VRAM_HOG_MB)"),
+        },
+    )
+}
+
+/// Starts what runs beside the layer, once (from the sweep: the host exists then): the system's budget
+/// notifications, and the memory held for `VICTORY_VRAM_HOG_MB`.
+#[cfg(windows)]
+pub(crate) fn start() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.load(Relaxed) {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if DONE.swap(true, Relaxed) {
+        return;
+    }
+    crate::vram::watch_budget(host);
+    let mb = hog_mb();
+    if mb != 0 {
+        hold(host, mb);
+    }
+}
+
+/// The memory `VICTORY_VRAM_HOG_MB` holds: 64 MB buffers of the card's own memory at maximum priority, kept to the
+/// end of the process.
+#[cfg(windows)]
+fn hold(host: &crate::host::Host, mb: u64) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    struct Held(#[allow(dead_code)] ID3D12Resource);
+    // SAFETY: D3D12 objects are free-threaded; nothing reads it.
+    unsafe impl Send for Held {}
+    static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+    const CHUNK: u64 = 64 * MB;
+    let mut made = 0u64;
+    while made < mb * MB {
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a device-local buffer.
+        let result = unsafe {
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: CHUNK,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        };
+        let Some(buffer) = result.ok().and(buffer) else {
+            tracing::warn!(
+                "VICTORY_VRAM_HOG_MB: the system refused the {}th 64 MB (held {} MB)",
+                made / CHUNK + 1,
+                made / MB
+            );
+            break;
+        };
+        crate::vram::set_priority(&host.device, &buffer, D3D12_RESIDENCY_PRIORITY_MAXIMUM);
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).push(Held(buffer));
+        made += CHUNK;
+    }
+    tracing::info!(
+        "VICTORY_VRAM_HOG_MB: {} MB of the card's memory held at maximum priority, as another application's share",
+        made / MB
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUDGET_7G: u64 = 7094 * MB;
+
+    /// While nothing is wrong the governor does nothing: no step, the budget is the system's, nothing is refused.
+    #[test]
+    fn with_room_the_budget_is_the_systems_and_nothing_is_refused() {
+        let mut g = Governor::new();
+        for second in 0..600 {
+            assert_eq!(g.tick(second * 1000), None);
+        }
+        assert_eq!(g.backoff(), 0);
+        assert_eq!(govern_with(BUDGET_7G, g.backoff()), BUDGET_7G);
+        // (`denies` asks the back-off first: with none it is no, whatever the use.)
+        assert!(!denies(Some([BUDGET_7G, BUDGET_7G * 2, 0, 0]), 64 << 10, Kind::CardCopy));
+        assert!(!distressed());
+        assert_eq!(govern(BUDGET_7G), BUDGET_7G);
+    }
+
+    #[test]
+    fn trouble_lowers_the_budget_a_step_at_most_once_a_second_and_never_past_a_quarter() {
+        let mut g = Governor::new();
+        // The first distress: 3 % of 7,094 MB.
+        let first = g.distress(10_000, BUDGET_7G).expect("a step");
+        assert_eq!(first.from, 0);
+        assert_eq!(first.to, BUDGET_7G / 100 * 3);
+        // Within the second: no second step, however many waits ran out.
+        for ms in 10_001..10_999 {
+            assert_eq!(g.distress(ms, BUDGET_7G), None);
+        }
+        let second = g.distress(11_000, BUDGET_7G).expect("the next step");
+        assert_eq!(second.from, first.to);
+        // A long storm: the back-off stops at a quarter of the budget.
+        let mut now = 12_000;
+        for _ in 0..100 {
+            g.distress(now, BUDGET_7G);
+            now += 1000;
+        }
+        assert_eq!(g.backoff(), BUDGET_7G / 100 * 25);
+        assert!(govern_with(BUDGET_7G, g.backoff()) >= BUDGET_7G / 100 * 75);
+        // A small budget still takes a whole step (128 MB at least).
+        let mut small = Governor::new();
+        assert_eq!(small.distress(0, 2048 * MB).unwrap().to, 128 * MB);
+    }
+
+    #[test]
+    fn calm_gives_the_budget_back_in_steps_and_trouble_again_stops_it() {
+        let mut g = Governor::new();
+        g.distress(0, BUDGET_7G);
+        g.distress(1000, BUDGET_7G);
+        g.distress(2000, BUDGET_7G);
+        let lowered = g.backoff();
+        assert!(lowered > 3 * 128 * MB);
+        // 20 s from the last trouble nothing moves; then a step back every 5 s, to nothing.
+        assert_eq!(g.tick(21_999), None);
+        let back = g.tick(22_000).expect("the first step back");
+        assert_eq!(back.from, lowered);
+        assert_eq!(g.tick(24_999), None);
+        assert!(g.tick(27_000).is_some());
+        let mut now = 27_000;
+        while g.backoff() != 0 {
+            now += 5_000;
+            assert!(g.tick(now).is_some());
+            assert!(now < 100_000, "it ends");
+        }
+        // Trouble in the middle of the giving back holds it again.
+        g.distress(200_000, BUDGET_7G);
+        g.distress(201_000, BUDGET_7G);
+        let held = g.backoff();
+        assert_eq!(g.tick(210_000), None);
+        assert_eq!(g.backoff(), held);
+    }
+
+    /// The simulated card of the pilot's starvation: a budget the system holds to, a request that gives memory or
+    /// not, a budget that drops under the process. A thread that asks never waits past the bound, the governor ends
+    /// the starvation by itself, and what was made is what was asked.
+    struct SimCard {
+        budget: u64,
+        used: u64,
+    }
+
+    impl SimCard {
+        /// The system's answer to a request of `bytes` that may wait `bound_ms`: `Ok(waited_ms)` or the time it
+        /// ran out at.
+        fn ask(&mut self, bytes: u64, bound_ms: u64) -> Result<u64, u64> {
+            if self.used + bytes <= self.budget {
+                self.used += bytes;
+                Ok(2)
+            } else {
+                // The system demotes other memory and does not make the room within the bound.
+                Err(bound_ms)
+            }
+        }
+    }
+
+    #[test]
+    fn a_starved_card_degrades_by_steps_and_no_ask_waits_past_its_bound() {
+        const BOUND_MS: u64 = 500;
+        let mut card = SimCard {
+            budget: BUDGET_7G,
+            used: BUDGET_7G - (256 << 10),
+        };
+        let mut g = Governor::new();
+        let mut now = 0u64;
+        let mut lost_ms = 0u64;
+        let mut refused_by_layer = 0u64;
+        let mut made_copies = 0u64;
+        // 600 asks of a 64 KiB title buffer's copy, 5 ms apart, the card full after four.
+        for _ in 0..600 {
+            now += 5;
+            let layer_budget = govern_with(BUDGET_7G, g.backoff());
+            // The layer's own line first: with the budget lowered the copy is not asked for.
+            if g.backoff() != 0 && denies_for(layer_budget, card.used, 64 << 10) {
+                refused_by_layer += 1;
+                continue;
+            }
+            match card.ask(64 << 10, BOUND_MS) {
+                Ok(ms) => {
+                    now += ms;
+                    made_copies += 1;
+                }
+                Err(ms) => {
+                    now += ms;
+                    lost_ms += ms;
+                    g.distress(now, BUDGET_7G);
+                }
+            }
+        }
+        // Four copies fit; the fifth ask lost its bound once, and the governor's first step held the 595 others off:
+        // the loss is one bound, not 596 of them.
+        assert_eq!(made_copies, 4);
+        assert_eq!(lost_ms, BOUND_MS, "lost {lost_ms} ms");
+        assert_eq!(refused_by_layer, 595);
+        assert!(g.backoff() > 0);
+    }
+
+    #[test]
+    fn a_budget_that_drops_under_the_process_is_followed_and_what_was_made_stays_whole() {
+        // The system takes 1.5 GB of the budget away (another application): the use is over it at once.
+        let mut card = SimCard {
+            budget: BUDGET_7G,
+            used: 6000 * MB,
+        };
+        let mut g = Governor::new();
+        // A title buffer with the bytes the title wrote, the PC's side of its copy.
+        let host: Vec<u8> = (0..64u32 << 10).map(|i| (i * 31 % 251) as u8).collect();
+        card.budget = BUDGET_7G - 1536 * MB;
+        // The card copy is asked for: the system gives nothing past its budget.
+        let asked = card.ask(64 << 10, 500);
+        // (6,000 MB of 5,558 MB: over.)
+        assert!(asked.is_err());
+        let change = g.distress(1_000, card.budget);
+        assert!(change.is_some());
+        // With no card copy the shader reads the PC's side: the same bytes the title wrote, not an empty or older
+        // copy. (The copy is a function of what was written, so a missing card side changes where it is read from.)
+        let card_copy: Option<Vec<u8>> = None;
+        let seen: &[u8] = card_copy.as_deref().unwrap_or(&host);
+        assert_eq!(seen, &host[..]);
+        // The system gives the room back (the other application left): the next notification says so, and the
+        // budget is the system's again after the calm.
+        card.budget = BUDGET_7G;
+        let mut now = 1_000;
+        while g.backoff() != 0 {
+            now += 1_000;
+            g.tick(now);
+            assert!(now < 200_000);
+        }
+        assert_eq!(govern_with(card.budget, g.backoff()), BUDGET_7G);
+    }
+
+    #[test]
+    fn what_is_refused_is_what_would_take_the_card_past_the_lowered_budget() {
+        let lowered = govern_with(BUDGET_7G, 300 * MB);
+        assert_eq!(lowered, BUDGET_7G - 300 * MB);
+        let share = lowered / 100 * DENY_PCT;
+        assert!(!denies_for(lowered, share - (64 << 10), 64 << 10));
+        assert!(denies_for(lowered, share, 64 << 10));
+        assert!(denies_for(lowered, lowered * 2, 0));
+        // The back-off never takes more than the quarter, whatever the number says.
+        assert_eq!(govern_with(1000 * MB, 5000 * MB), 750 * MB);
+    }
+
+    #[test]
+    fn the_clamp_only_lowers() {
+        assert_eq!(clamp_with(7094 * MB, Some(6144 * MB)), 6144 * MB);
+        assert_eq!(clamp_with(5000 * MB, Some(6144 * MB)), 5000 * MB);
+        assert_eq!(clamp_with(7094 * MB, None), 7094 * MB);
+    }
+
+    #[test]
+    fn room_that_comes_back_in_a_notification_is_seen_once() {
+        // Room: 100 MB, then 100 again (nothing new), then 400 (room came back).
+        budget_event(7000 * MB, 6900 * MB);
+        let before = EVENTS[1].load(Relaxed);
+        budget_event(7000 * MB, 6900 * MB);
+        assert_eq!(EVENTS[1].load(Relaxed), before);
+        budget_event(7000 * MB, 6600 * MB);
+        assert_eq!(EVENTS[1].load(Relaxed), before + 1);
+    }
+
+    /// The tail zone moves with the back-off, so that a texture short of room is blurred and not black.
+    #[test]
+    fn the_tail_zone_follows_the_lowered_budget() {
+        // The card as it is, 6,300 MB in use of 7,094. Line at 80 %: 5,675 MB, so 625 MB past it.
+        let used = 6300 * MB;
+        let line = |budget: u64| (budget / 100 * 80) as i64 - used as i64;
+        let floor = crate::resource::tail_floor_for(1024, Some(BUDGET_7G), 80, 0);
+        assert_eq!(crate::resource::level_cap_within(line(BUDGET_7G), floor), 64 << 10);
+        // With the budget lowered by 700 MB the line is 560 MB further down; without the floor's shift the same card
+        // would be past the tail (no level: black).
+        let backoff = 700 * MB;
+        let lowered = govern_with(BUDGET_7G, backoff);
+        let floor_lowered = crate::resource::tail_floor_for(1024, Some(lowered), 80, backoff);
+        assert_eq!(crate::resource::level_cap_within(line(lowered), floor_lowered), 64 << 10);
+        let floor_unshifted = crate::resource::tail_floor_for(1024, Some(lowered), 80, 0);
+        assert!(floor_lowered < floor_unshifted);
+    }
+}

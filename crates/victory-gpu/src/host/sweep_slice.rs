@@ -267,6 +267,100 @@ impl Real {
     }
 }
 
+/// What one step of a round does, one call each: the calls `sweep()` makes, as a table of operations so that a test can see
+/// the order of them (the sliced path once left out `heat::poke` and `sweep_dead`, which `sweep()` calls between its parts).
+pub(super) trait World {
+    fn census(&mut self);
+    fn pool(&mut self);
+    fn library(&mut self);
+    /// A part of the windows of title memory, after the cursor; true when the end of the table was reached.
+    fn shadow_part(&mut self) -> bool;
+    /// What `sweep()` does right after the windows (starts the heat thread if it is on).
+    fn heat_poke(&mut self);
+    fn staging_part(&mut self) -> bool;
+    fn resource_part(&mut self) -> bool;
+    /// The dead textures' host copies (`VICTORY_TEXTURE_DEAD_SWEEP`), which `sweep()` calls before the compaction.
+    fn sweep_dead(&mut self);
+    fn compact(&mut self);
+}
+
+/// One call of `step` (0..[`STEPS`]) of a round on `world`; true when the step is over.
+pub(super) fn run_step(world: &mut impl World, step: usize) -> bool {
+    match step {
+        0 => {
+            world.census();
+            true
+        }
+        1 => {
+            world.pool();
+            true
+        }
+        2 => {
+            world.library();
+            true
+        }
+        3 => {
+            let done = world.shadow_part();
+            if done {
+                world.heat_poke();
+            }
+            done
+        }
+        4 => world.staging_part(),
+        5 => world.resource_part(),
+        _ => {
+            world.sweep_dead();
+            world.compact();
+            true
+        }
+    }
+}
+
+#[cfg(windows)]
+impl World for Real {
+    fn census(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        crate::book::check();
+        crate::residency::refresh();
+    }
+
+    fn pool(&mut self) {
+        if crate::residency::pressured() {
+            trim_spare_chunks();
+        }
+        crate::pool::room(host().and_then(|h| h.video_memory()));
+    }
+
+    fn library(&mut self) {
+        crate::pipeline::trim_library();
+    }
+
+    fn shadow_part(&mut self) -> bool {
+        self.shadow_after = crate::shadow::let_go_idle_part(self.shadow_after, SHADOW_SCAN);
+        self.shadow_after.is_none()
+    }
+
+    fn heat_poke(&mut self) {
+        crate::heat::poke();
+    }
+
+    fn staging_part(&mut self) -> bool {
+        crate::texture::let_go_idle_slice(STAGING_MOST)
+    }
+
+    fn resource_part(&mut self) -> bool {
+        crate::resource::let_go_idle_slice(TEXTURES_LOOKED)
+    }
+
+    fn sweep_dead(&mut self) {
+        crate::resource::sweep_dead();
+    }
+
+    fn compact(&mut self) {
+        crate::resource::compact_pool();
+    }
+}
+
 #[cfg(windows)]
 impl Parts for Real {
     fn run(&mut self, step: usize) -> bool {
@@ -283,35 +377,7 @@ impl Parts for Real {
                 p::SWEEP_RESOURCE,
             ][step],
         );
-        let done = match step {
-            0 => {
-                #[cfg(feature = "diagnostics")]
-                crate::book::check();
-                crate::residency::refresh();
-                true
-            }
-            1 => {
-                if crate::residency::pressured() {
-                    trim_spare_chunks();
-                }
-                crate::pool::room(host().and_then(|h| h.video_memory()));
-                true
-            }
-            2 => {
-                crate::pipeline::trim_library();
-                true
-            }
-            3 => {
-                self.shadow_after = crate::shadow::let_go_idle_part(self.shadow_after, SHADOW_SCAN);
-                self.shadow_after.is_none()
-            }
-            4 => crate::texture::let_go_idle_slice(STAGING_MOST),
-            5 => crate::resource::let_go_idle_slice(TEXTURES_LOOKED),
-            _ => {
-                crate::resource::compact_pool();
-                true
-            }
-        };
+        let done = run_step(self, step);
         self.took = began.elapsed().as_micros() as u64;
         done
     }
@@ -384,6 +450,88 @@ mod tests {
         fn took_us(&mut self) -> u64 {
             self.took
         }
+    }
+
+    /// What a world was asked, in order.
+    #[derive(Default)]
+    struct Seen {
+        calls: Vec<&'static str>,
+        shadow_parts: u32,
+    }
+
+    impl World for Seen {
+        fn census(&mut self) {
+            self.calls.push("census");
+        }
+        fn pool(&mut self) {
+            self.calls.push("pool");
+        }
+        fn library(&mut self) {
+            self.calls.push("library");
+        }
+        fn shadow_part(&mut self) -> bool {
+            self.calls.push("shadow");
+            self.shadow_parts += 1;
+            self.shadow_parts % 3 == 0
+        }
+        fn heat_poke(&mut self) {
+            self.calls.push("heat_poke");
+        }
+        fn staging_part(&mut self) -> bool {
+            self.calls.push("staging");
+            true
+        }
+        fn resource_part(&mut self) -> bool {
+            self.calls.push("resource");
+            true
+        }
+        fn sweep_dead(&mut self) {
+            self.calls.push("sweep_dead");
+        }
+        fn compact(&mut self) {
+            self.calls.push("compact");
+        }
+    }
+
+    /// A round of the sliced sweep makes every call `host::sweep` makes, in its order: the heat thread is started once the
+    /// windows are done (not between the parts of them), and the dead textures' host copies are let go before the
+    /// compaction.
+    #[test]
+    fn a_round_makes_the_calls_of_the_whole_sweep_in_its_order() {
+        let mut world = Seen::default();
+        let mut slicer = Slicer::new();
+        // (The slicer drives `run_step` as `Real` does.)
+        struct Driven<'a>(&'a mut Seen);
+        impl Parts for Driven<'_> {
+            fn run(&mut self, step: usize) -> bool {
+                run_step(self.0, step)
+            }
+            fn took_us(&mut self) -> u64 {
+                10
+            }
+        }
+        let mut now = 5_000_000;
+        while slicer.totals.ended == 0 {
+            slicer.step(&mut Driven(&mut world), now, 1500);
+            now += 1_000;
+            assert!(now < 6_000_000, "the round never ended");
+        }
+        assert_eq!(
+            world.calls,
+            [
+                "census",
+                "pool",
+                "library",
+                "shadow",
+                "shadow",
+                "shadow",
+                "heat_poke",
+                "staging",
+                "resource",
+                "sweep_dead",
+                "compact"
+            ]
+        );
     }
 
     #[test]

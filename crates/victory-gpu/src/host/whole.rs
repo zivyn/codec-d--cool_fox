@@ -996,8 +996,23 @@ mod tests {
     #[test]
     fn a_flip_between_serial_and_beside_under_load_makes_the_serial_state() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        // The number of pairs done beside each other depends on how the runner schedules the thread that flips the switch
+        // against the lane (two runs of the CI got 77 and 97 of the 100 asked for from ten seeds), so the seeds go on
+        // past the first ten until enough pairs were seen, bounded by a count and a time: the state of every seed is
+        // checked all the same, and the count is a minimum, not a measure of the scheduler.
+        const MIN_SEEDS: u64 = 10;
+        const MAX_SEEDS: u64 = 600;
+        const WANTED: usize = 101;
+        let started = std::time::Instant::now();
         let mut besides = 0;
-        for seed in 1..=10u64 {
+        let mut seeds = 0;
+        for seed in 1..=MAX_SEEDS {
+            if seed > MIN_SEEDS
+                && (besides >= WANTED || started.elapsed() > std::time::Duration::from_secs(90))
+            {
+                break;
+            }
+            seeds = seed;
             let mut rng = Rng(seed.wrapping_mul(0xd6e8_feb8_6659_fd93) | 1);
             let n = 600;
             let subs: Vec<Vec<Op>> = (0..n).map(|_| random_ops(&mut rng, COPIES)).collect();
@@ -1044,7 +1059,11 @@ mod tests {
             });
             assert_eq!(shared.world(), serial, "seed {seed}");
         }
-        assert!(besides > 100, "{besides} pairs were done beside each other");
+        assert!(
+            besides > 100,
+            "{besides} pairs were done beside each other in {seeds} seeds ({:?})",
+            started.elapsed()
+        );
     }
 
     /// A submission whose steps are all of one of the copies and cells nothing else names is free beside any other that

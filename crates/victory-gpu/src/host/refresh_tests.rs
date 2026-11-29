@@ -92,7 +92,7 @@ impl Random {
 }
 
 /// One submission at a time, as the lane prepares them (the asking is one for the process).
-static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Prepares as a submission does: one asking for all the ranges, the
 /// refreshes in several flushes, the asking's end.
@@ -1107,6 +1107,8 @@ fn a_promoted_copy_holds_title_memory_across_the_title_writes() {
 /// the kept threads does: both hold what title memory holds in every span, whichever flushes ran where.
 #[test]
 fn a_flush_done_by_one_thread_leaves_what_the_pool_leaves() {
+    // (The asking is one for the process: the tests that ask ahead take turns.)
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     const LEN: usize = 12 * PAGE;
     let region = title(LEN, false);
     let shapes = [(0, LEN), (100, LEN - 5000), (3 * PAGE + 777, 9 * PAGE + 10), (8 * PAGE, 8 * PAGE + 300), (PAGE, 10 * PAGE), (5 * PAGE + 5, 7 * PAGE)];

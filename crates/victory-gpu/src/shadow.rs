@@ -28,9 +28,11 @@ mod current;
 use current::Current;
 mod overlap;
 mod own;
+mod promote;
 mod snap;
 pub(crate) mod zero;
 pub(crate) use overlap::{OverlapIndex, overlap_index};
+pub(crate) use promote::heat_pass;
 pub(crate) use own::{CLASSES, OwnClass};
 
 /// A title buffer's host copy.
@@ -146,6 +148,14 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     /// With `crate::land::own`: how many landings of this copy's kept pieces our own readers forced.
     own_forced: std::sync::atomic::AtomicU32,
+    /// What lists bound of the copy lately ([`crate::heat`], `VICTORY_HEAT=1`).
+    heat: crate::heat::Cell,
+    /// A pass of the heat thread put this copy's card side there ([`promote`]); its bytes are counted in
+    /// [`crate::heat::promoted_bytes`], not in the first-come copies' own.
+    promoted: bool,
+    /// A pass of the heat thread replaced this copy in the tables: no list recorded from now on binds it. A write declared
+    /// to it then is a coherence incident ([`crate::heat::incident`]).
+    superseded: std::sync::atomic::AtomicBool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -541,6 +551,7 @@ pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+        + crate::heat::promoted_bytes()
 }
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
@@ -553,7 +564,8 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.0.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
-        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+        + crate::heat::promoted_bytes();
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
 }
@@ -3226,7 +3238,9 @@ impl Drop for Shadow {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if window {
+            if self.promoted {
+                crate::heat::promoted_sub(card.size);
+            } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -4643,6 +4657,21 @@ impl Shadow {
         Class { window: self.window, place }
     }
 
+    /// A list binds `len` bytes at `address` of the copy (`fresh`: the first time in the list); counted for the heat
+    /// ([`crate::heat`], `VICTORY_HEAT=1`).
+    pub(crate) fn heat_bind(&self, address: u64, len: u64, fresh: bool) {
+        self.heat.bind(address.saturating_sub(self.start), len, fresh);
+    }
+
+    /// Shaders of a list are declared to write `len` bytes of the copy; and a copy a pass of the heat thread replaced
+    /// being written is told ([`crate::heat::incident`]).
+    pub(crate) fn heat_write(&self, len: u64) {
+        self.heat.write(len);
+        if self.superseded.load(Ordering::Relaxed) {
+            crate::heat::incident();
+        }
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -4726,6 +4755,9 @@ impl Shadow {
             mapped: false,
             place: None,
             own_forced: std::sync::atomic::AtomicU32::new(0),
+            heat: crate::heat::Cell::new(),
+            promoted: false,
+            superseded: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -7390,7 +7422,7 @@ pub(crate) fn world_line(frames: f64) {
         return;
     }
     tracing::info!(
-        "what moved the state of the copies of title memory per frame ({:.2} in all): buffers registered {:.2}, unregistered {:.2}, taken out in place {:.2}, copies of buffers made {:.2} ({:.2} on a second ask), windows let go of {:.2}, windows taken out in place {:.2}, windows made {:.2}, copies of views' own bytes made or let go {:.2}",
+        "what moved the state of the copies of title memory per frame ({:.2} in all): buffers registered {:.2}, unregistered {:.2}, taken out in place {:.2}, copies of buffers made {:.2} ({:.2} on a second ask), windows let go of {:.2}, windows taken out in place {:.2}, windows made {:.2}, copies of views' own bytes made or let go {:.2}, copies replaced by heat (VICTORY_HEAT) {:.2}",
         c.iter().sum::<f64>(),
         c[0],
         c[1],
@@ -7400,7 +7432,8 @@ pub(crate) fn world_line(frames: f64) {
         c[5],
         c[6],
         c[7],
-        c[8]
+        c[8],
+        c[9]
     );
 }
 

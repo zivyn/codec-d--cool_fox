@@ -582,6 +582,7 @@ fn sweep() {
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
+    crate::heat::poke();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
     crate::resource::compact_pool();
@@ -5096,6 +5097,9 @@ impl HostList {
         if bus::on() {
             bus::bind(shadow.bus_class(), len as u64, fresh);
         }
+        if crate::heat::on() {
+            shadow.heat_bind(address as u64, len as u64, fresh);
+        }
         if fresh {
             deferred
                 .copies
@@ -5118,6 +5122,9 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if bus::on() {
             bus::write(shadow.bus_class(), len as u64);
+        }
+        if crate::heat::on() {
+            shadow.heat_write(len as u64);
         }
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
@@ -6414,6 +6421,7 @@ impl Meter {
         card_clock_line(frames, ms);
         spans::line(frames);
         bus::line(frames);
+        crate::heat::line(frames);
         crate::echo::line(frames);
         crate::shadow::back_line(frames);
         crate::pagedrive::line(frames);

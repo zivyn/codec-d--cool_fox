@@ -316,6 +316,7 @@ switch is read.
 | `VICTORY_STORE_BESIDE` | off | no | Writes title stores to a second place beside the title memory. |
 | `VICTORY_SUBMIT_FRAMES` | 1 | yes | How many presents may be in the line when a present returns. |
 | `VICTORY_SWEEP_SLICE` (`VICTORY_SWEEP_SLICE_US`, 1500) | off | yes | The sweep that lets go of idle host objects is made in slices, a bit at each submission with flights in the air (about 1.5 ms of the lane a frame), and no submission settles every flight for it (perf/sweep1).
+| `VICTORY_SYNC_FOLD` | off | yes | The list that brings the copies in the card's memory up to date goes first in the call of `ExecuteCommandLists` of the submission's own lists, not in a call of its own: one entry fewer a submission (`host::landing::ON_QUEUE` keeps the count of sends on the queue that a fetch is told) (perf/upload1). |
 | `VICTORY_TABLE_READY` | off | yes | A list does not bring a shader view of a table entry up to date again for the same record while nothing in the list changed (the entries of the title's tables are ~80 % the records of the call before). |
 | `VICTORY_TAKE_PARTS` | on (=0 turns off) | no | Takes only the parts of a page written since last taken instead of the whole page. |
 | `VICTORY_TEXTURE_PACE_MS` | off | yes | The texture catch-up (the pass that makes and uploads the textures shaders pick by index) takes a share of its budget that follows the frame time against this target in ms (20 to 5000): slower frames take the share down, faster ones give it back (CUT6). |
@@ -324,6 +325,7 @@ switch is read.
 | `VICTORY_UNDER_WIDE` | on (=0 turns off) | no | Compares pages of merged under-writes on several threads instead of the submitting thread. |
 | `VICTORY_UNWATCHED_FRAMES` | 1 | yes | Refreshes copies of memory that is not write-watched every N frames; 1 is every frame. |
 | `VICTORY_UPLOAD_AHEAD` | on (built-in default 1; =0 turns off) | no | Reads, detiles and copies texture uploads ahead on threads of ours. |
+| `VICTORY_UPLOAD_DIRECT` | off | yes | The refreshes of copies in the card's memory also write the bytes they take into upload memory (`host::direct`), and a submission sends the parts of its dirty ranges that those records hold from there, not out of the CPU side: no copy of them on the submitting thread and the pool (`send::take`, 2.76 ms of the lane). The CPU side still has every byte (perf/upload1). |
 | `VICTORY_UPLOAD_HELD_ONLY` | off | yes | Upload copies only the texture levels the title holds. |
 | `VICTORY_UPLOAD_RANGES` | off | yes | A texture with levels on demand reads, hashes and detiles only the levels the title holds (not the whole span of its layout), does not zero the levels no copy takes, and counts those bytes against the texture pass's budget; implies `VICTORY_UPLOAD_HELD_ONLY` (TEXUP1). |
 | `VICTORY_VIEW_AT_CACHE` | off | yes | A thread answers the view a record names from a table of its own (live in the A/B). |
@@ -965,6 +967,7 @@ translation of shaders.
 | `VICTORY_SWEEP_SLICE_US` | 1500 | number |  |  |  | Microseconds of the sweep's work a frame with `VICTORY_SWEEP_SLICE` (not live; at least 100).
 | `VICTORY_SWEEP` | on (=0 turns off) | flag |  |  |  | Once a second lets go of host objects that nothing names any more. |
 | `VICTORY_SWEEP_FORCE_MS` | 1500 | number |  | live |  | Milliseconds after the last sweep that a submission behind flights stops everything to make another (perf/lane6). |
+| `VICTORY_SYNC_FOLD` | off | flag |  | live |  | The list that brings the copies in the card's memory up to date is sent in the call of the submission's own lists, first in it (perf/upload1). |
 | `VICTORY_SYNC_STAT` | off | flag |  |  | diag | Counts the title's waits and wakes (`Sleep`, `SwitchToThread`, `WaitFor*`, `SetEvent`, `WaitOnAddress`, the condition variables) and says the rate a second every 5 s (not live: it decides which imports are bound). |
 | `VICTORY_TABLED_TEXTURES` | on (=1 turns off) | flag |  |  |  | Drops slots that draws read through tables from the queue of textures picked by index. |
 | `VICTORY_TABLE_READY` | off | flag |  | live |  | A list does not bring a shader view of a table entry up to date again for the same record (`mirror_known`, the list's epoch, the world of the copies, the tested depth target) while nothing changed; counted in the line "table entries brought up to date per frame". |
@@ -1024,6 +1027,7 @@ translation of shaders.
 | `VICTORY_UNWATCHED_FRAMES` | 1 | number |  | live |  | Refreshes copies of memory that is not write-watched every N frames; 1 is every frame. |
 | `VICTORY_UPCOPY_CHECK` | off | flag |  |  |  | Diagnostic that compares what is sent up to a card copy against what the card holds. |
 | `VICTORY_UPLOAD_AHEAD` | on (built-in default 1; =0 turns off) | flag |  | live |  | Reads, detiles and copies texture uploads ahead on threads of ours. |
+| `VICTORY_UPLOAD_DIRECT` | off | flag |  | live |  | The refreshes of copies in the card's memory write what they take into upload memory too, and the submissions send from it where they can (perf/upload1). |
 | `VICTORY_UPLOAD_HELD_ONLY` | off | flag |  | live |  | Upload copies only the texture levels the title holds. |
 | `VICTORY_UPLOAD_RANGES` | off | flag |  | live |  | Reads, hashes, detiles and uploads only the levels the title holds of a texture with levels on demand: the ranges of its memory those levels take, not the whole span (the opening cutscene read 190 to 375 MB of title memory a frame for textures whose held levels are 7 % of their bytes); the staging buffer's other levels are left untouched, the texture pass counts the bytes read; implies `VICTORY_UPLOAD_HELD_ONLY` (TEXUP1). |
 | `VICTORY_UPLOAD_LOW` | on (=0 turns off) | flag |  |  |  | Upload buffers come from low addresses; =0 uses the process heap. |

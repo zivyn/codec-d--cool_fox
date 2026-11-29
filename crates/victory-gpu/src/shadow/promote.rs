@@ -198,6 +198,8 @@ fn make_card(key: Key, end: u64) -> Option<Arc<Shadow>> {
         before: Mutex::default(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
+        direct: Mutex::default(),
+        direct_n: Default::default(),
         touched: Default::default(),
         me: Default::default(),
         size,

@@ -114,6 +114,9 @@ pub(super) struct Memory {
     /// The stage the bytes crossed to on the copy queue ([`stage`]), until
     /// the submission has run.
     staged: Option<Staged>,
+    /// With `VICTORY_UPLOAD_DIRECT`: the chunks of upload memory the submission's runs were read from, held until it has run
+    /// ([`give_back`] lets go of them for good: the last holder makes a chunk spare, [`direct::Pool::release`]).
+    chunks: Vec<std::sync::Arc<direct::Chunk>>,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -152,7 +155,7 @@ pub(crate) fn trim_send_to(bytes: u64) -> u64 {
     }
     // Freed outside the lock.
     drop(freed);
-    gone
+    gone + direct::pool().trim_to(bytes)
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -189,6 +192,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         data: data as usize,
         size,
         staged: None,
+        chunks: Vec::new(),
     })
 }
 
@@ -205,6 +209,9 @@ pub(super) fn give_back(mut memory: Memory) {
     if let Some(staged) = memory.staged.take() {
         staged.give_back();
     }
+    for chunk in memory.chunks.drain(..) {
+        direct::pool().release(chunk);
+    }
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
@@ -217,10 +224,11 @@ pub(super) fn give_back(mut memory: Memory) {
 /// microseconds of taking them out of the CPU sides.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// One copy's sends: ranges copied (offset in the copy, in the memory,
-/// bytes), and its pairs (where in the memory, how many).
+use super::direct::Run;
+
+/// One copy's sends: ranges copied, and its pairs (where in the memory, how many).
 struct Copy {
-    runs: Vec<(usize, u64, usize)>,
+    runs: Vec<Run>,
     pairs: (u64, u32),
 }
 
@@ -231,6 +239,8 @@ pub(super) struct Own {
     /// The bytes are on their way to this stage, which the copies and the
     /// scatters read in place of the memory.
     staged: Option<Staged>,
+    /// With `VICTORY_UPLOAD_DIRECT`: the chunks of upload memory the refreshes wrote bytes into that runs are read from.
+    chunks: Vec<std::sync::Arc<direct::Chunk>>,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -269,33 +279,65 @@ fn pieces(moves: Vec<(usize, usize, usize)>, piece: usize) -> (Vec<(usize, usize
 }
 
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+pub(super) fn take(
+    host: &Host,
+    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    mut recorded: Vec<Vec<direct::Rec>>,
+) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
+    // (Read once: a submission whose bytes cross on the copy queue, or are in the card's memory, reads them as one buffer.)
+    let staging = stage::on() && !on_card();
+    let from_records = direct::usable(staging || on_card());
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    // What each copy sends from its CPU side (the ranges of its dirty list that no record holds), and the runs that are read
+    // from the records of upload memory the refreshes wrote ([`direct`]).
+    let mut chunks: Vec<std::sync::Arc<direct::Chunk>> = Vec::new();
+    let mut held: Vec<std::borrow::Cow<[(usize, usize)]>> = Vec::with_capacity(dirty.len());
+    let mut ring: Vec<Vec<Run>> = Vec::with_capacity(dirty.len());
+    let (mut ring_bytes, mut ring_runs) = (0u64, 0u64);
+    for (i, (_, ranges)) in dirty.iter().enumerate() {
+        let recs = recorded.get_mut(i).filter(|recs| from_records && !recs.is_empty());
+        let Some(recs) = recs else {
+            held.push(std::borrow::Cow::Borrowed(ranges.as_slice()));
+            ring.push(Vec::new());
+            continue;
+        };
+        let (mine, runs) = direct::sources(ranges, recs, &mut chunks, |a, b| short(&(a, b)));
+        for run in &runs {
+            ring_bytes += run.n as u64;
+        }
+        ring_runs += runs.len() as u64;
+        held.push(std::borrow::Cow::Owned(mine));
+        ring.push(runs);
+    }
+    // The records are let go of: those the submission reads from are held by `chunks`, the others, if they were the last to
+    // hold a chunk, make it spare (nothing in the air reads what no one holds).
+    for rec in recorded.into_iter().flatten() {
+        direct::pool().release(rec.chunk);
+    }
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
-        let mut runs = Vec::new();
+    for (ranges, mut runs) in held.iter().zip(ring) {
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
+            runs.push(Run { at: a, source: 0, from: at, n: b - a });
             at += ((b - a) as u64).next_multiple_of(16);
         }
         let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
-    if at == 0 {
+    if at == 0 && ring_runs == 0 {
         return None;
     }
-    let memory = memory(host, at)?;
+    let memory = memory(host, at.max(16))?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+    for (((shadow, _), ranges), copy) in dirty.iter().zip(&held).zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        moves.extend(copy.runs.iter().filter(|r| r.source == 0).map(|r| (from + r.at, memory.data + r.from as usize, r.n)));
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
@@ -325,8 +367,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     };
     let (bytes, runs) = (moves.iter().map(|m| m.2 as u64).sum::<u64>(), moves.len() as u64);
     let site = crate::host::waits::at(crate::host::waits::Site::Send);
-    STATS[0].fetch_add(bytes, Ordering::Relaxed);
-    STATS[1].fetch_add(runs, Ordering::Relaxed);
+    STATS[0].fetch_add(bytes + ring_bytes, Ordering::Relaxed);
+    STATS[1].fetch_add(runs + ring_runs, Ordering::Relaxed);
+    direct::STATS[2].fetch_add(ring_runs, Ordering::Relaxed);
+    direct::STATS[3].fetch_add(ring_bytes, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     if lean_card() && bytes > LEAN_MOVES {
         // The pairs and the copies in one batch of the threads that write the pairs: a submission sends up some
@@ -356,14 +400,34 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     // The bus leg on the copy queue, started now: the sync list is recorded
     // while the bytes cross (read once, so that each submission decides
     // alone: `VICTORY_AB`). Not for memory in the card's own (`on_card`).
-    let staged = if stage::on() && !on_card() { stage::stage(&host.device, &memory.buffer, at) } else { None };
-    Some(Own { memory, copies, staged })
+    let staged = if staging { stage::stage(&host.device, &memory.buffer, at) } else { None };
+    Some(Own { memory, copies, staged, chunks })
+}
+
+/// The move that a copy's buffer is given at the end of the sends, from `state` (what the sends left it in, `None` if they did
+/// not touch it): to the state compute shaders read it in if its twin hashes it; with `fold`, from the copy destination it
+/// was promoted to and nothing moved out of (which decays to the common state when a call of its own ends, and must not
+/// be found in by the lists that follow in the same call) to the common state. A buffer in an explicit state keeps it
+/// across calls, as before.
+fn leave(
+    state: Option<D3D12_RESOURCE_STATES>,
+    hashed: bool,
+    sent: bool,
+    fold: bool,
+) -> Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> {
+    let was = state.filter(|_| sent)?;
+    if hashed {
+        return Some((was, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+    }
+    (fold && was == D3D12_RESOURCE_STATE_COPY_DEST).then_some((was, D3D12_RESOURCE_STATE_COMMON))
 }
 
 impl Own {
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
-    /// left readable by compute shaders.
+    /// left readable by compute shaders. With `fold` (the list goes in the call of the submission's own lists,
+    /// `VICTORY_SYNC_FOLD`) a buffer left in the copy destination state it was promoted to, which would decay to the
+    /// common state at the end of a call of its own, is moved there ([`leave`]).
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
@@ -373,6 +437,7 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         stamps: Option<usize>,
+        fold: bool,
         looked: impl Fn(&Shadow) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -393,9 +458,13 @@ impl Own {
         }
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             crate::drvcall::count(crate::drvcall::K::CopyBuffer, copy.runs.len() as u64);
-            for &(a, from, n) in &copy.runs {
-                // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+            for run in &copy.runs {
+                let from = match run.source {
+                    0 => source,
+                    k => self.chunks[k as usize - 1].buffer.as_ref().expect("a chunk of upload memory has its buffer"),
+                };
+                // SAFETY: the caller's; live buffers (the chunks are held by `self`), ranges inside them.
+                unsafe { list.CopyBufferRegion(&shadow.buffer, run.at as u64, from, run.from, run.n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -405,11 +474,8 @@ impl Own {
                 state = Some(write);
             }
             let hashed = if lean_card() { shadow.has_before() } else { shadow.card_sides().is_some_and(|(_, before, _)| before.is_some()) };
-            if let Some(was) = state
-                && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
-            {
-                last.push(transition(&shadow.buffer, was, read));
+            if let Some((was, to)) = leave(state, hashed, !copy.runs.is_empty() || copy.pairs.1 > 0, fold) {
+                last.push(transition(&shadow.buffer, was, to));
             }
         }
         // SAFETY: the caller's; live objects.
@@ -464,9 +530,15 @@ impl Own {
         self.staged.is_some()
     }
 
-    /// The memory (and the stage), to be kept until the submission has run.
+    /// Whether the bytes cross on the copy queue (the call that holds the list that reads them waits for them first).
+    pub(super) fn staged(&self) -> bool {
+        self.staged.is_some()
+    }
+
+    /// The memory (and the stage, and the chunks), to be kept until the submission has run.
     pub(super) fn memory(mut self) -> Memory {
         self.memory.staged = self.staged.take();
+        self.memory.chunks = std::mem::take(&mut self.chunks);
         self.memory
     }
 }
@@ -506,5 +578,40 @@ mod piece_tests {
                 from = end;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod leave_tests {
+    use super::*;
+
+    const DEST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
+    const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const WRITE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const COMMON: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
+
+    /// Without the fold the moves are those there always were: a hashed copy goes to the read state, nothing else moves.
+    #[test]
+    fn the_sends_leave_the_buffers_as_they_did_before_the_fold() {
+        for state in [None, Some(DEST), Some(WRITE)] {
+            for hashed in [false, true] {
+                for sent in [false, true] {
+                    let before = state.filter(|_| hashed && sent).map(|was| (was, READ));
+                    assert_eq!(leave(state, hashed, sent, false), before);
+                }
+            }
+        }
+    }
+
+    /// With the fold a buffer the sends promoted to the copy destination and left there goes to the common state, where a call of
+    /// its own would have left it; one in an explicit state, or hashed, or not sent to, is as without the fold.
+    #[test]
+    fn a_folded_sync_list_puts_the_buffers_it_promoted_back_in_the_common_state() {
+        assert_eq!(leave(Some(DEST), false, true, true), Some((DEST, COMMON)));
+        assert_eq!(leave(Some(DEST), true, true, true), Some((DEST, READ)));
+        assert_eq!(leave(Some(DEST), false, false, true), None);
+        assert_eq!(leave(Some(WRITE), false, true, true), None);
+        assert_eq!(leave(None, false, true, true), None);
+        assert_eq!(leave(Some(WRITE), true, true, true), Some((WRITE, READ)));
     }
 }

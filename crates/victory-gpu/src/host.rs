@@ -68,7 +68,7 @@ use self::batches::{
 };
 pub(crate) use self::landing::{relay, walls_trace};
 use self::landing::{
-    HELPER_UP, QUEUE_ORDER, RELAY_MOVED, RELAY_STATS, declare_once, declared_writes, hand_back,
+    HELPER_UP, ON_QUEUE, QUEUE_ORDER, RELAY_MOVED, RELAY_STATS, declare_once, declared_writes, hand_back,
     land, late_threads, read_backs, relay_exact, relay_wait,
 };
 #[cfg(test)]
@@ -2525,6 +2525,10 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// With `VICTORY_SYNC_FOLD`: the list that brings the copies up to date, recorded and closed but not given to the queue: it
+    /// goes first in the call of the submission's own lists ([`prepare`]), which then takes `sent_as` as on the queue
+    /// ([`ON_QUEUE`]).
+    sync: Option<ID3D12CommandList>,
     /// With `VICTORY_CARD_SPANS=1`: the slot of stamps around its passes.
     stamps: Option<usize>,
     /// With `VICTORY_CARD_GAPS=1`: when the call that sent the sync list was entered and returned (ticks of the PC's
@@ -4061,6 +4065,7 @@ pub(crate) mod relax;
 mod scratch;
 pub(crate) mod shared_args;
 mod send;
+pub(crate) mod direct;
 mod stage;
 pub(crate) mod lanes;
 pub(crate) use send::{goes_as_words, words_under};

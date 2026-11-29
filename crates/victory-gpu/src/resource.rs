@@ -1245,6 +1245,8 @@ pub(crate) struct HostTexture {
     pub(crate) grown: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
+    /// What the card holds of it level by level (`VICTORY_UPLOAD_LEVELS`, `crate::texture::levels`).
+    pub(crate) levels: std::sync::Arc<crate::texture::levels::Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
@@ -3267,6 +3269,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            levels: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
         }
@@ -3292,6 +3295,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            levels: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
         }
@@ -3579,7 +3583,7 @@ impl OnDemand {
         self.0.tiled.as_ref()
     }
 
-    /// [`crate::tiles::Tiled::uploaded`]; `memory`: where the texture's
+    /// [`crate::tiles::Tiled::uploaded_levels`]; `memory`: where the texture's
     /// title memory starts (its slots are made again if the first level
     /// they may show changed).
     /// Held levels get tiles only up to the size the card's room allows
@@ -3587,7 +3591,9 @@ impl OnDemand {
     /// Returns, if a level is still without its tiles, the cap it was
     /// uploaded under: the caller records the upload again later, when
     /// [`may_retry`] says the card takes more.
-    pub(crate) fn uploaded(&self, held: u32, memory: u64, bake: bool) -> Option<u64> {
+    /// With the levels `untouched` (held by the title, with tiles, their bytes as the card has them:
+    /// `VICTORY_UPLOAD_LEVELS`) left as they are by an upload that writes the levels `held`.
+    pub(crate) fn uploaded_levels(&self, held: u32, untouched: u32, memory: u64, bake: bool) -> Option<u64> {
         let tiled = self.0.tiled.as_ref()?;
         // An upload recorded for a decoration bake's pass gives its levels
         // by the bake's line (RED1), wherever this step runs.
@@ -3599,7 +3605,7 @@ impl OnDemand {
             cap = hot;
             crate::tiles::STATS[16].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, cap);
+        let (changed, waiting) = tiled.uploaded_levels(&self.0.texture, held, untouched, cap);
         if changed {
             crate::descriptor::host::levels_changed(memory);
         }

@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod levels;
 pub(crate) mod ranges;
 
 use std::collections::HashMap;
@@ -115,6 +116,13 @@ pub(crate) struct Staging {
     /// What a refresh of it took lately, in microseconds: a moving mean, 0 until one was timed (the order the
     /// refreshes of a flush are given to the threads in, `VICTORY_REFRESH_PIECES`).
     refresh_us: std::sync::atomic::AtomicU32,
+    /// With `VICTORY_UPLOAD_LEVELS=1` (TEXUP2): what the card holds of the host copy, level by level (the host copy's own
+    /// table, shared); whether this recording notes the levels it writes in it; the held levels it leaves as they
+    /// are; and the digest of the bytes the refresh detiled, by unit of levels (`levels::units`).
+    levels: Arc<levels::Holds>,
+    levels_on: std::sync::atomic::AtomicBool,
+    untouched: std::sync::atomic::AtomicU32,
+    level_digests: Mutex<Vec<(u32, Digest)>>,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -937,13 +945,32 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let judged = staging.judgement();
         staging.rec_judged[0].store(judged[0], Relaxed);
         staging.rec_judged[1].store(judged[1], Relaxed);
-        let mask = staging.levels_by(judged, |from, to| to > from && to <= judged[1]);
+        let mut mask = staging.levels_by(judged, |from, to| to > from && to <= judged[1]);
+        // TEXUP2: the pass looked at this texture and found only some of its held levels changed (or the others
+        // untouched by what the card holds): the recording writes those alone, and the step that gives tiles gives
+        // them to those alone. A staging buffer that was uploaded before (a table read) is recorded whole.
+        let look = if levels::on() && !staging.uploaded.load(Relaxed) { levels::take_pending(resource as usize) } else { None };
+        let untouched = match look {
+            Some(look) => {
+                mask &= look.mask;
+                look.held & !look.mask
+            }
+            None => 0,
+        };
+        staging.untouched.store(untouched, Relaxed);
+        staging.levels_on.store(levels::on(), Relaxed);
         staging.rec_mask.store(mask, Relaxed);
         staging.rec_bytes.store(ranges::bytes_of(&staging.layout, mask, staging.read), Relaxed);
         staging.rec_on.store(true, Relaxed);
     } else {
         staging.rec_mask.store(u32::MAX, Relaxed);
         staging.rec_on.store(false, Relaxed);
+        staging.untouched.store(0, Relaxed);
+        staging.levels_on.store(false, Relaxed);
+        // What this upload writes is not noted level by level: what the card held is no longer known.
+        if staging.on_demand {
+            levels::clear(&staging.levels);
+        }
     }
     record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
     // When the list is submitted, its copy takes what the staging buffer
@@ -984,7 +1011,16 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // RED1: an upload of the pass ahead of a decoration bake gives its levels by the bake's line.
     let bake = crate::resource::in_bake_room();
     list.defer_host(crate::host::relax::Kind::TilesGiven, move || {
-        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64, bake);
+        let copying = staging.detiled.load(Relaxed);
+        let waiting = on_demand.uploaded_levels(copying, staging.untouched.load(Relaxed), staging.memory as u64, bake);
+        // TEXUP2: what the card holds now of the levels this list wrote, for those that have tiles after the step.
+        if staging.levels_on.load(Relaxed) {
+            let lacking = on_demand.tiled().map_or(copying, |tiled| tiled.without(copying));
+            let units = levels::units(&staging.layout, staging.read);
+            let digests = staging.level_digests.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut table = staging.levels.lock().unwrap_or_else(|e| e.into_inner());
+            levels::commit(&mut table, &units, &digests, copying, copying & !lacking);
+        }
         staging.waiting_cap.store(waiting.unwrap_or(0), Relaxed);
         staging.waiting.store(if waiting.is_some() { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
@@ -1702,6 +1738,20 @@ impl Staging {
             u32::MAX
         };
         let recorded = if plan.is_some() { self.rec_mask.load(std::sync::atomic::Ordering::Relaxed) } else { u32::MAX };
+        // TEXUP2: the digest of the bytes about to be detiled, by unit of levels, for the table the upload notes.
+        {
+            let mut digests = self.level_digests.lock().unwrap_or_else(|e| e.into_inner());
+            digests.clear();
+            if let Some(plan) = plan
+                && self.levels_on.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                for unit in levels::units(&self.layout, self.read) {
+                    if plan.held & unit.mask == unit.mask && !unit.ranges.is_empty() {
+                        digests.push((unit.mask, levels::unit_digest(tiled, &unit)));
+                    }
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if plan.is_none() && tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1948,6 +1998,65 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         }
         digest(read) == held
     })
+}
+
+/// `VICTORY_UPLOAD_LEVELS` (TEXUP2): what the host copy of a texture made level by level holds of the levels the title
+/// holds now, against the title's memory: the levels to write (0: none, the upload is left out), as [`levels::look`]
+/// says. `None`: not asked (the switch is off, the copy is not made level by level or not made yet, a layout whose
+/// levels are not told apart): the pass uploads as it did.
+pub(crate) fn levels_verdict(resource: This) -> Option<levels::Verdict> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !levels::on() {
+        return None;
+    }
+    let copy = crate::resource::made_copy(resource)?;
+    let tiled = copy.tiled.as_ref()?;
+    if copy.base != 0 {
+        return None;
+    }
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?;
+    let layout = &layout.planes[0].layout;
+    let size = layout.bytes_from(0) as usize;
+    let judged = ranges::judgement_of(memory, layout);
+    let raw = ranges::held_of(memory, layout, judged);
+    if raw == u32::MAX {
+        return None;
+    }
+    let held = raw & tiled.every_level() & !tiled.floor_mask();
+    if held == 0 {
+        return None;
+    }
+    let units = levels::units(layout, size);
+    let lacking = tiled.without(held);
+    let verdict = with_read(size, |read| {
+        for unit in &units {
+            if held & unit.mask == 0 {
+                continue;
+            }
+            for &(a, b) in &unit.ranges {
+                crate::host::read_there(memory.wrapping_add(a), &mut read[a..b]);
+            }
+        }
+        let table = copy.levels.lock().unwrap_or_else(|e| e.into_inner());
+        levels::look(&units, read, held, lacking, &table, |level| tiled.with_level(level))
+    });
+    let stats = &levels::STATS;
+    stats[0].fetch_add(1, Relaxed);
+    let left = held & !verdict.mask;
+    if verdict.mask == 0 {
+        stats[1].fetch_add(1, Relaxed);
+    } else if left != 0 {
+        stats[2].fetch_add(1, Relaxed);
+    } else {
+        stats[3].fetch_add(1, Relaxed);
+    }
+    stats[4].fetch_add(u64::from(left.count_ones()), Relaxed);
+    stats[5].fetch_add(ranges::bytes_of(layout, left, size), Relaxed);
+    if lacking != 0 {
+        stats[6].fetch_add(1, Relaxed);
+    }
+    Some(verdict)
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -2308,6 +2417,10 @@ fn make_staging(
         waiting_cap: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         refresh_us: std::sync::atomic::AtomicU32::new(0),
+        levels: copy.levels.clone(),
+        levels_on: std::sync::atomic::AtomicBool::new(false),
+        untouched: std::sync::atomic::AtomicU32::new(0),
+        level_digests: Mutex::default(),
     });
     Some(s)
 }

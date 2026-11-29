@@ -3514,6 +3514,20 @@ impl State {
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
+        // TEXUP2 (`VICTORY_TEX_ONSCREEN=1`): the slots whose first level dropped (finer levels arrived) and the ones the
+        // shaders were seen to sample come first, and their textures are told to be hot (`crate::texprio`).
+        let onscreen: std::collections::HashSet<u32> = if crate::texprio::on() && !baking {
+            crate::texprio::order(&mut due, |index| {
+                let Some(View::Placed(false, _, desc)) = heap.handle(index).and_then(crate::descriptor::view) else {
+                    return (false, false);
+                };
+                let first = crate::resource::first_mip(&desc);
+                let start = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                (crate::texprio::arrived(index, first), crate::lodfeed::seen_within(start, 3))
+            })
+        } else {
+            std::collections::HashSet::new()
+        };
         crate::resource::set_entry_backlog(on_time >= 1024);
         if baking {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
@@ -3629,6 +3643,7 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
+            let mut found_by_look = false;
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
                 let (now, parts) = crate::texture::fingerprint_parts(at, len);
                 if now == print {
@@ -3660,6 +3675,7 @@ impl State {
                 if recheck_soon() {
                     again_in = 1;
                 }
+                found_by_look = true;
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 // Which look found it, how far behind the picture may have been, which windows differ: counted for every
                 // finding (`changed`); the log is for the late ones (the title rewrote the texture in place long after
@@ -3715,6 +3731,9 @@ impl State {
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
+                if crate::texprio::on() {
+                    crate::texprio::note_first(index, first);
+                }
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
@@ -3801,6 +3820,9 @@ impl State {
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
             let sync_bake = sync.is_some();
+            // (For the breakdown of the uploads: asked before the slot is made from this view.)
+            let was_made = heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+            let prior_mapped = host.texture_slot_mapped(index);
             let shows_other = !baking
                 && !sync_bake
                 && crate::resource::held_only()
@@ -3862,7 +3884,22 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && crate::texture::unchanged(resource, first);
+            // `VICTORY_UPLOAD_LEVELS` (TEXUP2): which levels the host copy holds the bytes of already; none changed: nothing
+            // to upload; some: the upload writes those (`crate::texture::levels`).
+            let verdict = if tabled { None } else { crate::texture::levels_verdict(resource) };
+            let same = !tabled
+                && match &verdict {
+                    Some(verdict) => verdict.mask == 0,
+                    None => crate::texture::unchanged(resource, first),
+                };
+            if crate::texprio::on()
+                && onscreen.contains(&index)
+                && !same
+                && let Some(copy) = crate::resource::made_copy(resource)
+                && let Some(tiled) = copy.tiled.as_ref()
+            {
+                tiled.note_sampled();
+            }
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
@@ -3924,7 +3961,11 @@ impl State {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
+                crate::texture::levels::set_pending(
+                    verdict.map(|verdict| crate::texture::levels::Pending { resource: resource as usize, verdict }),
+                );
                 readable(list, sampled.kind, view, None);
+                crate::texture::levels::set_pending(None);
                 crate::texture::PICKING.set(None);
             }
             // A failed or deferred staging allocation leaves this slot due.
@@ -3977,6 +4018,16 @@ impl State {
                 return false;
             }
             let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
+            // What made this upload (the breakdown of TEXUP2's counters).
+            let cause = if found_by_look {
+                1
+            } else if partly.is_some() || prior_mapped > 0 {
+                2
+            } else if was_made {
+                3
+            } else {
+                0
+            };
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
@@ -4016,6 +4067,7 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            crate::texture::levels::count_cause(cause, bytes);
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {

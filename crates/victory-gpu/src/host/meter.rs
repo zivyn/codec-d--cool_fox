@@ -348,6 +348,37 @@ impl Lines {
                     );
                 }
             }
+            // TEXUP2: what made the uploads of the texture pass (every build), and what the levels look found.
+            {
+                use crate::texture::levels;
+                let cause: Vec<(u64, u64)> = levels::CAUSE
+                    .iter()
+                    .map(|c| (c[0].load(Ordering::Relaxed), c[1].load(Ordering::Relaxed) >> 20))
+                    .collect();
+                let [asked, same, some, all, left, left_bytes, lacking, _, noted, dropped] =
+                    std::array::from_fn(|i| levels::STATS[i].load(Ordering::Relaxed));
+                let [passes, arrived, seen] = std::array::from_fn(|i| crate::texprio::STATS[i].load(Ordering::Relaxed));
+                if cause.iter().any(|c| c.0 > 0) {
+                    tracing::info!(
+                        target: "victory_gpu::host",
+                        "texture pass uploads since the start by what made them (uploads, MB): {}; VICTORY_UPLOAD_LEVELS (now {}): {asked} looks at what \
+                         the host copy holds, {same} found nothing changed (no upload), {some} found some held levels changed (those alone are \
+                         written), {all} found all of them changed or none noted; {left} held levels and {} MB of title memory left out of \
+                         uploads, {lacking} looks with a held level without tiles (written whatever its bytes); levels noted as held by the card \
+                         {noted}, dropped {dropped}; VICTORY_TEX_ONSCREEN (now {}): {passes} passes ordered, {arrived} slots first for a level that \
+                         arrived, {seen} for being seen sampled",
+                        cause
+                            .iter()
+                            .zip(levels::CAUSES)
+                            .map(|(c, name)| format!("{name} {} ({} MB)", c.0, c.1))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        if levels::on() { "on" } else { "off" },
+                        left_bytes >> 20,
+                        if crate::texprio::on() { "on" } else { "off" },
+                    );
+                }
+            }
             // New memory waited for ([`resident`], [`mapped`]): their totals since the start are said every
             // 1,000 and 200 calls, which tells nothing of one stretch of the run; the stall of a scene's first
             // seconds is where they cost 3 to 5 ms a call against 0.3 before it (V3d, card at its budget).

@@ -150,6 +150,7 @@ pub mod ab;
 mod opcost;
 #[cfg(windows)]
 mod texpace;
+mod texprio;
 mod viewat;
 #[cfg(windows)]
 mod echo;

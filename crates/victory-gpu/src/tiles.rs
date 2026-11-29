@@ -76,7 +76,7 @@ const HEAP_TILES: u32 = 1024;
 /// `UpdateTileMappings`; their microseconds; heaps given back to the card;
 /// uploads that left a held level without tiles (the card had no room, or
 /// no heap could be had); uploads recorded again for such a level; uploads
-/// that held a level back for its size ([`Tiled::uploaded`]'s `cap`) and
+/// that held a level back for its size ([`Tiled::uploaded_levels`]'s `cap`) and
 /// the levels they held back; levels taken back that the title no longer
 /// held; levels taken back from cold textures ([`crate::priority`]); the
 /// bytes of tiles those two took back; hot textures given levels past the
@@ -522,14 +522,17 @@ impl Tiled {
     /// whether a level named is still without tiles (no room, or no heap
     /// could be had): the caller has the upload recorded again later, or
     /// the level would stay empty until the title writes the texture.
-    pub(crate) fn uploaded(&self, texture: &ID3D12Resource, held: u32, cap: u64) -> (bool, bool) {
+    /// (For a list that writes the levels `held` only: the levels `untouched` are the title's
+    /// too, are not written by it and get no tiles from it (a tile holds what its last owner left, and nothing of
+    /// this list's copies reaches it); they count in the levels a view may show.)
+    pub(crate) fn uploaded_levels(&self, texture: &ID3D12Resource, held: u32, untouched: u32, cap: u64) -> (bool, bool) {
         match host() {
-            Some(host) => self.uploaded_on(host.queue(), &host.device, texture, held, cap),
+            Some(host) => self.uploaded_levels_on(host.queue(), &host.device, texture, held, untouched, cap),
             None => (false, false),
         }
     }
 
-    /// The levels of `named` that fit `cap` ([`Tiled::uploaded`]): those
+    /// The levels of `named` that fit `cap` ([`Tiled::uploaded_levels`]): those
     /// whose tiles take no more bytes, and the small ones the card packs
     /// together (one block of tiles) if `cap` is not 0.
     fn fitting(&self, named: u32, cap: u64) -> u32 {
@@ -549,7 +552,7 @@ impl Tiled {
         named & fits
     }
 
-    /// [`Tiled::uploaded`] on a queue and a device.
+    /// [`Tiled::uploaded_levels`] on a queue and a device.
     pub(crate) fn uploaded_on(
         &self,
         queue: &ID3D12CommandQueue,
@@ -558,15 +561,30 @@ impl Tiled {
         held: u32,
         cap: u64,
     ) -> (bool, bool) {
+        self.uploaded_levels_on(queue, device, texture, held, 0, cap)
+    }
+
+    /// [`Tiled::uploaded_levels`] on a queue and a device.
+    pub(crate) fn uploaded_levels_on(
+        &self,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        held: u32,
+        untouched: u32,
+        cap: u64,
+    ) -> (bool, bool) {
         let held = held & self.every_level() & !self.floor_mask();
+        let untouched = untouched & self.every_level() & !self.floor_mask() & !held;
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.held.store(held, Ordering::Relaxed);
+        self.held.store(held | untouched, Ordering::Relaxed);
         self.touched.store(stamp_now(), Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
-        let named = held | card;
+        let named = held | untouched | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let may = self.fitting(named, cap) | card;
+        // (A level this list does not write gets no tiles from it.)
+        let may = (self.fitting(named, cap) | card) & !untouched;
         // A level on its way back that the title holds again, and the cap
         // takes, stays: this upload writes it.
         self.retiring.fetch_and(!(named & may), Ordering::Relaxed);

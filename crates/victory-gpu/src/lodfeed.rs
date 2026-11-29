@@ -142,6 +142,20 @@ fn record(window: u64, per_texture: &BTreeMap<u64, u8>) {
     }
 }
 
+/// Whether one of the last `windows` windows noted the texture at `start` as sampled (only with
+/// `VICTORY_LOD_FEEDBACK=1`; else never): the texture is on screen, or was a moment ago.
+pub(crate) fn seen_within(start: u64, windows: u64) -> bool {
+    if STATE.load(Ordering::Relaxed) == OFF {
+        return false;
+    }
+    let now = WINDOWS.load(Ordering::Relaxed);
+    LEVELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&start)
+        .is_some_and(|entry| entry.notes.last().is_some_and(|note| note.0 + windows > now))
+}
+
 /// What to do with the texture at `start`, whose floor is `floor` (highest `most`): `gain(target)` is the bytes of
 /// tiles a floor of `target` gives back, a floor that gives back less than [`MIN_GAIN`] is not set. The notes of a
 /// texture the rule moves the floor of are forgotten, and the notes of the window being read and the next are not

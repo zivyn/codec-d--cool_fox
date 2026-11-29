@@ -12,6 +12,14 @@ unsafe extern "system" {
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     fn GetLastError() -> u32;
     fn GetCurrentProcess() -> Handle;
+    fn WriteProcessMemory(
+        process: Handle,
+        base: *mut c_void,
+        buf: *const c_void,
+        n: usize,
+        written: *mut usize,
+    ) -> i32;
+    fn VirtualProtect(addr: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
     fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
     fn GetWriteWatch(
         flags: u32,
@@ -266,6 +274,45 @@ fn main() {
                     ww_count(big + 4 * B, 4 * B, false)
                 );
             }
+        }
+
+        // Q8: can the kernel fill private memory that is PAGE_NOACCESS (so that no thread sees it empty)?
+        for (name, protect) in [("PAGE_NOACCESS", 1u32), ("PAGE_READONLY", 2u32)] {
+            let p8 = placeholder(1);
+            let a8 = va2(
+                me,
+                p8 as *mut c_void,
+                B,
+                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH,
+                protect,
+                std::ptr::null_mut(),
+                0,
+            );
+            if a8.is_null() {
+                println!("Q8 replace with {name}: REFUSED ({})", GetLastError());
+                continue;
+            }
+            let data = vec![0x5au8; B];
+            let mut written = 0usize;
+            let ok = WriteProcessMemory(me, a8, data.as_ptr().cast(), B, &mut written);
+            println!(
+                "Q8 WriteProcessMemory into {name} private memory: ok {} written {} error {}",
+                ok != 0,
+                written,
+                if ok == 0 { GetLastError() } else { 0 }
+            );
+            let mut old = 0u32;
+            let pr = VirtualProtect(a8, B, PAGE_READWRITE, &mut old);
+            let first = *(a8 as *const u8);
+            let last = *(a8 as *const u8).add(B - 1);
+            println!(
+                "Q8 after VirtualProtect(RW) (was {old}): ok {} first byte {first:#x} last byte {last:#x} (want 0x5a: written through the protection)",
+                pr != 0
+            );
+            let (e, n) = ww_count(p8, B, false);
+            println!(
+                "Q8 write watch after the kernel's write: error {e} pages {n} (16 if the kernel's write is seen as dirty)"
+            );
         }
 
         // Q6: cost of the migration calls on this machine (per 64 KiB block).

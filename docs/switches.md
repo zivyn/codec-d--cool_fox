@@ -250,6 +250,7 @@ switch is read.
 | `VICTORY_PIPELINE_PRIORITY` | on (=0 turns off) | yes | Pipelines the title waits on or touches go first in the queue. |
 | `VICTORY_PIPELINE_RAM_FREE_MB` | 1536 (0: no limit) | no | The free physical memory below which an extra pipeline worker or a ray-tracing resolve starts no new compile. |
 | `VICTORY_PIPELINE_WAIT_ADAPT` | off | yes | Let the per-frame pipeline wait budget follow how the waits end. |
+| `VICTORY_PIPELINE_WAIT_FRESH` | off | yes | A draw does not wait for a pipeline the library does not hold when compiles take longer than the wait has left, so the frame stops standing half a second for a draw it drops anyway (perf/hitch1). |
 | `VICTORY_PLACE` | off | yes | Where threads run and at what priority: 1 the lists one level below and the lane highest, 2 the lane alone on a core, 3 the title's two busiest threads each on a core (CPU sets, soft), 4 those cores whole, 5 3 plus the helpers at normal, 6 3 plus our heavy threads (helpers, lists, pipeline pool) kept off the siblings of the critical threads' processors. |
 | `VICTORY_PLACE_DIAG` | on (=0 turns off) | no | The line every 10 s of where the busiest threads run (diagnostics build). |
 | `VICTORY_PLACE_EVERY_MS` | 2000 | no | Milliseconds between the placer's looks (250 to 60000), read once. |
@@ -735,6 +736,7 @@ translation of shaders.
 | `VICTORY_PIPELINE_RAM_FREE_MB` | 1536 (0: no limit) | number |  |  |  | The free physical memory below which an extra pipeline worker or a ray-tracing resolve starts no new compile. |
 | `VICTORY_PIPELINE_SLOW` | on (=0 turns off) | number |  |  |  | Limit how many slow programs are made at once, a quarter of the workers. |
 | `VICTORY_PIPELINE_WAIT_ADAPT` | off | flag |  | live |  | Let the per-frame pipeline wait budget follow how the waits end. |
+| `VICTORY_PIPELINE_WAIT_FRESH` | off | flag |  | live |  | A draw does not wait for a pipeline the library does not hold when compiles take longer than the wait has left (perf/hitch1). |
 | `VICTORY_PIPELINE_WAIT_FLOOR_MS` | 100 | number |  |  |  | Lowest the adaptive pipeline wait budget may fall to, in ms. |
 | `VICTORY_PIPELINE_WAIT_MS` | 500 | number |  |  |  | Waiting allowed per title frame for host pipelines, over all threads, in ms. |
 | `VICTORY_PIPELINE_WAIT_SHARED` | on (=0 turns off) | flag |  |  |  | Count the pipeline wait budget over all threads together. |

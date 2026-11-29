@@ -9,6 +9,7 @@
 //! and sums by thread that no thread owns).
 
 use super::*;
+use super::caption;
 
 /// One second of frames, as the lane counted it: what the lines of the second are said of.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -116,8 +117,8 @@ pub(super) struct Meter {
     times: std::sync::Arc<Mutex<frame_times::Times>>,
     /// The lines: said by the lane, or by the thread of the lines (which shares it) with the switch on.
     lines: std::sync::Arc<Mutex<Lines>>,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
+    /// The window the caption goes to, and what was seen of its text.
+    window: caption::Watch,
 }
 
 impl Meter {
@@ -135,7 +136,7 @@ impl Meter {
                 #[cfg(feature = "diagnostics")]
                 copy_stats_frames: 0,
             })),
-            caption: None,
+            window: caption::Watch::default(),
         }
     }
 
@@ -173,20 +174,24 @@ impl Meter {
                 .unwrap_or_else(|e| e.into_inner())
                 .say(&second);
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
+        // The window the text goes to (the swap chain's, or the process's own now if that one is gone) and the text it has
+        // now, read without a message: the game's own caption is what comes before our statistics, read again every
+        // second (a title that names its window late, or changes the name, is followed).
+        let hwnd = self.window.window(hwnd, title_window);
+        let mut buffer = [0u16; 512];
+        // SAFETY: a window handle and a buffer of that length.
+        let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+        let current = &buffer[..(n.max(0) as usize).min(buffer.len())];
+        self.window.read(current);
         // With frame generation showing more frames than are rendered, both rates.
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+            1 => format!(
+                "{}{fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame",
+                caption::MARK
+            ),
             per => format!(
-                " | VIctory {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame",
+                "{}{fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame",
+                caption::MARK,
                 fps * f64::from(per)
             ),
         };
@@ -195,30 +200,13 @@ impl Meter {
             Some(progress) => format!("{text} | COMPILING {progress}"),
             None => text,
         };
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
-        // Setting the text waits for the window's thread (a title thread,
-        // which may not pump for a while), so a thread of ours does it and
-        // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
-        static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
-        SETTER.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("victory-caption".into())
-                .spawn(|| {
-                    loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
-                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
-                        }
-                    }
-                });
-        });
+        let text = caption::compose(caption::base(current), &text);
+        // Setting the text waits for the window's thread (a title thread, which may not pump for a while), so a thread of
+        // ours does it with a time limit and presenting never waits: it leaves the newest text, and the thread takes it
+        // when free.
+        static SLOT: caption::Slot = caption::Slot::new();
+        caption::start(&SLOT);
+        SLOT.put(hwnd.0 as usize, text);
     }
 
     /// Hands the second to the thread of the lines (made at the first).

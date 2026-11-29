@@ -20,6 +20,7 @@ use windows::core::{Interface, PCWSTR, w};
 
 mod frame_line;
 mod frame_times;
+mod caption;
 mod meter;
 use meter::Meter;
 mod batches;

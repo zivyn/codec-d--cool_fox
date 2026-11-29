@@ -7,10 +7,28 @@
 use std::ffi::c_void;
 
 type Handle = *mut c_void;
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn LookupPrivilegeValueA(system: *const u8, name: *const u8, luid: *mut i64) -> i32;
+    fn AdjustTokenPrivileges(
+        token: Handle,
+        disable_all: i32,
+        new: *const [u32; 4],
+        len: u32,
+        old: *mut c_void,
+        ret: *mut u32,
+    ) -> i32;
+}
+
 unsafe extern "system" {
     fn LoadLibraryA(name: *const u8) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
+    fn VirtualAlloc(addr: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+    fn AllocateUserPhysicalPages(process: Handle, pages: *mut usize, pfns: *mut usize) -> i32;
+    fn MapUserPhysicalPages(addr: *mut c_void, pages: usize, pfns: *mut usize) -> i32;
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
     fn GetCurrentProcess() -> Handle;
     fn WriteProcessMemory(
         process: Handle,
@@ -63,11 +81,35 @@ type MapViewOfFile3 = unsafe extern "system" fn(
     u32,
 ) -> *mut c_void;
 type UnmapViewOfFile2 = unsafe extern "system" fn(Handle, *mut c_void, u32) -> i32;
+type NtMapViewOfSectionEx = unsafe extern "system" fn(
+    Handle,
+    Handle,
+    *mut *mut c_void,
+    *mut i64,
+    *mut usize,
+    u32,
+    u32,
+    *mut c_void,
+    u32,
+) -> i32;
+type NtMapViewOfSection = unsafe extern "system" fn(
+    Handle,
+    Handle,
+    *mut *mut c_void,
+    usize,
+    usize,
+    *mut i64,
+    *mut usize,
+    u32,
+    u32,
+    u32,
+) -> i32;
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const MEM_RELEASE: u32 = 0x8000;
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+const MEM_PHYSICAL: u32 = 0x40_0000;
 const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
 const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
 const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
@@ -389,6 +431,223 @@ fn main() {
             println!(
                 "Q7 GetWriteWatch+reset of one block: clean {clean:.2} us, one page dirty (with the write) {dirty:.2} us"
             );
+        }
+
+        // Q9 (TITLE5): can any call show a section's page at two addresses and watch writes to it? The aliased hot blocks
+        // (a pool page written through the CPU's address and read by the card at a buffer's) cannot be private memory, so
+        // they are tracked by faults: this asks whether the system has a write watch for a view in some form.
+        {
+            let sec = CreateFileMappingW(
+                INVALID,
+                std::ptr::null_mut(),
+                PAGE_READWRITE,
+                0,
+                (4 * B) as u32,
+                std::ptr::null(),
+            );
+            let watched = |name: &str, at: usize, v: *mut c_void, e: u32| {
+                println!(
+                    "{name}: {} (error {e})",
+                    if v.is_null() { "REFUSED" } else { "ok" }
+                );
+                if !v.is_null() {
+                    *(v as *mut u8) = 1;
+                    *(v as *mut u8).add(8192) = 1;
+                    println!(
+                        "{name}: GetWriteWatch over it, (error, pages) {:?} (want (0, 2))",
+                        ww_count(at, B, false)
+                    );
+                }
+            };
+            // a: MapViewOfFile3 over a placeholder, MEM_WRITE_WATCH among the allocation type.
+            let p9 = placeholder(2);
+            let v = mv3(
+                sec,
+                me,
+                p9 as *mut c_void,
+                0,
+                B,
+                MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            let e = GetLastError();
+            watched(
+                "Q9a MapViewOfFile3 REPLACE_PLACEHOLDER|WRITE_WATCH",
+                v as usize,
+                v,
+                e,
+            );
+            // b: MapViewOfFile3 anywhere.
+            let v = mv3(
+                sec,
+                me,
+                std::ptr::null_mut(),
+                B as u64,
+                B,
+                MEM_RESERVE | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            let e = GetLastError();
+            watched("Q9b MapViewOfFile3 RESERVE|WRITE_WATCH", v as usize, v, e);
+            // c, d: the system calls under it.
+            let nt = LoadLibraryA(c"ntdll.dll".as_ptr().cast());
+            let ex = GetProcAddress(nt, c"NtMapViewOfSectionEx".as_ptr().cast());
+            if ex.is_null() {
+                println!("Q9c NtMapViewOfSectionEx: not found");
+            } else {
+                let ex: NtMapViewOfSectionEx = std::mem::transmute(ex);
+                for (name, kind) in [
+                    ("WRITE_WATCH", MEM_WRITE_WATCH),
+                    ("RESERVE|WRITE_WATCH", MEM_RESERVE | MEM_WRITE_WATCH),
+                ] {
+                    let (mut base, mut offset, mut size) =
+                        (std::ptr::null_mut::<c_void>(), 2 * B as i64, B);
+                    let status = ex(
+                        sec,
+                        me,
+                        &mut base,
+                        &mut offset,
+                        &mut size,
+                        kind,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    println!("Q9c NtMapViewOfSectionEx {name}: status {status:#x}");
+                    if status >= 0 {
+                        watched("Q9c", base as usize, base, 0);
+                    }
+                }
+            }
+            let old = GetProcAddress(nt, c"NtMapViewOfSection".as_ptr().cast());
+            if old.is_null() {
+                println!("Q9d NtMapViewOfSection: not found");
+            } else {
+                let old: NtMapViewOfSection = std::mem::transmute(old);
+                let (mut base, mut offset, mut size) =
+                    (std::ptr::null_mut::<c_void>(), 3 * B as i64, B);
+                let status = old(
+                    sec,
+                    me,
+                    &mut base,
+                    0,
+                    0,
+                    &mut offset,
+                    &mut size,
+                    2,
+                    MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                );
+                println!("Q9d NtMapViewOfSection WRITE_WATCH: status {status:#x}");
+                if status >= 0 {
+                    watched("Q9d", base as usize, base, 0);
+                }
+            }
+            // e: write-watched AWE memory (it needs the privilege to lock pages; says whether the flags go together at all).
+            let v = va2(
+                me,
+                std::ptr::null_mut(),
+                B,
+                MEM_RESERVE | MEM_WRITE_WATCH | MEM_PHYSICAL,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            println!(
+                "Q9e VirtualAlloc2 RESERVE|WRITE_WATCH|PHYSICAL: {} (error {})",
+                if v.is_null() { "REFUSED" } else { "ok" },
+                GetLastError()
+            );
+        }
+
+        // Q10 (TITLE5): AWE. Reserve write-watched physical regions, take the privilege to lock pages, allocate physical
+        // pages, map the same pages at two addresses: does the write watch of the one see a write through it, do the two
+        // show the same bytes, and what does the system allow without the privilege (the user's PC would need the right
+        // "Lock pages in memory" granted to the account, then a new logon).
+        {
+            let mut token: Handle = std::ptr::null_mut();
+            let opened = OpenProcessToken(me, 0x28, &mut token);
+            let mut luid = 0i64;
+            let found = LookupPrivilegeValueA(
+                std::ptr::null(),
+                c"SeLockMemoryPrivilege".as_ptr().cast(),
+                &mut luid,
+            );
+            let one = [1u32, (luid & 0xFFFF_FFFF) as u32, (luid >> 32) as u32, 2u32];
+            SetLastError(0);
+            let adjusted = AdjustTokenPrivileges(
+                token,
+                0,
+                &one,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            let e = GetLastError();
+            println!(
+                "Q10a SeLockMemoryPrivilege: token opened {}, found {}, adjusted {}, error {e} (1300 = not held by this account)",
+                opened != 0,
+                found != 0,
+                adjusted != 0
+            );
+            let mut pages = 16usize;
+            let mut pfns = [0usize; 16];
+            let got = AllocateUserPhysicalPages(me, &mut pages, pfns.as_mut_ptr());
+            println!(
+                "Q10b AllocateUserPhysicalPages 16 pages: ok {} (pages {pages}, error {})",
+                got != 0,
+                GetLastError()
+            );
+            let len = 16 * 4096;
+            let watched = VirtualAlloc(
+                std::ptr::null_mut(),
+                len,
+                MEM_RESERVE | MEM_PHYSICAL | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            );
+            let plain = VirtualAlloc(
+                std::ptr::null_mut(),
+                len,
+                MEM_RESERVE | MEM_PHYSICAL,
+                PAGE_READWRITE,
+            );
+            println!(
+                "Q10c AWE regions: write-watched {} plain {}",
+                !watched.is_null(),
+                !plain.is_null()
+            );
+            if got != 0 && pages == 16 && !watched.is_null() && !plain.is_null() {
+                let a = MapUserPhysicalPages(watched, 16, pfns.as_mut_ptr());
+                let b = MapUserPhysicalPages(plain, 16, pfns.as_mut_ptr());
+                println!(
+                    "Q10d the same pages mapped at two addresses: first {} second {} (error {})",
+                    a != 0,
+                    b != 0,
+                    GetLastError()
+                );
+                if a != 0 && b != 0 {
+                    *(watched as *mut u8).add(4096) = 7;
+                    *(watched as *mut u8).add(3 * 4096) = 8;
+                    println!(
+                        "Q10e a write through the watched address is read through the other: {} {}",
+                        *(plain as *const u8).add(4096),
+                        *(plain as *const u8).add(3 * 4096)
+                    );
+                    println!(
+                        "Q10f GetWriteWatch over the watched AWE region, (error, pages) {:?} (want (0, 2))",
+                        ww_count(watched as usize, len, false)
+                    );
+                    *(plain as *mut u8).add(5 * 4096) = 9;
+                    println!(
+                        "Q10g after a write through the OTHER address, the watched region says (error, pages) {:?} (2 if only its own writes count, 3 if it sees both)",
+                        ww_count(watched as usize, len, false)
+                    );
+                }
+            }
         }
     }
 }

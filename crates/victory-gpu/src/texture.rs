@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod levels;
 pub(crate) mod ranges;
 
 use std::collections::HashMap;
@@ -115,6 +116,13 @@ pub(crate) struct Staging {
     /// What a refresh of it took lately, in microseconds: a moving mean, 0 until one was timed (the order the
     /// refreshes of a flush are given to the threads in, `VICTORY_REFRESH_PIECES`).
     refresh_us: std::sync::atomic::AtomicU32,
+    /// With `VICTORY_UPLOAD_LEVELS=1` (TEXUP2): what the card holds of the host copy, level by level (the host copy's own
+    /// table, shared); whether this recording notes the levels it writes in it; the held levels it leaves as they
+    /// are; and the digest of the bytes the refresh detiled, by unit of levels (`levels::units`).
+    levels: Arc<levels::Holds>,
+    levels_on: std::sync::atomic::AtomicBool,
+    untouched: std::sync::atomic::AtomicU32,
+    level_digests: Mutex<Vec<(u32, Digest)>>,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -604,6 +612,52 @@ pub(crate) fn let_go_idle_slice(most: usize) -> bool {
     !more
 }
 
+impl Staging {
+    /// The block of staging memory its piece lies in (none: a buffer of its own).
+    fn block(&self) -> Option<usize> {
+        self._piece.as_ref().map(crate::pool::StagingPiece::block)
+    }
+}
+
+/// `VICTORY_STAGING_DRAIN` ([`crate::pool::drain_on`]): lets go of the staging buffers that lie in `blocks` (blocks of
+/// staging being emptied), that no list holds and that no list recorded a use of for `DRAIN_IDLE_MS`, at most
+/// `DRAIN_MOST` a call; they go through [`crate::host::retire`] as the idle ones do. The texture makes a staging
+/// again, in another block, at its next sample, detiles and uploads it once more: its host copy on the card is as it was
+/// and nothing is read from the staging buffer but by the upload that follows its detiling. How many went and their bytes.
+pub(crate) fn drain_staging(blocks: &std::collections::BTreeSet<usize>) -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    /// Not used for this long (at least four frames as well).
+    const DRAIN_IDLE_MS: u64 = 3_000;
+    /// A second's worth: each costs a detiling and an upload when its texture is sampled again.
+    const DRAIN_MOST: usize = 64;
+    let gone: Vec<Arc<Staging>> = {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_mut() else {
+            return [0, 0];
+        };
+        let keys: Vec<usize> = map
+            .iter()
+            .filter(|(_, s)| {
+                Arc::strong_count(s) == 1
+                    && s.block().is_some_and(|b| blocks.contains(&b))
+                    && crate::host::long_ago(s.used.load(Relaxed), DRAIN_IDLE_MS, 4)
+            })
+            .map(|(key, _)| *key)
+            .take(DRAIN_MOST)
+            .collect();
+        keys.into_iter().filter_map(|key| map.remove(&key)).collect()
+    };
+    let bytes: u64 = gone.iter().map(|s| s.bytes).sum();
+    let count = gone.len() as u64;
+    if count > 0 {
+        crate::host::trail(|| format!("sweep: {count} staging buffers of textures let go ({} KiB) from blocks being emptied", bytes >> 10));
+    }
+    for staging in gone {
+        crate::host::retire(staging);
+    }
+    [count, bytes]
+}
+
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
@@ -873,7 +927,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         if let Some(tiled) = &copy.tiled
             && !staging.dirty.load(Relaxed)
             && crate::priority::enabled()
-            && tiled.retry_hot(crate::resource::may_retry_hot)
+            && tiled.retry_short(crate::resource::may_retry_hot, crate::resource::may_grant_onscreen)
         {
             staging.dirty.store(true, Relaxed);
             crate::tiles::STATS[10].fetch_add(1, Relaxed);
@@ -937,13 +991,33 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let judged = staging.judgement();
         staging.rec_judged[0].store(judged[0], Relaxed);
         staging.rec_judged[1].store(judged[1], Relaxed);
-        let mask = staging.levels_by(judged, |from, to| to > from && to <= judged[1]);
+        let mut mask = staging.levels_by(judged, |from, to| to > from && to <= judged[1]);
+        // TEXUP2: the pass looked at this texture and found only some of its held levels changed (or the others
+        // untouched by what the card holds): the recording writes those alone, and the step that gives tiles gives
+        // them to those alone. A staging buffer that was uploaded before (a table read) is recorded whole.
+        let look = if levels::on() && !staging.uploaded.load(Relaxed) { levels::take_pending(resource as usize) } else { None };
+        let untouched = match look {
+            Some(look) => {
+                mask &= look.mask;
+                look.held & !look.mask
+            }
+            None => 0,
+        };
+        staging.untouched.store(untouched, Relaxed);
+        staging.levels_on.store(levels::on(), Relaxed);
         staging.rec_mask.store(mask, Relaxed);
         staging.rec_bytes.store(ranges::bytes_of(&staging.layout, mask, staging.read), Relaxed);
         staging.rec_on.store(true, Relaxed);
     } else {
         staging.rec_mask.store(u32::MAX, Relaxed);
         staging.rec_on.store(false, Relaxed);
+        staging.untouched.store(0, Relaxed);
+        staging.levels_on.store(false, Relaxed);
+        // What this upload writes is not noted level by level: what the card held is no longer known.
+        // (No table is noted while the levels are off, so there is nothing to forget.)
+        if staging.on_demand && levels::on() {
+            levels::clear(&staging.levels);
+        }
     }
     record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
     // When the list is submitted, its copy takes what the staging buffer
@@ -984,7 +1058,16 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // RED1: an upload of the pass ahead of a decoration bake gives its levels by the bake's line.
     let bake = crate::resource::in_bake_room();
     list.defer_host(crate::host::relax::Kind::TilesGiven, move || {
-        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64, bake);
+        let copying = staging.detiled.load(Relaxed);
+        let waiting = on_demand.uploaded_levels(copying, staging.untouched.load(Relaxed), staging.memory as u64, bake);
+        // TEXUP2: what the card holds now of the levels this list wrote, for those that have tiles after the step.
+        if staging.levels_on.load(Relaxed) {
+            let lacking = on_demand.tiled().map_or(copying, |tiled| tiled.without(copying));
+            let units = levels::units(&staging.layout, staging.read);
+            let digests = staging.level_digests.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut table = staging.levels.lock().unwrap_or_else(|e| e.into_inner());
+            levels::commit(&mut table, &units, &digests, copying, copying & !lacking);
+        }
         staging.waiting_cap.store(waiting.unwrap_or(0), Relaxed);
         staging.waiting.store(if waiting.is_some() { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
@@ -1702,6 +1785,20 @@ impl Staging {
             u32::MAX
         };
         let recorded = if plan.is_some() { self.rec_mask.load(std::sync::atomic::Ordering::Relaxed) } else { u32::MAX };
+        // TEXUP2: the digest of the bytes about to be detiled, by unit of levels, for the table the upload notes.
+        if levels::on() {
+            let mut digests = self.level_digests.lock().unwrap_or_else(|e| e.into_inner());
+            digests.clear();
+            if let Some(plan) = plan
+                && self.levels_on.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                for unit in levels::units(&self.layout, self.read) {
+                    if plan.held & unit.mask == unit.mask && !unit.ranges.is_empty() {
+                        digests.push((unit.mask, levels::unit_digest(tiled, &unit)));
+                    }
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if plan.is_none() && tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1845,30 +1942,39 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
+    fingerprint_parts(at, len).0
+}
+
+/// [`fingerprint`], and the digests of its windows (start, middle, end; a memory of 48 KiB or less is the start's
+/// alone, the others 0), folded to 64 bits: for finding which part of a texture changed.
+pub(crate) fn fingerprint_parts(at: u64, len: u64) -> (u64, [u64; 3]) {
     const WINDOW: usize = 16 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let len = len as usize;
     let mut print = 0u128;
+    let mut parts = [0u64; 3];
     READ.with(|read| {
         let mut read = read.borrow_mut();
         read.resize(3 * WINDOW, 0);
-        let mut take = |from: usize, bytes: usize| {
+        let mut take = |k: usize, from: usize, bytes: usize| {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
-            print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
+            let one = digest(&read[..bytes]).0;
+            parts[k] = one as u64 ^ (one >> 64) as u64;
+            print = print.rotate_left(37) ^ one;
         };
         if len <= 3 * WINDOW {
-            take(0, len);
+            take(0, 0, len);
         } else {
-            take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
+            take(0, 0, WINDOW);
+            take(1, (len / 2) & !0xfff, WINDOW);
+            take(2, len - WINDOW, WINDOW);
         }
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+    (u64::from_le_bytes(first) | 1, parts)
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -1939,6 +2045,61 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         }
         digest(read) == held
     })
+}
+
+/// `VICTORY_UPLOAD_LEVELS` (TEXUP2): what the host copy of a texture made level by level holds of the levels the title
+/// holds now, against the title's memory: the levels to write (0: none, the upload is left out), as [`levels::look`]
+/// says. `None`: not asked (the switch is off, the copy is not made level by level or not made yet, a layout whose
+/// levels are not told apart): the pass uploads as it did.
+pub(crate) fn levels_verdict(resource: This) -> Option<levels::Verdict> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !levels::on() {
+        return None;
+    }
+    let copy = crate::resource::made_copy(resource)?;
+    let tiled = copy.tiled.as_ref()?;
+    if copy.base != 0 {
+        return None;
+    }
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?;
+    let layout = &layout.planes[0].layout;
+    let size = layout.bytes_from(0) as usize;
+    let judged = ranges::judgement_of(memory, layout);
+    let raw = ranges::held_of(memory, layout, judged);
+    if raw == u32::MAX {
+        return None;
+    }
+    let held = raw & tiled.every_level() & !tiled.floor_mask();
+    if held == 0 {
+        return None;
+    }
+    let units = levels::units(layout, size);
+    let lacking = tiled.without(held);
+    // A held level that cannot be read now leaves the reusable buffer with the bytes of an earlier read: no verdict.
+    let verdict = with_read(size, |read| {
+        if !levels::read_held(&units, held, read, |a, dst| crate::host::read_there(memory.wrapping_add(a), dst)) {
+            return None;
+        }
+        let table = copy.levels.lock().unwrap_or_else(|e| e.into_inner());
+        Some(levels::look(&units, read, held, lacking, &table, |level| tiled.with_level(level)))
+    })?;
+    let stats = &levels::STATS;
+    stats[0].fetch_add(1, Relaxed);
+    let left = held & !verdict.mask;
+    if verdict.mask == 0 {
+        stats[1].fetch_add(1, Relaxed);
+    } else if left != 0 {
+        stats[2].fetch_add(1, Relaxed);
+    } else {
+        stats[3].fetch_add(1, Relaxed);
+    }
+    stats[4].fetch_add(u64::from(left.count_ones()), Relaxed);
+    stats[5].fetch_add(ranges::bytes_of(layout, left, size), Relaxed);
+    if lacking != 0 {
+        stats[6].fetch_add(1, Relaxed);
+    }
+    Some(verdict)
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -2299,6 +2460,10 @@ fn make_staging(
         waiting_cap: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         refresh_us: std::sync::atomic::AtomicU32::new(0),
+        levels: copy.levels.clone(),
+        levels_on: std::sync::atomic::AtomicBool::new(false),
+        untouched: std::sync::atomic::AtomicU32::new(0),
+        level_digests: Mutex::default(),
     });
     Some(s)
 }
@@ -2652,5 +2817,42 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::{fingerprint, fingerprint_parts};
+
+    /// The windows say which part of a texture's memory changed, and the fingerprint is the same number as before.
+    #[test]
+    fn the_windows_of_a_fingerprint_name_the_part_that_changed() {
+        let mut memory = vec![7u8; 200 << 10];
+        let (at, len) = (memory.as_ptr() as u64, memory.len() as u64);
+        let (print, before) = fingerprint_parts(at, len);
+        assert_eq!(print, fingerprint(at, len));
+        assert!(before.iter().all(|&part| part != 0));
+        let changed = |memory: &[u8]| {
+            let (print_now, now) = fingerprint_parts(memory.as_ptr() as u64, memory.len() as u64);
+            let mask = (0..3).filter(|&k| now[k] != before[k]).fold(0u8, |m, k| m | 1 << k);
+            (print_now != print, mask)
+        };
+        assert_eq!(changed(&memory), (false, 0));
+        memory[5] = 8;
+        assert_eq!(changed(&memory), (true, 1));
+        memory[5] = 7;
+        memory[(len as usize / 2) & !0xfff] = 8;
+        assert_eq!(changed(&memory), (true, 2));
+        memory[(len as usize / 2) & !0xfff] = 7;
+        memory[len as usize - 1] = 8;
+        assert_eq!(changed(&memory), (true, 4));
+        // A byte between the windows is not seen (the look is a sample).
+        memory[len as usize - 1] = 7;
+        memory[(len as usize / 4) & !0xfff] = 8;
+        assert_eq!(changed(&memory), (false, 0));
+        // 48 KiB or less is all start window.
+        let small = vec![1u8; 40 << 10];
+        let (_, parts) = fingerprint_parts(small.as_ptr() as u64, small.len() as u64);
+        assert!(parts[0] != 0 && parts[1] == 0 && parts[2] == 0);
     }
 }

@@ -311,7 +311,7 @@ pub(crate) fn log(api_used: u64, api_shared: u64, set: [u64; 3]) {
          {}; the PC's memory shared with the card: the API says {} MB, the kernel {} MB ({} MB more by the API); {}; \
          of what we gave priority high ({} MB) the system demoted {} MB, maximum ({} MB) {} MB, low ({} MB) {} MB; \
          evicted since the line before (all processes, by class) {} MB ({} MB), {} MB of ours for a submission's preparation; \
-         segments: [{}]; budget change events: {}, the last {} MB",
+         segments: [{}]; budget change events (wakes of the thread): {} ({} reads of the system's state, VICTORY_BUDGET_PACE={}; the events' thread has used {} ms of processor time), the last {} MB",
         mb(api_used),
         mb(r.local.map_or(0, |g| g.usage)),
         gap,
@@ -331,12 +331,43 @@ pub(crate) fn log(api_used: u64, api_shared: u64, set: [u64; 3]) {
         mb(delta_prep),
         segs,
         EVENTS.load(Ordering::Relaxed),
+        READS.load(Ordering::Relaxed),
+        u8::from(super::pace::on()),
+        CPU_US.load(Ordering::Relaxed) / 1000,
         LAST_BUDGET.load(Ordering::Relaxed) / MB,
     );
 }
 
-/// Budget change events seen, and the budget the last one left (bytes).
+/// Budget change events seen (wakes of the thread), the reads of the system's state they made, and this thread's
+/// processor time (microseconds, at the last second).
 static EVENTS: AtomicU64 = AtomicU64::new(0);
+static READS: AtomicU64 = AtomicU64::new(0);
+static CPU_US: AtomicU64 = AtomicU64::new(0);
+
+/// This thread's processor time so far (user and kernel), in microseconds.
+fn thread_micros() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: our own thread and four valid out pointers.
+    unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    (ticks(kernel) + ticks(user)) / 10
+}
+
+/// The budget the last read left (bytes).
 static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
 
 /// Asks the system for an event at every change of the card's budget and
@@ -361,28 +392,63 @@ pub(crate) fn start(host: &'static crate::host::Host) {
         let raw = event.0 as usize;
         let spawned = std::thread::Builder::new().name("victory-budget".into()).spawn(move || {
             let event = HANDLE(raw as *mut c_void);
+            let paced = super::pace::on();
+            let start = std::time::Instant::now();
+            let mut pacer = super::pace::Pacer::new();
+            let mut gate = super::pace::LogGate::new();
+            let mut last_budget = 0u64;
+            let mut cpu_at = 0u64;
             loop {
-                // SAFETY: waits on the event made above.
+                // SAFETY: waits on the event made above (an auto-reset one: the events that come meanwhile are one).
                 unsafe { WaitForSingleObject(event, INFINITE) };
+                let n = EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if paced {
+                    // At most one read in `GAP_MS`: the events of the gap are read together, at its end, as the newest state.
+                    let wait = pacer.delay(start.elapsed().as_millis() as u64);
+                    if wait != 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(wait));
+                    }
+                    pacer.read(start.elapsed().as_millis() as u64);
+                }
                 let Some(host) = crate::host::host() else {
                     continue;
                 };
                 let Some([own, shared]) = host.video_memory_groups() else {
                     continue;
                 };
-                let before = LAST_BUDGET.swap(own[0], Ordering::Relaxed);
-                let n = EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
+                READS.fetch_add(1, Ordering::Relaxed);
+                LAST_BUDGET.store(own[0], Ordering::Relaxed);
                 // (Room that came back closes the breakers of the waits for new memory: `crate::room`.)
                 crate::room::budget_event(own[0], own[1]);
-                if before == 0 || before.abs_diff(own[0]) >= 32 * MB {
+                let now = start.elapsed().as_millis() as u64;
+                let said = if paced {
+                    gate.due(own[0], now)
+                } else {
+                    (last_budget == 0 || last_budget.abs_diff(own[0]) >= 32 * MB).then_some(0)
+                };
+                if let Some(skipped) = said {
                     tracing::info!(
-                        "the system's budget event {n} (frame {}): the card's budget {} MB -> {} MB, in use {} MB, the PC's shared memory in use {} MB",
+                        "the system's budget event {n} (frame {}): the card's budget {} MB -> {} MB, in use {} MB, the PC's shared memory in use {} MB{}",
                         crate::frame::current(),
-                        before / MB,
+                        last_budget / MB,
                         own[0] / MB,
                         own[1] / MB,
-                        shared[1] / MB
+                        shared[1] / MB,
+                        if skipped == 0 {
+                            String::new()
+                        } else {
+                            format!(" ({skipped} events since the last line said nothing new: VICTORY_BUDGET_PACE)")
+                        }
                     );
+                    last_budget = own[0];
+                }
+                if !paced {
+                    last_budget = own[0];
+                }
+                // This thread's processor time, once a second, for the vram line.
+                if now >= cpu_at {
+                    cpu_at = now + 1000;
+                    CPU_US.store(thread_micros(), Ordering::Relaxed);
                 }
             }
         });

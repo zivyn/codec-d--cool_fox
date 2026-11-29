@@ -45,6 +45,7 @@ pub mod choose;
 pub(crate) mod composite;
 mod diag;
 pub mod fluid;
+mod pacer;
 pub mod plan;
 
 pub use plan::Mode;
@@ -385,6 +386,39 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
     CALLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How long a thread of the present's or the title's path waits for [`CALLS`] (HANG41): the thread that holds it stands in a call of
+/// Streamline's (an upscaling's record, the present's options and state), and those wait for Streamline's workers.
+const CALLS_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// [`calls`], for at most `limit`: `None` when the lock was not free by then (the caller goes on without what it was to do).
+fn calls_within(limit: std::time::Duration) -> Option<std::sync::MutexGuard<'static, Calls>> {
+    lock_within(&CALLS, limit)
+}
+
+/// `mutex`, for at most `limit` (the free lock is taken as it always was; a lock that stands is looked at again every 100 us).
+fn lock_within<T>(mutex: &Mutex<T>, limit: std::time::Duration) -> Option<std::sync::MutexGuard<'_, T>> {
+    use std::sync::TryLockError;
+    let began = std::time::Instant::now();
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let waited = began.elapsed();
+        if waited >= limit {
+            return None;
+        }
+        // (A lock that frees within a few hundred us, as the healthy runs' do, is taken on the next try as a blocking lock would have:
+        // only one that stands is looked at every 100 us.)
+        if waited < std::time::Duration::from_micros(300) {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
 }
 
 // Counters since the last frame-rate line: upscalings done by DLSS, failed,
@@ -933,7 +967,13 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
                 ngx_evaluate_failed(text);
             }
         }
-        abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
+        abi::LOG_WARN if !noise => {
+            tracing::warn!(target: "streamline", "{text}");
+            // A worker of frame generation that did not answer in time (the present holds frame generation off for a while, `pacer`).
+            if pacer::is_trouble(&text) {
+                pacer::HOLD.trouble();
+            }
+        }
         // (The plugin says why it does not generate a frame at the information level: "window not
         // focused", "interpolation state changed". Those lines reach the log, see `diag`.)
         abi::LOG_INFO if diag::forward_info(&text) => {}
@@ -1590,6 +1630,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
     budget::sr_seen(all, camera.output);
+    crate::lowbudget::output_seen(camera.output);
     if all == 1 || recorded.changed {
         tracing::info!(
             render = ?camera.render,
@@ -1615,6 +1656,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     }
     true
 }
+
+/// Streamline's answer "warning: out of VRAM".
+const OUT_OF_VRAM: i32 = 39;
 
 /// Colour, depth, motion vectors, exposure, reactive mask, (transparency),
 /// output: the host textures DLSS is given and the states they are in.
@@ -1655,7 +1699,11 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // (Timed with frame generation: its present shares this lock and
     // Streamline with the upscaling.)
     let began = plan.framegen.then(std::time::Instant::now);
-    let mut calls = calls();
+    let Some(mut calls) = calls_within(CALLS_WAIT) else {
+        // (The thread that holds it is in a call of Streamline's that does not come back: the title's frame goes on with the output as
+        // it was, and the present's own bound says the same of its side.)
+        return Err("the lock the present shares with the upscalings stood held for 2 s".into());
+    };
     if let Some(began) = began {
         spent(T_UPSCALE_LOCK, began);
     }
@@ -1719,6 +1767,12 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
     if code != 0 {
+        if code == OUT_OF_VRAM {
+            // (The system's budget dipped under the card's use: the room is made for the next ones, `crate::lowbudget`.)
+            crate::lowbudget::dlss_out_of_vram(
+                crate::host::host().and_then(|h| h.video_memory_os()),
+            );
+        }
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }
     if let Some(began) = began {
@@ -2233,7 +2287,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
     });
     let titled = title_markers();
-    let mut calls = calls();
+    let Some(mut calls) = calls_within(CALLS_WAIT) else {
+        once!(warn, "DLSS Frame Generation: the lock of Streamline's calls stood held for 2 s at a present (a call of Streamline's does not come back): this present goes without frame generation");
+        return None;
+    };
     if titled {
         // The simulation's markers came from the title's thread ([`title_sim_end`], [`title_sim_start`]); here is
         // the submission: from the end of the last present to this one, what our line sends to the card.
@@ -2376,6 +2433,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         framegen_estimate(get_state, &planes, amount.max(2) - 1);
     }
     let on = on && wanted != 0 && !budget::held_back(crate::host::now_ms(), || crate::host::host().and_then(|h| h.video_memory_os()));
+    // Streamline said that a worker of its own timed out (HANG41, `pacer`): frame generation is off for a while and asked again after.
+    let on = on && !pacer_hold(frame);
     let times = if on { wanted } else { 0 };
     if on != calls.framegen_on || times != calls.framegen_times {
         let mut options = abi::DlssgOptions::new(if on { framegen_mode() } else { abi::DLSSG_OFF });
@@ -2539,7 +2598,7 @@ pub(crate) fn present_interval() -> u32 {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return 0;
     }
-    u32::from(crate::ab::live_flag!("VICTORY_FG_SYNC") && calls().framegen_on)
+    u32::from(crate::ab::live_flag!("VICTORY_FG_SYNC") && calls_within(CALLS_WAIT).is_some_and(|c| c.framegen_on))
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -2656,7 +2715,10 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
     diag::marker();
-    let mut calls = calls();
+    let Some(mut calls) = calls_within(CALLS_WAIT) else {
+        once!(warn, "DLSS Frame Generation: the lock of Streamline's calls stood held for 2 s after a present: the frame's state is not read");
+        return;
+    };
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
         // SAFETY: as above, for the next frame.
         unsafe { marker(if titled { abi::RENDER_SUBMIT_START } else { abi::SIMULATION_START }, next) };
@@ -2725,6 +2787,68 @@ pub(crate) fn resizing() {
     }
 }
 
+/// Whether frame generation is held off at the present of `frame`, after a timeout of Streamline's workers ([`pacer`]); a hold that
+/// begins is said.
+fn pacer_hold(frame: u32) -> bool {
+    static RULES: OnceLock<Option<pacer::Rules>> = OnceLock::new();
+    let rules = RULES.get_or_init(pacer::Rules::from_env);
+    match pacer::HOLD.at_present(crate::host::now_ms(), rules.as_ref()) {
+        pacer::Verdict::Free => false,
+        pacer::Verdict::Held => true,
+        pacer::Verdict::Begins { hold_ms, strikes } => {
+            tracing::warn!(
+                frame,
+                hold_ms,
+                strikes,
+                timeouts = pacer::HOLD.troubles(),
+                "DLSS Frame Generation: a worker of Streamline's timed out (the pacer or the thread of frame generation did not answer); frame generation is off for the hold and asked for again after it (VICTORY_FG_PACER_HOLD_MS)"
+            );
+            true
+        }
+    }
+}
+
+/// Timeouts of Streamline's frame generation workers said so far (what the watch of [`crate::stuck`] looks at).
+pub(crate) fn pacer_troubles() -> u64 {
+    pacer::HOLD.troubles()
+}
+
+/// A `Present` of ours has not come back for `stood_ms`, or the title has stood after a timeout of Streamline's workers (the watch of
+/// [`crate::stuck`], HANG41): frame generation is asked off from a thread of its own, which is what a pacer or a worker of
+/// Streamline's may be waiting for, and the presents that follow keep it off for a while ([`pacer`]). One at a time; the thread may
+/// itself stand in the call, and then nothing more is asked of it.
+pub(crate) fn rescue_present(stood_ms: u64) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) || BUSY.swap(true, AcqRel) {
+        return;
+    }
+    // (The present that does come back finds a timeout said and keeps frame generation off for a hold.)
+    pacer::HOLD.trouble();
+    tracing::warn!(stood_ms, "DLSS Frame Generation: the present has not come back; frame generation is asked off from another thread (VICTORY_PRESENT_RESCUE_S)");
+    let spawned = std::thread::Builder::new().name("victory-rescue".into()).spawn(|| {
+        if let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) {
+            match calls_within(std::time::Duration::from_millis(1000)) {
+                Some(mut calls) if calls.framegen_on => {
+                    let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+                    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+                    // SAFETY: filled options; the call is serialised with the others by the lock above.
+                    let code = unsafe { set_options(&viewport, &options) };
+                    calls.framegen_on = false;
+                    calls.framegen_times = 0;
+                    FG_PER.store(1, Relaxed);
+                    tracing::warn!(code, result = abi::result_name(code), "DLSS Frame Generation: asked off by the rescue");
+                }
+                Some(_) => tracing::warn!("DLSS Frame Generation: the rescue found it off already"),
+                None => tracing::warn!("DLSS Frame Generation: the rescue could not take the lock of Streamline's calls for a second"),
+            }
+        }
+        BUSY.store(false, Release);
+    });
+    if spawned.is_err() {
+        BUSY.store(false, Release);
+    }
+}
+
 /// `budget` (the system's, for this process) less what DLSS and frame generation will take and do not
 /// hold yet, and the back-off after an out-of-VRAM answer ([`budget`]); `budget` itself with the
 /// switch off. What the texture room and the rest of the layer count the card's memory against.
@@ -2732,6 +2856,13 @@ pub(crate) fn effective_budget(os_budget: u64) -> u64 {
     if !budget::on() {
         return os_budget;
     }
+    // (With DLSS or frame generation in the run the layer counts against the lowest budget the system gave lately, less
+    // a margin, not the one of this moment: `crate::lowbudget`.)
+    let os_budget = if FG_READY.load(Acquire) || DLSS_READY.load(Acquire) {
+        crate::lowbudget::counted(os_budget)
+    } else {
+        os_budget
+    };
     budget::effective(os_budget, reserved())
 }
 
@@ -2747,6 +2878,9 @@ fn reserved() -> u64 {
 pub(crate) fn budget_line(os_budget: u64) {
     if budget::on() {
         budget::log(FG_READY.load(Acquire), DLSS_READY.load(Acquire), effective_budget(os_budget), os_budget);
+        if FG_READY.load(Acquire) || DLSS_READY.load(Acquire) {
+            tracing::info!("{}", crate::lowbudget::line(os_budget));
+        }
     }
 }
 
@@ -3168,5 +3302,58 @@ mod hotkey_tests {
             assert!(line.len() <= 40, "{line}");
             assert!(line.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || b"./- ".contains(&c)), "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lock_within_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_free_lock_is_taken_at_once() {
+        let m = Mutex::new(5u32);
+        let began = Instant::now();
+        assert_eq!(*lock_within(&m, Duration::from_secs(5)).expect("a free lock"), 5);
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+
+    /// The thread that holds it stands in a call that does not come back: the caller gives up at the limit and does not wait for good.
+    #[test]
+    fn a_lock_that_stays_held_is_given_up_at_the_limit() {
+        let m = Mutex::new(0u32);
+        let _held = m.lock().unwrap();
+        let began = Instant::now();
+        assert!(lock_within(&m, Duration::from_millis(150)).is_none());
+        let waited = began.elapsed();
+        assert!(waited >= Duration::from_millis(150), "{waited:?}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+    }
+
+    #[test]
+    fn a_lock_freed_while_it_waits_is_taken() {
+        let m = std::sync::Arc::new(Mutex::new(1u32));
+        let other = m.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _held = other.lock().unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+        });
+        held_rx.recv().unwrap();
+        assert!(lock_within(&m, Duration::from_secs(5)).is_some());
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn a_poisoned_lock_is_taken_as_the_others_are() {
+        let m = std::sync::Arc::new(Mutex::new(3u32));
+        let other = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = other.lock().unwrap();
+            panic!("a thread that died holding it");
+        })
+        .join();
+        assert_eq!(*lock_within(&m, Duration::from_millis(50)).expect("poisoned is taken"), 3);
     }
 }

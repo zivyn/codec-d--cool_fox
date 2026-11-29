@@ -29,6 +29,7 @@ fn memory(len: usize) -> *mut u8 {
 /// the hook gives, so the schedule is the same every time.
 #[test]
 fn an_asking_ahead_does_not_take_the_place_of_one_that_stands() {
+    let _asking = crate::watch::ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     const LEN: usize = 12 * PAGE;
     let (mine, other) = (title(LEN), title(LEN));
     let shapes = [(0, 4 * PAGE), (6 * PAGE, 10 * PAGE)];

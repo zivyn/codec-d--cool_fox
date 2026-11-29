@@ -76,7 +76,7 @@ const HEAP_TILES: u32 = 1024;
 /// `UpdateTileMappings`; their microseconds; heaps given back to the card;
 /// uploads that left a held level without tiles (the card had no room, or
 /// no heap could be had); uploads recorded again for such a level; uploads
-/// that held a level back for its size ([`Tiled::uploaded`]'s `cap`) and
+/// that held a level back for its size ([`Tiled::uploaded_levels`]'s `cap`) and
 /// the levels they held back; levels taken back that the title no longer
 /// held; levels taken back from cold textures ([`crate::priority`]); the
 /// bytes of tiles those two took back; hot textures given levels past the
@@ -420,6 +420,11 @@ pub(crate) struct Tiled {
     sampled: AtomicU64,
     touched: AtomicU64,
     given_at: AtomicU64,
+    /// When something other than a table read said the texture is on screen ([`Tiled::note_seen`]: its finer levels
+    /// arrived, the shaders were seen to sample it), as `sampled` (0: never), and the levels that were given tiles
+    /// past the cap of everyone for that (`crate::roomprio`).
+    seen: AtomicU64,
+    prio: AtomicU32,
     /// The cap (plus one; 0: not short) under which a held level was left
     /// without tiles, and when it was last asked again
     /// ([`Tiled::retry_hot`]).
@@ -498,6 +503,8 @@ impl Tiled {
             sampled: AtomicU64::new(0),
             touched: AtomicU64::new(0),
             given_at: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            prio: AtomicU32::new(0),
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
             floor: AtomicU32::new(0),
@@ -522,14 +529,37 @@ impl Tiled {
     /// whether a level named is still without tiles (no room, or no heap
     /// could be had): the caller has the upload recorded again later, or
     /// the level would stay empty until the title writes the texture.
-    pub(crate) fn uploaded(&self, texture: &ID3D12Resource, held: u32, cap: u64) -> (bool, bool) {
+    /// (For a list that writes the levels `held` only: the levels `untouched` are the title's
+    /// too, are not written by it and get no tiles from it (a tile holds what its last owner left, and nothing of
+    /// this list's copies reaches it); they count in the levels a view may show.)
+    #[allow(dead_code)]
+    pub(crate) fn uploaded_levels(&self, texture: &ID3D12Resource, held: u32, untouched: u32, cap: u64) -> (bool, bool) {
         match host() {
-            Some(host) => self.uploaded_on(host.queue(), &host.device, texture, held, cap),
+            Some(host) => self.uploaded_levels_on(host.queue(), &host.device, texture, held, untouched, cap),
             None => (false, false),
         }
     }
 
-    /// The levels of `named` that fit `cap` ([`Tiled::uploaded`]): those
+    /// [`Tiled::uploaded_levels`] for a texture on screen ([`Tiled::uploaded_levels_prio_on`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn uploaded_levels_prio(
+        &self,
+        texture: &ID3D12Resource,
+        held: u32,
+        untouched: u32,
+        cap: u64,
+        extra: u64,
+        room: u64,
+    ) -> (bool, bool) {
+        match host() {
+            Some(host) => {
+                self.uploaded_levels_prio_on(host.queue(), &host.device, texture, held, untouched, cap, extra, room)
+            }
+            None => (false, false),
+        }
+    }
+
+    /// The levels of `named` that fit `cap` ([`Tiled::uploaded_levels`]): those
     /// whose tiles take no more bytes, and the small ones the card packs
     /// together (one block of tiles) if `cap` is not 0.
     fn fitting(&self, named: u32, cap: u64) -> u32 {
@@ -549,7 +579,8 @@ impl Tiled {
         named & fits
     }
 
-    /// [`Tiled::uploaded`] on a queue and a device.
+    /// [`Tiled::uploaded_levels`] on a queue and a device.
+    #[allow(dead_code)]
     pub(crate) fn uploaded_on(
         &self,
         queue: &ID3D12CommandQueue,
@@ -558,15 +589,56 @@ impl Tiled {
         held: u32,
         cap: u64,
     ) -> (bool, bool) {
+        self.uploaded_levels_on(queue, device, texture, held, 0, cap)
+    }
+
+    /// [`Tiled::uploaded_levels`] on a queue and a device.
+    #[allow(dead_code)]
+    pub(crate) fn uploaded_levels_on(
+        &self,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        held: u32,
+        untouched: u32,
+        cap: u64,
+    ) -> (bool, bool) {
+        self.uploaded_levels_prio_on(queue, device, texture, held, untouched, cap, cap, 0)
+    }
+
+    /// [`Tiled::uploaded_levels_on`] for a texture that is on screen (`crate::roomprio`): the levels with tiles of
+    /// their own of sizes between `cap` and `extra` that have none are given them too, the coarsest first, as far as
+    /// `room` bytes of tiles (what the ceiling and the ledger leave) go. `extra` at or under `cap`: none.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn uploaded_levels_prio_on(
+        &self,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        held: u32,
+        untouched: u32,
+        cap: u64,
+        extra: u64,
+        room: u64,
+    ) -> (bool, bool) {
         let held = held & self.every_level() & !self.floor_mask();
+        let untouched = untouched & self.every_level() & !self.floor_mask() & !held;
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.held.store(held, Ordering::Relaxed);
+        self.held.store(held | untouched, Ordering::Relaxed);
         self.touched.store(stamp_now(), Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
-        let named = held | card;
+        let named = held | untouched | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let may = self.fitting(named, cap) | card;
+        // (A level this list does not write gets no tiles from it.)
+        let mut may = (self.fitting(named, cap) | card) & !untouched;
+        // On screen (`crate::roomprio`): the levels the cap of everyone leaves out and the cap of the on-screen takes.
+        let (extra_levels, reserved) = if extra > cap {
+            self.extra_levels(&given, named & !untouched & !card, cap, extra, room)
+        } else {
+            (0, 0)
+        };
+        may |= extra_levels;
         // A level on its way back that the title holds again, and the cap
         // takes, stays: this upload writes it.
         self.retiring.fetch_and(!(named & may), Ordering::Relaxed);
@@ -576,9 +648,72 @@ impl Tiled {
             STATS[12].fetch_add(u64::from(kept.count_ones()), Ordering::Relaxed);
         }
         let changed = self.give_locked(&mut given, queue, device, texture, named, may);
+        if extra_levels != 0 {
+            self.priority_given(&given, extra_levels, reserved);
+        }
         let missing = self.without_locked(&given, named) != 0;
-        self.short.store(if missing { cap.saturating_add(1) } else { 0 }, Ordering::Relaxed);
+        self.short.store(if missing { extra.max(cap).saturating_add(1) } else { 0 }, Ordering::Relaxed);
         (changed, missing)
+    }
+
+    /// Of the levels of `named` that have no tiles, the ones that [`Tiled::fitting`] under `extra` takes and under
+    /// `cap` does not (only levels with tiles of their own: the packed ones go by the cap of everyone), the coarsest
+    /// first as far as `room` bytes of tiles go, and the bytes reserved of the ledger for them
+    /// ([`crate::roomprio::HELD`]; [`Tiled::priority_given`] gives back what was not given). Levels asked for and not
+    /// chosen are counted as refused.
+    fn extra_levels(&self, given: &Given, named: u32, cap: u64, extra: u64, room: u64) -> (u32, u64) {
+        let standard = (1u32 << self.standard.len().min(31)) - 1;
+        let retiring = self.retiring.load(Ordering::Relaxed);
+        let wants = self.fitting(named, extra) & !self.fitting(named, cap) & standard & !retiring;
+        let mut candidates: Vec<(u32, u64)> = (0..self.standard.len().min(32) as u32)
+            .filter(|&level| wants & (1 << level) != 0 && !given.levels[level as usize])
+            .map(|level| (level, u64::from(self.standard[level as usize]) * TILE))
+            .collect();
+        if candidates.is_empty() {
+            return (0, 0);
+        }
+        let asked = candidates.len() as u64;
+        let max = crate::roomprio::max_bytes();
+        let mut chosen = crate::roomprio::choose(&mut candidates, room);
+        let mut reserved = 0u64;
+        for level in 0..32u32 {
+            if chosen & (1 << level) == 0 {
+                continue;
+            }
+            let bytes = u64::from(self.standard[level as usize]) * TILE;
+            if crate::roomprio::HELD.reserve(bytes, max) {
+                reserved += bytes;
+            } else {
+                chosen &= !(1 << level);
+            }
+        }
+        let refused = asked.saturating_sub(u64::from(chosen.count_ones()));
+        if refused > 0 {
+            crate::roomprio::STATS[crate::roomprio::REFUSED].fetch_add(refused, Ordering::Relaxed);
+        }
+        (chosen, reserved)
+    }
+
+    /// After a step that was to give the levels `chosen` ([`Tiled::extra_levels`], `reserved` bytes of the ledger): the
+    /// ones that have tiles now are kept as given by priority, the others' reservation goes back.
+    fn priority_given(&self, given: &Given, chosen: u32, reserved: u64) {
+        let (mut kept, mut bytes, mut tiles) = (0u32, 0u64, 0u64);
+        for level in 0..self.standard.len().min(32) as u32 {
+            if chosen & (1 << level) != 0 && given.levels[level as usize] {
+                kept |= 1 << level;
+                bytes += u64::from(self.standard[level as usize]) * TILE;
+                tiles += u64::from(self.standard[level as usize]);
+            }
+        }
+        self.prio.fetch_or(kept, Ordering::Relaxed);
+        crate::roomprio::HELD.release(reserved.saturating_sub(bytes));
+        let stats = &crate::roomprio::STATS;
+        stats[crate::roomprio::GRANTED_TILES].fetch_add(tiles, Ordering::Relaxed);
+        stats[crate::roomprio::GRANTED_LEVELS].fetch_add(u64::from(kept.count_ones()), Ordering::Relaxed);
+        let missed = u64::from((chosen & !kept).count_ones());
+        if missed > 0 {
+            stats[crate::roomprio::REFUSED].fetch_add(missed, Ordering::Relaxed);
+        }
     }
 
     /// At the submission of a list in which the card itself writes the
@@ -841,6 +976,53 @@ impl Tiled {
         }
     }
 
+    /// Something said the texture is on screen: its finer levels arrived, or the shaders were seen to sample it
+    /// (`crate::texprio`, `crate::lodfeed`).
+    pub(crate) fn note_seen(&self) {
+        self.seen.store(stamp_now(), Ordering::Relaxed);
+    }
+
+    /// Whether a table read or a note of [`Tiled::note_seen`] came within `window` milliseconds.
+    pub(crate) fn onscreen(&self, window: u64) -> bool {
+        let now = stamp_now();
+        [&self.sampled, &self.seen].iter().any(|stamp| {
+            let at = stamp.load(Ordering::Relaxed);
+            at != 0 && now.saturating_sub(at) <= window
+        })
+    }
+
+    /// Milliseconds since the texture was last said to be on screen, and whether anything ever said so (if not, since
+    /// an upload came).
+    fn quiet_ms(&self, now: u64) -> (u64, bool) {
+        let last = self.sampled.load(Ordering::Relaxed).max(self.seen.load(Ordering::Relaxed));
+        if last != 0 {
+            (now.saturating_sub(last), true)
+        } else {
+            (now.saturating_sub(self.touched.load(Ordering::Relaxed)), false)
+        }
+    }
+
+    /// How many held levels have no tiles (the packed ones count once), and the bytes of tiles the smallest of the
+    /// levels with tiles of their own among them would take.
+    pub(crate) fn denied(&self) -> (u32, Option<u64>) {
+        let held = self.held.load(Ordering::Relaxed);
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let first_packed = self.standard.len() as u32;
+        let mut count = 0;
+        let mut smallest: Option<u64> = None;
+        for (level, &n) in self.standard.iter().enumerate() {
+            if held & (1 << level) != 0 && !given.levels[level] {
+                count += 1;
+                let bytes = u64::from(n) * TILE;
+                smallest = Some(smallest.map_or(bytes, |s| s.min(bytes)));
+            }
+        }
+        if self.packed > 0 && !given.packed && held & self.packed_levels(first_packed) != 0 {
+            count += 1;
+        }
+        (count, smallest)
+    }
+
     /// How the texture stands ([`crate::priority::heat`]).
     pub(crate) fn heat(&self) -> crate::priority::Heat {
         let now = stamp_now();
@@ -1018,6 +1200,10 @@ impl Tiled {
             }
             if subresource < first_packed {
                 given.levels[subresource as usize] = false;
+                // Tiles given past the cap of everyone go back to the ledger of the priority.
+                if self.prio.fetch_and(!(1 << subresource), Ordering::Relaxed) & (1 << subresource) != 0 {
+                    crate::roomprio::HELD.release(u64::from(tiles) * TILE);
+                }
             } else {
                 given.packed = false;
             }
@@ -1090,7 +1276,15 @@ impl Tiled {
     /// For a texture a draw reads through a table: whether it is hot, is short
     /// of levels under a cap `may` says the card takes more than now, and was
     /// not asked about in the last second. The caller uploads it again.
+    #[allow(dead_code)]
     pub(crate) fn retry_hot(&self, may: impl Fn(u64) -> bool) -> bool {
+        self.retry_short(may, |_| false)
+    }
+
+    /// [`Tiled::retry_hot`], and with `VICTORY_ROOM_PRIO` also for a texture on screen (`crate::roomprio`): when the
+    /// card would take the smallest of the levels it lacks (`onscreen`, with the bytes of its tiles). One question a
+    /// second for both.
+    pub(crate) fn retry_short(&self, hot: impl Fn(u64) -> bool, onscreen: impl Fn(u64) -> bool) -> bool {
         let short = self.short.load(Ordering::Relaxed);
         if short == 0 {
             return false;
@@ -1101,7 +1295,10 @@ impl Tiled {
             return false;
         }
         self.short_at.store(now, Ordering::Relaxed);
-        self.heat() == crate::priority::Heat::Hot && may(short - 1)
+        (self.heat() == crate::priority::Heat::Hot && hot(short - 1))
+            || (crate::roomprio::on()
+                && self.onscreen(crate::roomprio::onscreen_ms())
+                && self.denied().1.is_some_and(onscreen))
     }
 }
 
@@ -1120,6 +1317,17 @@ impl Drop for Tiled {
         STATS[0].fetch_sub(1, Ordering::Relaxed);
         STATS[1].fetch_sub(self.full, Ordering::Relaxed);
         STATS[2].fetch_sub(bytes, Ordering::Relaxed);
+        let prio = *self.prio.get_mut();
+        let held: u64 = self
+            .standard
+            .iter()
+            .enumerate()
+            .filter(|&(level, _)| level < 32 && prio & (1 << level) != 0)
+            .map(|(_, &n)| u64::from(n) * TILE)
+            .sum();
+        if held > 0 {
+            crate::roomprio::HELD.release(held);
+        }
     }
 }
 
@@ -1215,6 +1423,10 @@ pub(crate) fn pass(headroom: i64) {
     }
     finish_retired();
     trim();
+    let room_prio = crate::roomprio::acting();
+    if room_prio {
+        note_seen_by_feedback();
+    }
     let need = reclaim_need(headroom, STATS[17].load(Ordering::Relaxed));
     let window = {
         let mut track = TRACK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1239,6 +1451,7 @@ pub(crate) fn pass(headroom: i64) {
     };
     let now = stamp_now();
     let mut holders = Vec::new();
+    let mut victims = Vec::new();
     for (start, texture) in &window {
         let Some(tiled) = texture.tiled.as_ref() else {
             continue;
@@ -1246,7 +1459,7 @@ pub(crate) fn pass(headroom: i64) {
         if now.saturating_sub(tiled.touched.load(Ordering::Relaxed)) >= DEAD_GRACE_MS {
             let dead = tiled.dead();
             if dead != 0 {
-                begin_retire(*start, texture, dead, false);
+                begin_retire(*start, texture, dead, false, false);
             }
         }
         if crate::lodfeed::acting() {
@@ -1255,30 +1468,88 @@ pub(crate) fn pass(headroom: i64) {
         if need > 0 {
             let (big, bytes) = tiled.big_given(KEEP_BYTES);
             if big != 0 {
+                let given_ago = now.saturating_sub(tiled.given_at.load(Ordering::Relaxed));
                 holders.push(Holder {
                     id: *start,
                     heat: tiled.heat(),
                     idle: tiled.idle_ms(now),
-                    given_ago: now.saturating_sub(tiled.given_at.load(Ordering::Relaxed)),
+                    given_ago,
                     big: bytes,
                 });
+                if room_prio {
+                    let (idle, known) = tiled.quiet_ms(now);
+                    victims.push(crate::roomprio::Victim {
+                        id: *start,
+                        onscreen: tiled.onscreen(crate::roomprio::onscreen_ms()),
+                        known,
+                        idle,
+                        given_ago,
+                        big: bytes,
+                    });
+                }
             }
         }
     }
     if need == 0 {
         return;
     }
-    let (chosen, _) = reclaim_plan(&mut holders, need, RECLAIM_PASS_BYTES);
-    for id in chosen {
+    let (chosen, got) = reclaim_plan(&mut holders, need, RECLAIM_PASS_BYTES);
+    for &id in &chosen {
         let Ok(at) = window.binary_search_by_key(&id, |w| w.0) else {
             continue;
         };
         let texture = &window[at].1;
         if let Some(tiled) = texture.tiled.as_ref() {
             let (big, _) = tiled.big_given(KEEP_BYTES);
-            begin_retire(id, texture, big, true);
+            begin_retire(id, texture, big, true, false);
         }
     }
+    // ROOM2: what the cold ones did not cover is taken from textures that were not on screen for a while.
+    if room_prio {
+        let (silent, _) = crate::roomprio::reclaim_plan(
+            &mut victims,
+            need.saturating_sub(got),
+            RECLAIM_PASS_BYTES.saturating_sub(got),
+            crate::roomprio::idle_ms(),
+            crate::roomprio::blind(),
+        );
+        for id in silent.into_iter().filter(|id| !chosen.contains(id)) {
+            let Ok(at) = window.binary_search_by_key(&id, |w| w.0) else {
+                continue;
+            };
+            let texture = &window[at].1;
+            if let Some(tiled) = texture.tiled.as_ref() {
+                let (big, bytes) = tiled.big_given(KEEP_BYTES);
+                // (Behind every submission begun or queued by now: `begin_retire`'s last argument.)
+                let begun = begin_retire(id, texture, big, true, true);
+                if begun != 0 {
+                    let stats = &crate::roomprio::STATS;
+                    stats[crate::roomprio::RECLAIMED_TEXTURES].fetch_add(1, Ordering::Relaxed);
+                    stats[crate::roomprio::RECLAIMED_LEVELS].fetch_add(u64::from(begun.count_ones()), Ordering::Relaxed);
+                    stats[crate::roomprio::RECLAIMED_TILES].fetch_add(bytes / TILE, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+/// The textures the lod feedback saw sampled in the last windows are on screen (`VICTORY_LOD_FEEDBACK=1`): told so
+/// ([`Tiled::note_seen`]) wherever they are in the track, not only in the window of the pass.
+fn note_seen_by_feedback() {
+    let starts = crate::lodfeed::seen_starts(3);
+    if starts.is_empty() {
+        return;
+    }
+    let seen: Vec<_> = {
+        let track = TRACK.lock().unwrap_or_else(|e| e.into_inner());
+        starts.iter().filter_map(|start| track.get(start)?.upgrade()).collect()
+    };
+    for texture in &seen {
+        if let Some(tiled) = texture.tiled.as_ref() {
+            tiled.note_seen();
+        }
+    }
+    crate::roomprio::STATS[crate::roomprio::SEEN].fetch_add(seen.len() as u64, Ordering::Relaxed);
 }
 
 /// `VICTORY_TEXTURE_MINLOD=1` (`crate::lodfeed`): moves the floor of a texture the shaders were seen to sample
@@ -1295,7 +1566,7 @@ fn lod_floor(start: u64, texture: &std::sync::Arc<HostTexture>, tiled: &Tiled) {
         Verdict::Demote(target) => {
             if let Some(below) = tiled.set_floor(target) {
                 crate::resource::note_floor(start, tiled.floor());
-                begin_retire(start, texture, below, false);
+                begin_retire(start, texture, below, false, false);
                 lodfeed::STATS[1].fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1322,13 +1593,15 @@ pub(crate) fn view_first(start: u64, title_first: u32) -> Option<u32> {
 /// Begins taking back `levels` of `texture` (title memory at `start`): not
 /// shown from now on, tiles gone in [`finish_retired`]. A cold texture is
 /// asked for again when the card has room (`levels_waiting`).
-fn begin_retire(start: u64, texture: &std::sync::Arc<HostTexture>, levels: u32, cold: bool) {
+/// `strict`: the tiles wait for the submissions the title made and the host has not begun too
+/// ([`crate::roomprio::retire_after`]), not only for those begun. Returns the levels begun.
+fn begin_retire(start: u64, texture: &std::sync::Arc<HostTexture>, levels: u32, cold: bool, strict: bool) -> u32 {
     let Some(tiled) = texture.tiled.as_ref() else {
-        return;
+        return 0;
     };
     let (mask, changed) = tiled.retire(levels);
     if mask == 0 {
-        return;
+        return 0;
     }
     if changed {
         crate::descriptor::host::levels_changed(start);
@@ -1342,12 +1615,15 @@ fn begin_retire(start: u64, texture: &std::sync::Arc<HostTexture>, levels: u32, 
             std::sync::Arc::downgrade(texture),
         );
     }
+    let begun = crate::host::submissions().0;
+    let after = if strict { crate::roomprio::retire_after(begun, crate::queue::queued()) } else { begun };
     RETIRING.lock().unwrap_or_else(|e| e.into_inner()).push((
-        crate::host::submissions().0,
+        after,
         stamp_now() + RETIRE_DELAY_MS,
         texture.clone(),
         mask,
     ));
+    mask
 }
 
 /// Takes the tiles of the levels [`begin_retire`] began with, once the
@@ -1362,7 +1638,7 @@ fn finish_retired() {
         let finished = crate::host::submissions().1;
         let now = stamp_now();
         let (ready, later): (Vec<_>, Vec<_>) =
-            retiring.drain(..).partition(|(after, from, _, _)| *after <= finished && now >= *from);
+            retiring.drain(..).partition(|(after, from, _, _)| crate::roomprio::retire_due(*after, *from, finished, now));
         *retiring = later;
         ready
     };
@@ -1393,6 +1669,39 @@ fn census() -> [(u64, u64, u64); 3] {
         entry.0 += 1;
         entry.1 += tiled.given_bytes();
         entry.2 += tiled.big_given(crate::priority::KEEP_BYTES).1;
+    }
+    out
+}
+
+/// For the frame line of `VICTORY_ROOM_PRIO` (`crate::roomprio`), live: the textures on screen now, of them how many
+/// have a held level without tiles and how many such levels in all (the levels still denied), the bytes of tiles those
+/// textures hold, and the textures not on screen that hold large levels and the bytes of those.
+pub(crate) fn onscreen_census() -> [u64; 6] {
+    let all: Vec<_> = {
+        let track = TRACK.lock().unwrap_or_else(|e| e.into_inner());
+        track.values().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let window = crate::roomprio::onscreen_ms();
+    let mut out = [0u64; 6];
+    for texture in all {
+        let Some(tiled) = texture.tiled.as_ref() else {
+            continue;
+        };
+        if tiled.onscreen(window) {
+            out[0] += 1;
+            let (denied, _) = tiled.denied();
+            if denied > 0 {
+                out[1] += 1;
+                out[2] += u64::from(denied);
+            }
+            out[3] += tiled.given_bytes();
+        } else {
+            let (big, bytes) = tiled.big_given(crate::priority::KEEP_BYTES);
+            if big != 0 {
+                out[4] += 1;
+                out[5] += bytes;
+            }
+        }
     }
     out
 }
@@ -2394,6 +2703,8 @@ void look() {
             sampled: AtomicU64::new(0),
             touched: AtomicU64::new(0),
             given_at: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            prio: AtomicU32::new(0),
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
             floor: AtomicU32::new(0),
@@ -2488,6 +2799,68 @@ void look() {
         tiled.short_at.store(0, Ordering::Relaxed);
         assert!(tiled.retry_hot(|cap| cap == 256 << 10));
         assert!(!tiled.retry_hot(|_| true), "once a second");
+    }
+
+    #[test]
+    fn a_texture_on_screen_is_given_the_levels_between_the_caps_coarsest_first_and_the_ledger_follows() {
+        let held_before = crate::roomprio::HELD.held();
+        let tiled = four_levels();
+        let named = tiled.every_level();
+        let mut given = tiled.given.lock().unwrap();
+        // One tile is the cap of everyone: levels 0, 1 and 2 (4 MiB, 1 MiB, 256 KiB) are what the on-screen cap adds.
+        let (chosen, reserved) = tiled.extra_levels(&given, named, 64 << 10, 16 << 20, 100 << 20);
+        assert_eq!((chosen, reserved), (0b111, 5 * 1024 * 1024 + (256 << 10)));
+        assert_eq!(crate::roomprio::HELD.held(), held_before + reserved);
+        // Nothing got tiles (no heap in this test): the whole reservation goes back.
+        tiled.priority_given(&given, chosen, reserved);
+        assert_eq!(crate::roomprio::HELD.held(), held_before);
+        assert_eq!(tiled.prio.load(Ordering::Relaxed), 0);
+        // Room for 1.5 MiB: the two coarser ones, not the 4 MiB level and no finer one in its place.
+        let (chosen, reserved) = tiled.extra_levels(&given, named, 64 << 10, 16 << 20, 3 << 19);
+        assert_eq!((chosen, reserved), (0b110, (1 << 20) + (256 << 10)));
+        tiled.priority_given(&given, chosen, reserved);
+        // A cap that takes only 1 MiB levels and under: level 0 is not asked for.
+        let (chosen, reserved) = tiled.extra_levels(&given, named, 64 << 10, 1 << 20, 100 << 20);
+        assert_eq!((chosen, reserved), (0b110, (1 << 20) + (256 << 10)));
+        tiled.priority_given(&given, chosen, reserved);
+        // Levels that have tiles are not asked for again, and the ones given by priority are noted and held by the
+        // ledger until the texture goes.
+        given.levels[2] = true;
+        let (chosen, reserved) = tiled.extra_levels(&given, named, 64 << 10, 16 << 20, 100 << 20);
+        assert_eq!(chosen, 0b011);
+        given.levels[1] = true;
+        tiled.priority_given(&given, chosen, reserved);
+        assert_eq!(tiled.prio.load(Ordering::Relaxed), 0b010);
+        assert_eq!(crate::roomprio::HELD.held(), held_before + (1 << 20));
+        drop(given);
+        drop(tiled);
+        assert_eq!(crate::roomprio::HELD.held(), held_before, "the texture's priority tiles go back with it");
+    }
+
+    #[test]
+    fn what_is_on_screen_and_what_is_denied_is_told_from_the_stamps_and_the_levels_without_tiles() {
+        let tiled = four_levels();
+        let window = 12_000;
+        assert!(!tiled.onscreen(window));
+        let now = stamp_now();
+        assert!(!tiled.quiet_ms(now).1, "nothing said anything");
+        tiled.note_seen();
+        assert!(tiled.onscreen(window));
+        assert!(tiled.quiet_ms(stamp_now()).1);
+        // A table read says it too.
+        let other = four_levels();
+        other.note_sampled();
+        assert!(other.onscreen(window));
+        tiled.held.store(0b0111_1111, Ordering::Relaxed);
+        assert_eq!(tiled.denied(), (5, Some(64 << 10)), "four levels and the packed block");
+        tiled.given.lock().unwrap().levels[3] = true;
+        assert_eq!(tiled.denied(), (4, Some(256 << 10)));
+        {
+            let mut given = tiled.given.lock().unwrap();
+            given.levels = vec![true; 4];
+            given.packed = true;
+        }
+        assert_eq!(tiled.denied(), (0, None));
     }
 
     #[test]
@@ -2624,6 +2997,8 @@ void look() {
             sampled: AtomicU64::new(0),
             touched: AtomicU64::new(0),
             given_at: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            prio: AtomicU32::new(0),
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
             floor: AtomicU32::new(0),

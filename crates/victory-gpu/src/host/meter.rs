@@ -9,6 +9,7 @@
 //! and sums by thread that no thread owns).
 
 use super::*;
+use super::caption;
 
 /// One second of frames, as the lane counted it: what the lines of the second are said of.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -116,8 +117,8 @@ pub(super) struct Meter {
     times: std::sync::Arc<Mutex<frame_times::Times>>,
     /// The lines: said by the lane, or by the thread of the lines (which shares it) with the switch on.
     lines: std::sync::Arc<Mutex<Lines>>,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
+    /// The window the caption goes to, and what was seen of its text.
+    window: caption::Watch,
 }
 
 impl Meter {
@@ -135,7 +136,7 @@ impl Meter {
                 #[cfg(feature = "diagnostics")]
                 copy_stats_frames: 0,
             })),
-            caption: None,
+            window: caption::Watch::default(),
         }
     }
 
@@ -173,20 +174,24 @@ impl Meter {
                 .unwrap_or_else(|e| e.into_inner())
                 .say(&second);
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
+        // The window the text goes to (the swap chain's, or the process's own now if that one is gone) and the text it has
+        // now, read without a message: the game's own caption is what comes before our statistics, read again every
+        // second (a title that names its window late, or changes the name, is followed).
+        let hwnd = self.window.window(hwnd, title_window);
+        let mut buffer = [0u16; 512];
+        // SAFETY: a window handle and a buffer of that length.
+        let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+        let current = &buffer[..(n.max(0) as usize).min(buffer.len())];
+        self.window.read(current);
         // With frame generation showing more frames than are rendered, both rates.
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+            1 => format!(
+                "{}{fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame",
+                caption::MARK
+            ),
             per => format!(
-                " | VIctory {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame",
+                "{}{fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame",
+                caption::MARK,
                 fps * f64::from(per)
             ),
         };
@@ -195,30 +200,13 @@ impl Meter {
             Some(progress) => format!("{text} | COMPILING {progress}"),
             None => text,
         };
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
-        // Setting the text waits for the window's thread (a title thread,
-        // which may not pump for a while), so a thread of ours does it and
-        // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
-        static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
-        SETTER.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("victory-caption".into())
-                .spawn(|| {
-                    loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
-                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
-                        }
-                    }
-                });
-        });
+        let text = caption::compose(caption::base(current), &text);
+        // Setting the text waits for the window's thread (a title thread, which may not pump for a while), so a thread of
+        // ours does it with a time limit and presenting never waits: it leaves the newest text, and the thread takes it
+        // when free.
+        static SLOT: caption::Slot = caption::Slot::new();
+        caption::start(&SLOT);
+        SLOT.put(hwnd.0 as usize, text);
     }
 
     /// Hands the second to the thread of the lines (made at the first).
@@ -348,6 +336,67 @@ impl Lines {
                     );
                 }
             }
+            // TEXUP2: what made the uploads of the texture pass (every build), and what the levels look found.
+            {
+                use crate::texture::levels;
+                let cause: Vec<(u64, u64)> = levels::CAUSE
+                    .iter()
+                    .map(|c| (c[0].load(Ordering::Relaxed), c[1].load(Ordering::Relaxed) >> 20))
+                    .collect();
+                let [asked, same, some, all, left, left_bytes, lacking, _, noted, dropped] =
+                    std::array::from_fn(|i| levels::STATS[i].load(Ordering::Relaxed));
+                let [passes, arrived, seen] = std::array::from_fn(|i| crate::texprio::STATS[i].load(Ordering::Relaxed));
+                if cause.iter().any(|c| c.0 > 0) {
+                    tracing::info!(
+                        target: "victory_gpu::host",
+                        "texture pass uploads since the start by what made them (uploads, MB): {}; VICTORY_UPLOAD_LEVELS (now {}): {asked} looks at what \
+                         the host copy holds, {same} found nothing changed (no upload), {some} found some held levels changed (those alone are \
+                         written), {all} found all of them changed or none noted; {left} held levels and {} MB of title memory left out of \
+                         uploads, {lacking} looks with a held level without tiles (written whatever its bytes); levels noted as held by the card \
+                         {noted}, dropped {dropped}; VICTORY_TEX_ONSCREEN (now {}): {passes} passes ordered, {arrived} slots first for a level that \
+                         arrived, {seen} for being seen sampled",
+                        cause
+                            .iter()
+                            .zip(levels::CAUSES)
+                            .map(|(c, name)| format!("{name} {} ({} MB)", c.0, c.1))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        if levels::on() { "on" } else { "off" },
+                        left_bytes >> 20,
+                        if crate::texprio::on() { "on" } else { "off" },
+                    );
+                }
+            }
+            // ROOM2: the room taken from the textures off screen for the ones on screen (`VICTORY_ROOM_PRIO=1`).
+            if crate::roomprio::on() {
+                use crate::roomprio as rp;
+                let s: Vec<u64> = rp::STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+                let [on_n, denied_n, denied_levels, on_bytes, off_n, off_bytes] = crate::tiles::onscreen_census();
+                tracing::info!(
+                    target: "victory_gpu::host",
+                    "room priority (VICTORY_ROOM_PRIO, on screen = noted within {} s, reclaim after {} s silent, ceiling {} % of the budget, \
+                     at most {} MB held): tiles reclaimed {} ({} levels of {} textures), tiles granted by priority {} ({} levels, {} MB held \
+                     now), {} levels asked for and refused (ceiling, ledger or no heap); levels still denied to textures on screen {} \
+                     ({denied_n} of the {on_n} textures on screen, which hold {} MB); {off_n} textures off screen hold {} MB in large \
+                     levels; textures the lod feedback named {}; waiting textures on screen asked again {}",
+                    rp::onscreen_ms() / 1000,
+                    rp::idle_ms() / 1000,
+                    rp::ceiling_percent(),
+                    rp::max_bytes() >> 20,
+                    s[rp::RECLAIMED_TILES],
+                    s[rp::RECLAIMED_LEVELS],
+                    s[rp::RECLAIMED_TEXTURES],
+                    s[rp::GRANTED_TILES],
+                    s[rp::GRANTED_LEVELS],
+                    rp::HELD.held() >> 20,
+                    s[rp::REFUSED],
+                    denied_levels,
+                    on_bytes >> 20,
+                    off_bytes >> 20,
+                    s[rp::SEEN],
+                    s[rp::ASKED_AGAIN],
+                );
+            }
             // New memory waited for ([`resident`], [`mapped`]): their totals since the start are said every
             // 1,000 and 200 calls, which tells nothing of one stretch of the run; the stall of a scene's first
             // seconds is where they cost 3 to 5 ms a call against 0.3 before it (V3d, card at its budget).
@@ -451,6 +500,17 @@ impl Lines {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
+            }
+            {
+                let [same, changed] = [0, 1].map(|i| crate::draw::HEAP_TEXTURES_RECHECKED[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    target: "victory_gpu::host",
+                    "{same} looks at uploaded textures picked by index found their memory as it was, {changed} found it changed; {}",
+                    crate::draw::changed::line()
+                );
+                if crate::texwatch::level() != 0 || crate::texwatch::ever() {
+                    tracing::info!(target: "victory_gpu::host", "{}", crate::texwatch::line());
+                }
             }
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] =

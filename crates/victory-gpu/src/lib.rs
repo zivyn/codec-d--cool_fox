@@ -42,6 +42,8 @@ mod capture_window;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(windows)]
+pub mod commit;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -92,6 +94,8 @@ mod barrier;
 mod precise;
 #[cfg(windows)]
 mod lazy_wait;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod lowbudget;
 #[cfg(windows)]
 mod priority;
 #[cfg(windows)]
@@ -133,6 +137,8 @@ mod standin;
 #[cfg(windows)]
 mod sites;
 #[cfg(windows)]
+mod owners;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 #[cfg(windows)]
@@ -150,6 +156,9 @@ pub mod ab;
 mod opcost;
 #[cfg(windows)]
 mod texpace;
+mod texprio;
+#[cfg(windows)]
+mod roomprio;
 mod viewat;
 #[cfg(windows)]
 mod echo;
@@ -172,9 +181,13 @@ mod upload;
 #[cfg(windows)]
 mod threadcpu;
 #[cfg(windows)]
+mod stuck;
+#[cfg(windows)]
 mod sched;
 #[cfg(windows)]
 mod place;
+#[cfg(windows)]
+mod placefirst;
 #[cfg(windows)]
 mod crit;
 #[cfg(windows)]
@@ -185,6 +198,8 @@ mod readprobe;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod texwatch;
 
 #[cfg(windows)]
 pub use host::on_failure;

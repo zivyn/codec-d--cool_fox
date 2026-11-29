@@ -196,11 +196,15 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
+    /// `fold` (`VICTORY_SYNC_FOLD`): the list that brings the copies up to date is not sent from here but given back in the
+    /// plan, to go first in the call of the submission's own lists (only for a submission sent ahead on the host's queue,
+    /// that crosses no copy queue: the plan is made without it otherwise).
     pub(super) fn card_before(
         &self,
         declared: &[Declared],
         picked: &crate::picked::Ranges,
         flown: bool,
+        fold: bool,
         route: &mut Option<lanes::Route>,
         after_take: &mut dyn FnMut(bool),
     ) -> Option<CardPlan> {
@@ -227,7 +231,7 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
-        let mut dirty = crate::shadow::card_dirty(sent_as);
+        let (mut dirty, mut recorded) = crate::shadow::card_dirty(sent_as);
         gathering.end();
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
@@ -262,13 +266,18 @@ impl Host {
         }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        recorded.resize_with(dirty.len(), Vec::new);
+        let own = if send::own() { send::take(self, &dirty, recorded) } else { None };
         taking.end();
         // What the card is sent is out of the copies: the next submission's
         // refreshes may begin ([`prefetch`]). Not if the list below copies
         // the CPU side itself, when the card runs it (no own copies): the
         // refreshes would change what it reads.
         after_take(prefetch::may_offer(own.is_some(), dirty.is_empty()));
+        // The sync list goes with the submission's own lists if it can: its bytes are from upload memory (nothing crosses on
+        // a copy queue, which the call would have to wait for first), on the host's queue.
+        let folding = fold && !compute && own.as_ref().is_some_and(|own| !own.staged());
+        let mut folded: Option<ID3D12CommandList> = None;
         if !dirty.is_empty() {
             let pooled = if compute { work.sync_c.pop() } else { work.sync.pop() };
             let Some(sync) = pooled.or_else(|| self.make_prelude_of(compute)) else {
@@ -301,7 +310,7 @@ impl Host {
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
                     if let Some(own) = &own {
-                        own.record(self, list, &dirty, stamps, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
+                        own.record(self, list, &dirty, stamps, folding, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
                     }
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, _)) = shadow.card_sides() else {
@@ -383,6 +392,11 @@ impl Host {
                     }
                     #[cfg(feature = "diagnostics")]
                     sync_lap(2, &mut lap);
+                    if folding {
+                        // (Sent with the submission's lists: `sent_as` is on the queue when that call is.)
+                        folded = Some(list.cast()?);
+                        return Ok(());
+                    }
                     // Behind the copy of the sends over the bus, if it is
                     // on the copy queue (`VICTORY_SEND_COPYQ`).
                     // (Behind what the other queue must have done first, and behind the sends the ordered thread was given.)
@@ -399,7 +413,9 @@ impl Host {
                     {
                         crate::drvcall::count(crate::drvcall::K::ExecuteLists, 1);
                         let _called = crate::drvcall::time(crate::drvcall::K::Execute);
-                        queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        let list: Option<ID3D12CommandList> = Some(list.cast()?);
+                        // (The count of sends on the queue takes this one's number in the step that puts it there.)
+                        super::landing::with_send(&ON_QUEUE, sent_as, || queue.ExecuteCommandLists(&[list]));
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -428,6 +444,7 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            sync: folded,
             stamps,
             #[cfg(feature = "diagnostics")]
             sync_call: (sync_call.0, sync_call.1, crosses),

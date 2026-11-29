@@ -73,6 +73,12 @@ pub(super) fn pages_per_section(mb: Option<&str>) -> usize {
 /// error, with nothing made (the sections made so far close), if it refuses
 /// a section.
 pub(super) fn allocate_physical(n: usize, per: usize) -> std::io::Result<usize> {
+    allocate_physical_with(n, per, super::section_file::backing())
+}
+
+/// [`allocate_physical`] with the kind of section given: the switches' choice by default.
+pub(super) fn allocate_physical_with(n: usize, per: usize, backing: super::section_file::Backing<'_>) -> std::io::Result<usize> {
+    use super::section_file::Backing;
     if n.checked_mul(PAGE).is_none_or(|size| size == 0) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
@@ -103,8 +109,25 @@ pub(super) fn allocate_physical(n: usize, per: usize) -> std::io::Result<usize> 
         // committed whole too, so that the GPU side can open it as one heap
         // and read the title's pages in place; if the host cannot commit
         // that much at once the section is made reserved, as it was.
-        let mut whole = on_wine() || whole_sections();
-        let mut handle = make(if whole { SEC_COMMIT } else { SEC_RESERVE });
+        let mut whole = on_wine() || matches!(backing, Backing::Whole);
+        // Backed by a file (`VICTORY_SECTION_FILE`): the PC's commit is charged nothing for its pages. If the file
+        // cannot be made, the section is made as it would be without the switch.
+        let mut file: HANDLE = std::ptr::null_mut();
+        let mut handle: HANDLE = std::ptr::null_mut();
+        if let Backing::File(dir) = backing
+            && !on_wine()
+        {
+            match super::section_file::make(dir, size) {
+                Some((section, held)) => (handle, file, whole) = (section, held, false),
+                None => {
+                    whole = whole_sections();
+                    tracing::warn!(pages, dir = %dir.display(), "a physical-pages section could not be backed by a file: made as without VICTORY_SECTION_FILE");
+                }
+            }
+        }
+        if handle.is_null() {
+            handle = make(if whole { SEC_COMMIT } else { SEC_RESERVE });
+        }
         if handle.is_null() && whole && !on_wine() {
             tracing::warn!(pages, error = %std::io::Error::last_os_error(), "a physical-pages section could not be made committed whole: reserved, its pages stay copies for VICTORY_ZEROCOPY");
             whole = false;
@@ -117,6 +140,7 @@ pub(super) fn allocate_physical(n: usize, per: usize) -> std::io::Result<usize> 
         sections.push(Arc::new(Section {
             handle,
             whole,
+            file,
             pages,
             window: std::sync::OnceLock::new(),
             committed: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
@@ -128,6 +152,7 @@ pub(super) fn allocate_physical(n: usize, per: usize) -> std::io::Result<usize> 
         // opened as a host heap.
         let bytes = (section.pages * PAGE) as u64;
         victory_gpu::title_memory_section(section.handle as usize, bytes, section.whole);
+        victory_gpu::commit::section_made(section.kind(), bytes);
     }
     let mut table = page_table_mut();
     let first = table.next_page;

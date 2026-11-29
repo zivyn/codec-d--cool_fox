@@ -1358,6 +1358,7 @@ macro_rules! once {
 pub(crate) mod access;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod bufnan;
+pub(crate) mod changed;
 pub(crate) mod fold;
 pub(crate) mod fuse;
 pub(crate) mod ready;
@@ -3492,6 +3493,9 @@ impl State {
             host.texture_slots_bake_written(frame);
         }
         host.texture_slots_short(frame);
+        // Slots whose texture's memory was written after they were looked at clean (`VICTORY_TEX_WATCH`, `crate::texwatch`):
+        // due now, and brought up to date in this very pass.
+        host.texture_slots_watched(frame);
         // The slots of textures whose first level with memory (levels on
         // demand), or whose host copy for one with more levels, changed since
         // the last pass are made again from it; those whose new view's upload
@@ -3510,6 +3514,20 @@ impl State {
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
+        // TEXUP2 (`VICTORY_TEX_ONSCREEN=1`): the slots whose first level dropped (finer levels arrived) and the ones the
+        // shaders were seen to sample come first, and their textures are told to be hot (`crate::texprio`).
+        let onscreen: std::collections::HashSet<u32> = if crate::texprio::on() && !baking {
+            crate::texprio::order(&mut due, |index| {
+                let Some(View::Placed(false, _, desc)) = heap.handle(index).and_then(crate::descriptor::view) else {
+                    return (false, false);
+                };
+                let first = crate::resource::first_mip(&desc);
+                let start = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                (crate::texprio::arrived(index, first), crate::lodfeed::seen_within(start, 3))
+            })
+        } else {
+            std::collections::HashSet::new()
+        };
         crate::resource::set_entry_backlog(on_time >= 1024);
         if baking {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
@@ -3625,9 +3643,18 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
+            let mut found_by_look = false;
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
-                if crate::texture::fingerprint(at, len) == print {
+                let (now, parts) = crate::texture::fingerprint_parts(at, len);
+                if now == print {
+                    changed::baseline(index, parts);
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                    // As it was: from here on a write to its memory is told (`VICTORY_TEX_WATCH`), the looks go on as a
+                    // backstop. A pass that has armed enough looks again in two frames, at the same look.
+                    if crate::texwatch::arm(index, at, len, frame) == crate::texwatch::Arm::Later {
+                        host.texture_slot_recheck(index, write, frame + 2, (at, len), print, looks, uploaded);
+                        continue;
+                    }
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
@@ -3635,7 +3662,8 @@ impl State {
                         // `VICTORY_HEAP_RECHECK_EVERY=<frames>` (diagnostic, off): after the
                         // last scheduled look the memory is still looked at that often, for
                         // the whole run; the title may fill it later than the schedule.
-                        None => match recheck_every() {
+                        // `VICTORY_TEX_RECHECK_LATE=<frames>`: the same for the slots that were found changed late.
+                        None => match recheck_every().or_else(|| changed::late_every().filter(|_| changed::was_late(index))) {
                             Some(wait) => {
                                 host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, uploaded)
                             }
@@ -3647,8 +3675,20 @@ impl State {
                 if recheck_soon() {
                     again_in = 1;
                 }
+                found_by_look = true;
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
+                // Which look found it, how far behind the picture may have been, which windows differ: counted for every
+                // finding (`changed`); the log is for the late ones (the title rewrote the texture in place long after
+                // its upload) and a few early ones (it filled the memory after writing the view).
+                let look = usize::from(looks);
+                let behind = changed::gap(look, frame.saturating_sub(uploaded), &RECHECK_FRAMES);
+                let windows = changed::windows_differing(changed::swap_baseline(index, parts), parts);
+                let class_n = changed::count(look, behind, windows);
+                if look >= changed::LATE {
+                    changed::note_late(index);
+                }
+                let level = changed::report(look, class_n, changed::report_all());
+                if level != changed::Report::Quiet {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -3656,17 +3696,34 @@ impl State {
                         View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
                         _ => 0,
                     });
-                    tracing::warn!(
-                        first_level = first,
-                        blocks_shown_elsewhere = elsewhere.len(),
-                        slot = index,
-                        address = format_args!("{at:#x}"),
-                        bytes = len,
-                        frames_after_upload = frame.saturating_sub(uploaded),
-                        looks,
-                        changed = n + 1,
-                        "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
-                    );
+                    macro_rules! found {
+                        ($log:ident, $what:literal) => {
+                            tracing::$log!(
+                                first_level = first,
+                                blocks_shown_elsewhere = elsewhere.len(),
+                                slot = index,
+                                address = format_args!("{at:#x}"),
+                                bytes = len,
+                                frames_after_upload = frame.saturating_sub(uploaded),
+                                looks,
+                                frames_behind_at_most = behind,
+                                windows_changed = windows,
+                                changed = n + 1,
+                                $what
+                            )
+                        };
+                    }
+                    if level == changed::Report::Warn {
+                        found!(
+                            warn,
+                            "a texture picked by index changed long after its upload with nothing to tell of it: uploaded again"
+                        );
+                    } else {
+                        found!(
+                            info,
+                            "a texture picked by index was filled after its upload with nothing to tell of it, as a title does after writing the view: uploaded again"
+                        );
+                    }
                 }
             }
             let mut partly = None;
@@ -3674,11 +3731,15 @@ impl State {
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
+                if crate::texprio::on() {
+                    crate::texprio::note_first(index, first);
+                }
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
+                    crate::texwatch::disarm(index);
                     host.texture_slot_gone(index);
                     host.texture_slot_later(index, write, frame, most);
                     continue;
@@ -3759,6 +3820,11 @@ impl State {
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
             let sync_bake = sync.is_some();
+            // (For the breakdown of the uploads: asked before the slot is made from this view.)
+            // (Only for the counters of the causes, which are kept with `changed::tracked`: two locks of the queue a due slot.)
+            let tracked = changed::tracked();
+            let was_made = tracked && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+            let prior_mapped = if tracked { host.texture_slot_mapped(index) } else { 0 };
             let shows_other = !baking
                 && !sync_bake
                 && crate::resource::held_only()
@@ -3820,7 +3886,25 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && crate::texture::unchanged(resource, first);
+            // `VICTORY_UPLOAD_LEVELS` (TEXUP2): which levels the host copy holds the bytes of already; none changed: nothing
+            // to upload; some: the upload writes those (`crate::texture::levels`).
+            let verdict = if tabled { None } else { crate::texture::levels_verdict(resource) };
+            let same = !tabled
+                && match &verdict {
+                    Some(verdict) => verdict.mask == 0,
+                    None => crate::texture::unchanged(resource, first),
+                };
+            if crate::texprio::on()
+                && onscreen.contains(&index)
+                && let Some(copy) = crate::resource::made_copy(resource)
+                && let Some(tiled) = copy.tiled.as_ref()
+            {
+                // (ROOM2: on screen whether or not this pass has anything to upload for it.)
+                tiled.note_seen();
+                if !same {
+                    tiled.note_sampled();
+                }
+            }
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
@@ -3845,7 +3929,8 @@ impl State {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                 match memory {
                     Some((at, len)) => {
-                        let print = crate::texture::fingerprint(at, len);
+                        let (print, parts) = crate::texture::fingerprint_parts(at, len);
+                        changed::baseline(index, parts);
                         host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                     }
                     None => host.texture_slot_done(index, write, again),
@@ -3881,7 +3966,11 @@ impl State {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
+                crate::texture::levels::set_pending(
+                    verdict.map(|verdict| crate::texture::levels::Pending { resource: resource as usize, verdict }),
+                );
                 readable(list, sampled.kind, view, None);
+                crate::texture::levels::set_pending(None);
                 crate::texture::PICKING.set(None);
             }
             // A failed or deferred staging allocation leaves this slot due.
@@ -3934,6 +4023,16 @@ impl State {
                 return false;
             }
             let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
+            // What made this upload (the breakdown of TEXUP2's counters).
+            let cause = if found_by_look {
+                1
+            } else if partly.is_some() || prior_mapped > 0 {
+                2
+            } else if was_made {
+                3
+            } else {
+                0
+            };
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
@@ -3973,10 +4072,14 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            if tracked {
+                crate::texture::levels::count_cause(cause, bytes);
+            }
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
-                    let print = crate::texture::fingerprint(at, len);
+                    let (print, parts) = crate::texture::fingerprint_parts(at, len);
+                    changed::baseline(index, parts);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
@@ -4074,6 +4177,70 @@ impl State {
                     return;
                 }
             }
+        }
+    }
+
+    /// `VICTORY_EXPOSURE_RATE` (`crate::exposure`): before the title's exposure pass draws, the step of its adaptation
+    /// is multiplied by the rate's factor, in the constants its pixel stage reads.
+    fn force_exposure_rate(&self, p: &HostPipeline, rate: crate::exposure::Rate) {
+        let Some(stage) = p.stages.iter().find(|s| s.shader.stage == "pixel") else {
+            return;
+        };
+        for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table) {
+            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
+                continue;
+            };
+            let needs = crate::exposure::RATE_NEEDS;
+            if size >= needs && crate::texture::committed(address as *const u8, needs as usize) {
+                // SAFETY: the constants are committed title memory of at least RATE_NEEDS bytes.
+                if unsafe { crate::exposure::scale_rate(address, rate) } {
+                    once!(?rate, "VICTORY_EXPOSURE_RATE: the step of the title's exposure adaptation is multiplied by the rate's factor");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `VICTORY_EXPOSURE_TRACE` (`crate::exposure`): a line for a draw of a pass of the title's exposure chain, with the
+    /// constants that decide its exposure, read from the buffer its pixel stage reads them from.
+    fn trace_exposure(&self, p: &HostPipeline, pass: crate::exposure::Pass) {
+        let Some(stage) = p.stages.iter().find(|s| s.shader.stage == "pixel") else {
+            return;
+        };
+        for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table) {
+            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
+                continue;
+            };
+            let needs = crate::exposure::TRACE_NEEDS;
+            if size >= needs && crate::texture::committed(address as *const u8, needs as usize) {
+                // SAFETY: the constants are committed title memory of at least TRACE_NEEDS bytes.
+                let words = unsafe { crate::exposure::traced(address) };
+                let due = crate::exposure::always(pass) || {
+                    let mut last = crate::exposure::last(pass).lock().unwrap_or_else(|e| e.into_inner());
+                    crate::exposure::due(&mut last, &words)
+                };
+                if due {
+                    tracing::info!(
+                        frame = crate::frame::current(),
+                        pass = ?pass,
+                        constants = %crate::exposure::describe(&words),
+                        "exposure trace: a pass of the title's exposure chain draws"
+                    );
+                }
+                return;
+            }
+        }
+        // A pass with no constants of its own (the reset writes a constant): its draw is the news.
+        if pass == crate::exposure::Pass::Reset {
+            tracing::info!(frame = crate::frame::current(), pass = ?pass, "exposure trace: a pass of the title's exposure chain draws");
         }
     }
 
@@ -4193,6 +4360,7 @@ impl State {
             fuse::plain();
             // SAFETY: an open list with everything set.
             unsafe { list.list.Dispatch(x, y, z) };
+            list.drew();
         }
         self.buffers_written();
         // What it wrote, scanned for NaN and infinities (`VICTORY_BUFFER_NAN`); that replaces the
@@ -5143,6 +5311,18 @@ impl State {
         {
             self.force_exposure(p, bias);
         }
+        if let Some(rate) = crate::exposure::rate()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.stages.iter().any(|s| s.shader.exposure)
+        {
+            self.force_exposure_rate(p, rate);
+        }
+        if crate::exposure::trace()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(pass) = p.stages.iter().find_map(|s| s.shader.exposure_pass)
+        {
+            self.trace_exposure(p, pass);
+        }
         if crate::streamline::hudless_wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
@@ -5169,6 +5349,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            list.drew();
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5416,6 +5597,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.drew();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5780,6 +5962,7 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        list.drew();
         if kind == MESH {
             self.mesh_scissor(list, false);
         }

@@ -303,3 +303,174 @@ fn hot_blocks_are_named_to_the_backer_after_their_streak() {
     private::PRIVATE.remove(block);
     private::LEVEL_IN_TEST.set(0);
 }
+
+/// A placed heap is named to the runtime until its blocks are private (not twice at once: it rests between looks, longer when
+/// the runtime made nothing), again when a run of it was put back, and never with the switch off.
+#[test]
+fn a_descriptor_heap_is_named_to_the_runtime_until_its_blocks_are_private() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+    const BASE: usize = 0x6A00_0000;
+    const BLOCKS: usize = 6;
+    struct Stub {
+        asked: Mutex<Vec<Vec<usize>>>,
+        make: AtomicBool,
+    }
+    impl PrivateBacker for Stub {
+        fn promote(&self, blocks: &[usize]) -> usize {
+            // (The heaps other tests made are named too: only this test's are looked at.)
+            let mine: Vec<usize> = blocks
+                .iter()
+                .copied()
+                .filter(|b| (BASE..BASE + BLOCKS).contains(b))
+                .collect();
+            if mine.is_empty() {
+                return 0;
+            }
+            self.asked.lock().unwrap().push(mine.clone());
+            if self.make.load(Relaxed) {
+                mine.iter().for_each(|&b| {
+                    private::PRIVATE.insert(b);
+                });
+                mine.len()
+            } else {
+                0
+            }
+        }
+        fn demote_all(&self) -> usize {
+            0
+        }
+    }
+    let stub = Stub {
+        asked: Mutex::new(Vec::new()),
+        make: AtomicBool::new(false),
+    };
+    let asked = || stub.asked.lock().unwrap().len();
+    let (start, end) = (BASE * PAGE, (BASE + BLOCKS) * PAGE);
+    heap_created(start, end);
+    assert!((BASE..BASE + BLOCKS).all(|b| private::HEAP_BLOCKS.contains(b)));
+    assert!(!private::HEAP_BLOCKS.contains(BASE + BLOCKS));
+    let t0 = Instant::now();
+    // The switch is off: nothing is asked.
+    private::HEAP_IN_TEST.set(false);
+    private::promote_heaps(&stub, t0);
+    assert_eq!(asked(), 0);
+    private::HEAP_IN_TEST.set(true);
+    // On: every block is named, once; it rests, and the runtime made none, so it rests for a second.
+    private::promote_heaps(&stub, t0);
+    assert_eq!(asked(), 1);
+    assert_eq!(
+        stub.asked.lock().unwrap()[0],
+        (BASE..BASE + BLOCKS).collect::<Vec<_>>()
+    );
+    private::promote_heaps(&stub, t0 + Duration::from_millis(200));
+    assert_eq!(asked(), 1, "named again while it rests");
+    // The runtime can now: a look later it is named again, and all of it is made.
+    stub.make.store(true, Relaxed);
+    private::promote_heaps(&stub, t0 + Duration::from_secs(5));
+    assert_eq!(asked(), 2);
+    assert!((BASE..BASE + BLOCKS).all(|b| private::PRIVATE.contains(b)));
+    // All private: it is not named, however late the look.
+    private::promote_heaps(&stub, t0 + Duration::from_secs(60));
+    assert_eq!(asked(), 2);
+    // A run of it is put back to views: those blocks are named, and only they.
+    private::PRIVATE.remove(BASE + 2);
+    private::PRIVATE.remove(BASE + 3);
+    private::promote_heaps(&stub, t0 + Duration::from_secs(120));
+    assert_eq!(asked(), 3);
+    assert_eq!(stub.asked.lock().unwrap()[2], [BASE + 2, BASE + 3]);
+    // The heap is gone: nobody names it, and the census forgets its blocks.
+    heap_dropped(start, end);
+    assert!((BASE..BASE + BLOCKS).all(|b| !private::HEAP_BLOCKS.contains(b)));
+    for b in BASE..BASE + BLOCKS {
+        private::PRIVATE.remove(b);
+    }
+    private::promote_heaps(&stub, t0 + Duration::from_secs(240));
+    assert_eq!(asked(), 3);
+    private::HEAP_IN_TEST.set(false);
+}
+
+/// The records of a descriptor heap in views and a private run, written by title threads while another thread asks the way
+/// the heap-sync rounds do (`Tracked::take`): no write is lost, and what a round hands over is never older than what the
+/// title had written (and published) before the round began, so no record the card reads is stale.
+#[test]
+fn heap_records_are_never_lost_or_stale_across_views_and_a_private_run() {
+    use std::sync::atomic::{
+        AtomicU64,
+        Ordering::{Acquire, Release},
+    };
+    const SLOT: usize = 32;
+    const WRITERS: usize = 4;
+    const WRITES: usize = 40_000;
+    let l = layout(2, 4, 2);
+    let slots = (l.a + l.p + l.c) * PAGE / SLOT;
+    let tracked = track(l.at, l.end() - l.at, true).expect("watched or guarded");
+    let committed: Vec<AtomicU64> = (0..slots).map(|_| AtomicU64::new(0)).collect();
+    let done = AtomicU64::new(0);
+    let read = |slot: usize| {
+        // SAFETY: committed memory of the layout.
+        unsafe { ((l.at + slot * SLOT) as *const u64).read_volatile() }
+    };
+    // What the host's copy of the heap holds, made from the ranges a round hands over.
+    let mut mirror = vec![0u64; slots];
+    let round = |mirror: &mut [u64]| {
+        let snap: Vec<u64> = committed.iter().map(|c| c.load(Acquire)).collect();
+        for (from, to) in tracked.take(l.at, l.end()) {
+            for slot in (from - l.at) / SLOT..(to - l.at).div_ceil(SLOT) {
+                mirror[slot] = read(slot);
+            }
+        }
+        for slot in 0..slots {
+            assert!(
+                mirror[slot] >= snap[slot],
+                "record {slot} (block {}): the round holds version {} and {} was published before it began",
+                slot * SLOT / PAGE,
+                mirror[slot],
+                snap[slot]
+            );
+        }
+    };
+    std::thread::scope(|s| {
+        for t in 0..WRITERS {
+            let (committed, done) = (&committed, &done);
+            let at = l.at;
+            s.spawn(move || {
+                let mut seed = t as u64 * 104_729 + 3;
+                let mut next = |n: usize| {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (seed >> 33) as usize % n
+                };
+                let mut version = vec![0u64; slots];
+                for i in 0..WRITES {
+                    // (Each thread has its records, a quarter of them: slot % WRITERS == t.)
+                    let slot = next(slots / WRITERS) * WRITERS + t;
+                    version[slot] += 1;
+                    // SAFETY: committed memory of the layout; the slot is this thread's.
+                    unsafe { ((at + slot * SLOT) as *mut u64).write_volatile(version[slot]) };
+                    committed[slot].store(version[slot], Release);
+                    if i % 64 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                done.fetch_add(1, Release);
+            });
+        }
+        while done.load(Acquire) < WRITERS as u64 {
+            round(&mut mirror);
+        }
+    });
+    // The writers are done: one more round, and the host's copy is the heap.
+    round(&mut mirror);
+    for slot in 0..slots {
+        assert_eq!(
+            mirror[slot],
+            read(slot),
+            "record {slot} (block {})",
+            slot * SLOT / PAGE
+        );
+    }
+    title_memory_unprivate(l.at + l.a * PAGE, l.p * PAGE);
+}

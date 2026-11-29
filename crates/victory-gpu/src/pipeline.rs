@@ -71,6 +71,9 @@ pub(crate) struct Shader {
     /// Whether it is the title's exposure pass (`crate::exposure`).
     #[cfg(windows)]
     pub(crate) exposure: bool,
+    /// Which pass of the title's exposure chain it is, if any (`VICTORY_EXPOSURE_TRACE`).
+    #[cfg(windows)]
+    pub(crate) exposure_pass: Option<crate::exposure::Pass>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// What its code stores to buffers, by descriptor ([`Shader::footprint`]), made when first asked.
@@ -136,6 +139,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 lux: stage == "compute" && crate::lux::program(bytes),
                 #[cfg(windows)]
                 exposure: stage == "pixel" && crate::exposure::program(bytes),
+                #[cfg(windows)]
+                exposure_pass: if stage == "pixel" { crate::exposure::pass(bytes) } else { None },
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -1002,6 +1007,41 @@ fn hand_out(
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 
+/// Pipelines handed out per creation method: 0x50, 0x58, 0x1f0 and 0x2b0.
+static MADE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Counts the pipeline `hr` says was made by creation method `which` (an index of [`MADE`]).
+fn made(which: usize, hr: HRESULT) -> HRESULT {
+    if hr >= 0 {
+        MADE[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    hr
+}
+
+/// The pipelines handed out per creation method since the start, `[0x50, 0x58, 0x1f0, 0x2b0]`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn made_counts() -> [u64; 4] {
+    std::array::from_fn(|i| MADE[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The line: the pipelines the title made, per creation method, and what it asked of the two
+/// console methods that load them from precompiled pieces (refused, so the title makes them
+/// from the ordinary description by 0x1f0 and 0x2b0). Said when a number changed.
+#[cfg(windows)]
+pub(crate) fn created_line() {
+    static LAST: Mutex<Option<([u64; 4], [[u64; 2]; 2])>> = Mutex::new(None);
+    let now = (made_counts(), crate::precompiled::counts());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == Some(now) {
+        return;
+    }
+    *last = Some(now);
+    let ([graphics, compute, compute_x, stream], [[g_asked, g_given], [c_asked, c_given]]) = now;
+    tracing::info!(
+        "pipelines made per creation method since the start: 0x50 {graphics}, 0x58 {compute},          0x1f0 {compute_x}, 0x2b0 {stream}; the precompiled loads asked for: 0x1c8 {g_asked}          ({g_given} answered), 0x218 {c_asked} ({c_given} answered)"
+    );
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_graphics(
     _: This,
@@ -1015,12 +1055,15 @@ pub(crate) extern "system" fn create_graphics(
     };
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
-    hand_out(
-        shaders,
-        #[cfg(windows)]
-        None,
-        iid,
-        out,
+    made(
+        0,
+        hand_out(
+            shaders,
+            #[cfg(windows)]
+            None,
+            iid,
+            out,
+        ),
     )
 }
 
@@ -1031,6 +1074,10 @@ pub(crate) extern "system" fn create_compute(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    made(1, compute(desc, iid, out))
+}
+
+fn compute(desc: *const ComputeHead, iid: *const Iid, out: *mut This) -> HRESULT {
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1067,14 +1114,14 @@ pub(crate) fn containers_of(this: This) -> Vec<Vec<u8>> {
 /// shortcut: the extensions (console shader settings) are ignored, as is
 /// the rest of the description.
 pub(crate) extern "system" fn create_compute_x(
-    this: This,
+    _: This,
     desc: *const ComputeHead,
     _extensions: u32,
     _extended: *const u8,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    create_compute(this, desc, iid, out)
+    made(2, compute(desc, iid, out))
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
@@ -1156,12 +1203,15 @@ pub(crate) extern "system" fn create_stream(
         };
         at += size;
     }
-    hand_out(
-        shaders,
-        #[cfg(windows)]
-        Some(Box::new(graphics)),
-        iid,
-        out,
+    made(
+        3,
+        hand_out(
+            shaders,
+            #[cfg(windows)]
+            Some(Box::new(graphics)),
+            iid,
+            out,
+        ),
     )
 }
 
@@ -1410,6 +1460,37 @@ mod tests {
                 (g.targets.NumRenderTargets, g.targets.RTFormats[0].0),
                 (1, 28)
             );
+        }
+    }
+
+    /// Each creation method counts the pipelines it hands out, and only those.
+    #[test]
+    fn pipelines_are_counted_by_the_method_that_made_them() {
+        let code = [7u8; 6];
+        let desc = ComputeHead {
+            root: std::ptr::null(),
+            stage: Bytecode {
+                code: code.as_ptr(),
+                size: code.len(),
+            },
+        };
+        let before = made_counts();
+        let (mut p, mut q, mut r) = (std::ptr::null(), std::ptr::null(), std::ptr::null());
+        assert_eq!(create_compute(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert_eq!(
+            create_compute_x(std::ptr::null(), &desc, 0, std::ptr::null(), &PIPELINE_IIDS[0], &mut q),
+            S_OK
+        );
+        // A call with no description makes nothing and counts nothing.
+        assert_eq!(
+            create_compute_x(std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), &PIPELINE_IIDS[0], &mut r),
+            E_INVALIDARG
+        );
+        // (Another test of the process may count too: at least ours.)
+        let after = made_counts();
+        assert!(after[1] > before[1] && after[2] > before[2], "{before:?} {after:?}");
+        for pipe in [p, q] {
+            assert_eq!(slot::<extern "system" fn(This) -> u32>(pipe, 0x10)(pipe), 0);
         }
     }
 }

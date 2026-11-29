@@ -93,6 +93,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+    drain_staging(tick);
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -542,6 +543,15 @@ impl<B: Clone> Pool<B> {
         now_draining
     }
 
+    /// The blocks being emptied now ([`Pool::plan_drain`]).
+    fn draining_blocks(&self) -> BTreeSet<usize> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.as_ref().filter(|b| b.draining != 0).map(|_| i))
+            .collect()
+    }
+
     /// The addresses of the textures that lie in blocks being emptied
     /// ([`Pool::plan_drain`]).
     fn victims(&self) -> BTreeSet<usize> {
@@ -713,6 +723,11 @@ pub(crate) fn staging_bytes() -> u64 {
     lock(&STAGING).blocks() as u64 * BLOCK
 }
 
+/// The blocks of staging alive, or `None` while the pool is in use (not waited for: `crate::ram`'s thread asks).
+pub(crate) fn staging_blocks_now() -> Option<u64> {
+    STAGING.try_lock().ok().map(|pool| pool.blocks() as u64)
+}
+
 /// Lets go of the empty blocks of staging past `keep` now (the pieces that rested long enough are made free first),
 /// whatever the hold says; the bytes of the blocks let go. For [`crate::ram`], from its own thread: a pool in use is not
 /// waited for.
@@ -724,6 +739,50 @@ pub(crate) fn trim_staging(keep: usize) -> u64 {
         return 0;
     };
     pool.trim(now(), keep) as u64 * BLOCK
+}
+
+/// Whether the blocks of staging are kept dense (`VICTORY_STAGING_DRAIN=1`; off by default, read once): a texture's
+/// staging keeps its piece for as long as the texture is sampled (it is the reference an unchanged texture is not
+/// uploaded again against), and a few such pieces, each in a block of its own, hold blocks of 64 MiB of the PC's memory
+/// (write-combined, resident from the day it was made) that hold 47 MB of pieces between them (LEV41-0 at rest: 8 blocks,
+/// 512 MB, 103 pieces). While nothing was made for [`quiet_ms`] the sparsest blocks are chosen as the textures' blocks
+/// are ([`Pool::plan_drain`]: nothing is cut from them from then on), and the stagings that lie in them and that nothing
+/// uses are let go; the texture makes a new one, in another block, at its next sample (one detiling and one upload of a
+/// texture sampled again, the same as a staging that went idle).
+pub(crate) fn drain_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_DRAIN").is_some_and(|v| v == "1"))
+}
+
+/// The room the blocks that stay must keep free past what comes out of the ones being emptied: two blocks.
+const DRAIN_SLACK: u64 = 2 * BLOCK;
+/// Blocks emptied at once.
+const DRAIN_STAGING_AT_ONCE: usize = 2;
+
+/// Blocks of staging chosen to empty, stagings let go from them and their bytes, since the start (the memory line).
+pub(crate) static DRAINED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Once a second, with the drain on ([`drain_on`]): chooses the staging blocks to empty and lets go of the stagings in
+/// them that nothing uses.
+fn drain_staging(now: u64) {
+    if !drain_on() {
+        return;
+    }
+    let blocks = {
+        let Ok(mut pool) = STAGING.try_lock() else {
+            return;
+        };
+        let before = COMPACTED[0].load(Ordering::Relaxed);
+        pool.plan_drain(now, DRAIN_SLACK, DRAIN_STAGING_AT_ONCE);
+        DRAINED[0].fetch_add(COMPACTED[0].load(Ordering::Relaxed).saturating_sub(before), Ordering::Relaxed);
+        pool.draining_blocks()
+    };
+    if blocks.is_empty() {
+        return;
+    }
+    let [count, bytes] = crate::texture::drain_staging(&blocks);
+    DRAINED[1].fetch_add(count, Ordering::Relaxed);
+    DRAINED[2].fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// For the memory line: the blocks of staging buffers, and of them how many
@@ -743,6 +802,13 @@ pub(crate) fn memory() -> [u64; 2] {
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
 pub(crate) struct StagingPiece(Piece);
+
+impl StagingPiece {
+    /// The block of staging the piece lies in (for [`drain_staging`]).
+    pub(crate) fn block(&self) -> usize {
+        self.0.block
+    }
+}
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
@@ -1374,6 +1440,33 @@ mod tests {
         assert_ne!(tried, now_trying);
         assert!(pool.blocks[tried].as_ref().unwrap().cool >= T0 + 2000 + DRAIN_MS + COOL_MS);
         assert!(COMPACTED[3].load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn a_staging_block_held_by_a_piece_or_two_is_chosen_while_the_rest_have_room_and_empties_when_they_go() {
+        // Two blocks with a texture's staging each, two empty ones: the one with the fewest bytes goes while the
+        // blocks that stay keep the room of two blocks.
+        let mut pool = pool_with(&[2 * MB, 3 * MB, 0, 0]);
+        assert_eq!(pool.plan_drain(T0, DRAIN_SLACK, DRAIN_STAGING_AT_ONCE), 1);
+        assert_eq!(pool.draining_blocks(), BTreeSet::from([0]));
+        // Nothing is cut from it meanwhile, with or without the fullest-first fit.
+        for best in [false, true] {
+            pool.best = best;
+            let (piece, _, _) = pool.take(MB, 1, T0, || None::<u32>).unwrap();
+            assert_ne!(piece.block, 0);
+        }
+        // Its staging is let go (as the texture's release gives the piece back), rests, and the block is empty and
+        // goes like any empty block past the spare ones.
+        pool.blocks[0].as_mut().unwrap().free.give(0, 2 * MB);
+        pool.most = 0;
+        pool.reclaim(T0 + 1000, 0, true);
+        assert!(pool.draining_blocks().is_empty());
+        assert!(pool.blocks[0].is_none(), "the empty block is let go");
+        assert!(pool.blocks[1].is_some(), "the block with a piece in it stays");
+        // Few blocks and little room: nothing is chosen (the staging of a PC that has made few blocks).
+        let mut small = pool_with(&[2 * MB, 3 * MB]);
+        assert_eq!(small.plan_drain(T0, DRAIN_SLACK, DRAIN_STAGING_AT_ONCE), 0);
+        assert!(small.draining_blocks().is_empty());
     }
 
     #[test]

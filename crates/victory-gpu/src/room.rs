@@ -45,6 +45,8 @@ const STEP_MIN: u64 = 128 * MB;
 const STEP_PCT: u64 = 3;
 /// The most the budget is lowered by, in percent of it.
 const MOST_PCT: u64 = 25;
+/// The most the budget is lowered by for the answers of DLSS ([`Cause::DlssNoRoom`]), in percent of it: two steps.
+const DLSS_MOST_PCT: u64 = 6;
 /// Steps are at least this far apart (ms): the effects of one are seen before the next.
 const SPACING_MS: u64 = 1000;
 /// Without distress for this long (ms) the budget starts to be given back.
@@ -78,6 +80,7 @@ fn clamp_bytes() -> Option<u64> {
 pub(crate) fn clamped(budget: u64) -> u64 {
     let budget = clamp_with(budget, clamp_bytes());
     BUDGET.store(budget, Relaxed);
+    crate::lowbudget::note(budget);
     budget
 }
 
@@ -109,6 +112,9 @@ pub(crate) enum Cause {
     WaitRanOut = 0,
     /// A `MakeResident` came back, but after [`SLOW_MS`].
     SlowResident = 1,
+    /// An upscaling of DLSS was answered out of VRAM (39, `crate::lowbudget`): the card stood within reach of the
+    /// system's budget at the moment it dipped. Lowers the budget by at most [`DLSS_MOST_PCT`].
+    DlssNoRoom = 2,
 }
 
 impl Cause {
@@ -116,6 +122,7 @@ impl Cause {
         match self {
             Cause::WaitRanOut => "a wait for new card memory ran out",
             Cause::SlowResident => "making memory resident took too long",
+            Cause::DlssNoRoom => "an upscaling of DLSS was answered out of VRAM (39)",
         }
     }
 }
@@ -163,12 +170,18 @@ impl Governor {
 
     /// The card is in trouble at `now`, with `budget` bytes of budget: a step down, if one is due.
     pub(crate) fn distress(&mut self, now: u64, budget: u64) -> Option<Change> {
+        self.distress_to(now, budget, MOST_PCT)
+    }
+
+    /// [`Self::distress`] with the back-off held to at most `most_pct` of the budget by this trouble (a back-off already
+    /// past it stays, and the trouble still keeps it from being given back).
+    pub(crate) fn distress_to(&mut self, now: u64, budget: u64, most_pct: u64) -> Option<Change> {
         self.last_distress = Some(now);
         if self.last_step.is_some_and(|at| now < at + SPACING_MS) {
             return None;
         }
         let step = (budget / 100 * STEP_PCT).max(STEP_MIN);
-        let most = budget / 100 * MOST_PCT;
+        let most = budget / 100 * most_pct;
         let to = self.backoff.saturating_add(step).min(most);
         self.last_step = Some(now);
         if to <= self.backoff {
@@ -240,14 +253,15 @@ static BUDGET: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 /// Trouble not taken as the card's (it had room).
 static IGNORED: AtomicU64 = AtomicU64::new(0);
-/// Room that the free-room figure of the last budget notification left, to see it grow ([`UNSEEN`] before the first).
+/// The lowest room the budget notifications left since room last came back ([`came_back_step`]; with
+/// `VICTORY_BUDGET_PACE=0` the room the last one left), to see it grow ([`UNSEEN`] before the first).
 static FREE: AtomicU64 = AtomicU64::new(UNSEEN);
 /// The back-off went from none to some or the other way: the priorities of the heaps are to be set again.
 static PRIORITY_CHANGED: AtomicBool = AtomicBool::new(false);
 /// A step down was taken: the sweep of what nothing needs runs at once, not at its second.
 static SWEEP_NOW: AtomicBool = AtomicBool::new(false);
 
-static CAUSES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static CAUSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static STEPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PEAK: AtomicU64 = AtomicU64::new(0);
 static DENIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -266,8 +280,34 @@ const UNSEEN: u64 = u64::MAX;
 
 /// Whether a notification that says `free` bytes of room, after one that said `before`, is room that came back (64 MB
 /// more). The first notification (`before` [`UNSEEN`]) is not.
-fn room_came_back(before: u64, free: u64) -> bool {
+pub(crate) fn room_came_back(before: u64, free: u64) -> bool {
     before != UNSEEN && free >= before.saturating_add(64 * MB)
+}
+
+/// [`UNSEEN`] for the tests of the pace of the events (`crate::vram::pace`).
+#[cfg(test)]
+pub(crate) const UNSEEN_FREE: u64 = UNSEEN;
+
+/// The rise of the room over its low-water mark that is room that came back: 64 MB or 2 % of the budget (a budget
+/// that flaps by 66 to 74 MB with the card's use steady is the system's noise, not room).
+fn came_back_band(budget: u64) -> u64 {
+    (64 * MB).max(budget / 50)
+}
+
+/// A notification said `free` bytes of room at `budget`: whether that is room that came back over `low`, the
+/// lowest room seen since the last time it came back (ROOM3; the first notification only sets it). The room that
+/// falls lowers the mark, a rise of [`came_back_band`] over it is room that came back and becomes the mark, so that
+/// a slow climb counts and a flap does not.
+pub(crate) fn came_back_step(low: &mut u64, free: u64, budget: u64) -> bool {
+    if *low == UNSEEN || free < *low {
+        *low = free;
+        return false;
+    }
+    if free >= low.saturating_add(came_back_band(budget)) {
+        *low = free;
+        return true;
+    }
+    false
 }
 
 /// The back-off now, in bytes.
@@ -309,10 +349,14 @@ pub(crate) fn distress(cause: Cause) {
         }
         return;
     }
+    let most = match cause {
+        Cause::DlssNoRoom => DLSS_MOST_PCT,
+        _ => MOST_PCT,
+    };
     let change = GOV
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .distress(now_ms(), budget);
+        .distress_to(now_ms(), budget, most);
     if let Some(change) = change {
         applied(change, Some(cause), budget);
     }
@@ -404,9 +448,18 @@ pub(crate) fn none_made() {
 /// closes the breakers of the waits for new memory at once.
 pub(crate) fn budget_event(budget: u64, used: u64) {
     EVENTS[0].fetch_add(1, Relaxed);
+    crate::lowbudget::note(budget);
     let free = budget.saturating_sub(used);
-    let before = FREE.swap(free, Relaxed);
-    if room_came_back(before, free) {
+    // (Only the thread of the notifications comes here: the mark is read and written without a swap.)
+    let came_back = if crate::vram::pace::on() {
+        let mut low = FREE.load(Relaxed);
+        let back = came_back_step(&mut low, free, budget);
+        FREE.store(low, Relaxed);
+        back
+    } else {
+        room_came_back(FREE.swap(free, Relaxed), free)
+    };
+    if came_back {
         EVENTS[1].fetch_add(1, Relaxed);
         crate::degrade::room_arrived();
     }
@@ -417,7 +470,7 @@ pub(crate) fn line() -> String {
     let (ran_out, refused) = crate::degrade::room_totals();
     format!(
         "vram room (VICTORY_ROOM_GOVERN={}): the layer counts {} MB less of the card's budget (peak {} MB; {} steps down, {} back); \
-         trouble seen: {} waits ran out, {} slow MakeResident ({} of them with the card under {} % of its budget: not acted on); waits for new memory that ran out {} and refused at once {} since the start; \
+         trouble seen: {} waits ran out, {} slow MakeResident, {} upscalings of DLSS answered out of VRAM ({} of the three with the card under {} % of its budget: not acted on); waits for new memory that ran out {} and refused at once {} since the start; \
          refused for lack of room: {} card copies of title buffers, {} heaps of tiles; {} title buffers or unordered-access buffers \
          with no memory at all; the system's budget notifications {} ({} with room that came back){}{}",
         u8::from(governing()),
@@ -427,6 +480,7 @@ pub(crate) fn line() -> String {
         STEPS[1].load(Relaxed),
         CAUSES[0].load(Relaxed),
         CAUSES[1].load(Relaxed),
+        CAUSES[2].load(Relaxed),
         IGNORED.load(Relaxed),
         TIGHT_PCT,
         ran_out,
@@ -470,22 +524,52 @@ pub(crate) fn start() {
 /// included: `=0` shows as 0), so that a log proves them on or off.
 #[cfg(windows)]
 fn defaults_line() -> String {
-    defaults_text(
-        crate::queue::heaps_early_switch(),
-        crate::land::unwatch_on(),
-        crate::pagedrive::mode(),
-        governing(),
-    )
+    defaults_text(&Defaults {
+        heaps_early: crate::queue::heaps_early_switch(),
+        land_unwatch: crate::land::unwatch_on(),
+        page_refresh: crate::pagedrive::mode(),
+        room_govern: governing(),
+        heap_private: crate::watch::heap_switch(),
+        upload_levels: crate::texture::levels::on(),
+        tex_onscreen: crate::texprio::on(),
+        room_prio: crate::roomprio::on(),
+        recheck_late: crate::draw::changed::late_every_frames(),
+        dlss_room: crate::lowbudget::on(),
+    })
+}
+
+/// What [`defaults_line`] says: the switches that became the default, as read.
+#[derive(Clone, Copy, Debug)]
+struct Defaults {
+    heaps_early: bool,
+    land_unwatch: bool,
+    page_refresh: u8,
+    room_govern: bool,
+    /// Since integ46f.
+    heap_private: bool,
+    upload_levels: bool,
+    tex_onscreen: bool,
+    room_prio: bool,
+    /// Frames between the looks of a slot found changed late; 0: off.
+    recheck_late: u64,
+    /// Since integ47: the layer counts against the lowest budget of the last 90 s while DLSS is in the run.
+    dlss_room: bool,
 }
 
 /// [`defaults_line`]'s text for the given states. Grep: `switches on by default in this build`.
-fn defaults_text(heaps_early: bool, land_unwatch: bool, page_refresh: u8, room_govern: bool) -> String {
+fn defaults_text(d: &Defaults) -> String {
     format!(
-        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={} (=0 turns each off)",
-        u8::from(heaps_early),
-        u8::from(land_unwatch),
-        page_refresh,
-        u8::from(room_govern)
+        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={}, VICTORY_HEAP_PRIVATE={}, VICTORY_UPLOAD_LEVELS={}, VICTORY_TEX_ONSCREEN={}, VICTORY_ROOM_PRIO={}, VICTORY_TEX_RECHECK_LATE={}, VICTORY_DLSS_ROOM={} (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN)",
+        u8::from(d.heaps_early),
+        u8::from(d.land_unwatch),
+        d.page_refresh,
+        u8::from(d.room_govern),
+        u8::from(d.heap_private),
+        u8::from(d.upload_levels),
+        u8::from(d.tex_onscreen),
+        u8::from(d.room_prio),
+        d.recheck_late,
+        u8::from(d.dlss_room)
     )
 }
 
@@ -752,11 +836,35 @@ mod tests {
 
     #[test]
     fn the_line_of_defaults_says_each_state_as_read() {
+        let on = Defaults {
+            heaps_early: true,
+            land_unwatch: true,
+            page_refresh: 2,
+            room_govern: true,
+            heap_private: true,
+            upload_levels: true,
+            tex_onscreen: true,
+            room_prio: true,
+            recheck_late: 120,
+            dlss_room: true,
+        };
         assert_eq!(
-            defaults_text(true, true, 2, true),
-            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1 (=0 turns each off)"
+            defaults_text(&on),
+            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1, VICTORY_HEAP_PRIVATE=1, VICTORY_UPLOAD_LEVELS=1, VICTORY_TEX_ONSCREEN=1, VICTORY_ROOM_PRIO=1, VICTORY_TEX_RECHECK_LATE=120, VICTORY_DLSS_ROOM=1 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN)"
         );
-        assert!(defaults_text(false, true, 0, false).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0"));
+        let off = Defaults {
+            heaps_early: false,
+            page_refresh: 0,
+            room_govern: false,
+            heap_private: false,
+            upload_levels: false,
+            tex_onscreen: false,
+            room_prio: false,
+            recheck_late: 0,
+            dlss_room: false,
+            ..on
+        };
+        assert!(defaults_text(&off).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0, VICTORY_HEAP_PRIVATE=0, VICTORY_UPLOAD_LEVELS=0, VICTORY_TEX_ONSCREEN=0, VICTORY_ROOM_PRIO=0, VICTORY_TEX_RECHECK_LATE=0, VICTORY_DLSS_ROOM=0 (as read"));
     }
 
     #[test]
@@ -829,5 +937,39 @@ mod tests {
         assert_eq!(crate::resource::level_cap_within(line(lowered), floor_lowered), 64 << 10);
         let floor_unshifted = crate::resource::tail_floor_for(1024, Some(lowered), 80, 0);
         assert!(floor_lowered < floor_unshifted);
+    }
+    /// The answers of DLSS (out of VRAM) lower the budget two steps at most (6 %), keep it from being given back while
+    /// they come, and never lift a back-off the waits made.
+    #[test]
+    fn the_answers_of_dlss_lower_the_budget_two_steps_and_hold_it_while_they_come() {
+        let mut g = Governor::new();
+        let step = BUDGET_7G / 100 * 3;
+        let a = g.distress_to(0, BUDGET_7G, DLSS_MOST_PCT).expect("a step");
+        assert_eq!((a.from, a.to), (0, step));
+        let b = g.distress_to(1_000, BUDGET_7G, DLSS_MOST_PCT).expect("the second");
+        assert_eq!(b.to, BUDGET_7G / 100 * 6);
+        // The third finds the cap: no step.
+        assert_eq!(g.distress_to(2_000, BUDGET_7G, DLSS_MOST_PCT), None);
+        assert_eq!(g.backoff(), BUDGET_7G / 100 * 6);
+        // While the answers come (every 5 s) the calm does not start: 40 s on, nothing was given back.
+        for s in (7..=40).step_by(5) {
+            assert_eq!(g.distress_to(s * 1_000, BUDGET_7G, DLSS_MOST_PCT), None);
+            assert_eq!(g.tick(s * 1_000 + 1), None);
+        }
+        // They stop: 20 s later the budget starts to come back.
+        let back = g.tick(40_000 + CALM_MS + 1).expect("given back");
+        assert_eq!(back.from, BUDGET_7G / 100 * 6);
+    }
+
+    #[test]
+    fn an_answer_of_dlss_does_not_lift_a_back_off_the_waits_made() {
+        let mut g = Governor::new();
+        for s in 0..10 {
+            g.distress(s * 1_000, BUDGET_7G);
+        }
+        let held = g.backoff();
+        assert!(held > BUDGET_7G / 100 * 6);
+        assert_eq!(g.distress_to(20_000, BUDGET_7G, DLSS_MOST_PCT), None);
+        assert_eq!(g.backoff(), held);
     }
 }

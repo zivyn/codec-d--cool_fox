@@ -24,6 +24,26 @@
 //! 16-aligned and the code 256-aligned, the whole padded to 16): checked
 //! byte for byte against the 29 programs of the upscaler's library.
 //!
+//! Why both fail by default, and are not a defect (PIPE1): a background job of
+//! the title calls 0x1c8 once for every entry of its own cache of precompiled
+//! pipelines (some 16,000 calls a run; 0x218 some 2,000) and keeps the
+//! successes in a map by hash; the pipeline builder looks there first, and on a
+//! miss makes the pipeline from the ordinary description (0x2b0, 0x1f0), which
+//! we already translate. A refusal costs the title nothing: no draw or
+//! dispatch is skipped for it (the drops the frame lines count are the
+//! ray-tracing structure builder's stages and pipelines still being made).
+//! Answering would translate a pipeline for each of the cache's entries at the
+//! start, most of which the title never draws with, and swaps the ordinary
+//! description's translation (same GFX10 code, plus its root signature part)
+//! for native-only pieces (upstream PR #3163 saw dropped draws go from 82 to
+//! 1,440). So the calls are refused, `out` is set to null, and they are
+//! counted: [`counts`] feeds the line `pipelines made per creation method`.
+//!
+//! What the graphics call's words hold is what the logs show ([`decode`]):
+//! `w0` the root signature, `w1 w2` the register packet (0x17c-0x184 bytes),
+//! `w3 w4` a second section (0xbc), then `(code, metadata)` pairs for up to
+//! two stages (`w5..w8`, `w9..w12`), an absent stage being `(0, 0)`.
+//!
 //! `VICTORY_PRECOMPILED` (read once, off by default: the title falls back as
 //! before):
 //! - `fsr` (or `1`): a call from the upscaler's library gets a pipeline;
@@ -45,9 +65,99 @@
 //! bounds the calls dumped, the upscaler's always count.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::object::{E_NOTIMPL, HRESULT, Iid, This};
+
+/// Calls to 0x1c8 and 0x218 (index 0 and 1), and the ones answered with a pipeline.
+static ASKED_AT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static GIVEN_AT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `[[asked, answered]; 2]` for 0x1c8 and 0x218, since the start.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn counts() -> [[u64; 2]; 2] {
+    let load = |i: usize| {
+        [
+            ASKED_AT[i].load(Ordering::Relaxed),
+            GIVEN_AT[i].load(Ordering::Relaxed),
+        ]
+    };
+    [load(0), load(1)]
+}
+
+/// What a call's description names (the logged shapes, see the module's text).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Shape {
+    /// 0x218: packet, hash, code and metadata sizes.
+    Compute { sizes: [u64; 4] },
+    /// 0x1c8: the packet's and the second section's sizes, then each stage's (code, metadata).
+    Graphics {
+        packet: u64,
+        second: u64,
+        stages: [Option<(u64, u64)>; 2],
+    },
+}
+
+/// A pointer into user space (what the title can have named).
+fn is_pointer(w: u64) -> bool {
+    (0x1_0000..0x7fff_ffff_ffff).contains(&w)
+}
+
+/// The shape of a call to `slot` from the description's words, if they have one.
+pub(crate) fn decode(slot: usize, w: &[u64; WORDS]) -> Option<Shape> {
+    let pair = |i: usize| (w[1 + 2 * i], w[2 + 2 * i]);
+    let named = |i: usize| {
+        let (at, size) = pair(i);
+        (is_pointer(at) && size != 0 && size <= MAX_PIECE as u64).then_some(size)
+    };
+    if !is_pointer(w[0]) {
+        return None;
+    }
+    match slot {
+        0x218 => {
+            let sizes = [named(0)?, named(1)?, named(2)?, named(3)?];
+            (sizes[0] == PACKET_BYTES as u64 && sizes[1] == HASH_BYTES as u64)
+                .then_some(Shape::Compute { sizes })
+        }
+        0x1c8 => {
+            let (packet, second) = (named(0)?, named(1)?);
+            let stage = |i: usize| match (pair(i), pair(i + 1)) {
+                ((0, 0), (0, 0)) => Some(None),
+                _ => Some(Some((named(i)?, named(i + 1)?))),
+            };
+            let stages = [stage(2)?, stage(4)?];
+            stages
+                .iter()
+                .any(Option::is_some)
+                .then_some(Shape::Graphics {
+                    packet,
+                    second,
+                    stages,
+                })
+        }
+        _ => None,
+    }
+}
+
+/// The answer to a call that gets no pipeline: `out` null, `E_NOTIMPL`, the
+/// first call of each method said once (what it is and what the title does).
+fn refuse(slot: usize, calls: u64, desc: *const u8, out: *mut This) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer (a local of its own).
+        unsafe { *out = std::ptr::null() };
+    }
+    if calls == 1 {
+        let shape = (!desc.is_null())
+            .then(|| decode(slot, &read_words(desc)))
+            .flatten();
+        tracing::info!(
+            slot = format_args!("{slot:#x}"),
+            shape = format_args!("{shape:x?}"),
+            "the title asks for a pipeline from the console's precompiled pieces and is refused on purpose:              it makes the pipeline from the ordinary description (0x2b0 and 0x1f0), as when its cache has no entry"
+        );
+    }
+    E_NOTIMPL
+}
 
 const KIND_PACKET: u32 = 0;
 const KIND_HASH: u32 = 1;
@@ -286,34 +396,39 @@ fn modules() -> Vec<String> {
 
 /// Device method 0x218, `(this, description, interface id, out)`.
 pub(crate) extern "system" fn deserialize_compute(
-    this: This,
+    _: This,
     desc: *const u8,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let calls = ASKED_AT[1].fetch_add(1, Ordering::Relaxed) + 1;
     // As before, and cheaply, unless the pieces are used or dumped.
     if mode() == Mode::Off && !dump::on() {
-        return crate::device::unknown_pipeline::<0x218>(this, desc, iid, out);
+        return refuse(0x218, calls, desc, out);
     }
     let modules = modules();
     let hr = deserialize(desc, iid, out, mode(), &modules);
     if hr != E_NOTIMPL {
+        if hr >= 0 {
+            GIVEN_AT[1].fetch_add(1, Ordering::Relaxed);
+        }
         return hr;
     }
-    crate::device::unknown_pipeline::<0x218>(this, desc, iid, out)
+    refuse(0x218, calls, desc, out)
 }
 
 /// Device method 0x1c8 (graphics): not made, only dumped.
 pub(crate) extern "system" fn deserialize_graphics(
-    this: This,
+    _: This,
     desc: *const u8,
-    iid: *const Iid,
+    _iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let calls = ASKED_AT[0].fetch_add(1, Ordering::Relaxed) + 1;
     if dump::on() && !desc.is_null() {
         dump::call(0x1c8, desc, &modules(), "not made");
     }
-    crate::device::unknown_pipeline::<0x1c8>(this, desc, iid, out)
+    refuse(0x1c8, calls, desc, out)
 }
 
 /// A call made by `modules`, in `mode`: the pipeline, or `E_NOTIMPL` (the
@@ -427,7 +542,7 @@ mod dump {
 
         /// A pointer that can be read (user space).
         fn plausible(w: u64) -> bool {
-            (0x1_0000..0x7fff_ffff_ffff).contains(&w)
+            super::is_pointer(w)
         }
 
         /// One call's row, and its pieces as files (once each).
@@ -821,5 +936,191 @@ mod tests {
             .collect();
         assert_eq!(notes, ["a", "c"]);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The words of the logged calls (the pointers are made up, the sizes are the logged ones).
+    fn words(list: &[u64]) -> [u64; WORDS] {
+        let mut w = [0u64; WORDS];
+        w[..list.len()].copy_from_slice(list);
+        w
+    }
+
+    #[test]
+    fn the_logged_compute_shapes_decode() {
+        let root = 0x1ab8_a435_8e0;
+        let call = words(&[
+            root,
+            0x904b_147c0,
+            0x1c,
+            0x904b_147dc,
+            0x14,
+            0x948a_20000,
+            0x180,
+            0x904b_147f0,
+            0x118,
+            0x9072_9a6e0,
+            0x9072_69de0,
+            7,
+        ]);
+        assert_eq!(
+            decode(0x218, &call),
+            Some(Shape::Compute {
+                sizes: [0x1c, 0x14, 0x180, 0x118]
+            })
+        );
+        // The same words are not a graphics call (its third pair is two pointers, not a size).
+        assert_eq!(decode(0x1c8, &call), None);
+        // Another packet size, a null piece, or no root signature: no shape.
+        let mut other = call;
+        other[2] = 0x20;
+        assert_eq!(decode(0x218, &other), None);
+        let mut other = call;
+        other[6] = 0;
+        assert_eq!(decode(0x218, &other), None);
+        let mut other = call;
+        other[0] = 0;
+        assert_eq!(decode(0x218, &other), None);
+    }
+
+    #[test]
+    fn the_logged_graphics_shapes_decode() {
+        let root = 0x1ab9_063d_d00;
+        // A pipeline with both stages (packet 0x184, second 0xbc, code 0x300 + meta 0xd0, code 0x140 + meta 0x2f0).
+        let both = words(&[
+            root,
+            0x904d_34428,
+            0x184,
+            0x904d_345ac,
+            0xbc,
+            0x948a_b3800,
+            0x300,
+            0x904d_34668,
+            0xd0,
+            0x948a_b3b00,
+            0x140,
+            0x904d_34738,
+            0x2f0,
+        ]);
+        assert_eq!(
+            decode(0x1c8, &both),
+            Some(Shape::Graphics {
+                packet: 0x184,
+                second: 0xbc,
+                stages: [Some((0x300, 0xd0)), Some((0x140, 0x2f0))]
+            })
+        );
+        // One with the first stage's pair absent: (0, 0) there.
+        let last = words(&[
+            0x1ab9_063d_cc0,
+            0x9055_8895c,
+            0x17c,
+            0x9055_88ad8,
+            0xbc,
+            0,
+            0,
+            0,
+            0,
+            0x94f3_dfa00,
+            0x140,
+            0x9055_88b94,
+            0x30,
+        ]);
+        assert_eq!(
+            decode(0x1c8, &last),
+            Some(Shape::Graphics {
+                packet: 0x17c,
+                second: 0xbc,
+                stages: [None, Some((0x140, 0x30))]
+            })
+        );
+        // A stage with code and no metadata is not a shape; neither is a call with no stage.
+        let mut half = both;
+        half[8] = 0;
+        half[7] = 0;
+        assert_eq!(decode(0x1c8, &half), None);
+        let mut none = last;
+        none[9..13].fill(0);
+        assert_eq!(decode(0x1c8, &none), None);
+        // Nothing decodes for another slot.
+        assert_eq!(decode(0x2b0, &both), None);
+    }
+
+    /// Both methods fail the way the title handles: `E_NOTIMPL`, `out` set to null, each call counted.
+    #[test]
+    fn the_methods_refuse_with_no_object_and_count() {
+        let compute = words(&[
+            0x1ab8_a435_8e0,
+            0x904b_147c0,
+            0x1c,
+            0x904b_147dc,
+            0x14,
+            0x948a_20000,
+            0x180,
+            0x904b_147f0,
+            0x118,
+            0x9072_9a6e0,
+            0x9072_69de0,
+            7,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        let graphics = words(&[
+            0x1ab9_063d_d00,
+            0x904d_34428,
+            0x184,
+            0x904d_345ac,
+            0xbc,
+            0x948a_b3800,
+            0x300,
+            0x904d_34668,
+            0xd0,
+            0x948a_b3b00,
+            0x140,
+            0x904d_34738,
+            0x2f0,
+            0,
+            0,
+            0,
+        ]);
+        let before = counts();
+        let some: This = std::ptr::dangling();
+        for _ in 0..3 {
+            let mut out = some;
+            let hr = deserialize_graphics(
+                std::ptr::null(),
+                graphics.as_ptr().cast(),
+                &PIPELINE_IIDS[0],
+                &mut out,
+            );
+            assert_eq!((hr, out.is_null()), (E_NOTIMPL, true));
+        }
+        let mut out = some;
+        let hr = deserialize_compute(
+            std::ptr::null(),
+            compute.as_ptr().cast(),
+            &PIPELINE_IIDS[0],
+            &mut out,
+        );
+        // (Off, unless another test of the process turned the mode on: then it is a pipeline.)
+        if mode() == Mode::Off {
+            assert_eq!((hr, out.is_null()), (E_NOTIMPL, true));
+        }
+        // A null `out` and a null description are tolerated.
+        assert_eq!(
+            deserialize_graphics(
+                std::ptr::null(),
+                std::ptr::null(),
+                &PIPELINE_IIDS[0],
+                std::ptr::null_mut()
+            ),
+            E_NOTIMPL
+        );
+        let after = counts();
+        assert!(after[0][0] >= before[0][0] + 4, "{before:?} {after:?}");
+        assert!(after[1][0] > before[1][0], "{before:?} {after:?}");
+        // Nothing was answered with a pipeline by the graphics method.
+        assert_eq!(after[0][1], before[0][1]);
     }
 }

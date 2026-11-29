@@ -644,9 +644,18 @@ fn memory_map() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_MAP").is_none_or(|v| v != "0"))
 }
 
+/// The kinds of the memory map (10) and the owner groups of MEMOWN1 (write-combined allocations: ours, none of ours of
+/// about 64 MB, of about 32 MB, other; private ones of exactly 32 MB and of 8 MB), counted beside them.
+const KINDS_ALL: usize = 16;
+
 /// Asks which of the pages in `asked` (address, answer) are in physical
 /// memory and adds the bytes each stands for (kind, bytes) to its kind.
-fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
+fn in_memory(
+    asked: &mut Vec<[usize; 2]>,
+    stands: &mut Vec<(usize, usize, u64, usize)>,
+    present: &mut [u64; KINDS_ALL],
+    per: &mut HashMap<usize, u64>,
+) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: our own process; `asked` holds that many entries of two
@@ -655,10 +664,16 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
         K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32)
     } != 0;
     if ok {
-        for (a, &(kind, bytes)) in asked.iter().zip(stands.iter()) {
+        for (a, &(kind, also, bytes, base)) in asked.iter().zip(stands.iter()) {
             // Bit 0 of the answer: the page is in the process's memory.
             if a[1] & 1 != 0 {
                 present[kind] += bytes;
+                if also != usize::MAX {
+                    present[also] += bytes;
+                }
+                if base != usize::MAX {
+                    *per.entry(base).or_default() += bytes;
+                }
             }
         }
     }
@@ -759,25 +774,63 @@ fn log_memory_map() {
             7
         }
     };
-    let mut committed = [0u64; 10];
-    let mut present = [0u64; 10];
+    // MEMOWN1: the allocations of write-combined memory by who holds them: 0 one of ours is in it, 1 none of ours and
+    // about 64 MB whole (a staging block's size), 2 none and about 32 MB, 3 none and another size; and the private ones of
+    // exactly 32 MB (4) and 8 MB (5) that nothing of ours is known to make. Kinds 10 to 15 of the arrays below.
+    let mut owner: HashMap<usize, usize> = HashMap::new();
+    let mut owners = [0u64; 6];
+    for r in regions.iter().filter(|r| r.3) {
+        let size = whole.get(&r.0).copied().unwrap_or(0);
+        let group = match kind(r) {
+            5 => Some(if crate::sites::covered(r.0, size) > 0 {
+                0
+            } else if (60 << 20..=68 << 20).contains(&size) {
+                1
+            } else if (28 << 20..=36 << 20).contains(&size) {
+                2
+            } else {
+                3
+            }),
+            6 if size == 32 << 20 => Some(4),
+            6 if size == 8 << 20 => Some(5),
+            _ => None,
+        };
+        if let Some(group) = group
+            && owner.insert(r.0, group).is_none()
+        {
+            owners[group] += 1;
+        }
+    }
+    let mut committed = [0u64; KINDS_ALL];
+    let mut present = [0u64; KINDS_ALL];
     let mut asked: Vec<[usize; 2]> = Vec::with_capacity(4096);
-    let mut stands: Vec<(usize, u64)> = Vec::with_capacity(4096);
+    let mut stands: Vec<(usize, usize, u64, usize)> = Vec::with_capacity(4096);
+    // The write-combined allocations that hold none of ours (groups 1 to 3): what each has committed and in memory.
+    let mut each: HashMap<usize, u64> = HashMap::new();
+    let mut in_each: HashMap<usize, u64> = HashMap::new();
     for r in regions.iter().filter(|r| r.3) {
         let k = kind(r);
+        let also = owner.get(&r.0).map_or(usize::MAX, |g| 10 + g);
+        let base = if (11..=13).contains(&also) { r.0 } else { usize::MAX };
+        if base != usize::MAX {
+            *each.entry(base).or_default() += r.2 as u64;
+        }
         committed[k] += r.2 as u64;
+        if also != usize::MAX {
+            committed[also] += r.2 as u64;
+        }
         let mut offset = 0;
         while offset < r.2 {
             asked.push([r.1 + offset, 0]);
-            stands.push((k, STEP.min(r.2 - offset) as u64));
+            stands.push((k, also, STEP.min(r.2 - offset) as u64, base));
             if asked.len() == 4096 {
-                in_memory(&mut asked, &mut stands, &mut present);
+                in_memory(&mut asked, &mut stands, &mut present, &mut in_each);
             }
             offset += STEP;
         }
     }
     if !asked.is_empty() {
-        in_memory(&mut asked, &mut stands, &mut present);
+        in_memory(&mut asked, &mut stands, &mut present, &mut in_each);
     }
     let text: Vec<String> = (0..KINDS.len())
         .filter(|&k| committed[k] > 0)
@@ -788,6 +841,46 @@ fn log_memory_map() {
         regions.len(),
         started.elapsed().as_millis(),
         text.join("; ")
+    );
+    // MEMOWN1: whether the allocations nobody names are in memory or only committed address space.
+    let group = |g: usize| format!("{} allocations {} MB committed, {} MB in memory", owners[g], committed[10 + g] >> 20, present[10 + g] >> 20);
+    tracing::info!(
+        "memory map, who holds the write-combined and the unnamed private allocations (committed, and of it in memory):          write-combined with one of our upload buffers in it: {}; write-combined of about 64 MB with none of ours: {};          write-combined of about 32 MB with none of ours: {}; write-combined of another size with none of ours: {};          private of exactly 32 MB: {}; private of exactly 8 MB: {}",
+        group(0),
+        group(1),
+        group(2),
+        group(3),
+        group(4),
+        group(5),
+    );
+    // How full and how resident each allocation of those groups is: a block the driver filled is committed whole and
+    // in memory; address space it keeps for later is committed and not in memory.
+    let shape = |g: usize| {
+        let (mut n, mut whole_n, mut none, mut under, mut over, mut all) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        for (base, _) in owner.iter().filter(|(_, group)| **group == g) {
+            let c = each.get(base).copied().unwrap_or(0);
+            let p = in_each.get(base).copied().unwrap_or(0);
+            let w = whole.get(base).copied().unwrap_or(0) as u64;
+            n += 1;
+            whole_n += u64::from(c * 100 >= w * 98);
+            if p == 0 {
+                none += 1;
+            } else if p * 100 < c * 50 {
+                under += 1;
+            } else if p * 100 < c * 98 {
+                over += 1;
+            } else {
+                all += 1;
+            }
+        }
+        format!("{n}: {whole_n} committed whole, in memory: none {none}, under half {under}, over half {over}, all {all}")
+    };
+    tracing::info!(
+        "memory map, the allocations that hold none of ours, how full and how resident (one page in sixteen asked): of about 64 MB {}; \
+         of about 32 MB {}; of another size {}",
+        shape(1),
+        shape(2),
+        shape(3),
     );
     // The private allocations the kinds above leave as "other" (and the
     // write-combined ones), grouped by their size: the sizes name their
@@ -1021,6 +1114,7 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    tracing::info!("{}", crate::commit::line(card[3]));
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()
@@ -1105,6 +1199,7 @@ fn log_memory() {
     );
     // RAM2: the governor's level, what it refused and let go.
     tracing::info!("{}", crate::ram::line());
+    tracing::info!("{}", crate::ram::line_ram3());
     // Round 4: which lines of code hold the PC's memory the card reaches,
     // and what is kept for reuse (what `VICTORY_RAM_LEAN` caps).
     let totals = crate::sites::totals();
@@ -1167,6 +1262,12 @@ fn log_memory() {
         mb(fetch[1]),
         crate::host::FETCH_TRIMMED.load(Relaxed),
     );
+    // MEMOWN1: every place the host asks the driver for CPU-visible memory, command allocators and descriptor heaps.
+    tracing::info!("{}", crate::owners::line_classes());
+    tracing::info!("{}", crate::owners::line_sites(24));
+    tracing::info!("{}", crate::owners::line_lists());
+    // PRELUDE1: the pools of the host's command lists and preludes.
+    tracing::info!("{}", crate::host::pools::line());
 }
 
 /// Microseconds since the first call.

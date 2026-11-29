@@ -12,6 +12,10 @@
 //! - `VICTORY_GUARD_HANDOFF=<microseconds>`: a helper that lets go of its stripes between two runs of blocks
 //!   (`Guards::again`) waits, up to that long, for the threads asleep or spinning on them to take them first
 //!   ([`hand_off`]).
+//! - `VICTORY_FAULT_WAIT=<microseconds>`: a title thread that faults on a block while the stripe is busy looks at the
+//!   block, not at the stripe, for that long: most of the faults that find the block open (112 a frame, 19 of the 33 ms
+//!   a frame of the title's threads in faults, TITLE4-CHK) are threads that slept on a stripe while another thread
+//!   opened the very block they wrote ([`wait_for_open`]).
 //! - `VICTORY_ALIAS_BATCH=1`: the other views of a run of blocks are made
 //!   read-only by one change of protection for each run of them that lies
 //!   side by side (`super::cover_batched`).
@@ -56,6 +60,33 @@ impl Lean {
 thread_local! {
     /// What the switches are for the faults and askings of this thread.
     pub(crate) static LEAN_IN_TEST: Cell<Lean> = const { Cell::new(Lean::OFF) };
+}
+
+/// The switches of TITLE5, for a test that sets them for the thread it runs on (apart from [`Lean`] so that its
+/// literals stay as they are).
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct Extra {
+    /// `VICTORY_FAULT_WAIT`, microseconds.
+    pub(crate) wait_us: u64,
+    /// `VICTORY_GUARD_PIN`, frames.
+    pub(crate) pin_frames: u32,
+    /// Frames in a row a fault must have opened a block before it is pinned (3 in the title).
+    pub(crate) pin_streak: u32,
+    /// Askings a frame a pinned block may be told written again by (6 in the title).
+    pub(crate) pin_notes: u32,
+    /// Pins blocks that have no other view too.
+    pub(crate) pin_all: bool,
+}
+
+#[cfg(test)]
+impl Extra {
+    pub(crate) const OFF: Extra = Extra { wait_us: 0, pin_frames: 0, pin_streak: 3, pin_notes: 6, pin_all: false };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXTRA_IN_TEST: Cell<Extra> = const { Cell::new(Extra::OFF) };
 }
 
 #[cfg(test)]
@@ -180,6 +211,82 @@ pub(super) fn spin_for(stripe: usize, lock: &'static Mutex<()>) -> Option<MutexG
         if began.elapsed() >= limit {
             super::faultstat::spun(false, began.elapsed());
             return None;
+        }
+    }
+}
+
+/// `VICTORY_FAULT_WAIT`: microseconds a faulting thread looks at its block, in place of the busy stripe, before it sleeps
+/// on the stripe.
+pub(crate) fn wait_us() -> u64 {
+    #[cfg(test)]
+    {
+        EXTRA_IN_TEST.get().wait_us
+    }
+    #[cfg(not(test))]
+    {
+        crate::ab::live_value!("VICTORY_FAULT_WAIT", u64, |v| {
+            v.and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(2000)
+        })
+    }
+}
+
+/// Whether the block a thread in the fault handler wrote was opened by another thread while it looked for it, and the
+/// stripe `lock` of it is busy (`VICTORY_FAULT_WAIT`). `is_open` says whether the block is open. A thread that does not
+/// find it open in the time given (or that finds the stripe free: it is no use to look) is not told so, and takes the
+/// stripe as before; one that is told so has nothing more to do (the memory is writable, as after any open).
+///
+/// Why. The thread that opens a block holds the block's stripe for a change of protection (15 us) and a little more, and
+/// a thread that wrote the same block meanwhile sleeps on the stripe behind it: when it wakes (a futex, on a machine whose
+/// processors are 95 % busy) it finds the block open and nothing to do. The block is open the moment the change of
+/// protection returns. This is the first of those two moments, with the thread's own processor held (a few pauses, then
+/// its turn given away to the thread that holds the stripe, which may be waiting for a processor).
+pub(super) fn wait_for_open(
+    stripe: usize,
+    lock: &'static Mutex<()>,
+    is_open: impl Fn() -> bool,
+) -> bool {
+    if !faulting() {
+        return false;
+    }
+    let us = wait_us();
+    if us == 0 {
+        return false;
+    }
+    // A free stripe: nothing to wait for (a block opened by another thread meanwhile is found as before).
+    if lock.try_lock().is_ok() {
+        return false;
+    }
+    let _waiting = Waiting::on(stripe);
+    wait_for_open_in(lock, Duration::from_micros(us), is_open)
+}
+
+/// [`wait_for_open`] when the switch is on and the stripe busy.
+fn wait_for_open_in(lock: &Mutex<()>, limit: Duration, is_open: impl Fn() -> bool) -> bool {
+    let began = Instant::now();
+    let mut rounds = 0u32;
+    loop {
+        for _ in 0..16 {
+            std::hint::spin_loop();
+            if is_open() {
+                super::faultstat::waited_open(true, began.elapsed());
+                return true;
+            }
+        }
+        // (The stripe is free: this thread takes it as it would have, and finds the block as it is.)
+        if lock.try_lock().is_ok() {
+            super::faultstat::waited_open(false, began.elapsed());
+            return false;
+        }
+        if began.elapsed() >= limit {
+            super::faultstat::waited_open(false, began.elapsed());
+            return false;
+        }
+        rounds += 1;
+        if rounds >= 4 {
+            // (Its own turn: the holder, or a thread it woke, may want this processor.)
+            std::thread::yield_now();
         }
     }
 }
@@ -498,6 +605,67 @@ mod tests {
         assert!(!wait_for_none(&stuck, Duration::from_millis(20)));
         let took = began.elapsed();
         assert!(took >= Duration::from_millis(20) && took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn a_fault_that_waits_for_its_block_returns_when_another_thread_opens_it_and_never_runs_past_its_limit() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        static LOCK: Mutex<()> = Mutex::new(());
+        // The stripe is busy for 300 ms; the block is open after 5 ms: the wait ends with the block, long before the stripe.
+        let open = AtomicBool::new(false);
+        let (held, release) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g = LOCK.lock().unwrap();
+                held.store(true, SeqCst);
+                while !release.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            while !held.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(5));
+                open.store(true, SeqCst);
+            });
+            let began = Instant::now();
+            assert!(wait_for_open_in(&LOCK, Duration::from_secs(5), || open.load(SeqCst)));
+            assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+            // A block that is never opened by another: the wait gives up at its limit, and says no.
+            let never = AtomicBool::new(false);
+            let began = Instant::now();
+            assert!(!wait_for_open_in(&LOCK, Duration::from_millis(20), || never.load(SeqCst)));
+            let took = began.elapsed();
+            assert!(took >= Duration::from_millis(20) && took < Duration::from_secs(2), "{took:?}");
+            release.store(true, SeqCst);
+        });
+        // The stripe free: no wait, and no.
+        let began = Instant::now();
+        assert!(!wait_for_open_in(&LOCK, Duration::from_secs(5), || false));
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_wait_for_a_block_is_off_without_the_switch_and_outside_the_fault_handler() {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _held = LOCK.lock().unwrap();
+        // (Another thread asks: the lock is this thread's.)
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                EXTRA_IN_TEST.set(Extra { wait_us: 50_000, ..Extra::OFF });
+                // Not in the handler: no.
+                let began = Instant::now();
+                assert!(!wait_for_open(0, &LOCK, || true));
+                assert!(began.elapsed() < Duration::from_millis(30));
+                // In the handler, on: the block is open at once.
+                let _in = Faulting::enter();
+                assert!(wait_for_open(0, &LOCK, || true));
+                // Off: no.
+                EXTRA_IN_TEST.set(Extra::OFF);
+                assert!(!wait_for_open(0, &LOCK, || true));
+            });
+        });
     }
 
     #[test]

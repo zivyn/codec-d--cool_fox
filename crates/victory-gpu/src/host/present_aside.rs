@@ -89,6 +89,25 @@ impl Aside {
         drop(self.idle());
     }
 
+    /// [`Aside::join`] for at most `limit`: `false` when a job is still given or running by then (HANG41: a `Present` that does not
+    /// come back, in Streamline's proxy or the display's, must not hold the lane, and through it the title, for good).
+    pub(super) fn join_within(&self, limit: std::time::Duration) -> bool {
+        let mut state = self.lock();
+        if state.job.is_none() && !state.running {
+            return true;
+        }
+        let began = std::time::Instant::now();
+        while state.job.is_some() || state.running {
+            let Some(left) = limit.checked_sub(began.elapsed()).filter(|l| !l.is_zero()) else {
+                self.stats[1].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                return false;
+            };
+            state = self.over.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        self.stats[1].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
     /// Gives `job` to the thread, after the one before it is over; the thread is started by the first. `Err`: the thread
     /// could not be made, and the job is given back to be done by the caller.
     pub(super) fn run(&'static self, name: &str, job: Job) -> Result<(), Job> {
@@ -137,9 +156,69 @@ impl Aside {
 /// The host's.
 pub(super) static PRESENT: Aside = Aside::new();
 
-/// Whether a present's call is made by the thread of its own (`VICTORY_PRESENT_ASIDE=1`).
+/// Whether a present's call is made by the thread of its own: `VICTORY_PRESENT_ASIDE=1`, or the bounded present ([`bounded`]).
 pub(super) fn on() -> bool {
-    crate::ab::live_flag!("VICTORY_PRESENT_ASIDE")
+    crate::ab::live_flag!("VICTORY_PRESENT_ASIDE") || bounded()
+}
+
+/// What `VICTORY_PRESENT_BOUND` says (HANG41).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Bound {
+    /// `0`: the call is made by the lane as it was, whatever happens.
+    Never,
+    /// Unset or `auto`: as before until Streamline says a worker timed out (or a present was rescued); from then on the call is made by
+    /// the thread of its own and the lane does not wait for it for good.
+    Auto,
+    /// `1`: always.
+    Always,
+}
+
+impl Bound {
+    pub(super) fn of(text: Option<&str>) -> Bound {
+        match text.map(str::trim) {
+            Some("0") => Bound::Never,
+            Some("1") => Bound::Always,
+            _ => Bound::Auto,
+        }
+    }
+}
+
+fn bound_mode() -> Bound {
+    static MODE: std::sync::OnceLock<Bound> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| Bound::of(std::env::var("VICTORY_PRESENT_BOUND").ok().as_deref()))
+}
+
+/// Streamline's workers timed out, or a present was rescued: the call of the present goes to the thread of its own from the next one on.
+static ESCALATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Looks at whether trouble was seen (`troubles`: the timeouts Streamline said), once a present. Says so when the call moves.
+pub(super) fn escalate_if(troubles: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if troubles > 0 && bound_mode() == Bound::Auto && !ESCALATED.load(Relaxed) && !ESCALATED.swap(true, Relaxed) {
+        tracing::warn!(
+            troubles,
+            "the swap chain's Present is made by a thread of its own from now on, and the lane does not wait for it for good (VICTORY_PRESENT_BOUND)"
+        );
+    }
+}
+
+/// Whether the call of a present is made by a thread of its own, and the lane waits for the one before it for a bounded time.
+pub(super) fn bounded() -> bool {
+    match bound_mode() {
+        Bound::Never => false,
+        Bound::Always => true,
+        Bound::Auto => ESCALATED.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// How long the lane waits for the call of the present before to come back before it leaves this frame's present out
+/// (`VICTORY_PRESENT_BOUND_S`, 3).
+pub(super) fn bound_wait() -> std::time::Duration {
+    static SECONDS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let seconds = *SECONDS.get_or_init(|| {
+        std::env::var("VICTORY_PRESENT_BOUND_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(3)
+    });
+    std::time::Duration::from_secs(seconds.max(1))
 }
 
 #[cfg(test)]
@@ -245,6 +324,47 @@ mod tests {
             .unwrap();
         aside.join();
         assert_eq!(done.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_join_within_gives_up_on_a_call_that_does_not_come_back_and_takes_it_when_it_does() {
+        let aside = own();
+        let release = Arc::new(AtomicUsize::new(0));
+        let hold = release.clone();
+        aside
+            .run(
+                "victory-present-test",
+                Box::new(move || {
+                    // A Present that does not come back (until the test lets it).
+                    while hold.load(Ordering::SeqCst) == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }),
+            )
+            .ok()
+            .unwrap();
+        let began = std::time::Instant::now();
+        assert!(!aside.join_within(std::time::Duration::from_millis(120)));
+        assert!(began.elapsed() >= std::time::Duration::from_millis(120));
+        assert!(!aside.join_within(std::time::Duration::from_millis(10)));
+        release.store(1, Ordering::SeqCst);
+        assert!(aside.join_within(std::time::Duration::from_secs(5)));
+        // And the next job is given at once.
+        assert!(aside.run("victory-present-test", Box::new(|| {})).is_ok());
+        assert!(aside.join_within(std::time::Duration::from_secs(5)));
+        // Nothing given: idle at once.
+        let idle = own();
+        let began = std::time::Instant::now();
+        assert!(idle.join_within(std::time::Duration::from_secs(5)));
+        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_bound_switch_reads_zero_one_and_anything_else_as_auto() {
+        assert_eq!(Bound::of(None), Bound::Auto);
+        assert_eq!(Bound::of(Some("auto")), Bound::Auto);
+        assert_eq!(Bound::of(Some(" 1 ")), Bound::Always);
+        assert_eq!(Bound::of(Some("0")), Bound::Never);
     }
 
     #[test]

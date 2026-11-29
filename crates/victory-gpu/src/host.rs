@@ -20,6 +20,7 @@ use windows::core::{Interface, PCWSTR, w};
 
 mod frame_line;
 mod frame_times;
+mod caption;
 mod meter;
 use meter::Meter;
 mod batches;
@@ -68,7 +69,7 @@ use self::batches::{
 };
 pub(crate) use self::landing::{relay, walls_trace};
 use self::landing::{
-    HELPER_UP, QUEUE_ORDER, RELAY_MOVED, RELAY_STATS, declare_once, declared_writes, hand_back,
+    HELPER_UP, ON_QUEUE, QUEUE_ORDER, RELAY_MOVED, RELAY_STATS, declare_once, declared_writes, hand_back,
     land, late_threads, read_backs, relay_exact, relay_wait,
 };
 #[cfg(test)]
@@ -1426,6 +1427,9 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
+    /// The prelude pairs the list leased from the pool of the host for its submissions, handed back at its reset
+    /// (`VICTORY_PRELUDE_POOL`, [`pools`]).
+    lent: pools::Lent,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -2054,6 +2058,8 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
 struct Counted {
     /// Not reset since it was made.
     fresh: std::sync::atomic::AtomicBool,
+    /// The draws recorded since the last reset and the most of any (the memory its allocator keeps; diagnostics).
+    marks: crate::owners::ListMarks,
 }
 
 impl Counted {
@@ -2062,6 +2068,7 @@ impl Counted {
         LISTS[3].fetch_add(1, Ordering::Relaxed);
         Counted {
             fresh: std::sync::atomic::AtomicBool::new(true),
+            marks: crate::owners::ListMarks::default(),
         }
     }
 
@@ -2076,6 +2083,7 @@ impl Counted {
 impl Drop for Counted {
     fn drop(&mut self) {
         ALIVE[0].fetch_sub(1, Ordering::Relaxed);
+        self.marks.gone();
         self.used();
     }
 }
@@ -2525,6 +2533,10 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// With `VICTORY_SYNC_FOLD`: the list that brings the copies up to date, recorded and closed but not given to the queue: it
+    /// goes first in the call of the submission's own lists ([`prepare`]), which then takes `sent_as` as on the queue
+    /// ([`ON_QUEUE`]).
+    sync: Option<ID3D12CommandList>,
     /// With `VICTORY_CARD_SPANS=1`: the slot of stamps around its passes.
     stamps: Option<usize>,
     /// With `VICTORY_CARD_GAPS=1`: when the call that sent the sync list was entered and returned (ticks of the PC's
@@ -4056,11 +4068,13 @@ mod front2;
 mod sendq;
 mod whole;
 mod folded;
+pub(crate) mod pools;
 mod plan;
 pub(crate) mod relax;
 mod scratch;
 pub(crate) mod shared_args;
 mod send;
+pub(crate) mod direct;
 mod stage;
 pub(crate) mod lanes;
 pub(crate) use send::{goes_as_words, words_under};
@@ -4182,6 +4196,7 @@ impl Host {
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
                 let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+                crate::owners::allocator(&allocator);
                 let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
@@ -4203,6 +4218,7 @@ impl Host {
         unsafe {
             let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
+            crate::owners::allocator(&allocator);
             let prelude = OnceLock::new();
             if !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude());
@@ -4239,6 +4255,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
+                lent: pools::Lent::default(),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -4491,6 +4508,9 @@ impl HostList {
                         )
                         .ok()?;
                 }
+                if let Some(b) = &back {
+                    crate::owners::resource(b);
+                }
                 Some((heap?, back?))
             })
             .as_ref()
@@ -4604,11 +4624,14 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
+        self._alive.marks.reset();
         self._alive.used();
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        // Its submissions ran: the prelude pairs it leased are free for the next submission.
+        self.lent.give_back(0);
         self.has_placed.store(false, Ordering::Relaxed);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -4936,6 +4959,18 @@ impl HostList {
         }
     }
 
+    /// The allocator and list a prelude of this submission is recorded in (as clones of the interfaces). With
+    /// `VICTORY_PRELUDE_POOL=1` they are leased from the pool of the host and handed back at this list's reset, which is
+    /// after its submission ran ([`pools`]); else the pair the list made for itself at its first need and keeps.
+    pub(super) fn prelude_pair(&self, compute: bool) -> Option<Prelude> {
+        if pools::prelude_on() {
+            let pair = pools::lease(compute)?;
+            self.lent.add(compute, pair.clone());
+            return Some(pair);
+        }
+        self.prelude.get_or_init(|| host().and_then(|h| h.make_prelude_of(compute))).clone()
+    }
+
     /// At submission: the list that moves each texture this list uses from
     /// its real state to the one the list starts with; the textures' real
     /// states become those the list ends with. For depth textures with a
@@ -5018,11 +5053,7 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude_of(compute)))
-            .as_ref()
-        else {
+        let Some((allocator, list)) = self.prelude_pair(compute) else {
             fail(format_args!("no host list for a state prelude"));
         };
         crate::drvcall::count(crate::drvcall::K::Prelude, 1);
@@ -5038,13 +5069,13 @@ impl HostList {
             allocator.Reset().and_then(|()| {
                 drop(alloc);
                 let reset = crate::drvcall::time(crate::drvcall::K::ListReset);
-                list.Reset(allocator, None)?;
+                list.Reset(&allocator, None)?;
                 drop(reset);
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
                 for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
+                    record_twin_copy(&list, &depth.texture, twin, *colour);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -5145,6 +5176,11 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn with_pipeline_names<R>(&self, f: impl FnOnce(&std::collections::BTreeSet<String>) -> R) -> R {
         f(&self.pipelines.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// A draw, dispatch or indirect execution was recorded in the list (counted for the allocator's memory: `owners`).
+    pub(crate) fn drew(&self) {
+        self._alive.marks.drew();
     }
 
     /// Notes a pipeline the list binds.
@@ -6434,7 +6470,9 @@ impl Host {
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
+    #[track_caller]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let at = std::panic::Location::caller();
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -6465,7 +6503,12 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    crate::owners::resource_at(b, at);
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
@@ -6524,6 +6567,7 @@ impl Host {
             Ok(()) => {
                 let buffer = buffer?;
                 crate::sites::made(&buffer, crate::sites::UPLOAD, size, data.cast(), at);
+                crate::owners::resource_at(&buffer, at);
                 Some((buffer, data.cast()))
             }
             Err(e) => {
@@ -6610,7 +6654,30 @@ impl Host {
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         // The call of the present before this one, if a thread of its own makes them (`VICTORY_PRESENT_ASIDE`), is over
         // before the swap chain is looked at again: its back buffer's index, its size, its release.
-        present_aside::PRESENT.join();
+        // (With the bounded present ([`present_aside::bounded`], `VICTORY_PRESENT_BOUND`): for a while only. A call that has not come
+        // back by then leaves this frame's present out, and the lane goes on: the title is not held by a Present that does not return.)
+        present_aside::escalate_if(crate::streamline::pacer_troubles());
+        if present_aside::bounded() {
+            if !present_aside::PRESENT.join_within(present_aside::bound_wait()) {
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let now = now_ms() + 1;
+                let last = SAID.load(std::sync::atomic::Ordering::Relaxed);
+                if (last == 0 || now >= last + 2000)
+                    && SAID
+                        .compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+                        .is_ok()
+                {
+                    tracing::warn!(
+                        frame,
+                        waited_s = present_aside::bound_wait().as_secs(),
+                        "the swap chain's Present of an earlier frame has not come back: this frame is not shown, and the ones after it until it does (VICTORY_PRESENT_BOUND)"
+                    );
+                }
+                return None;
+            }
+        } else {
+            present_aside::PRESENT.join();
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -6922,7 +6989,11 @@ impl Host {
                 let stamped = crate::pace::mark();
                 // (Inside the block of unsafe above: our swap chain, whose back buffer's copy was sent before this call.)
                 // (`VICTORY_FG_SYNC=1`: one vertical blank between frames while frame generation runs; 0 otherwise.)
-                let _ = swap_chain.Present(crate::streamline::present_interval(), DXGI_PRESENT(0));
+                // (The call is timed for the watch of `crate::stuck`: a Present that does not come back is dumped and helped.)
+                let _ = {
+                    let _in_call = crate::stuck::PRESENT.enter();
+                    swap_chain.Present(crate::streamline::present_interval(), DXGI_PRESENT(0))
+                };
                 let returned = crate::pace::mark();
                 crate::crit::host_present(frame, 2);
                 crate::streamline::present_returned(called);
@@ -6954,7 +7025,8 @@ impl Host {
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
-        present_aside::PRESENT.join();
+        // (At most 5 s: a Present that does not come back must not keep the process from ending.)
+        present_aside::PRESENT.join_within(std::time::Duration::from_secs(5));
         settle_now(WHY_SYNC);
         crate::pace::detach();
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -7260,6 +7332,7 @@ impl Host {
             Ok(()) => {
                 let buffer = buffer?;
                 crate::sites::made(&buffer, crate::sites::SHARED, size, data.cast(), at);
+                crate::owners::resource_at(&buffer, at);
                 Some((buffer, data.cast()))
             }
             Err(e) => {
@@ -7354,6 +7427,7 @@ impl Host {
             Ok(()) => {
                 let buffer = buffer?;
                 crate::vram::census::made(&buffer, crate::vram::census::MAPPED, size, at);
+                crate::owners::resource_at(&buffer, at);
                 Some((buffer, data.cast()))
             }
             Err(e) => {

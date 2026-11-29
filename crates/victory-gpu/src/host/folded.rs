@@ -188,11 +188,7 @@ impl HostList {
         if placed.own.is_empty() {
             return Pre::Nothing;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude_of(false)))
-            .as_ref()
-        else {
+        let Some((allocator, list)) = self.prelude_pair(false) else {
             fail(format_args!("no host list for a state prelude"));
         };
         crate::drvcall::count(crate::drvcall::K::Prelude, 1);
@@ -205,7 +201,7 @@ impl HostList {
             allocator.Reset().and_then(|()| {
                 drop(_alloc);
                 let _reset = crate::drvcall::time(crate::drvcall::K::ListReset);
-                list.Reset(allocator, None)?;
+                list.Reset(&allocator, None)?;
                 drop(_reset);
                 list.ResourceBarrier(&placed.own);
                 let _close = crate::drvcall::time(crate::drvcall::K::Close);
@@ -227,10 +223,7 @@ impl HostList {
         &self,
         ahead: &[D3D12_RESOURCE_BARRIER],
     ) -> Option<ID3D12CommandList> {
-        let (allocator, list) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude_of(false)))
-            .as_ref()?;
+        let (allocator, list) = self.prelude_pair(false)?;
         crate::drvcall::count(crate::drvcall::K::Prelude, 1);
         crate::drvcall::count(crate::drvcall::K::BarrierCall, 1);
         crate::drvcall::count(crate::drvcall::K::Barrier, ahead.len() as u64);
@@ -241,7 +234,7 @@ impl HostList {
             allocator.Reset().and_then(|()| {
                 drop(_alloc);
                 let _reset = crate::drvcall::time(crate::drvcall::K::ListReset);
-                list.Reset(allocator, None)?;
+                list.Reset(&allocator, None)?;
                 drop(_reset);
                 list.ResourceBarrier(ahead);
                 let _close = crate::drvcall::time(crate::drvcall::K::Close);

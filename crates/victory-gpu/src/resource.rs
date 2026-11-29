@@ -1245,6 +1245,8 @@ pub(crate) struct HostTexture {
     pub(crate) grown: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
+    /// What the card holds of it level by level (`VICTORY_UPLOAD_LEVELS`, `crate::texture::levels`).
+    pub(crate) levels: std::sync::Arc<crate::texture::levels::Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
@@ -1951,6 +1953,41 @@ pub(crate) fn hot_level_cap(memory: Option<[u64; 4]>) -> (u64, u64) {
     (cap, crate::priority::hot_cap(cap, headroom, crate::priority::Heat::Hot))
 }
 
+/// ROOM2 (`crate::roomprio`): for a texture on screen, with `global` the cap of everyone, the cap it is given and the
+/// bytes of tiles the ceiling of the priority and its ledger leave to give it past that cap, for a card with `memory`.
+#[cfg(windows)]
+fn prio_state(memory: Option<[u64; 4]>, global: u64) -> (u64, u64) {
+    let room_now = headroom(memory);
+    let most = crate::roomprio::max_bytes();
+    let lowest = crate::roomprio::floor(
+        memory.map(|[budget, ..]| budget),
+        room_percent(),
+        crate::room::backoff(),
+        crate::roomprio::ceiling_percent(),
+        most,
+    );
+    (
+        crate::roomprio::cap(global, room_now, lowest),
+        crate::roomprio::room_for(room_now, lowest, crate::roomprio::HELD.free(most)),
+    )
+}
+
+/// Whether a texture on screen whose smallest missing level takes `bytes` of tiles may be asked for again now: the
+/// priority's cap takes it and the ceiling and the ledger have the room, for the card as it was at most a tenth of a
+/// second ago ([`level_cap_lately`] says).
+#[cfg(windows)]
+pub(crate) fn may_grant_onscreen(bytes: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::roomprio::acting() && {
+        level_cap_lately();
+        crate::roomprio::may_grant(bytes, LATE_PRIO[0].load(Relaxed), LATE_PRIO[1].load(Relaxed))
+    }
+}
+
+/// The cap of a texture on screen and the room past the cap of everyone, as [`level_cap_lately`] last saw the card.
+#[cfg(windows)]
+static LATE_PRIO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Whether a hot texture left short of levels under `cap` may be uploaded
 /// again now: the card takes larger levels for it than it did
 /// ([`crate::priority::hot_cap`]).
@@ -2026,6 +2063,11 @@ pub(crate) fn level_cap_lately() -> u64 {
     let headroom = headroom(memory);
     let cap = cap_at(headroom, memory);
     LATE_HEADROOM.store(headroom, Relaxed);
+    if crate::roomprio::on() {
+        let (prio_cap, room) = prio_state(memory, cap);
+        LATE_PRIO[0].store(prio_cap, Relaxed);
+        LATE_PRIO[1].store(room, Relaxed);
+    }
     CAP.store(cap, Relaxed);
     AT.store(tenth, Relaxed);
     cap
@@ -3267,6 +3309,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            levels: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
         }
@@ -3292,6 +3335,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            levels: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
         }
@@ -3579,7 +3623,7 @@ impl OnDemand {
         self.0.tiled.as_ref()
     }
 
-    /// [`crate::tiles::Tiled::uploaded`]; `memory`: where the texture's
+    /// [`crate::tiles::Tiled::uploaded_levels`]; `memory`: where the texture's
     /// title memory starts (its slots are made again if the first level
     /// they may show changed).
     /// Held levels get tiles only up to the size the card's room allows
@@ -3587,26 +3631,35 @@ impl OnDemand {
     /// Returns, if a level is still without its tiles, the cap it was
     /// uploaded under: the caller records the upload again later, when
     /// [`may_retry`] says the card takes more.
-    pub(crate) fn uploaded(&self, held: u32, memory: u64, bake: bool) -> Option<u64> {
+    /// With the levels `untouched` (held by the title, with tiles, their bytes as the card has them:
+    /// `VICTORY_UPLOAD_LEVELS`) left as they are by an upload that writes the levels `held`.
+    pub(crate) fn uploaded_levels(&self, held: u32, untouched: u32, memory: u64, bake: bool) -> Option<u64> {
         let tiled = self.0.tiled.as_ref()?;
         // An upload recorded for a decoration bake's pass gives its levels
         // by the bake's line (RED1), wherever this step runs.
         let _room = bake.then(bake_room);
-        let (mut cap, hot) = hot_level_cap(crate::host::host().and_then(|h| h.video_memory()));
+        let video = crate::host::host().and_then(|h| h.video_memory());
+        let (mut cap, hot) = hot_level_cap(video);
         // A texture draws read through a table is given levels as if the
         // card had more room (`crate::priority`).
         if hot > cap && crate::priority::enabled() && tiled.heat() == crate::priority::Heat::Hot {
             cap = hot;
             crate::tiles::STATS[16].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, cap);
+        // A texture on screen is given more, within the ceiling and the ledger (`crate::roomprio`).
+        let (extra, room) = if crate::roomprio::acting() && tiled.onscreen(crate::roomprio::onscreen_ms()) {
+            prio_state(video, cap)
+        } else {
+            (cap, 0)
+        };
+        let (changed, waiting) = tiled.uploaded_levels_prio(&self.0.texture, held, untouched, cap, extra, room);
         if changed {
             crate::descriptor::host::levels_changed(memory);
         }
         if waiting {
             crate::tiles::STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        waiting.then_some(cap)
+        waiting.then_some(cap.max(extra))
     }
 
     /// The texture has had an upload: [`crate::tiles::pass`] looks at it

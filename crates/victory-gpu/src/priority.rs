@@ -124,20 +124,23 @@ pub(crate) fn hot_cap(global: u64, headroom: i64, heat: Heat) -> u64 {
 }
 
 /// A texture waiting for levels it holds: what it is, its heat, the bytes of
-/// tiles of the levels it lacks.
+/// tiles of the levels it lacks, and whether it is on screen (`crate::roomprio`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Waiting {
     pub(crate) id: u64,
     pub(crate) heat: Heat,
     pub(crate) deficit: u64,
+    pub(crate) onscreen: bool,
 }
 
-/// Hot first, then the rest; the largest shortfall first within each; ties
-/// by `id`, so that a pass is the same on the same input.
+/// The ones on screen first (`VICTORY_ROOM_PRIO`), then hot first, then the
+/// rest; the largest shortfall first within each; ties by `id`, so that a pass
+/// is the same on the same input.
 pub(crate) fn upgrade_order(waiting: &mut [Waiting]) {
     waiting.sort_unstable_by(|a, b| {
-        a.heat
-            .cmp(&b.heat)
+        b.onscreen
+            .cmp(&a.onscreen)
+            .then(a.heat.cmp(&b.heat))
             .then(b.deficit.cmp(&a.deficit))
             .then(a.id.cmp(&b.id))
     });
@@ -263,6 +266,7 @@ mod tests {
             id,
             heat,
             deficit: deficit_mb * MB,
+            onscreen: false,
         };
         let mut list = vec![
             w(1, Heat::Unknown, 64),
@@ -283,11 +287,32 @@ mod tests {
     }
 
     #[test]
+    fn textures_on_screen_are_upgraded_before_hot_ones_whatever_their_heat() {
+        let w = |id, heat, deficit_mb, onscreen| Waiting {
+            id,
+            heat,
+            deficit: deficit_mb * MB,
+            onscreen,
+        };
+        let mut list = vec![
+            w(1, Heat::Hot, 64, false),
+            w(2, Heat::Cold, 1, true),
+            w(3, Heat::Unknown, 8, true),
+            w(4, Heat::Hot, 4, true),
+            w(5, Heat::Unknown, 90, false),
+        ];
+        upgrade_order(&mut list);
+        let ids: Vec<u64> = list.iter().map(|w| w.id).collect();
+        assert_eq!(ids, [4, 3, 2, 1, 5]);
+    }
+
+    #[test]
     fn a_pass_takes_what_its_count_and_bytes_allow_and_at_least_one() {
         let w = |id, deficit_mb| Waiting {
             id,
             heat: Heat::Hot,
             deficit: deficit_mb * MB,
+            onscreen: false,
         };
         let list = [w(1, 40), w(2, 40), w(3, 40), w(4, 1)];
         assert_eq!(upgrade_batch(&list, 128, 100 * MB), 2);

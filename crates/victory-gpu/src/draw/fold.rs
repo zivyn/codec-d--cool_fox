@@ -672,6 +672,7 @@ impl State {
         // shaders read set by the calls; the scratch buffer is readable as
         // arguments, and the table's commands are in it.
         unsafe { list.list.ExecuteIndirect(&sig, n, &scratch, run.first, None::<&ID3D12Resource>, 0) };
+        list.drew();
         if mesh {
             self.mesh_scissor(list, false);
         }

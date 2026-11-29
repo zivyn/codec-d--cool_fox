@@ -41,6 +41,7 @@ use windows::core::Interface;
 
 pub(crate) mod census;
 mod os;
+pub(crate) mod pace;
 
 const MB: u64 = 1 << 20;
 
@@ -333,6 +334,7 @@ pub(crate) fn log() {
     crate::list::runs_line(frames as f64);
     crate::pipeline::skipped_line(frames as f64);
     crate::pipeline::idle_line(frames as f64);
+    crate::pipeline::created_line();
     let Some(host) = crate::host::host() else {
         return;
     };

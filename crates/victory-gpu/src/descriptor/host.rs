@@ -1703,7 +1703,7 @@ impl HostHeap {
         };
         let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
             // SAFETY: plain heap creation.
-            unsafe {
+            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: kind,
@@ -1711,7 +1711,11 @@ impl HostHeap {
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })
+            };
+            if let Ok(heap) = &made {
+                crate::owners::descriptors(heap);
             }
+            made
         };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
@@ -2213,6 +2217,27 @@ impl HostHeap {
         slots.len()
     }
 
+    /// `VICTORY_TEX_WATCH` (`crate::texwatch`): makes due, at this very frame, the slots whose uploaded texture's memory was
+    /// written since they were looked at clean (a write through any view of its pages, found by the guards and the
+    /// journal). The pass then looks at them as at any slot written: the upload compares the whole memory with what the
+    /// host copy holds and skips what is the same. Slots tables read are left to their draws. Returns how many it made
+    /// due.
+    pub(crate) fn texture_slots_watched(&self, frame: u64) -> usize {
+        if self.sampler || crate::texwatch::level() == 0 {
+            return 0;
+        }
+        let mut slots = crate::texwatch::poll(frame);
+        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        if slots.is_empty() {
+            return 0;
+        }
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in &slots {
+            textures.changed(slot, frame, frame);
+        }
+        slots.len()
+    }
+
     /// Makes the slots of the textures filled with less than was mapped
     /// ([`read_short`]) due from the next frame on. Returns how many.
     pub(crate) fn texture_slots_short(&self, frame: u64) -> usize {
@@ -2387,28 +2412,37 @@ impl HostHeap {
             // hot texture may be asked again when the card takes larger
             // levels for it than for everyone.
             let priority = crate::priority::enabled();
+            // ROOM2 (`crate::roomprio`): the textures on screen are asked for first, and what they lack is what the
+            // reclaim works toward, whether or not a draw reads them through a table.
+            let room_prio = crate::roomprio::acting();
             let (mut hot_want, mut gone) = (0u64, Vec::new());
             let mut eligible: Vec<crate::priority::Waiting> = Vec::new();
             for (&start, (since, cap, texture)) in waiting.iter() {
-                let (heat, deficit) = if priority {
+                let (heat, deficit, onscreen, room_for_it) = if priority {
                     let Some(texture) = texture.upgrade() else {
                         gone.push(start);
                         continue;
                     };
                     match texture.tiled.as_ref() {
-                        Some(tiled) => (tiled.heat(), tiled.deficit()),
-                        None => (crate::priority::Heat::Unknown, 0),
+                        Some(tiled) => {
+                            let onscreen = room_prio && tiled.onscreen(crate::roomprio::onscreen_ms());
+                            let room_for_it =
+                                onscreen && tiled.denied().1.is_some_and(crate::resource::may_grant_onscreen);
+                            (tiled.heat(), tiled.deficit(), onscreen, room_for_it)
+                        }
+                        None => (crate::priority::Heat::Unknown, 0, false, false),
                     }
                 } else {
-                    (crate::priority::Heat::Unknown, 0)
+                    (crate::priority::Heat::Unknown, 0, false, false)
                 };
-                if heat == crate::priority::Heat::Hot {
+                if heat == crate::priority::Heat::Hot || onscreen {
                     hot_want += deficit;
                 }
                 let may = crate::resource::may_retry(*cap)
-                    || (heat == crate::priority::Heat::Hot && crate::resource::may_retry_hot(*cap));
+                    || (heat == crate::priority::Heat::Hot && crate::resource::may_retry_hot(*cap))
+                    || room_for_it;
                 if crate::host::long_ago(*since, 1000, 2) && may {
-                    eligible.push(crate::priority::Waiting { id: start, heat, deficit });
+                    eligible.push(crate::priority::Waiting { id: start, heat, deficit, onscreen });
                 }
             }
             for start in gone {
@@ -2424,6 +2458,10 @@ impl HostHeap {
             let starts: Vec<u64> = eligible[..taken].iter().map(|w| w.id).collect();
             for start in &starts {
                 waiting.remove(start);
+            }
+            let again = eligible[..taken].iter().filter(|w| w.onscreen).count() as u64;
+            if again > 0 {
+                crate::roomprio::STATS[crate::roomprio::ASKED_AGAIN].fetch_add(again, std::sync::atomic::Ordering::Relaxed);
             }
             starts
         };
@@ -6375,6 +6413,29 @@ mod tests {
         assert_eq!(q.room(6), 0);
     }
 
+    /// A slot the watch found written (`VICTORY_TEX_WATCH`) is due in the very pass that found it, whether it left the
+    /// queue after its last look, or waits for one: the look's fingerprint is not asked of it (a write in a part the
+    /// fingerprint does not read is the point), and its upload decides.
+    #[test]
+    fn a_slot_found_written_by_the_watch_is_due_at_once_and_has_no_look_to_pass() {
+        let mut q = TextureQueue::default();
+        // Uploaded whole and waiting for a look in 40 frames.
+        q.written(7, 1, 0, false);
+        let write = q.due(1, 10)[0].1;
+        q.recheck(7, write, 41, (0x1000, 0x2000), 99, 2, 1);
+        assert!(q.checked(7).is_some());
+        assert!(q.due(10, 10).is_empty(), "not due before its look");
+        q.changed(7, 10, 10);
+        assert_eq!(q.due(10, 10).iter().map(|d| d.0).collect::<Vec<_>>(), [7], "due in this pass");
+        assert!(q.checked(7).is_none(), "no fingerprint look stands in the way of the upload");
+        // Out of the queue after its last look: due again all the same.
+        let (_, write) = q.due(10, 10)[0];
+        q.done(7, write);
+        assert!(q.due(11, 10).is_empty());
+        q.changed(7, 11, 11);
+        assert_eq!(q.due(11, 10).len(), 1);
+    }
+
     /// Textures of which only the smallest levels are held, packed into
     /// one another's address range (the three of run 188: 0x2c000 bytes
     /// each at full size, their starts 0x2000 and 0x4000 apart): writing
@@ -7810,6 +7871,15 @@ mod lifetimes_tests {
         Some(host()?.shared_buffer(256)?.0)
     }
 
+    /// One test at a time uses the process's registry of shown resources (FLAKY9): a sweep of the registry that another test
+    /// makes between this one's `register` and its store of the slot lets go of the resource and takes the hold again
+    /// ("one hold for eight slots": the retired hold is still counted), as it may for the title (`Core::show` repairs it).
+    static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn registry_alone() -> std::sync::MutexGuard<'static, ()> {
+        REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A heap made as `VICTORY_LIST_LIFETIMES=1` makes it, and two buffers.
     fn heap_and_buffers() -> Option<(HostHeap, ID3D12Resource, ID3D12Resource)> {
         lifetimes::force_enabled(Some(true));
@@ -7824,6 +7894,7 @@ mod lifetimes_tests {
     /// written, and the hold is the process's, let go of when no slot of any heap shows it.
     #[test]
     fn slots_take_no_hold_of_their_own() {
+        let _alone = registry_alone();
         let Some((heap, a, b)) = heap_and_buffers() else {
             return; // no host GPU
         };
@@ -7864,6 +7935,7 @@ mod lifetimes_tests {
     /// Threads that write the same slots while a sweep runs over and over: what a slot shows is always held.
     #[test]
     fn slots_written_by_threads_while_the_sweep_runs_stay_held() {
+        let _alone = registry_alone();
         let Some((heap, a, b)) = heap_and_buffers() else {
             return; // no host GPU
         };

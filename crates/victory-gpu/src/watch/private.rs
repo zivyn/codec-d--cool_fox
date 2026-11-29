@@ -67,6 +67,9 @@ mod count {
     pub(super) const FAULT_PLAIN: usize = 7;
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(super) const ASK_US: usize = 8;
+    /// Blocks of the descriptor heaps named to the runtime (`VICTORY_HEAP_PRIVATE`), and those it made private.
+    pub(super) const HEAP_ASKED: usize = 9;
+    pub(super) const HEAP_MADE: usize = 10;
 }
 
 fn tally(what: usize, n: u64) {
@@ -94,19 +97,194 @@ pub(crate) fn level() -> u64 {
     }
 }
 
-/// Whether the switch can ever be on: named in the environment or in `VICTORY_AB`.
-fn possible() -> bool {
-    if std::env::var_os("VICTORY_WATCH2").is_some_and(|v| v != "0") {
-        return true;
+#[cfg(test)]
+thread_local! {
+    /// [`heap_on`], for what this thread asks.
+    pub(super) static HEAP_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `VICTORY_HEAP_PRIVATE` (on by default since integ46f; `=0` turns it off): the placed shader-visible descriptor heaps are named to the runtime when they are made (and
+/// again when a run of theirs was put back), without waiting for their blocks to fault in three frames in a row, so that
+/// the kernel's dirty bit and not a write fault tells the heap-sync rounds what the title wrote. Live in the A/B.
+pub(crate) fn heap_on() -> bool {
+    #[cfg(test)]
+    {
+        HEAP_IN_TEST.get()
     }
+    #[cfg(not(test))]
+    {
+        heap_switch()
+    }
+}
+
+/// The state of `VICTORY_HEAP_PRIVATE` itself (on unless `=0`; live in the A/B: the A phase is off), for [`heap_on`] and for
+/// the line that says what is on by default.
+pub(crate) fn heap_switch() -> bool {
+    crate::ab::live_flag_on!("VICTORY_HEAP_PRIVATE")
+}
+
+/// Whether the switch can ever be on: on by default, so unless the environment says `VICTORY_HEAP_PRIVATE=0` (and
+/// `VICTORY_WATCH2` does not ask for the runs) or the A/B names it.
+fn possible() -> bool {
+    possible_with(
+        std::env::var_os("VICTORY_WATCH2").as_deref(),
+        std::env::var_os("VICTORY_HEAP_PRIVATE").as_deref(),
+    ) || ab_names_it()
+}
+
+fn possible_with(watch2: Option<&std::ffi::OsStr>, heap_private: Option<&std::ffi::OsStr>) -> bool {
+    watch2.is_some_and(|v| v != "0") || crate::ab::on_unless_zero(heap_private)
+}
+
+fn ab_names_it() -> bool {
     #[cfg(feature = "diagnostics")]
     {
         crate::ab::bit("VICTORY_WATCH2").is_some()
+            || crate::ab::bit("VICTORY_HEAP_PRIVATE").is_some()
     }
     #[cfg(not(feature = "diagnostics"))]
     {
         false
     }
+}
+
+/// The blocks of the placed shader-visible descriptor heaps: which faults and which askings are the heaps'. Read without a
+/// lock by the handler (the census) and by the log.
+pub(super) static HEAP_BLOCKS: Blocks = Blocks::new();
+
+/// The most blocks of a heap that are named (256 MiB: a heap of the console's is a few tens of MiB).
+const HEAP_MAX_BLOCKS: usize = 4096;
+
+/// A placed shader-visible heap that wants its blocks to be private memory, and when it is looked at next.
+struct Wanted {
+    first: usize,
+    last: usize,
+    next: std::time::Instant,
+    /// Looks in a row that made nothing (the rest between looks grows with it).
+    idle: u32,
+}
+
+static WANTED: std::sync::Mutex<Vec<Wanted>> = std::sync::Mutex::new(Vec::new());
+
+/// A placed shader-visible descriptor heap was made over `[start, end)` of title memory.
+pub(crate) fn heap_created(start: usize, end: usize) {
+    let (first, last) = (
+        start / BLOCK,
+        end.div_ceil(BLOCK).min(start / BLOCK + HEAP_MAX_BLOCKS),
+    );
+    if first >= last {
+        return;
+    }
+    for block in first..last {
+        HEAP_BLOCKS.insert(block);
+    }
+    // (Listed whether the switch is on or not: it is live, and the thread reads the list when it looks.)
+    WANTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Wanted {
+            first,
+            last,
+            next: std::time::Instant::now(),
+            idle: 0,
+        });
+}
+
+/// The heap over `[start, end)` is gone. (Its blocks stay private if they are: the runtime puts them back when the title
+/// maps or unmaps one of their pages, as for any run.)
+pub(crate) fn heap_dropped(start: usize, end: usize) {
+    let (first, last) = (
+        start / BLOCK,
+        end.div_ceil(BLOCK).min(start / BLOCK + HEAP_MAX_BLOCKS),
+    );
+    if first >= last {
+        return;
+    }
+    let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = wanted
+        .iter()
+        .position(|w| w.first == first && w.last == last)
+    {
+        wanted.swap_remove(at);
+    }
+    // (Another heap in the same blocks keeps them in the census.)
+    for block in first..last {
+        if !wanted.iter().any(|w| (w.first..w.last).contains(&block)) {
+            HEAP_BLOCKS.remove(block);
+        }
+    }
+}
+
+/// One look at the heaps that want to be private: the blocks of each that are not are named to the runtime. A heap that was
+/// made all private is looked at again in a second (a run is put back when the title maps its pages elsewhere), one
+/// the runtime could not make any of (its pages are shown elsewhere, not mapped yet) after longer and longer, up to ten.
+/// The number of blocks made private.
+pub(super) fn promote_heaps(backer: &dyn PrivateBacker, now: std::time::Instant) -> usize {
+    if !heap_on() {
+        return 0;
+    }
+    let due: Vec<(usize, usize)> = WANTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|w| w.next <= now)
+        .map(|w| (w.first, w.last))
+        .collect();
+    let mut made = 0;
+    for (first, last) in due {
+        let missing: Vec<usize> = (first..last)
+            .filter(|&block| !PRIVATE.contains(block))
+            .collect();
+        let got = if missing.is_empty() {
+            0
+        } else {
+            backer.promote(&missing)
+        };
+        if !missing.is_empty() {
+            tally(count::HEAP_ASKED, missing.len() as u64);
+            tally(count::HEAP_MADE, got as u64);
+        }
+        made += got;
+        let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = wanted
+            .iter_mut()
+            .find(|w| w.first == first && w.last == last)
+        {
+            w.idle = if got == 0 && !missing.is_empty() {
+                w.idle + 1
+            } else {
+                0
+            };
+            let rest_ms = if missing.is_empty() {
+                1000
+            } else if got == 0 {
+                (500u64 << w.idle.min(5)).min(10_000)
+            } else {
+                100
+            };
+            w.next = now + std::time::Duration::from_millis(rest_ms);
+        }
+    }
+    made
+}
+
+/// Whether `block` is one of a placed shader-visible descriptor heap's (a census of the faults).
+#[cfg(feature = "diagnostics")]
+pub(super) fn is_heap_block(block: usize) -> bool {
+    HEAP_BLOCKS.contains(block)
+}
+
+/// The heaps, the blocks they are made of, and how many of them are private now.
+#[cfg(feature = "diagnostics")]
+fn heap_blocks_now() -> (usize, usize, usize) {
+    let wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut heaps, mut blocks, mut private) = (0, 0, 0);
+    for w in wanted.iter() {
+        heaps += 1;
+        blocks += w.last - w.first;
+        private += (w.first..w.last).filter(|&b| PRIVATE.contains(b)).count();
+    }
+    (heaps, blocks, private)
 }
 
 /// Frames in a row a block must have faulted in before it is a candidate.
@@ -154,8 +332,14 @@ pub fn set_private_backer(backer: &'static dyn PrivateBacker) {
         .spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
+                // (The descriptor heaps first: nothing waits for a run, and the heap-sync rounds read them.)
+                let heaps = heap_on();
+                if heaps {
+                    promote_heaps(backer, std::time::Instant::now());
+                }
                 if level() == 0 {
-                    if !RUNS.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    // (Runs stand while the heaps' switch is on: they are put back with both off.)
+                    if !heaps && !RUNS.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
                         backer.demote_all();
                     }
                     let stale: Vec<usize> = CANDIDATES.range(..).collect();
@@ -376,8 +560,10 @@ pub(super) fn lines(frames: f64) -> Vec<String> {
     let faults = (c[count::FAULT_ALIASED] + c[count::FAULT_PLAIN]).max(1) as f64;
     by.truncate(6);
     let _ = frames;
+    let (heaps, heap_blocks, heap_private) = heap_blocks_now();
     vec![format!(
-        "hot view memory made private (VICTORY_WATCH2={}), since the start: {} runs made, {} given back, {} blocks private now ({} MiB); kernel askings of runs {} ({} 4 KiB pages found written, {} refused and told whole, {:.1} us each); candidates {}; faults of the title on blocks with another view {:.0}%; the views now: {} views, {} physical pages shown, {} shown at more than one address (by number of views: {:?})",
+        "hot view memory made private (VICTORY_WATCH2={}), since the start: {} runs made, {} given back, {} blocks private now ({} MiB); kernel askings of runs {} ({} 4 KiB pages found written, {} refused and told whole, {:.1} us each); candidates {}; faults of the title on blocks with another view {:.0}%; the views now: {} views, {} physical pages shown, {} shown at more than one address (by number of views: {:?}); \
+         descriptor heaps (VICTORY_HEAP_PRIVATE={}): {} placed shader-visible heaps of {} blocks, {} of them private now, {} blocks named to the runtime and {} made",
         level(),
         c[count::MADE],
         c[count::GIVEN],
@@ -393,6 +579,12 @@ pub(super) fn lines(frames: f64) -> Vec<String> {
         pages,
         twice,
         by,
+        u8::from(heap_on()),
+        heaps,
+        heap_blocks,
+        heap_private,
+        c[count::HEAP_ASKED],
+        c[count::HEAP_MADE],
     )]
 }
 
@@ -517,6 +709,25 @@ impl Drop for Frozen {
                 }
                 CloseHandle(*handle);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod default_tests {
+    use std::ffi::OsStr;
+
+    /// `VICTORY_HEAP_PRIVATE` is on unless its variable is `0` (it won its screen: LEV43-SCR, TITLE4-A1; integ46f).
+    #[test]
+    fn the_private_heaps_are_on_by_default_and_off_with_zero() {
+        assert!(super::possible_with(None, None));
+        assert!(super::possible_with(None, Some(OsStr::new("1"))));
+        assert!(!super::possible_with(None, Some(OsStr::new("0"))));
+        // (`VICTORY_WATCH2` asks for the runs even with the heaps off.)
+        assert!(super::possible_with(Some(OsStr::new("1")), Some(OsStr::new("0"))));
+        // (The tests run with the variable unset and no A/B list: the switch reads its default.)
+        if std::env::var_os("VICTORY_HEAP_PRIVATE").is_none() && std::env::var_os("VICTORY_AB").is_none() {
+            assert!(super::heap_switch());
         }
     }
 }

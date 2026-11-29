@@ -6438,6 +6438,24 @@ impl Meter {
                      hold still (the runtime remapping it); the rest is reading, hashing and detiling"
                 );
             }
+            {
+                use crate::texture::ranges;
+                let [read, hash, detile] = [0, 1, 2].map(|i| ranges::TIME[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+                let [n, bytes, span, skipped] =
+                    [0, 1, 2, 3].map(|i| ranges::STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let [copies, copies_left, left_bytes] =
+                    [0, 1, 2].map(|i| crate::texture::UPLOAD_COPIES[i].load(Ordering::Relaxed));
+                if read + hash + detile + n >= 1.0 {
+                    tracing::info!(
+                        "texture refreshes per frame, all threads, of what is done to title memory: {read:.1} ms reading it through the                          kernel, {hash:.1} ms hashing it, {detile:.1} ms detiling it into staging buffers; by the levels the title holds                          (VICTORY_UPLOAD_RANGES, now {}): {n:.0} refreshes read {:.1} MB where the whole spans are {:.1} MB, {:.1} MB of                          staging buffers not zero-filled; upload copy commands since the start: {copies} recorded, {copies_left} left out                          ({} MB)",
+                        if ranges::on() { "on" } else { "off" },
+                        bytes / 1e6,
+                        span / 1e6,
+                        skipped / 1e6,
+                        left_bytes >> 20
+                    );
+                }
+            }
             // New memory waited for ([`resident`], [`mapped`]): their totals since the start are said every
             // 1,000 and 200 calls, which tells nothing of one stretch of the run; the stall of a scene's first
             // seconds is where they cost 3 to 5 ms a call against 0.3 before it (V3d, card at its budget).

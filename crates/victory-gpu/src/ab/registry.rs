@@ -153,6 +153,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_UNWATCHED_FRAMES", Kind::Count),
     ("VICTORY_UPLOAD_AHEAD", Kind::Flag),
     ("VICTORY_UPLOAD_HELD_ONLY", Kind::Flag),
+    ("VICTORY_UPLOAD_RANGES", Kind::Flag),
     ("VICTORY_VIEW_AT_CACHE", Kind::Flag),
     ("VICTORY_VIEW_CACHE", Kind::Modes(&["1", "2"])),
     ("VICTORY_WAIT_ADDR", Kind::Flag),

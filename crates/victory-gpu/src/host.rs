@@ -3893,6 +3893,7 @@ pub(crate) mod indirects;
 mod panel;
 mod onepass;
 mod place;
+mod present_aside;
 pub(crate) mod precise;
 mod prefetch;
 mod front;
@@ -6724,6 +6725,9 @@ impl Host {
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // The call of the present before this one, if a thread of its own makes them (`VICTORY_PRESENT_ASIDE`), is over
+        // before the swap chain is looked at again: its back buffer's index, its size, its release.
+        present_aside::PRESENT.join();
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -6988,12 +6992,25 @@ impl Host {
                     size: [width, height],
                 },
             );
-            let called = crate::streamline::present_called(&presenting);
-            crate::crit::host_present(frame, 1);
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            crate::crit::host_present(frame, 2);
-            crate::streamline::present_returned(called);
-            crate::streamline::present_ends(presenting);
+            // The call, and what is done after it. By a thread of its own (`VICTORY_PRESENT_ASIDE`), or here: the lane goes
+            // on to the next frame's submissions, and the next present waits for this one's call to be over.
+            let swap_chain = p.swap_chain.clone();
+            let present = present_aside::Later(move || {
+                let called = crate::streamline::present_called(&presenting);
+                crate::crit::host_present(frame, 1);
+                // (Inside the block of unsafe above: our swap chain, whose back buffer's copy was sent before this call.)
+                let _ = swap_chain.Present(0, DXGI_PRESENT(0));
+                crate::crit::host_present(frame, 2);
+                crate::streamline::present_returned(called);
+                crate::streamline::present_ends(presenting);
+            });
+            if present_aside::on() {
+                if let Err(job) = present_aside::PRESENT.run("victory-present", Box::new(move || present.call())) {
+                    job();
+                }
+            } else {
+                present.call();
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -7010,6 +7027,7 @@ impl Host {
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
+        present_aside::PRESENT.join();
         settle_now(WHY_SYNC);
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }

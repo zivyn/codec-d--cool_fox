@@ -60,6 +60,49 @@ fn placed_constants() -> bool {
     on() && crate::ab::live_flag!("VICTORY_PLACED_CONSTANTS")
 }
 
+/// Whether a constant that placed copies touch without the most recent covering all of it is also read in place
+/// (`VICTORY_PLACED_PARTIAL=1`; off unless set: not yet measured; live in the A/B, and only with
+/// [`placed_constants`]): the card snapshots it from the destination's host copy at its place in the list, which holds
+/// what the copies wrote and, after a refresh of the whole range, the title's bytes where none did. Off, such a
+/// constant is a fill of upload memory and a submission with one behind a flight is refused for it
+/// (`card_steps::BEHIND_PLACED`: 8 to 20 ms a frame of the lane's wait in the world, run G35-1).
+fn placed_partial() -> bool {
+    crate::ab::live_flag!("VICTORY_PLACED_PARTIAL")
+}
+
+/// Since the last frame-rate line: constants read in place whole, constants read in place that the placed copies
+/// covered in part ([`placed_partial`]), constants touched by copies through more than one host copy (left to fills),
+/// and, with [`placed_constants`] off (diagnostics builds), those a fill read that placed copies touched, which are
+/// the ones that refuse a submission behind flights: whole, partial, split.
+pub(super) static COVERS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// How the copies placed so far in a recording lie over a constant `[src, end)`.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) enum Cover {
+    /// No placed copy touches it: a fill reads title memory as it is.
+    Clear,
+    /// The most recent placed copy that touches it covers all of it (its place in the list of copies).
+    Whole(usize),
+    /// Placed copies, all through one host copy, touch it and the most recent does not cover all of it (the place of
+    /// the most recent).
+    Partial(usize),
+    /// Placed copies through more than one host copy touch it.
+    Split,
+}
+
+/// [`Cover`] of `[src, end)` by `placed`, the placed copies in the order they stand in the list, as (destination,
+/// end, key of the destination's host copy).
+pub(super) fn cover(placed: impl DoubleEndedIterator<Item = (usize, usize, usize)> + ExactSizeIterator, src: usize, end: usize) -> Cover {
+    let mut touching = placed.enumerate().rev().filter(|(_, (a, b, _))| *b > src && *a < end);
+    let Some((at, (a, b, key))) = touching.next() else {
+        return Cover::Clear;
+    };
+    if a <= src && end <= b {
+        return Cover::Whole(at);
+    }
+    if touching.all(|(_, (_, _, other))| other == key) { Cover::Partial(at) } else { Cover::Split }
+}
+
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
     pub(super) dst: usize,
@@ -279,28 +322,37 @@ impl HostList {
     /// covers the whole range, returning `(buffer, gpu_address)` in
     /// `D3D12_RESOURCE_STATE_GENERIC_READ`.
     pub(crate) fn place_constant(&self, src: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
-        if !placed_constants() || len == 0 || !self.has_placed.load(Ordering::Relaxed) {
+        if len == 0 || !self.has_placed.load(Ordering::Relaxed) {
+            return None;
+        }
+        if !placed_constants() {
+            #[cfg(feature = "diagnostics")]
+            self.count_cover_left_to_fills(src, len);
             return None;
         }
         let end = src.checked_add(len)?;
         let host = host()?;
         let alloc = (len as u64).next_multiple_of(256);
-        let (from, mut cbv_slot) = {
+        let partial = placed_partial();
+        let (from, mut cbv_slot, whole) = {
             let mut deferred = self.deferred();
-            let mut matched = None;
-            for (p_dst, p_end, shadow) in deferred.placed_written.iter().rev() {
-                if *p_end <= src || *p_dst >= end {
-                    continue;
+            let keys = deferred.placed_written.iter().map(|(a, b, shadow)| (*a, *b, std::sync::Arc::as_ptr(shadow) as usize));
+            let (at, whole) = match cover(keys, src, end) {
+                Cover::Clear => return None,
+                Cover::Whole(at) => (at, true),
+                Cover::Partial(at) if partial => (at, false),
+                Cover::Partial(_) => return None,
+                Cover::Split => {
+                    COVERS[2].fetch_add(1, Ordering::Relaxed);
+                    return None;
                 }
-                if *p_dst <= src && end <= *p_end {
-                    let (start, shadow_len) = shadow.span();
-                    if !shadow.in_place() && (src as u64) >= start && (end as u64) <= start + shadow_len {
-                        matched = Some(shadow.clone());
-                    }
-                }
-                break;
+            };
+            let shadow = &deferred.placed_written[at].2;
+            let (start, shadow_len) = shadow.span();
+            if shadow.in_place() || (src as u64) < start || (end as u64) > start + shadow_len {
+                return None;
             }
-            let from = matched?;
+            let from = shadow.clone();
             let slot = match deferred.placed_cbv.as_mut() {
                 Some((buf, cap, used)) if *used + alloc <= *cap => {
                     let at = *used;
@@ -309,8 +361,16 @@ impl HostList {
                 }
                 _ => None,
             };
-            (from, slot)
+            (from, slot, whole)
         };
+        if !whole {
+            // The bytes no placed copy wrote are the title's, as a fill would have read them at submission: brought into
+            // the host copy before the list runs (the copies then write theirs over them, in the order of the list).
+            from.refresh(self, src as u64, len as u64);
+            COVERS[1].fetch_add(1, Ordering::Relaxed);
+        } else {
+            COVERS[0].fetch_add(1, Ordering::Relaxed);
+        }
         if cbv_slot.is_none() {
             let cap = alloc.max(64 << 10);
             let buf = host.uav_buffer(cap)?;
@@ -359,6 +419,29 @@ impl HostList {
         }
     }
 
+    /// With [`placed_constants`] off: counts a constant that a fill is made for although placed copies touch it
+    /// (diagnostics builds): those are the fills that refuse a submission behind flights.
+    #[cfg(feature = "diagnostics")]
+    fn count_cover_left_to_fills(&self, src: usize, len: usize) {
+        let Some(end) = src.checked_add(len) else {
+            return;
+        };
+        let deferred = self.deferred();
+        let keys = deferred.placed_written.iter().map(|(a, b, shadow)| (*a, *b, std::sync::Arc::as_ptr(shadow) as usize));
+        match cover(keys, src, end) {
+            Cover::Clear => {}
+            Cover::Whole(_) => {
+                COVERS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            Cover::Partial(_) => {
+                COVERS[4].fetch_add(1, Ordering::Relaxed);
+            }
+            Cover::Split => {
+                COVERS[5].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// For a copy of `[src, src + len)` into a texture: a buffer (readable by
     /// copies) that holds what shaders wrote there, at this place of the list.
     /// `None` where shaders do not write it.
@@ -392,6 +475,56 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    use super::{Cover, cover};
+
+    fn covered(placed: &[(usize, usize, usize)], src: usize, end: usize) -> Cover {
+        cover(placed.iter().copied(), src, end)
+    }
+
+    #[test]
+    fn a_constant_no_placed_copy_touches_is_clear() {
+        assert_eq!(covered(&[], 100, 200), Cover::Clear);
+        // (Ranges that only meet at an end do not touch.)
+        let placed = [(0, 100, 1), (200, 300, 1)];
+        assert_eq!(covered(&placed, 100, 200), Cover::Clear);
+        assert_eq!(covered(&placed, 300, 400), Cover::Clear);
+        assert_eq!(covered(&placed, 0, 0), Cover::Clear);
+    }
+
+    #[test]
+    fn the_most_recent_copy_over_a_constant_decides_whether_it_is_whole() {
+        // One that covers it, exactly or with room.
+        assert_eq!(covered(&[(100, 200, 1)], 100, 200), Cover::Whole(0));
+        assert_eq!(covered(&[(0, 500, 1)], 100, 200), Cover::Whole(0));
+        // Two over it: the later one is the one that counts, whichever way round.
+        assert_eq!(covered(&[(150, 160, 1), (0, 500, 1)], 100, 200), Cover::Whole(1));
+        assert_eq!(covered(&[(0, 500, 1), (150, 160, 1)], 100, 200), Cover::Partial(1));
+        // Copies that do not touch it are not looked at at all.
+        assert_eq!(covered(&[(0, 500, 1), (700, 800, 2)], 100, 200), Cover::Whole(0));
+    }
+
+    #[test]
+    fn copies_through_one_host_copy_that_cover_a_constant_in_parts_are_partial() {
+        // Two that abut, the constant across them: the later covers only its part.
+        let placed = [(0, 100, 7), (100, 200, 7)];
+        assert_eq!(covered(&placed, 50, 150), Cover::Partial(1));
+        // Over one end of it, with bytes left that none wrote.
+        assert_eq!(covered(&[(0, 120, 7)], 100, 200), Cover::Partial(0));
+        assert_eq!(covered(&[(150, 400, 7)], 100, 200), Cover::Partial(0));
+        // In the middle of it.
+        assert_eq!(covered(&[(120, 140, 7)], 100, 200), Cover::Partial(0));
+    }
+
+    #[test]
+    fn copies_through_more_than_one_host_copy_over_a_constant_are_split() {
+        let placed = [(0, 100, 7), (100, 200, 8)];
+        assert_eq!(covered(&placed, 50, 150), Cover::Split);
+        // A copy through another host copy that does not touch it changes nothing.
+        let placed = [(0, 100, 7), (100, 150, 8), (300, 400, 9)];
+        assert_eq!(covered(&placed, 50, 90), Cover::Whole(0));
+        assert_eq!(covered(&placed, 120, 160), Cover::Partial(1));
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

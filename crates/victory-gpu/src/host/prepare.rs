@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// How many milliseconds after the last sweep a submission behind flights stops everything to make another
+/// (`VICTORY_SWEEP_FORCE_MS`, 1500 if not set; live in the A/B). With the present sent ahead there is always something in the
+/// air, so the sweep of memory nothing names any more is made by settling every flight first: the lane stands for the card
+/// to finish what it was given (a wait of 30 to 100 ms), then does the sweep (40 to 80 ms in the world, run G35-1) with
+/// nothing queued, and the card stands idle through it. Once a second and a half that is ~3 ms of every frame; a longer
+/// time makes it rarer, and a sweep made when nothing is in the air anyway (the `!behind` branch, at most once a second) is
+/// not delayed by it. Memory is let go of later by as much (`VICTORY_SWEEP=0` still keeps everything).
+fn sweep_force_ms() -> u64 {
+    crate::ab::live_value!("VICTORY_SWEEP_FORCE_MS", u64, force_of)
+}
+
+/// [`sweep_force_ms`] as the text of the variable says (none: 1500; at least 100).
+fn force_of(text: Option<&str>) -> u64 {
+    text.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1500).max(100)
+}
+
 impl Host {
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
@@ -546,7 +562,7 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_force_ms() {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             flights_waited = true;
@@ -1272,5 +1288,18 @@ impl Host {
             }
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    #[test]
+    fn the_forced_sweep_waits_1500_ms_unless_told_otherwise_and_never_less_than_100() {
+        assert_eq!(super::force_of(None), 1500);
+        assert_eq!(super::force_of(Some("6000")), 6000);
+        assert_eq!(super::force_of(Some(" 250 ")), 250);
+        assert_eq!(super::force_of(Some("5")), 100);
+        assert_eq!(super::force_of(Some("soon")), 1500);
+        assert_eq!(super::force_of(Some("")), 1500);
     }
 }

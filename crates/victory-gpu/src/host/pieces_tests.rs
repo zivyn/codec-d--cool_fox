@@ -588,49 +588,58 @@ fn refresh_stress_pieces_no_write_is_missed() {
     }
 }
 
-/// The same with only the runs of spans: no span cut, no second span of a copy, one piece of a copy at a time.
+/// The scheme whole with the last copy ending inside a page, beginning on a page line.
 #[test]
 #[ignore]
-fn refresh_stress_pieces_plain_no_write_is_missed() {
-    pieces_keep_what_the_title_wrote(
-        1,
-        stress_seconds() * 1000,
-        Knobs {
-            extra: false,
-            cut: false,
-            cap: Some(1),
-        },
-    );
+fn refresh_stress_pieces_last_copy_ends_inside_a_page() {
+    let knobs = Knobs {
+        last: (50 * PAGE, 9 * PAGE + 3000),
+        ..ALL
+    };
+    pieces_keep_what_the_title_wrote(1, stress_seconds() * 1000, knobs);
 }
 
-/// A copy with two spans apart, run at the same time (no cut).
+/// The old walk (the spans one after the other on one thread, no pieces) with the last copy of the shape that missed: where
+/// a miss comes from.
 #[test]
 #[ignore]
-fn refresh_stress_pieces_two_spans_no_write_is_missed() {
-    pieces_keep_what_the_title_wrote(
-        1,
-        stress_seconds() * 1000,
-        Knobs {
-            extra: true,
-            cut: false,
-            cap: Some(3),
-        },
-    );
+fn refresh_stress_serial_last_page_of_one_byte() {
+    let knobs = Knobs {
+        extra: false,
+        cut: false,
+        cap: None,
+        last: LAST,
+        serial: true,
+    };
+    pieces_keep_what_the_title_wrote(1, stress_seconds() * 1000, knobs);
 }
 
-/// Spans cut, one span a copy.
+/// The same, the last copy beginning on a page line.
 #[test]
 #[ignore]
-fn refresh_stress_pieces_cut_no_write_is_missed() {
-    pieces_keep_what_the_title_wrote(
-        1,
-        stress_seconds() * 1000,
-        Knobs {
-            extra: false,
-            cut: true,
-            cap: Some(3),
-        },
-    );
+fn refresh_stress_serial_last_copy_aligned_start() {
+    let knobs = Knobs {
+        extra: false,
+        cut: false,
+        cap: None,
+        last: (50 * PAGE, 9 * PAGE),
+        serial: true,
+    };
+    pieces_keep_what_the_title_wrote(1, stress_seconds() * 1000, knobs);
+}
+
+/// The same, the last copy ending a few bytes into a page.
+#[test]
+#[ignore]
+fn refresh_stress_serial_last_copy_ends_inside_a_page() {
+    let knobs = Knobs {
+        extra: false,
+        cut: false,
+        cap: None,
+        last: (50 * PAGE, 9 * PAGE + 3000),
+        serial: true,
+    };
+    pieces_keep_what_the_title_wrote(1, stress_seconds() * 1000, knobs);
 }
 
 /// A span refreshed in pieces ends as the same span refreshed by one call: the same bytes, and it is noted whole, so that

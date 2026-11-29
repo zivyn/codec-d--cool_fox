@@ -940,7 +940,14 @@ impl Host {
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
         phase.next(crate::crit::p::HEAPS);
-        waits::timed(waits::Wait::Heaps, || drop(heaps_synced));
+        // A submission sent ahead may leave the wait to the card's queue (`VICTORY_HEAP_FENCE`): the records have to be made
+        // before its lists run, not before this thread goes on. The sync submission waits here, as it always did.
+        let heaps_gate = if late && crate::descriptor::fence_on() {
+            heaps_synced.for_the_queue(&self.device)
+        } else {
+            waits::timed(waits::Wait::Heaps, || drop(heaps_synced));
+            None
+        };
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
@@ -1019,6 +1026,12 @@ impl Host {
                 sendq::send(Box::new(move || {
                     // SAFETY: closed lists; the fence is ours. (sendq: the sender's own calls, in the order given)
                     let signalled = unsafe {
+                        // (`VICTORY_HEAP_FENCE`: the queue waits for the round of the heaps' records, in the order of the sends.)
+                        if let Some((fence, value)) = &heaps_gate
+                            && let Err(e) = queue.Wait(fence, *value)
+                        {
+                            fail(format_args!("a queue could not be told to wait for the heaps' records ({e})"));
+                        }
                         let mut from = 0;
                         for to in cuts.into_iter().chain([lists.len()]) {
                             crate::drvcall::count(crate::drvcall::K::ExecuteLists, to.saturating_sub(from) as u64);
@@ -1057,6 +1070,11 @@ impl Host {
                         route.waits(self);
                     }
                     let queue = route.as_ref().map_or(&self.queue, |r| r.queue(self));
+                    if let Some((fence, value)) = &heaps_gate
+                        && let Err(e) = queue.Wait(fence, *value)
+                    {
+                        fail(format_args!("a queue could not be told to wait for the heaps' records ({e})"));
+                    }
                     let mut from = 0;
                     for to in cuts.into_iter().chain([lists.len()]) {
                         crate::drvcall::count(crate::drvcall::K::ExecuteLists, to.saturating_sub(from) as u64);

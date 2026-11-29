@@ -650,7 +650,12 @@ const KINDS_ALL: usize = 16;
 
 /// Asks which of the pages in `asked` (address, answer) are in physical
 /// memory and adds the bytes each stands for (kind, bytes) to its kind.
-fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, usize, u64)>, present: &mut [u64; KINDS_ALL]) {
+fn in_memory(
+    asked: &mut Vec<[usize; 2]>,
+    stands: &mut Vec<(usize, usize, u64, usize)>,
+    present: &mut [u64; KINDS_ALL],
+    per: &mut HashMap<usize, u64>,
+) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: our own process; `asked` holds that many entries of two
@@ -659,12 +664,15 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, usize, u64)>,
         K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32)
     } != 0;
     if ok {
-        for (a, &(kind, also, bytes)) in asked.iter().zip(stands.iter()) {
+        for (a, &(kind, also, bytes, base)) in asked.iter().zip(stands.iter()) {
             // Bit 0 of the answer: the page is in the process's memory.
             if a[1] & 1 != 0 {
                 present[kind] += bytes;
                 if also != usize::MAX {
                     present[also] += bytes;
+                }
+                if base != usize::MAX {
+                    *per.entry(base).or_default() += bytes;
                 }
             }
         }
@@ -796,10 +804,17 @@ fn log_memory_map() {
     let mut committed = [0u64; KINDS_ALL];
     let mut present = [0u64; KINDS_ALL];
     let mut asked: Vec<[usize; 2]> = Vec::with_capacity(4096);
-    let mut stands: Vec<(usize, usize, u64)> = Vec::with_capacity(4096);
+    let mut stands: Vec<(usize, usize, u64, usize)> = Vec::with_capacity(4096);
+    // The write-combined allocations that hold none of ours (groups 1 to 3): what each has committed and in memory.
+    let mut each: HashMap<usize, u64> = HashMap::new();
+    let mut in_each: HashMap<usize, u64> = HashMap::new();
     for r in regions.iter().filter(|r| r.3) {
         let k = kind(r);
         let also = owner.get(&r.0).map_or(usize::MAX, |g| 10 + g);
+        let base = if (11..=13).contains(&also) { r.0 } else { usize::MAX };
+        if base != usize::MAX {
+            *each.entry(base).or_default() += r.2 as u64;
+        }
         committed[k] += r.2 as u64;
         if also != usize::MAX {
             committed[also] += r.2 as u64;
@@ -807,15 +822,15 @@ fn log_memory_map() {
         let mut offset = 0;
         while offset < r.2 {
             asked.push([r.1 + offset, 0]);
-            stands.push((k, also, STEP.min(r.2 - offset) as u64));
+            stands.push((k, also, STEP.min(r.2 - offset) as u64, base));
             if asked.len() == 4096 {
-                in_memory(&mut asked, &mut stands, &mut present);
+                in_memory(&mut asked, &mut stands, &mut present, &mut in_each);
             }
             offset += STEP;
         }
     }
     if !asked.is_empty() {
-        in_memory(&mut asked, &mut stands, &mut present);
+        in_memory(&mut asked, &mut stands, &mut present, &mut in_each);
     }
     let text: Vec<String> = (0..KINDS.len())
         .filter(|&k| committed[k] > 0)
@@ -837,6 +852,35 @@ fn log_memory_map() {
         group(3),
         group(4),
         group(5),
+    );
+    // How full and how resident each allocation of those groups is: a block the driver filled is committed whole and
+    // in memory; address space it keeps for later is committed and not in memory.
+    let shape = |g: usize| {
+        let (mut n, mut whole_n, mut none, mut under, mut over, mut all) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        for (base, _) in owner.iter().filter(|(_, group)| **group == g) {
+            let c = each.get(base).copied().unwrap_or(0);
+            let p = in_each.get(base).copied().unwrap_or(0);
+            let w = whole.get(base).copied().unwrap_or(0) as u64;
+            n += 1;
+            whole_n += u64::from(c * 100 >= w * 98);
+            if p == 0 {
+                none += 1;
+            } else if p * 100 < c * 50 {
+                under += 1;
+            } else if p * 100 < c * 98 {
+                over += 1;
+            } else {
+                all += 1;
+            }
+        }
+        format!("{n}: {whole_n} committed whole, in memory: none {none}, under half {under}, over half {over}, all {all}")
+    };
+    tracing::info!(
+        "memory map, the allocations that hold none of ours, how full and how resident (one page in sixteen asked): of about 64 MB {}; \
+         of about 32 MB {}; of another size {}",
+        shape(1),
+        shape(2),
+        shape(3),
     );
     // The private allocations the kinds above leave as "other" (and the
     // write-combined ones), grouped by their size: the sizes name their

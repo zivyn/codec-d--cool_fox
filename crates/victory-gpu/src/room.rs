@@ -45,6 +45,8 @@ const STEP_MIN: u64 = 128 * MB;
 const STEP_PCT: u64 = 3;
 /// The most the budget is lowered by, in percent of it.
 const MOST_PCT: u64 = 25;
+/// The most the budget is lowered by for the answers of DLSS ([`Cause::DlssNoRoom`]), in percent of it: two steps.
+const DLSS_MOST_PCT: u64 = 6;
 /// Steps are at least this far apart (ms): the effects of one are seen before the next.
 const SPACING_MS: u64 = 1000;
 /// Without distress for this long (ms) the budget starts to be given back.
@@ -78,6 +80,7 @@ fn clamp_bytes() -> Option<u64> {
 pub(crate) fn clamped(budget: u64) -> u64 {
     let budget = clamp_with(budget, clamp_bytes());
     BUDGET.store(budget, Relaxed);
+    crate::lowbudget::note(budget);
     budget
 }
 
@@ -109,6 +112,9 @@ pub(crate) enum Cause {
     WaitRanOut = 0,
     /// A `MakeResident` came back, but after [`SLOW_MS`].
     SlowResident = 1,
+    /// An upscaling of DLSS was answered out of VRAM (39, `crate::lowbudget`): the card stood within reach of the
+    /// system's budget at the moment it dipped. Lowers the budget by at most [`DLSS_MOST_PCT`].
+    DlssNoRoom = 2,
 }
 
 impl Cause {
@@ -116,6 +122,7 @@ impl Cause {
         match self {
             Cause::WaitRanOut => "a wait for new card memory ran out",
             Cause::SlowResident => "making memory resident took too long",
+            Cause::DlssNoRoom => "an upscaling of DLSS was answered out of VRAM (39)",
         }
     }
 }
@@ -163,12 +170,18 @@ impl Governor {
 
     /// The card is in trouble at `now`, with `budget` bytes of budget: a step down, if one is due.
     pub(crate) fn distress(&mut self, now: u64, budget: u64) -> Option<Change> {
+        self.distress_to(now, budget, MOST_PCT)
+    }
+
+    /// [`Self::distress`] with the back-off held to at most `most_pct` of the budget by this trouble (a back-off already
+    /// past it stays, and the trouble still keeps it from being given back).
+    pub(crate) fn distress_to(&mut self, now: u64, budget: u64, most_pct: u64) -> Option<Change> {
         self.last_distress = Some(now);
         if self.last_step.is_some_and(|at| now < at + SPACING_MS) {
             return None;
         }
         let step = (budget / 100 * STEP_PCT).max(STEP_MIN);
-        let most = budget / 100 * MOST_PCT;
+        let most = budget / 100 * most_pct;
         let to = self.backoff.saturating_add(step).min(most);
         self.last_step = Some(now);
         if to <= self.backoff {
@@ -248,7 +261,7 @@ static PRIORITY_CHANGED: AtomicBool = AtomicBool::new(false);
 /// A step down was taken: the sweep of what nothing needs runs at once, not at its second.
 static SWEEP_NOW: AtomicBool = AtomicBool::new(false);
 
-static CAUSES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static CAUSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static STEPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PEAK: AtomicU64 = AtomicU64::new(0);
 static DENIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -336,10 +349,14 @@ pub(crate) fn distress(cause: Cause) {
         }
         return;
     }
+    let most = match cause {
+        Cause::DlssNoRoom => DLSS_MOST_PCT,
+        _ => MOST_PCT,
+    };
     let change = GOV
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .distress(now_ms(), budget);
+        .distress_to(now_ms(), budget, most);
     if let Some(change) = change {
         applied(change, Some(cause), budget);
     }
@@ -431,6 +448,7 @@ pub(crate) fn none_made() {
 /// closes the breakers of the waits for new memory at once.
 pub(crate) fn budget_event(budget: u64, used: u64) {
     EVENTS[0].fetch_add(1, Relaxed);
+    crate::lowbudget::note(budget);
     let free = budget.saturating_sub(used);
     // (Only the thread of the notifications comes here: the mark is read and written without a swap.)
     let came_back = if crate::vram::pace::on() {
@@ -452,7 +470,7 @@ pub(crate) fn line() -> String {
     let (ran_out, refused) = crate::degrade::room_totals();
     format!(
         "vram room (VICTORY_ROOM_GOVERN={}): the layer counts {} MB less of the card's budget (peak {} MB; {} steps down, {} back); \
-         trouble seen: {} waits ran out, {} slow MakeResident ({} of them with the card under {} % of its budget: not acted on); waits for new memory that ran out {} and refused at once {} since the start; \
+         trouble seen: {} waits ran out, {} slow MakeResident, {} upscalings of DLSS answered out of VRAM ({} of the three with the card under {} % of its budget: not acted on); waits for new memory that ran out {} and refused at once {} since the start; \
          refused for lack of room: {} card copies of title buffers, {} heaps of tiles; {} title buffers or unordered-access buffers \
          with no memory at all; the system's budget notifications {} ({} with room that came back){}{}",
         u8::from(governing()),
@@ -462,6 +480,7 @@ pub(crate) fn line() -> String {
         STEPS[1].load(Relaxed),
         CAUSES[0].load(Relaxed),
         CAUSES[1].load(Relaxed),
+        CAUSES[2].load(Relaxed),
         IGNORED.load(Relaxed),
         TIGHT_PCT,
         ran_out,
@@ -912,5 +931,39 @@ mod tests {
         assert_eq!(crate::resource::level_cap_within(line(lowered), floor_lowered), 64 << 10);
         let floor_unshifted = crate::resource::tail_floor_for(1024, Some(lowered), 80, 0);
         assert!(floor_lowered < floor_unshifted);
+    }
+    /// The answers of DLSS (out of VRAM) lower the budget two steps at most (6 %), keep it from being given back while
+    /// they come, and never lift a back-off the waits made.
+    #[test]
+    fn the_answers_of_dlss_lower_the_budget_two_steps_and_hold_it_while_they_come() {
+        let mut g = Governor::new();
+        let step = BUDGET_7G / 100 * 3;
+        let a = g.distress_to(0, BUDGET_7G, DLSS_MOST_PCT).expect("a step");
+        assert_eq!((a.from, a.to), (0, step));
+        let b = g.distress_to(1_000, BUDGET_7G, DLSS_MOST_PCT).expect("the second");
+        assert_eq!(b.to, BUDGET_7G / 100 * 6);
+        // The third finds the cap: no step.
+        assert_eq!(g.distress_to(2_000, BUDGET_7G, DLSS_MOST_PCT), None);
+        assert_eq!(g.backoff(), BUDGET_7G / 100 * 6);
+        // While the answers come (every 5 s) the calm does not start: 40 s on, nothing was given back.
+        for s in (7..=40).step_by(5) {
+            assert_eq!(g.distress_to(s * 1_000, BUDGET_7G, DLSS_MOST_PCT), None);
+            assert_eq!(g.tick(s * 1_000 + 1), None);
+        }
+        // They stop: 20 s later the budget starts to come back.
+        let back = g.tick(40_000 + CALM_MS + 1).expect("given back");
+        assert_eq!(back.from, BUDGET_7G / 100 * 6);
+    }
+
+    #[test]
+    fn an_answer_of_dlss_does_not_lift_a_back_off_the_waits_made() {
+        let mut g = Governor::new();
+        for s in 0..10 {
+            g.distress(s * 1_000, BUDGET_7G);
+        }
+        let held = g.backoff();
+        assert!(held > BUDGET_7G / 100 * 6);
+        assert_eq!(g.distress_to(20_000, BUDGET_7G, DLSS_MOST_PCT), None);
+        assert_eq!(g.backoff(), held);
     }
 }

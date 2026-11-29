@@ -94,6 +94,8 @@ mod barrier;
 mod precise;
 #[cfg(windows)]
 mod lazy_wait;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod lowbudget;
 #[cfg(windows)]
 mod priority;
 #[cfg(windows)]

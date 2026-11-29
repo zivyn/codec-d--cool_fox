@@ -1211,6 +1211,11 @@ pub(crate) fn constant_slots(
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
+        #[cfg(windows)]
+        if let Some(written) = &self.written {
+            let (from, to) = written.range();
+            crate::watch::heap_dropped(from, to);
+        }
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
     }
@@ -2125,6 +2130,12 @@ pub(crate) extern "system" fn create_heap(
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
     });
+    #[cfg(windows)]
+    if let Some(written) = &heap.written {
+        // (A placed heap the title writes as bytes: its blocks are named for private memory, `VICTORY_HEAP_PRIVATE`.)
+        let (from, to) = written.range();
+        crate::watch::heap_created(from, to);
+    }
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;

@@ -135,6 +135,8 @@ mod standin;
 #[cfg(windows)]
 mod sites;
 #[cfg(windows)]
+mod owners;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 #[cfg(windows)]

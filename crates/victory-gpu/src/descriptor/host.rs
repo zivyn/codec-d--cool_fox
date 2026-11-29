@@ -1703,7 +1703,7 @@ impl HostHeap {
         };
         let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
             // SAFETY: plain heap creation.
-            unsafe {
+            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: kind,
@@ -1711,7 +1711,11 @@ impl HostHeap {
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })
+            };
+            if let Ok(heap) = &made {
+                crate::owners::descriptors(heap);
             }
+            made
         };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's

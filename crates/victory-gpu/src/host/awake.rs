@@ -204,6 +204,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
         )?;
         let sum = sum.ok_or_else(windows::core::Error::empty)?;
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+        crate::owners::allocator(&allocator);
         // Two closed lists for each length of dispatch asked for so far, sent in turn (the one of a parity was last
         // sent two sends ago, which has run: see below).
         let make = |iterations: u32| -> windows::core::Result<Vec<Option<ID3D12CommandList>>> {

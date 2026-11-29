@@ -2054,6 +2054,8 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
 struct Counted {
     /// Not reset since it was made.
     fresh: std::sync::atomic::AtomicBool,
+    /// The draws recorded since the last reset and the most of any (the memory its allocator keeps; diagnostics).
+    marks: crate::owners::ListMarks,
 }
 
 impl Counted {
@@ -2062,6 +2064,7 @@ impl Counted {
         LISTS[3].fetch_add(1, Ordering::Relaxed);
         Counted {
             fresh: std::sync::atomic::AtomicBool::new(true),
+            marks: crate::owners::ListMarks::default(),
         }
     }
 
@@ -2076,6 +2079,7 @@ impl Counted {
 impl Drop for Counted {
     fn drop(&mut self) {
         ALIVE[0].fetch_sub(1, Ordering::Relaxed);
+        self.marks.gone();
         self.used();
     }
 }
@@ -4187,6 +4191,7 @@ impl Host {
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
                 let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+                crate::owners::allocator(&allocator);
                 let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
@@ -4208,6 +4213,7 @@ impl Host {
         unsafe {
             let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
+            crate::owners::allocator(&allocator);
             let prelude = OnceLock::new();
             if !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude());
@@ -4496,6 +4502,9 @@ impl HostList {
                         )
                         .ok()?;
                 }
+                if let Some(b) = &back {
+                    crate::owners::resource(b);
+                }
                 Some((heap?, back?))
             })
             .as_ref()
@@ -4609,6 +4618,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
+        self._alive.marks.reset();
         self._alive.used();
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
@@ -5150,6 +5160,11 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn with_pipeline_names<R>(&self, f: impl FnOnce(&std::collections::BTreeSet<String>) -> R) -> R {
         f(&self.pipelines.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// A draw, dispatch or indirect execution was recorded in the list (counted for the allocator's memory: `owners`).
+    pub(crate) fn drew(&self) {
+        self._alive.marks.drew();
     }
 
     /// Notes a pipeline the list binds.
@@ -6439,7 +6454,9 @@ impl Host {
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
+    #[track_caller]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let at = std::panic::Location::caller();
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -6470,7 +6487,12 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    crate::owners::resource_at(b, at);
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
@@ -6529,6 +6551,7 @@ impl Host {
             Ok(()) => {
                 let buffer = buffer?;
                 crate::sites::made(&buffer, crate::sites::UPLOAD, size, data.cast(), at);
+                crate::owners::resource_at(&buffer, at);
                 Some((buffer, data.cast()))
             }
             Err(e) => {
@@ -7265,6 +7288,7 @@ impl Host {
             Ok(()) => {
                 let buffer = buffer?;
                 crate::sites::made(&buffer, crate::sites::SHARED, size, data.cast(), at);
+                crate::owners::resource_at(&buffer, at);
                 Some((buffer, data.cast()))
             }
             Err(e) => {
@@ -7359,6 +7383,7 @@ impl Host {
             Ok(()) => {
                 let buffer = buffer?;
                 crate::vram::census::made(&buffer, crate::vram::census::MAPPED, size, at);
+                crate::owners::resource_at(&buffer, at);
                 Some((buffer, data.cast()))
             }
             Err(e) => {

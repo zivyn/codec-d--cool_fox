@@ -178,6 +178,7 @@ impl Host {
             back.Map(0, None, Some(&mut data))?;
             std::ptr::write_bytes(data.cast::<u8>(), 0, 16 * SPANS);
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+            crate::owners::allocator(&allocator);
             let mut lists = Vec::with_capacity(2 * SPANS);
             for i in 0..2 * SPANS as u32 {
                 let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
@@ -796,6 +797,7 @@ impl Host {
             back.Map(0, None, Some(&mut data))?;
             std::ptr::write_bytes(data.cast::<u8>(), 0, 8 * LAP_SLOTS);
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            crate::owners::allocator(&allocator);
             let mut lists = Vec::with_capacity(LAP_SLOTS);
             for i in 0..LAP_SLOTS as u32 {
                 let list: ID3D12GraphicsCommandList =

@@ -723,6 +723,11 @@ pub(crate) fn staging_bytes() -> u64 {
     lock(&STAGING).blocks() as u64 * BLOCK
 }
 
+/// The blocks of staging alive, or `None` while the pool is in use (not waited for: `crate::ram`'s thread asks).
+pub(crate) fn staging_blocks_now() -> Option<u64> {
+    STAGING.try_lock().ok().map(|pool| pool.blocks() as u64)
+}
+
 /// Lets go of the empty blocks of staging past `keep` now (the pieces that rested long enough are made free first),
 /// whatever the hold says; the bytes of the blocks let go. For [`crate::ram`], from its own thread: a pool in use is not
 /// waited for.

@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
 use super::audio::live::live_flag;
 use super::audio::stats::COUNTERS;
+use super::audio::voices;
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -158,6 +159,8 @@ struct Decoders {
     streams: Vec<Option<OpusDecoder>>,
     /// The pitch of each stream (`VICTORY_OPUS_PITCH`).
     pitchers: Vec<pitch::Pitcher>,
+    /// What each stream hands to the title (`VICTORY_AUDIO_VOICES`).
+    meters: Vec<Option<voices::Meter>>,
 }
 
 // SAFETY: only used under the mutex that holds it.
@@ -398,6 +401,7 @@ pub extern "system" fn XApuConnect(
             decoders: Mutex::new(Decoders {
                 streams: (0..streams).map(|_| None).collect(),
                 pitchers: (0..streams).map(|_| pitch::Pitcher::new(1, 1.0)).collect(),
+                meters: (0..streams).map(|_| None).collect(),
             }),
             options: input.options,
             event: EventHandle(event),
@@ -512,13 +516,25 @@ fn execute(decoders: &mut Decoders, options: u32, id: CommandId, command: &Comma
                         *decoder = Some(d);
                         decoders.pitchers[stream] =
                             pitch::Pitcher::new(channels as usize, start_pitch);
+                        decoders.meters[stream] = voices::configured().map(|_| {
+                            voices::Meter::new(
+                                voices::Kind::Opus,
+                                stream as u32,
+                                channels as usize,
+                                48_000,
+                                std::time::Instant::now(),
+                            )
+                        });
                         S_OK
                     }
                     Err(_) => E_INVALIDARG,
                 }
             };
         }
-        Command::Deactivate => *decoder = None,
+        Command::Deactivate => {
+            *decoder = None;
+            decoders.meters[stream] = None;
+        }
         Command::Reset => {
             if let Some(d) = decoder {
                 let _ = d.reset_state();
@@ -530,11 +546,15 @@ fn execute(decoders: &mut Decoders, options: u32, id: CommandId, command: &Comma
             // With `VICTORY_OPUS_PITCH` (live in an A/B) the packet is resampled to
             // the pitch the title asks for; without, the pitch is not applied.
             let pitcher = live_flag!("VICTORY_OPUS_PITCH").then(|| &mut decoders.pitchers[stream]);
+            let meter = decoders.meters[stream].as_mut();
             match decoder {
-                Some(d) => process(d, options, command, &mut result, pitcher),
+                Some(d) => process(d, options, command, &mut result, pitcher, meter),
                 None => result.error = INVALID_STREAM,
             }
         }
+    }
+    if let (Some(meter), Some(window)) = (&mut decoders.meters[stream], voices::configured()) {
+        meter.check(std::time::Instant::now(), window);
     }
     result
 }
@@ -627,6 +647,7 @@ fn process(
     command: &Process,
     result: &mut ApuResult,
     pitcher: Option<&mut pitch::Pitcher>,
+    meter: Option<&mut voices::Meter>,
 ) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
@@ -645,7 +666,9 @@ fn process(
     // next, not made and zeroed for each (`VICTORY_STREAM_REUSE=0`: as
     // before).
     with_pcm(MAX_FRAMES * channels, |pcm| {
-        decode_packet(decoder, packet, options, command, result, pcm, pitcher)
+        decode_packet(
+            decoder, packet, options, command, result, pcm, pitcher, meter,
+        )
     });
     // The pitch (the console's rate conversion) is counted, and without
     // `VICTORY_OPUS_PITCH` (not applied) the first few are logged, to see
@@ -680,6 +703,7 @@ fn with_pcm<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_packet(
     decoder: &mut OpusDecoder,
     packet: &[u8],
@@ -688,6 +712,7 @@ fn decode_packet(
     result: &mut ApuResult,
     pcm: &mut [f32],
     pitcher: Option<&mut pitch::Pitcher>,
+    meter: Option<&mut voices::Meter>,
 ) {
     let channels = decoder.channels();
     let (output, output_length) = (command.output, command.output_length);
@@ -728,6 +753,9 @@ fn decode_packet(
             (frames, &pcm[first * channels..(first + frames) * channels])
         }
     };
+    if let Some(meter) = meter {
+        meter.push_f32(kept);
+    }
     let bytes = frames * channels * 4;
     if bytes > 0 {
         // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
@@ -965,6 +993,59 @@ mod tests {
         let error = unsafe { result.assume_init() }.error;
         assert_eq!(error, INVALID_STREAM);
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn a_meter_counts_the_floats_a_stream_hands_to_the_title() {
+        let tone: Vec<f32> = (0..960 * 2)
+            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+        let mut decoder = OpusDecoder::new(48_000, 2).unwrap();
+        let mut out = vec![0u8; 960 * 2 * 4];
+        let command = Process {
+            id: id(PROCESS, 0),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 960,
+            input_length: n as u32,
+            input: packet.as_ptr(),
+            output_length: out.len() as u32,
+            output: out.as_mut_ptr(),
+        };
+        let mut result = ApuResult {
+            id: id(PROCESS, 0),
+            state: 0,
+            state_data: 0,
+            usec: 0,
+            error: S_OK,
+            frames: 0,
+            output_length: 0,
+            output: std::ptr::null_mut(),
+            pitch: 1.0,
+            input_length: 0,
+            input: std::ptr::null(),
+        };
+        let mut meter =
+            voices::Meter::new(voices::Kind::Opus, 0, 2, 48_000, std::time::Instant::now());
+        process(
+            &mut decoder,
+            0,
+            &command,
+            &mut result,
+            None,
+            Some(&mut meter),
+        );
+        let error = result.error;
+        assert_eq!(error, S_OK);
+        let report = meter.take(std::time::Instant::now());
+        // Every float the title gets was counted, and a tone is no problem.
+        assert_eq!(report.samples, 960 * 2);
+        assert!(report.peak > 0.3 && report.peak < 0.7, "{report:?}");
+        assert_eq!(report.problem(), None, "{report:?}");
     }
 
     #[test]

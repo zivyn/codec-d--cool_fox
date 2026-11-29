@@ -31,6 +31,7 @@ pub mod capture;
 pub mod denormal;
 pub mod live;
 pub mod stats;
+pub mod voices;
 pub mod wav;
 use stats::COUNTERS;
 
@@ -335,6 +336,8 @@ struct Voice {
     skip: usize,
     ended: bool,
     trace: Trace,
+    /// Counts what the voice writes to its ring (`VICTORY_AUDIO_VOICES`).
+    meter: Option<voices::Meter>,
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -441,6 +444,15 @@ impl Xma {
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
+            meter: voices::configured().map(|_| {
+                voices::Meter::new(
+                    voices::Kind::Xma,
+                    index,
+                    context.channels(),
+                    sample_rate(context),
+                    Instant::now(),
+                )
+            }),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -551,6 +563,9 @@ impl Xma {
                 (self.context(index), &mut *lock(&self.voices[index as usize]))
             {
                 pump(context, voice);
+                if let (Some(meter), Some(window)) = (&mut voice.meter, voices::configured()) {
+                    meter.check(Instant::now(), window);
+                }
                 active += 1;
             }
         }
@@ -592,6 +607,13 @@ fn pump(context: Context, voice: &mut Voice) {
             let sample = voice.pcm.pop_front().unwrap_or(0);
             block_peak = block_peak.max(sample.unsigned_abs());
             pair.copy_from_slice(&sample.to_le_bytes());
+        }
+        if let Some(meter) = &mut voice.meter {
+            let mut samples = [0i16; SAMPLES_PER_BLOCK];
+            for (sample, pair) in samples.iter_mut().zip(out.as_chunks::<2>().0) {
+                *sample = i16::from_le_bytes(*pair);
+            }
+            meter.push_i16(&samples);
         }
         voice.trace.peak = voice
             .trace
@@ -1597,6 +1619,74 @@ mod tests {
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
     }
 
+    /// A voice whose ring is fed garbage is named by its meter: the blocks
+    /// it writes are counted (stereo interleaved) and judged as noise.
+    #[test]
+    fn a_meter_on_a_voice_judges_the_blocks_it_writes() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(
+            ApuAlloc(&mut output, &mut output_apu, 0x400, 0x100, 2),
+            S_OK
+        );
+        // A ring of four blocks, writable, stereo at 48 kHz.
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, 4 << 22);
+        context.set(1, 1 << 31 | 1 << 29 | 3 << 27);
+        context.set(7, output_apu);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let garbage: Vec<i16> = (0..4 * SAMPLES_PER_BLOCK)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (((seed >> 40) as i32 - (1 << 23)) >> 9) as i16
+            })
+            .collect();
+        let mut voice = Voice {
+            decoder: None,
+            pcm: garbage.iter().copied().collect(),
+            skip: 0,
+            ended: false,
+            meter: Some(voices::Meter::new(
+                voices::Kind::Xma,
+                9,
+                context.channels(),
+                48_000,
+                Instant::now(),
+            )),
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+                room_since: None,
+                playout: Default::default(),
+            },
+        };
+        pump(context, &mut voice);
+        let meter = voice.meter.as_mut().unwrap();
+        assert_eq!(meter.channels, 2);
+        let report = meter.take(Instant::now());
+        assert_eq!(report.samples, 4 * SAMPLES_PER_BLOCK as u64);
+        assert_eq!(report.problem(), Some("noise (rough)"), "{report:?}");
+        // What was counted is what the title reads from the ring.
+        // SAFETY: the ring.
+        let ring = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), 0x400) };
+        let written: Vec<i16> = ring
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(written, garbage);
+        ApuFree(output);
+    }
+
     /// A loop over the first two frames, which ends after the second
     /// frame's second subframe and starts two subframes into the first.
     /// Each end of the loop is cut in its own frame.
@@ -1629,6 +1719,7 @@ mod tests {
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
+            meter: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,

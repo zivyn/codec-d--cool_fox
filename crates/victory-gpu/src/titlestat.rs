@@ -251,6 +251,8 @@ pub(crate) fn timed<R>(kind: W, call: impl FnOnce() -> R) -> R {
     }
     let began = ticks();
     let result = call();
+    // What the call left in the thread's last error is the title's to read after it: nothing here may change it.
+    let error = last_error();
     let spent = ticks().saturating_sub(began).max(0) as u64;
     if let Some(s) = mine() {
         s.t[kind as usize].fetch_add(spent, Relaxed);
@@ -259,7 +261,33 @@ pub(crate) fn timed<R>(kind: W, call: impl FnOnce() -> R) -> R {
         let cpu = unsafe { GetCurrentProcessorNumber() } as usize;
         s.cpu[cpu.min(CPUS - 1)].fetch_add(1, Relaxed);
     }
+    set_last_error(error);
     result
+}
+
+/// The calling thread's last error (what `GetLastError` says).
+pub(crate) fn last_error() -> u32 {
+    // SAFETY: a plain query of this thread.
+    unsafe { windows_sys::Win32::Foundation::GetLastError() }
+}
+
+pub(crate) fn set_last_error(error: u32) {
+    // SAFETY: a plain store in this thread.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+}
+
+/// Runs `f` and leaves the thread's last error as it was: for what is said or counted around a call of the title's.
+pub(crate) fn keeping_last_error<R>(f: impl FnOnce() -> R) -> R {
+    let error = last_error();
+    let result = f();
+    set_last_error(error);
+    result
+}
+
+/// For tests: the statistics are on in this process.
+#[cfg(test)]
+pub(crate) fn force_on_for_tests() {
+    FORCED.store(true, Relaxed);
 }
 
 /// A wait with a timeout of 0.

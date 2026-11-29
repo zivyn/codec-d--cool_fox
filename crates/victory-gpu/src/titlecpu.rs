@@ -132,6 +132,11 @@ const MOST_LINES: usize = 300;
 static SAID: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 fn say(index: usize, what: String) {
+    // Said around a call of the title's: its last error (`ERROR_INSUFFICIENT_BUFFER` of the first of two calls) stays.
+    crate::titlestat::keeping_last_error(|| say_it(index, what))
+}
+
+fn say_it(index: usize, what: String) {
     CALLS[index].fetch_add(1, Relaxed);
     if !crate::titlestat::on() {
         return;
@@ -330,8 +335,12 @@ macro_rules! said {
                 // SAFETY: the caller's own call.
                 unsafe { real($($a),*) }
             };
+            // The title reads the last error of the call after it (the size of a table asked for with no buffer):
+            // what is said, and the text of it, leave it as it was.
+            let error = crate::titlestat::last_error();
             #[allow(clippy::redundant_closure_call)]
             say($index, ($text)(result $(, $a)*));
+            crate::titlestat::set_last_error(error);
             result
         }
     };
@@ -463,6 +472,70 @@ mod tests {
         assert_eq!(map_index(3, &order), 8);
         assert_eq!(map_index(13, &order), u32::from(order[1]));
         assert_eq!(map_index(5, &[]), 5);
+    }
+
+    /// `GetLogicalProcessorInformation` and its `Ex` form bound as the title's imports (and said, as with
+    /// `VICTORY_TITLE_STATS` on) are transparent: the first call with no buffer says false, `ERROR_INSUFFICIENT_BUFFER`
+    /// and the length; the second fills the buffer; both return what the real call returns.
+    #[test]
+    fn the_two_call_pattern_of_the_processor_tables_is_untouched() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_INSUFFICIENT_BUFFER, GetLastError, SetLastError,
+        };
+        use windows_sys::Win32::System::SystemInformation::{
+            GetLogicalProcessorInformation, GetLogicalProcessorInformationEx,
+        };
+        crate::titlestat::force_on_for_tests();
+        REAL[9].store(
+            GetLogicalProcessorInformation as *const () as usize,
+            Relaxed,
+        );
+        REAL[10].store(
+            GetLogicalProcessorInformationEx as *const () as usize,
+            Relaxed,
+        );
+        // SAFETY: plain calls with our own buffers.
+        unsafe {
+            for round in 0..3 {
+                // (Said once, then only counted: the error must survive both.)
+                let mut len = 0u32;
+                SetLastError(0);
+                assert_eq!(
+                    get_logical_processor_information(std::ptr::null_mut(), &mut len),
+                    0,
+                    "round {round}"
+                );
+                assert_eq!(GetLastError(), ERROR_INSUFFICIENT_BUFFER, "round {round}");
+                assert!(len > 0);
+                let mut buf = vec![0u8; len as usize];
+                let mut got = len;
+                assert_eq!(
+                    get_logical_processor_information(buf.as_mut_ptr().cast(), &mut got),
+                    1
+                );
+                assert!(got > 0 && buf.iter().any(|b| *b != 0));
+
+                let mut len = 0u32;
+                SetLastError(0);
+                assert_eq!(
+                    get_logical_processor_information_ex(0, std::ptr::null_mut(), &mut len),
+                    0
+                );
+                assert_eq!(
+                    GetLastError(),
+                    ERROR_INSUFFICIENT_BUFFER,
+                    "round {round}, Ex"
+                );
+                assert!(len > 0);
+                let mut buf = vec![0u8; len as usize];
+                let mut got = len;
+                assert_eq!(
+                    get_logical_processor_information_ex(0, buf.as_mut_ptr().cast(), &mut got),
+                    1
+                );
+                assert!(got > 0);
+            }
+        }
     }
 
     /// Without the switch the title's imports are the host's own; with the table of names, each wrapper exists.

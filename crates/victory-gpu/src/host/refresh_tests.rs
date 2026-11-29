@@ -760,3 +760,94 @@ fn frame_of_refreshes() {
     #[cfg(feature = "diagnostics")]
     println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
 }
+
+/// A copy promoted to the card at run time (`crate::heat`, `shadow/promote.rs`): made new beside the copy in the PC's
+/// memory, filled ahead in the ranges that copy's lists bound (`Shadow::fill_ahead`), sent up, and put in its place, while
+/// the title goes on writing its memory. Whatever the title wrote before the swap, between the filling and the first list
+/// that binds the new copy, and after, the card's bytes of every range such a list binds are title memory's once the
+/// list's refresh and the submission's send have run (no stale read); and the old copy, which lists recorded before the swap
+/// still hold, goes on holding title memory in the ranges it is refreshed in.
+#[test]
+fn a_promoted_copy_holds_title_memory_across_the_title_writes() {
+    const LEN: usize = 16 * PAGE;
+    let mut random = Random(0x0DDB_1A5E_5BAD_5EED);
+    let byte = |at: usize| unsafe { (at as *const u8).read_volatile() };
+    let write_some = |random: &mut Random, region: usize| {
+        for _ in 0..1 + random.below(8) {
+            let at = region + random.below(LEN - 300);
+            for i in 0..1 + random.below(250) {
+                // SAFETY: title memory of the test's own.
+                unsafe { ((at + i) as *mut u8).write_volatile(random.below(256) as u8) };
+            }
+        }
+    };
+    let region = title(LEN, false);
+    for round in 0..150 {
+        write_some(&mut random, region);
+        // The copy in the PC's memory, bound over a few ranges lately (their first 4 KiB pages in different slots of the
+        // heat cell, which remembers eight).
+        let data = memory(LEN);
+        let old = Shadow::unbacked(region as u64, data, LEN as u64, false);
+        let mut bound: Vec<(usize, usize)> = Vec::new();
+        let mut slots = Vec::new();
+        for _ in 0..1 + random.below(5) {
+            let at = random.below(LEN - 4096);
+            let n = 1 + random.below((LEN - at).min(3 * 4096));
+            if slots.contains(&((at >> 12) % 8)) {
+                continue;
+            }
+            slots.push((at >> 12) % 8);
+            bound.push((region + at, n));
+            old.heat_bind((region + at) as u64, n as u64, true);
+        }
+        let on_old: Vec<_> = bound.iter().map(|&(a, n)| (old.clone(), a, n)).collect();
+        submission(&on_old, 1);
+        // The promotion: the new copy is made, filled ahead in the ranges bound, and sent up.
+        let new = Carded::new(region, LEN, 0);
+        let filled = new.shadow.fill_ahead(&old);
+        assert!(filled > 0, "round {round}: nothing filled ahead");
+        new.send();
+        {
+            let card = new.card.lock().unwrap();
+            for &(a, n) in &bound {
+                let off = a - region;
+                let held = &card.2[off..off + n];
+                // SAFETY: title memory of the test's own.
+                let title = unsafe { std::slice::from_raw_parts(a as *const u8, n) };
+                assert_eq!(held, title, "round {round}: {a:#x}+{n:#x} was not on the card ahead");
+            }
+        }
+        // The title goes on: writes inside the ranges filled, outside them, and some at a time the swap is under way.
+        write_some(&mut random, region);
+        // Lists recorded before the swap are refreshed on the old copy; those recorded after, on the new one, in ranges
+        // that are some of the filled ones, some not.
+        let mut rebound: Vec<(usize, usize)> = bound.iter().copied().filter(|_| random.below(2) == 0).collect();
+        for _ in 0..random.below(4) {
+            let at = random.below(LEN - 8);
+            rebound.push((region + at, 1 + random.below((LEN - at).min(9 * 4096))));
+        }
+        if !rebound.is_empty() {
+            let on_new: Vec<_> = rebound.iter().map(|&(a, n)| (new.shadow.clone(), a, n)).collect();
+            if random.below(2) == 0 {
+                submission(&on_old, 1);
+            }
+            submission(&on_new, 1 + random.below(2));
+            new.send();
+            let card = new.card.lock().unwrap();
+            for &(a, n) in &rebound {
+                let off = a - region;
+                let held = &card.2[off..off + n];
+                // SAFETY: title memory of the test's own.
+                let title = unsafe { std::slice::from_raw_parts(a as *const u8, n) };
+                assert_eq!(held, title, "round {round}: a bound range {a:#x}+{n:#x} reads stale bytes (first {} against {})", held[0], byte(a));
+            }
+        }
+        // The old copy, refreshed for the lists that still hold it, holds title memory too.
+        submission(&on_old, 1);
+        for &(a, n) in &bound {
+            // SAFETY: the old copy's memory and title memory of the test's own.
+            let (old_bytes, title) = unsafe { (std::slice::from_raw_parts(data.add(a - region), n), std::slice::from_raw_parts(a as *const u8, n)) };
+            assert_eq!(old_bytes, title, "round {round}: the replaced copy at {a:#x}+{n:#x}");
+        }
+    }
+}

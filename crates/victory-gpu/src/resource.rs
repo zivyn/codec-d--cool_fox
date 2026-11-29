@@ -1786,6 +1786,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     headroom(memory) > 0
 }
 
+/// The bytes the card's memory could take before the textures lose their tail floor (the headroom of [`room`] less the
+/// floor [`tail_floor`] gives; negative: they have lost it), `i64::MAX` while nothing limits them. What the heat
+/// thread's promotions of title memory to the card must leave the textures, with a margin (`crate::heat`).
+#[cfg(windows)]
+pub(crate) fn headroom_over_tail(memory: Option<[u64; 4]>) -> i64 {
+    headroom(memory).saturating_sub(tail_floor(memory))
+}
+
 /// What the texture queue counts as the card's memory in use: the system's
 /// number for this process, less what our own blocks of textures
 /// ([`crate::pool::texture_room`]) and the heaps of tiles

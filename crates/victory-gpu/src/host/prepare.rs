@@ -592,6 +592,9 @@ impl Host {
         // What each of `lists` is (`VICTORY_CARD_SPANS=2`, [`spans::lap`]).
         #[cfg(feature = "diagnostics")]
         let mut kinds: Vec<u8> = Vec::with_capacity(2 * runs.len() + 3);
+        // The same, which list it is among those seen ([`spans::label_of`]; 0 for ours).
+        #[cfg(feature = "diagnostics")]
+        let mut labels: Vec<u32> = Vec::with_capacity(2 * runs.len() + 3);
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut batch = Batch::new(lean_steps());
@@ -731,7 +734,10 @@ impl Host {
             if let Some(prelude) = list.prelude(&mut hand) {
                 lists.push(Some(prelude));
                 #[cfg(feature = "diagnostics")]
-                kinds.push(spans::lap::PRELUDE);
+                {
+                    kinds.push(spans::lap::PRELUDE);
+                    labels.push(0);
+                }
             }
             lists.push(list.list.cast().ok());
             #[cfg(feature = "diagnostics")]
@@ -742,6 +748,8 @@ impl Host {
             } else {
                 spans::lap::TITLE
             });
+            #[cfg(feature = "diagnostics")]
+            labels.push(if spans::laps_wanted() { list.with_pipeline_names(spans::label_of) } else { 0 });
         }
         if let Some(route) = route.as_mut() {
             route.hand(hand);
@@ -865,7 +873,10 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
             #[cfg(feature = "diagnostics")]
-            kinds.push(spans::lap::CHECK);
+            {
+                kinds.push(spans::lap::CHECK);
+                labels.push(0);
+            }
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
@@ -887,6 +898,8 @@ impl Host {
             lists.push(Some(behind));
             kinds.insert(0, spans::lap::OTHER);
             kinds.push(spans::lap::OTHER);
+            labels.insert(0, 0);
+            labels.push(0);
             firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
@@ -909,13 +922,15 @@ impl Host {
                 lists.push(Some(behind));
                 kinds.insert(0, spans::lap::FRONT);
                 kinds.push(spans::lap::BEHIND);
+                labels.insert(0, 0);
+                labels.push(0);
                 firsts.iter_mut().for_each(|first| *first += 1);
                 stamped = !on_compute;
             }
             // A stamp behind each list (`VICTORY_CARD_SPANS=2`).
             #[cfg(feature = "diagnostics")]
             if !on_compute {
-                self.lap_lists(&mut lists, &mut firsts, &kinds, &parts);
+                self.lap_lists(&mut lists, &mut firsts, &kinds, &labels, &parts);
             }
             // (`VICTORY_ONE_CALL=1`: one call of `ExecuteCommandLists` for the whole submission, not one for each of the parts it
             // joins: the card cannot idle between two calls of one submission, and the queue is given less calls.)
@@ -1036,7 +1051,10 @@ impl Host {
             if timing() {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
+                let slow = runs[i].slowest(frequency, usize::MAX);
+                // (The list's commands added up, by the pipelines it binds: to put beside the laps of an untimed run.)
+                spans::timed_list(runs[i].with_pipeline_names(spans::label_of), slow.iter().map(|(ms, _)| *ms).sum());
+                for (ms, op) in slow {
                     crate::copystat::command_took(&op, ms, runs[i].queue_kind());
                 }
             }

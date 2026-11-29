@@ -747,6 +747,26 @@ pub(crate) fn retire_flush_here() {
     let _ = RETIRE_BATCH.try_with(|batch| batch.borrow_mut().flush());
 }
 
+/// While it lives, what the calling thread retires is kept and put in the line a batch at a time, as the threads that
+/// translate lists do, and what is left of the batch goes to the line when it ends (`VICTORY_STEP_VIEWS`: the parts
+/// of a pool's work that give thousands of slots another buffer each retire the buffer they showed, one lock of the
+/// line of all threads for each, with six threads at it). A thread that already batches stays so after it.
+pub(crate) struct RetireScope {
+    was: bool,
+}
+
+/// [`RetireScope`] for the calling thread.
+pub(crate) fn retire_scope() -> RetireScope {
+    RetireScope { was: RETIRE_HERE.try_with(|here| here.replace(true)).unwrap_or(true) }
+}
+
+impl Drop for RetireScope {
+    fn drop(&mut self) {
+        retire_flush_here();
+        let _ = RETIRE_HERE.try_with(|here| here.set(self.was));
+    }
+}
+
 /// Whether a thread keeps what it retires and puts it in the line a batch at a time (`VICTORY_RETIRE_BATCH`, on unless
 /// `=0`; the A/B flips it at any instant: what is kept is put in the line by the batch's own count).
 fn retire_batch() -> bool {

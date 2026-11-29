@@ -304,6 +304,9 @@ switch is read.
 | `VICTORY_STAGE_A_WHOLE_GPU` (with `VICTORY_STAGE_A_WHOLE`) | off | yes | (perf/stage6) Also for entries that declare what shaders write or place on a copy. |
 | `VICTORY_STAGING_HOLD_MS` | 0 (off) | yes | Milliseconds an empty texture-staging block is held before being let go. |
 | `VICTORY_STEPS_MERGE_READS` | off | yes | Records each list's reads in one go, whole or joined. |
+| `VICTORY_STEP_ARENA` | off | no | The tables of a card-steps planning (places read, what holds each fill, pages found readable) keep their room from one planning to the next on the thread (perf/steps1). |
+| `VICTORY_STEP_PLAN` | off | no | A submission with no copy among its steps is planned in one pass over them (`plan_fills`: the fills asked for, level 0), its fills' lists are found by address, the set of its steps has its room made once (perf/steps1). |
+| `VICTORY_STEP_VIEWS` | off | no | The threads that make the descriptor slots of the card's steps retire the buffers the slots gave up in batches of 32, not one lock of the line of retired objects for each slot (perf/steps1). |
 | `VICTORY_STORE_BESIDE` | off | no | Writes title stores to a second place beside the title memory. |
 | `VICTORY_SUBMIT_FRAMES` | 1 | yes | How many presents may be in the line when a present returns. |
 | `VICTORY_SWEEP_SLICE` (`VICTORY_SWEEP_SLICE_US`, 1500) | off | yes | The sweep that lets go of idle host objects is made in slices, a bit at each submission with flights in the air (about 1.5 ms of the lane a frame), and no submission settles every flight for it (perf/sweep1).
@@ -932,7 +935,10 @@ translation of shaders.
 | `VICTORY_STALE_TEXTURES` | on (start-of-block rule; =0 off) | text |  |  |  | Rule for when a view the title writes makes older views of other memory stale. |
 | `VICTORY_STATE_FILTER` | off | number |  | live |  | Skips telling the host list state it already has (1); 2 tells it always but counts. |
 | `VICTORY_STEPS_MERGE_READS` | off | flag |  | live |  | Records each list's reads in one go, whole or joined. |
+| `VICTORY_STEP_ARENA` | off | flag |  | live |  | The tables of a card-steps planning keep their room from one planning to the next on the thread (perf/steps1). |
 | `VICTORY_STEP_MERGE` | off | flag |  | live |  | Merges neighbouring copies with nothing between into one copy (live since perf/driver1: read at each list of the card's steps). |
+| `VICTORY_STEP_PLAN` | off | flag |  | live |  | A submission with no copy among its steps is planned in one pass (`plan_fills`), its fills' lists found by address (perf/steps1). |
+| `VICTORY_STEP_VIEWS` | off | flag |  | live |  | The slots of the card's steps retire the buffers they gave up in batches (perf/steps1). |
 | `VICTORY_STORE_BESIDE` | off | flag |  | live |  | Writes title stores to a second place beside the title memory. |
 | `VICTORY_STREAM_NOTICE` | on (=0 turns off) | flag |  |  |  | Tells the GPU side which pages a storage read wrote so earlier texture uploads are redone. |
 | `VICTORY_STREAM_PRIORITY` | on (=0 turns off) | flag |  |  |  | Raises a below-normal streaming thread to above-normal priority. |

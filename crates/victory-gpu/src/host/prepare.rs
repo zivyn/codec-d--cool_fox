@@ -904,7 +904,10 @@ impl Host {
         let by_thread = early && front::on();
         let mut told: Option<bool> = None;
         let mut given = false;
-        let card = self.card_before(&declared, &picked, flown, &mut route, &mut |taken| {
+        // The list that brings the copies up to date goes with the submission's own lists, in one call (`VICTORY_SYNC_FOLD`): for
+        // a submission sent ahead on the host's queue.
+        let sync_fold = late && route.is_none() && crate::ab::live_flag!("VICTORY_SYNC_FOLD");
+        let mut card = self.card_before(&declared, &picked, flown, sync_fold, &mut route, &mut |taken| {
             if told.is_none() {
                 // (Told once, as it may not be offered later either.)
                 told = Some(taken);
@@ -947,6 +950,18 @@ impl Host {
                 labels.push(0);
             }
         }
+        // The sync list, first in the call (before the one list of folded preludes too): the number of its send is on the
+        // queue when the call is.
+        let sync_as: Option<u64> = match card.as_mut().and_then(|c| c.sync.take().map(|sync| (sync, c.sent_as))) {
+            Some((sync, number)) => {
+                #[cfg(feature = "diagnostics")]
+                folded::put_first_lapped(&mut lists, &mut firsts, &mut kinds, &mut labels, Some(sync), spans::lap::OTHER);
+                #[cfg(not(feature = "diagnostics"))]
+                folded::put_first(&mut lists, &mut firsts, Some(sync));
+                Some(number)
+            }
+            None => None,
+        };
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -1047,7 +1062,10 @@ impl Host {
                         for to in cuts.into_iter().chain([lists.len()]) {
                             crate::drvcall::count(crate::drvcall::K::ExecuteLists, to.saturating_sub(from) as u64);
                             let _called = crate::drvcall::time(crate::drvcall::K::Execute);
-                            queue.ExecuteCommandLists(&lists[from..to]);
+                            match sync_as.filter(|_| from == 0) {
+                                Some(number) => super::landing::with_send(&ON_QUEUE, number, || queue.ExecuteCommandLists(&lists[from..to])),
+                                None => queue.ExecuteCommandLists(&lists[from..to]),
+                            }
                             from = to;
                         }
                         let _called = crate::drvcall::time(crate::drvcall::K::Signal);
@@ -1090,7 +1108,10 @@ impl Host {
                     for to in cuts.into_iter().chain([lists.len()]) {
                         crate::drvcall::count(crate::drvcall::K::ExecuteLists, to.saturating_sub(from) as u64);
                         let _called = crate::drvcall::time(crate::drvcall::K::Execute);
-                        queue.ExecuteCommandLists(&lists[from..to]);
+                        match sync_as.filter(|_| from == 0) {
+                            Some(number) => super::landing::with_send(&ON_QUEUE, number, || queue.ExecuteCommandLists(&lists[from..to])),
+                            None => queue.ExecuteCommandLists(&lists[from..to]),
+                        }
                         from = to;
                     }
                     let _called = crate::drvcall::time(crate::drvcall::K::Signal);
@@ -1297,7 +1318,7 @@ impl Host {
         // be merged is older than the sends to card copies so far, and
         // their notes can go.
         if relay() {
-            crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::shadow::relay_fetched(*ON_QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
         }
         working(was_working);
         None

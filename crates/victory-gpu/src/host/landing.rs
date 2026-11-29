@@ -92,6 +92,30 @@ pub(super) static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
 /// later one.
 pub(super) static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 
+/// With [`relay`]: how many of the sends numbered by [`QUEUE_ORDER`] are on the queue, and the lock that makes a call
+/// that puts one there (or a fetch) one step to every thread that fetches: a fetch sent while this holds N ran behind
+/// sends 1..N and ahead of every later one, whether the call that holds send N was made where it was numbered
+/// ([`with_send`] in `Host::card_before`) or later with the submission's own lists (`VICTORY_SYNC_FOLD`, in `submit`).
+/// What a fetch is told is read here and not from [`QUEUE_ORDER`], which counts what is taken and may not be on the queue.
+pub(super) static ON_QUEUE: Mutex<u64> = Mutex::new(0);
+
+/// `call` puts send `number` (0: none) on the queue; the count of sends on it takes the number in the same step.
+pub(super) fn with_send<R>(on: &Mutex<u64>, number: u64, call: impl FnOnce() -> R) -> R {
+    let mut count = on.lock().unwrap_or_else(|e| e.into_inner());
+    let out = call();
+    if number > *count {
+        *count = number;
+    }
+    out
+}
+
+/// `call` puts a fetch on the queue; how many sends were on the queue ahead of it.
+pub(super) fn fetch_after<E>(on: &Mutex<u64>, call: impl FnOnce() -> Result<(), E>) -> Result<u64, E> {
+    let count = on.lock().unwrap_or_else(|e| e.into_inner());
+    call()?;
+    Ok(*count)
+}
+
 /// Since the last frame-rate line, of the thread that lands flights
 /// ([`relay`]): landings, flights landed, microseconds it waited for the
 /// card with nothing to land, microseconds it waited for fetches of card
@@ -909,7 +933,7 @@ impl Host {
             // fetch, if that goes to the queue the sends went to.
             let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
                 true => behind,
-                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+                false => *ON_QUEUE.lock().unwrap_or_else(|e| e.into_inner()),
             };
             crate::shadow::relay_fetched(after);
             return;
@@ -983,14 +1007,14 @@ impl Host {
                 // Behind the sends the ordered thread was given before this (`sendq`), then in the order of the queue: the
                 // sends of title bytes so far are ahead of this fetch, every later one behind it.
                 sendq::barrier();
-                let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((compute, value)) = behind_compute {
-                    spans::wait_seen(spans::wait_site::LANDING);
-                    self.queue.Wait(compute, value)?;
-                }
-                self.queue.ExecuteCommandLists(&lists);
-                let after = *order;
-                drop(order);
+                let after = fetch_after(&ON_QUEUE, || -> windows::core::Result<()> {
+                    if let Some((compute, value)) = behind_compute {
+                        spans::wait_seen(spans::wait_site::LANDING);
+                        self.queue.Wait(compute, value)?;
+                    }
+                    self.queue.ExecuteCommandLists(&lists);
+                    Ok(())
+                })?;
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
@@ -1477,5 +1501,109 @@ impl Host {
             crate::copystat::compared(from, to - from, written);
             let _ = (from, to);
         }
+    }
+}
+
+/// The count of sends on the queue ([`ON_QUEUE`]) as the lane and the fetching thread keep it, with the lane's call put off
+/// (`VICTORY_SYNC_FOLD`) at random: a fetch that is told N ran behind sends 1..N and ahead of every later one.
+#[cfg(test)]
+mod on_queue_tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    enum Event {
+        Send(u64),
+        Fetch,
+    }
+
+    /// The queue is the order of events, pushed inside the step that holds the count.
+    fn history(submissions: u64, fold_every: u64, fetches: usize) -> (Vec<Event>, Vec<(usize, u64)>) {
+        let on = Mutex::new(0u64);
+        let numbering = Mutex::new(0u64);
+        let events = Mutex::new(Vec::<Event>::new());
+        let told = Mutex::new(Vec::<(usize, u64)>::new());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut random = 0x9e37_79b9_7f4a_7c15u64 ^ submissions;
+                for n in 1..=submissions {
+                    // (Numbered under the order's lock, as `card_before` does.)
+                    let number = {
+                        let mut order = numbering.lock().unwrap();
+                        *order += 1;
+                        *order
+                    };
+                    assert_eq!(number, n);
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    if n % fold_every == 0 {
+                        // The call is put off: the rest of the submission's preparation goes by, a fetch may come in between.
+                        for _ in 0..(random % 50) {
+                            std::thread::yield_now();
+                        }
+                    }
+                    with_send(&on, number, || events.lock().unwrap().push(Event::Send(number)));
+                    if random % 7 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+            scope.spawn(|| {
+                let mut made = 0;
+                while made < fetches || !done.load(Ordering::Acquire) {
+                    let mut at = 0;
+                    let after = fetch_after::<()>(&on, || {
+                        let mut events = events.lock().unwrap();
+                        at = events.len();
+                        events.push(Event::Fetch);
+                        Ok(())
+                    })
+                    .unwrap();
+                    told.lock().unwrap().push((at, after));
+                    made += 1;
+                    std::thread::yield_now();
+                }
+            });
+        });
+        (events.into_inner().unwrap(), told.into_inner().unwrap())
+    }
+
+    /// Every fetch is told exactly the sends that are ahead of it on the queue, with the call of a send made as it was numbered
+    /// and with it put off.
+    #[test]
+    fn a_fetch_is_told_the_sends_that_are_on_the_queue_ahead_of_it() {
+        for fold_every in [1, 2, 3, 1_000_000] {
+            for _ in 0..20 {
+                let (events, told) = history(300, fold_every, 200);
+                assert!(!told.is_empty());
+                for (at, after) in told {
+                    let ahead: Vec<u64> = events[..at].iter().filter_map(|e| if let Event::Send(n) = e { Some(*n) } else { None }).collect();
+                    // Sends are in the order they were numbered, so those ahead are 1..=k, and the fetch is told k (or, if
+                    // no send had reached the queue, 0).
+                    assert!(ahead.windows(2).all(|w| w[0] + 1 == w[1]), "sends out of order: {ahead:?}");
+                    assert_eq!(after, ahead.last().copied().unwrap_or(0), "a fetch at {at} was told {after}");
+                }
+            }
+        }
+    }
+
+    /// A count read from what is numbered (the lane takes its number before the call that holds the send) would tell a fetch
+    /// of sends it ran ahead of: the reason the fetch reads [`ON_QUEUE`].
+    #[test]
+    fn the_number_taken_is_not_the_count_on_the_queue() {
+        let on = Mutex::new(0u64);
+        let numbering = Mutex::new(0u64);
+        // A submission numbered 1 whose call is put off.
+        *numbering.lock().unwrap() += 1;
+        let after = fetch_after::<()>(&on, || Ok(())).unwrap();
+        assert_eq!(after, 0);
+        assert_eq!(*numbering.lock().unwrap(), 1);
+        with_send(&on, 1, || ());
+        assert_eq!(fetch_after::<()>(&on, || Ok(())).unwrap(), 1);
+        // A send with a lower number than the count (not the case of one lane, which is in order) does not lower it.
+        with_send(&on, 0, || ());
+        assert_eq!(fetch_after::<()>(&on, || Ok(())).unwrap(), 1);
     }
 }

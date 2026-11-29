@@ -36,6 +36,8 @@ mod snap;
 pub(crate) mod zero;
 #[cfg(test)]
 mod refresh1_tests;
+#[cfg(test)]
+mod upload1_tests;
 pub(crate) use overlap::{OverlapIndex, overlap_index, overlap_index_if};
 pub(crate) use promote::heat_pass;
 pub(crate) use own::{CLASSES, OwnClass};
@@ -193,6 +195,12 @@ struct Card {
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<SentRuns>,
+    /// With `VICTORY_UPLOAD_DIRECT` ([`crate::host::direct`]): bytes of `dirty` ranges that were also written into
+    /// upload memory when the refresh copied them, disjoint, and equal to the CPU side's bytes where they are.
+    /// Locked inside `dirty`'s lock, taken with it.
+    direct: Mutex<Vec<crate::host::direct::Rec>>,
+    /// How many records `direct` holds (read under `dirty`'s lock, so that a note with none to clip takes no lock).
+    direct_n: std::sync::atomic::AtomicU32,
     /// Whether something was put into `dirty` since it was last taken.
     /// Shared with [`CARDED`]'s entry, so that [`card_dirty`] need not take a
     /// strong hold of each of the 950 copies to ask.
@@ -971,11 +979,11 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>)>, Vec<Vec<crate::host::direct::Rec>>) {
     // (The queue is emptied first, whichever way the copies are looked for: a copy touched from here on is in it.)
     let queue = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    let out = dirty_of(&mut carded, queue, crate::host::lean_card(), sent_as);
+    let out = dirty_of_with(&mut carded, queue, crate::host::lean_card(), sent_as);
     static CALLS: AtomicU64 = AtomicU64::new(0);
     if CALLS.fetch_add(1, Ordering::Relaxed) % 256 == 0 {
         // (The copies that are gone: those the look at all of them finds, and lets go of, each time.)
@@ -984,49 +992,45 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     out
 }
 
-/// [`card_dirty`] over `carded` (all the copies in the card's memory) and `queue` (those touched since the last): with
-/// `lean` only the queue's are looked at (`VICTORY_LEAN_CARD`: not the 900 copies for each of the 28 submissions a frame,
-/// each of whose allocations was held to ask if it lives), else all of them as before, and then
-/// the queue is of no use. Either way the copies come in the order they were made.
+/// [`dirty_of_with`] without the records (the tests of the queue look at the ranges alone; the records are let go).
+#[cfg(test)]
 fn dirty_of(
     carded: &mut Vec<(std::sync::Weak<Shadow>, Arc<std::sync::atomic::AtomicBool>)>,
     queue: Vec<std::sync::Weak<Shadow>>,
     lean: bool,
     sent_as: u64,
 ) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    // What a copy hands over, if it was touched.
-    let take = |shadow: &Arc<Shadow>| -> Vec<(usize, usize)> {
-        shadow
-            .card
-            .as_ref()
-            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
-                if relay() {
-                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
-                }
-                ranges
-            })
-            .unwrap_or_default()
-    };
+    dirty_of_with(carded, queue, lean, sent_as).0
+}
+
+/// [`card_dirty`] over `carded` (all the copies in the card's memory) and `queue` (those touched since the last): with
+/// `lean` only the queue's are looked at (`VICTORY_LEAN_CARD`: not the 900 copies for each of the 28 submissions a frame,
+/// each of whose allocations was held to ask if it lives), else all of them as before, and then
+/// the queue is of no use. Either way the copies come in the order they were made.
+fn dirty_of_with(
+    carded: &mut Vec<(std::sync::Weak<Shadow>, Arc<std::sync::atomic::AtomicBool>)>,
+    queue: Vec<std::sync::Weak<Shadow>>,
+    lean: bool,
+    sent_as: u64,
+) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>)>, Vec<Vec<crate::host::direct::Rec>>) {
+    let take = |shadow: &Arc<Shadow>| shadow.card_take(sent_as);
     let mut out = Vec::new();
     if lean {
+        let mut taken: Vec<(Arc<Shadow>, Vec<(usize, usize)>, Vec<crate::host::direct::Rec>)> = Vec::new();
         for weak in queue {
             let Some(shadow) = weak.upgrade() else {
                 continue;
             };
-            let ranges = take(&shadow);
+            let (ranges, records) = take(&shadow);
             if !ranges.is_empty() {
-                out.push((shadow, ranges));
+                taken.push((shadow, ranges, records));
             }
         }
-        out.sort_by_key(|(shadow, _)| shadow.id);
-        return out;
+        taken.sort_by_key(|(shadow, ..)| shadow.id);
+        let (copies, records): (Vec<_>, Vec<_>) = taken.into_iter().map(|(shadow, ranges, records)| ((shadow, ranges), records)).unzip();
+        return (copies, records);
     }
+    let mut records_out = Vec::new();
     carded.retain(|(weak, touched)| {
         if weak.strong_count() == 0 {
             return false;
@@ -1039,13 +1043,14 @@ fn dirty_of(
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = take(&shadow);
+        let (ranges, records) = take(&shadow);
         if !ranges.is_empty() {
             out.push((shadow, ranges));
+            records_out.push(records);
         }
         true
     });
-    out
+    (out, records_out)
 }
 
 
@@ -6824,7 +6829,7 @@ impl Shadow {
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
-        self.card_changed(from - start, to - start);
+        self.card_copied(from - start, to - start);
         to - from
     }
 
@@ -6853,6 +6858,33 @@ impl Shadow {
 
     /// [`Shadow::card_changed`] of each of `runs`.
     fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
+        self.card_noted(runs, None);
+    }
+
+    /// The CPU side's bytes at offsets `[from, to)` were just written by a copy of title memory: they go to the card's
+    /// side before the next submission, and with `VICTORY_UPLOAD_DIRECT` they are also written into upload memory now,
+    /// from the CPU side's bytes (still hot), for that submission to copy from ([`crate::host::direct`]).
+    fn card_copied(&self, from: usize, to: usize) {
+        use crate::host::direct;
+        let n = to.saturating_sub(from);
+        if self.card.is_some() && (direct::LEAST..=direct::MOST).contains(&n) && direct::on() {
+            if let Some((chunk, at)) = direct::pool().alloc(n) {
+                // SAFETY: `[from, to)` is inside the mapping of the CPU side and was written by this thread (the
+                // parts of a refresh lie apart), and the segment was cut for this write alone.
+                unsafe { chunk.write(at, self.data.add(from), n) };
+                direct::STATS[0].fetch_add(n as u64, Ordering::Relaxed);
+                direct::STATS[1].fetch_add(1, Ordering::Relaxed);
+                self.card_noted(std::iter::once((from, to)), Some(direct::Rec { from, to, chunk, at }));
+                return;
+            }
+        }
+        self.card_changed(from, to);
+    }
+
+    /// Each of `runs` is noted as changed on the CPU side (and goes to the card's side before the next submission):
+    /// what the records hold of them goes ([`crate::host::direct::clip`]), and `rec`, if any, is the record of the one
+    /// range, which these bytes are.
+    fn card_noted(&self, runs: impl Iterator<Item = (usize, usize)>, rec: Option<crate::host::direct::Rec>) {
         let Some(card) = &self.card else {
             return;
         };
@@ -6861,18 +6893,71 @@ impl Shadow {
             return;
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        // (The records' lock is taken inside the dirty lock, and only if there is something to clip or to add.)
+        let mut records = (rec.is_some() || card.direct_n.load(Ordering::Acquire) > 0)
+            .then(|| card.direct.lock().unwrap_or_else(|e| e.into_inner()));
         for (from, to) in runs {
+            if let Some(records) = records.as_mut() {
+                crate::host::direct::clip(records, from, to);
+            }
             match dirty.last_mut() {
                 Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
                 _ => dirty.push((from, to)),
             }
         }
+        if let Some(records) = records.as_mut() {
+            if let Some(rec) = rec
+                && records.len() < crate::host::direct::RECORDS
+            {
+                records.push(rec);
+            }
+            card.direct_n.store(records.len() as u32, Ordering::Release);
+        }
+        drop(records);
         // (Under the lock: what takes the list sees it or finds it set.)
         if !card.touched.swap(true, Ordering::AcqRel)
             && let Some(me) = card.me.get()
         {
             TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
         }
+    }
+
+    /// The CPU side's bytes at `[from, to)` were written without being noted for the card (`placed_copy`): what the
+    /// records hold of them is not theirs any more ([`crate::host::direct`]).
+    fn card_unrecord(&self, from: usize, to: usize) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let _dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        if card.direct_n.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut records = card.direct.lock().unwrap_or_else(|e| e.into_inner());
+        crate::host::direct::clip(&mut records, from, to);
+        card.direct_n.store(records.len() as u32, Ordering::Release);
+    }
+
+    /// What a copy in the card's memory hands over to the submission that sends it up, if it was touched: its dirty ranges,
+    /// joined and noted as sent with `sent_as` (with [`relay`]), and with them, under the same lock, the records of upload
+    /// memory that lie in them ([`crate::host::direct`]).
+    pub(crate) fn card_take(&self, sent_as: u64) -> (Vec<(usize, usize)>, Vec<crate::host::direct::Rec>) {
+        let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+        self.card
+            .as_ref()
+            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
+            .map(|c| {
+                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                let ranges = joined(std::mem::take(&mut *dirty));
+                let records = std::mem::take(&mut *c.direct.lock().unwrap_or_else(|e| e.into_inner()));
+                c.direct_n.store(0, Ordering::Release);
+                if relay() {
+                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                    sent.forget(fetched);
+                    sent.note_joined(sent_as, ranges.clone());
+                }
+                (ranges, records)
+            })
+            .unwrap_or_default()
     }
 
     /// Whether shaders were ever declared to write it.
@@ -6901,6 +6986,7 @@ impl Shadow {
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
+            self.card_unrecord(from, to);
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // SAFETY: the snapshot's allocation holds the copy's length.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
@@ -7178,6 +7264,8 @@ impl Shadow {
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                direct: Mutex::default(),
+                direct_n: Default::default(),
                 touched: Default::default(),
                 me: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
@@ -7410,6 +7498,8 @@ mod land_tests {
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
+            direct: Mutex::default(),
+            direct_n: Default::default(),
                 touched: Default::default(),
                 me: Default::default(),
             size: len as u64,
@@ -8300,6 +8390,8 @@ fn make_copy(start: u64, len: u64, size: u64, gpu_only: bool) -> Option<Arc<Shad
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                direct: Mutex::default(),
+                direct_n: Default::default(),
                 touched: Default::default(),
                 me: Default::default(),
                 size,
@@ -8576,6 +8668,8 @@ pub(crate) fn by_address_in(start: u64, len: u64, placement: Placement) -> Optio
         before: Mutex::default(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
+        direct: Mutex::default(),
+        direct_n: Default::default(),
         touched: Default::default(),
                 me: Default::default(),
         size: len,
@@ -8721,6 +8815,8 @@ fn make_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                direct: Mutex::default(),
+                direct_n: Default::default(),
                 touched: Default::default(),
                 me: Default::default(),
                 size: len,

@@ -134,6 +134,16 @@ pub(super) fn late_line(frames: f64) {
                 t[2],
                 t[3] / 1000.0,
             );
+            if direct::on() {
+                let d: Vec<f64> = direct::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+                tracing::info!(
+                    "bytes the refreshes wrote into upload memory per frame (VICTORY_UPLOAD_DIRECT): {:.1} MB in {:.0} records; the submissions sent                      {:.1} MB from them in {:.0} runs (the rest from the CPU sides)",
+                    d[0] / (1 << 20) as f64,
+                    d[1],
+                    d[3] / (1 << 20) as f64,
+                    d[2],
+                );
+            }
             if stage::on() {
                 let q: Vec<f64> = stage::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
                 tracing::info!(

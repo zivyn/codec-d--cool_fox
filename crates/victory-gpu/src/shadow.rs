@@ -6636,8 +6636,9 @@ impl Shadow {
     /// refresh was made under: what that refresh leaves to the next one ([`Shadow::refresh_check`]). Two signs, both read
     /// AFTER the title's bytes were (a store through a guarded view opens the guard of all the views of its page BEFORE it
     /// executes, so a store the bytes show has left one of them):
-    /// - the guard of a view block is open or has something put in beside it: nothing has asked about it since (an asking
-    ///   notes and guards again; the number of a store is the number of the asking that finds it);
+    /// - the guard of the view block (the copy's own address; a store through any other view of its page unpublishes it
+    ///   too) is open or has something put in beside it: nothing has asked about it since (an asking notes and guards
+    ///   again; the number of a store is the number of the asking that finds it);
     /// - the journal has a number above `now` for it: an asking found it since.
     ///
     /// A block that is neither (guard up, journal at or below `now`) was not written through any view the runtime knows.
@@ -6645,7 +6646,7 @@ impl Shadow {
         use crate::watch::{block_published, journal_written};
         let page = at / PAGE;
         let views = crate::inplace::pages_of(page * PAGE);
-        (!views.is_empty() && !(block_published(page) && views.iter().all(|&view| block_published(view / PAGE))))
+        (!views.is_empty() && !block_published(page))
             || journal_written(page) > now
             || views.iter().any(|&view| journal_written(view / PAGE) > now)
     }

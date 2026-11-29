@@ -26,6 +26,8 @@ const SPANS: usize = 512;
 
 /// The stamps of one queue's submissions.
 pub(super) struct Spans {
+    /// The queue the stamps are on (its own clock: the calibration and the frequency are its).
+    queue: ID3D12CommandQueue,
     _allocator: ID3D12CommandAllocator,
     _heap: ID3D12QueryHeap,
     _back: ID3D12Resource,
@@ -98,18 +100,38 @@ fn laps_on() -> bool {
 
 static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
 
+/// The stamps of the compute queue's submissions (`VICTORY_ASYNC_COMPUTE=2`), made of lists of the compute type: kept
+/// apart, so that [`overlap`] can tell how long the two queues worked at the same moment.
+static SPANS_C_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
+
 impl Host {
     /// The lists that go in front of and behind a submission about to be
     /// sent to the drawing queue, if stamps are asked for.
     pub(super) fn span_lists(&self) -> Option<[ID3D12CommandList; 2]> {
+        self.stamp_lists(&SPANS_MADE, &self.queue, false)
+    }
+
+    /// The same for a submission about to be sent to the compute queue `queue` of `VICTORY_ASYNC_COMPUTE=2`: lists of
+    /// the compute type, a ring of their own, and the compute queue's clock. Only the sums of the two queues' stamps
+    /// are read together ([`overlap`]); the card's working time of the frame line stays the drawing queue's.
+    pub(super) fn span_lists_compute(&self, queue: &ID3D12CommandQueue) -> Option<[ID3D12CommandList; 2]> {
+        self.stamp_lists(&SPANS_C_MADE, queue, true)
+    }
+
+    fn stamp_lists(
+        &self,
+        ring: &'static Mutex<Option<Option<Spans>>>,
+        queue: &ID3D12CommandQueue,
+        compute: bool,
+    ) -> Option<[ID3D12CommandList; 2]> {
         if !on() {
             return None;
         }
-        let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = ring.lock().unwrap_or_else(|e| e.into_inner());
         let spans = made
             .get_or_insert_with(|| {
-                self.make_spans()
-                    .inspect_err(|e| tracing::warn!(error = %e, "no stamps around submissions"))
+                self.make_spans(queue, compute)
+                    .inspect_err(|e| tracing::warn!(error = %e, compute, "no stamps around submissions"))
                     .ok()
             })
             .as_mut()?;
@@ -127,7 +149,7 @@ impl Host {
         };
         let before = spans.sums.last;
         spans.sums.add(start, end);
-        if gaps_on() {
+        if gaps_on() && !compute {
             let calls = std::mem::take(&mut spans.calls[i]);
             spans.read_gap(&self.queue, before, start, end, calls);
         }
@@ -135,8 +157,9 @@ impl Host {
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
 
-    fn make_spans(&self) -> windows::core::Result<Spans> {
+    fn make_spans(&self, queue: &ID3D12CommandQueue, compute: bool) -> windows::core::Result<Spans> {
         let device = &self.device;
+        let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
         // SAFETY: plain object creation; lists of one allocator recorded one
         // after the other.
         unsafe {
@@ -154,20 +177,20 @@ impl Host {
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data))?;
             std::ptr::write_bytes(data.cast::<u8>(), 0, 16 * SPANS);
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
             let mut lists = Vec::with_capacity(2 * SPANS);
             for i in 0..2 * SPANS as u32 {
-                let list: ID3D12GraphicsCommandList =
-                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
                 list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, i);
                 list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, i, 1, &back, u64::from(i) * 8);
                 list.Close()?;
                 lists.push(list.cast()?);
             }
-            let frequency = self.queue.GetTimestampFrequency()?;
+            let frequency = queue.GetTimestampFrequency()?;
             let (mut card, mut pc) = (0, 0);
-            self.queue.GetClockCalibration(&mut card, &mut pc)?;
+            queue.GetClockCalibration(&mut card, &mut pc)?;
             Ok(Spans {
+                queue: queue.clone(),
                 _allocator: allocator,
                 _heap: heap,
                 _back: back,
@@ -219,6 +242,11 @@ impl Clock {
         if self.reads % 64 != 1 {
             return;
         }
+        self.renew(queue);
+    }
+
+    /// A fresh calibration now.
+    fn renew(&mut self, queue: &ID3D12CommandQueue) {
         let (mut card, mut pc) = (0u64, 0u64);
         // SAFETY: a plain query with valid out pointers.
         if unsafe { queue.GetClockCalibration(&mut card, &mut pc) }.is_ok() {
@@ -322,6 +350,26 @@ fn pass_stamps(slot: usize) -> Option<[u64; PASS_STAMPS]> {
 }
 
 impl Spans {
+    /// Every submission the ring still holds that ran, as `(start, end)` in milliseconds of the PC's counter (the card's
+    /// clock of this queue, calibrated now). A slot the card has not finished writing (an end of 0) is left out.
+    fn intervals_ms(&mut self) -> Vec<(f64, f64)> {
+        self.clock.renew(&self.queue);
+        let per_ms = self.clock.pc_frequency / 1000.0;
+        let mut out = Vec::with_capacity(SPANS);
+        for i in 0..SPANS {
+            // SAFETY: inside the mapping; written by the card at whole words.
+            let (start, end) = unsafe {
+                let at = (self.data as *const u64).add(2 * i);
+                (at.read_volatile(), at.add(1).read_volatile())
+            };
+            if start == 0 || end < start {
+                continue;
+            }
+            out.push((self.clock.pc(start) / per_ms, self.clock.pc(end) / per_ms));
+        }
+        out
+    }
+
     /// The submission that ran from `start` to `end` (the card's ticks) after one that ended at `before`, and what the
     /// CPU did to send it (`VICTORY_CARD_GAPS=1`).
     fn read_gap(&mut self, queue: &ID3D12CommandQueue, before: u64, start: u64, end: u64, c: Calls) {
@@ -801,9 +849,92 @@ pub(crate) fn viewport(width: u32, height: u32) {
     }
 }
 
+/// The stretches of `v` as disjoint ones in order (what a queue was busy for, when its submissions overlap or touch).
+fn merged(v: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut v: Vec<(f64, f64)> = v.iter().copied().filter(|&(a, b)| b > a).collect();
+    v.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(v.len());
+    for (a, b) in v {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// How long the two queues worked, and how long at the same moment, over the stretch both rings cover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Overlap {
+    /// The stretch (ms of the PC's counter) both queues have stamps for.
+    window: f64,
+    /// Submissions of each queue that ran in it.
+    submissions: [usize; 2],
+    /// Ms each queue was busy in it, and ms both were.
+    busy: [f64; 2],
+    both: f64,
+}
+
+/// The overlap of the stretches `a` (the drawing queue) and `b` (the compute queue), over the window both cover: from
+/// the later of their first starts to the earlier of their last ends. `None` for a window under `least` ms or when one
+/// queue has no stamps.
+fn overlap(a: &[(f64, f64)], b: &[(f64, f64)], least: f64) -> Option<Overlap> {
+    let (ma, mb) = (merged(a), merged(b));
+    let (lo, hi) = (ma.first()?.0.max(mb.first()?.0), ma.last()?.1.min(mb.last()?.1));
+    if hi - lo < least {
+        return None;
+    }
+    let clip = |m: &[(f64, f64)]| -> Vec<(f64, f64)> {
+        m.iter().filter_map(|&(x, y)| (y > lo && x < hi).then_some((x.max(lo), y.min(hi)))).collect()
+    };
+    let (ca, cb) = (clip(&ma[..]), clip(&mb[..]));
+    let sum = |m: &[(f64, f64)]| m.iter().map(|&(x, y)| y - x).sum::<f64>();
+    let (mut both, mut i, mut j) = (0.0, 0, 0);
+    while i < ca.len() && j < cb.len() {
+        let (from, to) = (ca[i].0.max(cb[j].0), ca[i].1.min(cb[j].1));
+        if to > from {
+            both += to - from;
+        }
+        if ca[i].1 < cb[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let count = |v: &[(f64, f64)]| v.iter().filter(|&&(x, y)| y > lo && x < hi).count();
+    Some(Overlap { window: hi - lo, submissions: [count(a), count(b)], busy: [sum(&ca[..]), sum(&cb[..])], both })
+}
+
+/// The line of what the two queues' stamps say together (`VICTORY_CARD_SPANS=1` with `VICTORY_ASYNC_COMPUTE=2`).
+fn overlap_line() {
+    let mut one = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut two = SPANS_C_MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(Some(a)), Some(Some(b))) = (one.as_mut(), two.as_mut()) else {
+        return;
+    };
+    let Some(o) = overlap(&a.intervals_ms(), &b.intervals_ms(), 100.0) else {
+        return;
+    };
+    let per100 = |ms: f64| ms * 100.0 / o.window;
+    tracing::info!(
+        "the card's two queues by their stamps (VICTORY_CARD_SPANS=1, VICTORY_ASYNC_COMPUTE=2), over the last {:.0} ms, per 100 ms: the drawing queue's submissions {:.1} ms ({} stamped), the compute queue's {:.1} ms ({}), both at once {:.1} ms; {:.0} % of the compute queue's busy time ran beside the drawing queue's, {:.0} % of the drawing queue's beside the compute queue's",
+        o.window,
+        per100(o.busy[0]),
+        o.submissions[0],
+        per100(o.busy[1]),
+        o.submissions[1],
+        per100(o.both),
+        if o.busy[1] > 0.0 { 100.0 * o.both / o.busy[1] } else { 0.0 },
+        if o.busy[0] > 0.0 { 100.0 * o.both / o.busy[0] } else { 0.0 }
+    );
+}
+
 /// For the frame-rate line: what the stamps read since the last one say, per
 /// frame (they are of some [`SPANS`] submissions ago).
 pub(super) fn line(frames: f64) {
+    if on() {
+        overlap_line();
+    }
     {
         let mut s = STAMPED.lock().unwrap_or_else(|e| e.into_inner());
         if s.0 > 0 {
@@ -904,7 +1035,42 @@ pub(super) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Clock, Gaps, Sums, between, split_stretch};
+    use super::{Clock, Gaps, Sums, between, merged, overlap, split_stretch};
+
+    #[test]
+    fn stretches_that_touch_or_overlap_are_one() {
+        assert_eq!(merged(&[(5.0, 8.0), (0.0, 2.0), (1.0, 3.0), (3.0, 4.0), (9.0, 9.0), (7.0, 6.0)]), vec![(0.0, 4.0), (5.0, 8.0)]);
+        assert!(merged(&[]).is_empty());
+    }
+
+    #[test]
+    fn two_queues_overlap_by_what_they_have_in_common() {
+        let draw = [(0.0, 50.0), (60.0, 100.0), (110.0, 200.0)];
+        let comp = [(40.0, 70.0), (95.0, 120.0)];
+        // Window: from the later first start (40) to the earlier last end (120).
+        let o = overlap(&draw, &comp, 0.0).unwrap();
+        assert_eq!(o.window, 80.0);
+        // Drawing 40..50, 60..100, 110..120 = 10 + 40 + 10; compute 40..70, 95..120 = 30 + 25.
+        assert_eq!((o.busy[0], o.busy[1]), (60.0, 55.0));
+        // Both: 40..50, 60..70, 95..100, 110..120 = 10 + 10 + 5 + 10.
+        assert_eq!(o.both, 35.0);
+        assert_eq!(o.submissions, [3, 2]);
+        // The same the other way round: only the stretch in common counts, and a queue alone overlaps nothing.
+        let o = overlap(&comp, &draw, 0.0).unwrap();
+        assert_eq!((o.busy, o.both), ([55.0, 60.0], 35.0));
+        let alone = overlap(&[(0.0, 10.0), (20.0, 30.0)], &[(10.0, 20.0), (30.0, 40.0)], 0.0).unwrap();
+        assert_eq!((alone.window, alone.busy, alone.both), (20.0, [10.0, 10.0], 0.0));
+    }
+
+    #[test]
+    fn no_overlap_is_told_for_a_short_window_or_a_queue_without_stamps() {
+        assert_eq!(overlap(&[(0.0, 50.0)], &[(40.0, 90.0)], 100.0), None);
+        assert_eq!(overlap(&[(0.0, 500.0)], &[], 0.0), None);
+        assert_eq!(overlap(&[], &[(0.0, 500.0)], 0.0), None);
+        // The compute queue ran entirely inside one drawing stretch: all of it is beside the drawing queue.
+        let o = overlap(&[(0.0, 1000.0)], &[(100.0, 200.0), (300.0, 400.0)], 0.0).unwrap();
+        assert_eq!((o.window, o.busy[1], o.both), (300.0, 200.0, 200.0));
+    }
 
     #[test]
     fn a_stretch_is_told_apart_by_the_call_that_ended_it() {

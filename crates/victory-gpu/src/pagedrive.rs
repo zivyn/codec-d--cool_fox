@@ -55,17 +55,24 @@ const BIG: usize = 4096;
 /// Notes queued before the thread that adds one applies them.
 const HELD: usize = 1 << 14;
 
-/// Whether the ledgers are kept (`VICTORY_PAGE_REFRESH` set to something but 0, or named in `VICTORY_AB`).
+/// Whether the ledgers are kept (`VICTORY_PAGE_REFRESH` not set, which is mode 2, or set to something but 0, or named in
+/// `VICTORY_AB`).
 pub(crate) fn tracking() -> bool {
     if cfg!(test) {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORY_PAGE_REFRESH").is_ok_and(|v| !matches!(v.trim(), "" | "0"))
+        std::env::var("VICTORY_PAGE_REFRESH").map_or(true, |v| !matches!(v.trim(), "" | "0"))
             || crate::ab::bit("VICTORY_PAGE_REFRESH").is_some()
     })
 }
+
+/// The mode when `VICTORY_PAGE_REFRESH` is not set: driven (R1-AB1, 19 pairs on integ38: frame -1.15 +-0.77 ms, the refresh
+/// class -2.44 +-0.50, lane worked -1.12 +-0.68, `rw_left` -77 %, `MISSED` 0 over 6,175 spans, stale 0). `=0` brings the old walk
+/// back, `=1` the shadow mode. The library's own tests keep the old walk unless they force a mode (the CI job
+/// `test_page_refresh` runs the whole suite with `=1` and `=2`).
+const DEFAULT: u8 = if cfg!(test) { 0 } else { 2 };
 
 /// The mode (see the module): 0 off, 1 shadow, 2 driven. May change while the title runs (`VICTORY_AB`); each
 /// decision reads it once.
@@ -79,8 +86,11 @@ pub(crate) fn mode() -> u8 {
     if !tracking() {
         return 0;
     }
+    // (Not set: `DEFAULT`, which is also arm A of a `VICTORY_AB` that names it: `VICTORY_AB=10,VICTORY_PAGE_REFRESH=0` is
+    // the old walk against the driven mode, `=1` the shadow mode against it.)
     fn of_text(text: Option<&str>) -> u8 {
         match text.map(str::trim) {
+            None => DEFAULT,
             Some("1") => 1,
             Some("2") => 2,
             _ => 0,

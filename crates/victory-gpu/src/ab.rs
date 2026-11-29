@@ -893,7 +893,7 @@ mod tests {
         let note = |name: &str| {
             a.notes.iter().find(|n| n.starts_with(name)).unwrap_or_else(|| panic!("no note for {name}: {:?}", a.notes))
         };
-        assert!(note("VICTORY_PAGE_REFRESH=3").contains("not one of 1, 2") && note("VICTORY_PAGE_REFRESH=3").ends_with("dropped"));
+        assert!(note("VICTORY_PAGE_REFRESH=3").contains("not one of 0, 1, 2") && note("VICTORY_PAGE_REFRESH=3").ends_with("dropped"));
         assert!(note("VICTORY_REFRESH_NARROW=wide").contains("not a whole number"));
         assert!(note("VICTORY_MAKE_ASIDE").contains("both arms are on") && note("VICTORY_MAKE_ASIDE").contains("VICTORY_MAKE_ASIDE=0"));
         assert!(note("VICTORY_HOLDER_INDEX=").contains("empty value"));
@@ -955,7 +955,7 @@ mod tests {
         let lines = some.lines("the world is found");
         assert!(lines.iter().all(|(warn, _)| *warn));
         let text = all(&some, "the world is found");
-        assert!(text.contains("VICTORY_AB entry VICTORY_PAGE_REFRESH=3: not one of 1, 2"), "{text}");
+        assert!(text.contains("VICTORY_AB entry VICTORY_PAGE_REFRESH=3: not one of 0, 1, 2"), "{text}");
         assert!(text.contains("will flip 1 switch(es): [bit0 VICTORY_ONE_PASS]; DROPPED 1 of the entries: [VICTORY_PAGE_REFRESH=3]"), "{text}");
         // A build without the A/B says it does not run.
         let release = Setup::read(&env(&[("VICTORY_AB", PILOT)]), false);

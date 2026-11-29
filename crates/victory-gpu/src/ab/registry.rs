@@ -125,7 +125,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_OPEN_ONE_VIEW", Kind::Flag),
     ("VICTORY_OPUS_PITCH", Kind::Flag),
     ("VICTORY_OVERLAY_HOST", Kind::Flag),
-    ("VICTORY_PAGE_REFRESH", Kind::Modes(&["1", "2"])),
+    ("VICTORY_PAGE_REFRESH", Kind::Modes(&["0", "1", "2"])),
     ("VICTORY_PIPELINE_BOOST", Kind::Flag),
     ("VICTORY_PIPELINE_PREPARE", Kind::Flag),
     ("VICTORY_PIPELINE_PRIORITY", Kind::OnByDefault),
@@ -386,7 +386,7 @@ mod tests {
     fn a_switch_is_found_by_its_name_and_a_mistyped_one_by_the_nearest() {
         assert_eq!(
             kind_of("VICTORY_PAGE_REFRESH"),
-            Some(Kind::Modes(&["1", "2"]))
+            Some(Kind::Modes(&["0", "1", "2"]))
         );
         assert_eq!(kind_of("VICTORY_ONE_PASS"), Some(Kind::Flag));
         assert_eq!(kind_of("VICTORY_NONE_SUCH"), None);

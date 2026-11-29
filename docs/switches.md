@@ -249,7 +249,7 @@ switch is read.
 | `VICTORY_OPEN_ONE_VIEW` | on (=0 turns off) | no | Open only the guarded block a write faults on instead of all views of it. |
 | `VICTORY_OPUS_PITCH` | off | no | Resample audio packets to the pitch the title asks for. The title sends its pitch as a rate (48000.0 is unity; a value above 64 is Hz over 48000, a smaller one a ratio). |
 | `VICTORY_OVERLAY_HOST` | off | no | The host serves overlay tables: a base table for each group of a list and, for each call, only the entries whose record differs, in a delta table (the programs must have been translated with `VICTORY_TABLE_OVERLAY=1`). |
-| `VICTORY_PAGE_REFRESH` | off | yes | Refreshes driven by pages the title wrote: 1 shadow mode, 2 driven mode. |
+| `VICTORY_PAGE_REFRESH` | 2 (driven; `=0` the old walk, `=1` shadow) | yes | Refreshes driven by pages the title wrote: 0 the old walk, 1 shadow mode, 2 driven mode (the default since integ/validation-40: R1-AB1, 19 pairs, frame -1.15 +-0.77 ms, `MISSED` 0 over 6,175 spans). In `VICTORY_AB` name it with its off value (`VICTORY_PAGE_REFRESH=0`): arm A is the default, 2. |
 | `VICTORY_PIPELINE_BOOST` | off | yes | Raise the level of pipelines being made, per pipeline at its time. |
 | `VICTORY_PIPELINE_NOW_FIRST` | on (`=0` or `VICTORY_COLD_START=0` off) | yes | Of the requested pipelines a worker takes first one a draw of this frame or the one before asked for (also in the resolves' lane); else the oldest. |
 | `VICTORY_PIPELINE_PREPARE` | off | yes | Begin the next submission refreshes on another thread while the current one is sent. |
@@ -750,7 +750,7 @@ translation of shaders.
 | `VICTORY_OVERLAY_HOST` | off | flag |  | live |  | The host side of `VICTORY_TABLE_OVERLAY`: the list keeps a base table for each overlaid group and a call makes only the entries that differ from it. |
 | `VICTORY_OWED_CHECK` | off | flag |  |  |  | Compare what a lazy landing wrote with what was fetched. |
 | `VICTORY_PAGE_PARTS` | on (=0 turns off) | flag |  |  |  | Check written pages in smaller parts than the 64 KiB page. |
-| `VICTORY_PAGE_REFRESH` | off | text |  | live |  | Refreshes driven by pages the title wrote: 1 shadow mode, 2 driven mode. |
+| `VICTORY_PAGE_REFRESH` | 2 (=0 old walk, =1 shadow) | text |  | live |  | Refreshes driven by pages the title wrote: 0 the old walk, 1 shadow mode, 2 driven mode (default 2 since integ/validation-40). |
 | `VICTORY_PAGE_WRITES` | on, 1 | text |  |  |  | What to do with writes the guards miss: 0 count only, 1 bits 1 and 2, slots, all; default bit 1. |
 | `VICTORY_PAIRS` | n/a | list |  |  |  | Tool parameter: shader label substrings (vs+ps,vs+gs+ps) to translate in the victory tool. |
 | `VICTORY_PAIR_CLAMP` | on (=0 turns off) | flag | yes |  |  | Bound the shared-memory access of paired host waves with a clamp. |

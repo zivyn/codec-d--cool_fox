@@ -19,7 +19,14 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// Whether the pass puts the slots that matter first (`VICTORY_TEX_ONSCREEN=1`; off by default; read once).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_ONSCREEN").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        // `VICTORY_ROOM_PRIO=1` (ROOM2) needs these signals of what is on screen.
+        #[cfg(windows)]
+        let implied = crate::roomprio::on();
+        #[cfg(not(windows))]
+        let implied = false;
+        implied || std::env::var_os("VICTORY_TEX_ONSCREEN").is_some_and(|v| v == "1")
+    })
 }
 
 /// Since the start: passes that ordered, slots put first for a level that arrived, slots put first for being seen.

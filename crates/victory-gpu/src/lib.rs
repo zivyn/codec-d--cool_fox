@@ -151,6 +151,8 @@ mod opcost;
 #[cfg(windows)]
 mod texpace;
 mod texprio;
+#[cfg(windows)]
+mod roomprio;
 mod viewat;
 #[cfg(windows)]
 mod echo;

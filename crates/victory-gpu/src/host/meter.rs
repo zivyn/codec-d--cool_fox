@@ -379,6 +379,36 @@ impl Lines {
                     );
                 }
             }
+            // ROOM2: the room taken from the textures off screen for the ones on screen (`VICTORY_ROOM_PRIO=1`).
+            if crate::roomprio::on() {
+                use crate::roomprio as rp;
+                let s: Vec<u64> = rp::STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+                let [on_n, denied_n, denied_levels, on_bytes, off_n, off_bytes] = crate::tiles::onscreen_census();
+                tracing::info!(
+                    target: "victory_gpu::host",
+                    "room priority (VICTORY_ROOM_PRIO, on screen = noted within {} s, reclaim after {} s silent, ceiling {} % of the budget, \
+                     at most {} MB held): tiles reclaimed {} ({} levels of {} textures), tiles granted by priority {} ({} levels, {} MB held \
+                     now), {} levels asked for and refused (ceiling, ledger or no heap); levels still denied to textures on screen {} \
+                     ({denied_n} of the {on_n} textures on screen, which hold {} MB); {off_n} textures off screen hold {} MB in large \
+                     levels; textures the lod feedback named {}; waiting textures on screen asked again {}",
+                    rp::onscreen_ms() / 1000,
+                    rp::idle_ms() / 1000,
+                    rp::ceiling_percent(),
+                    rp::max_bytes() >> 20,
+                    s[rp::RECLAIMED_TILES],
+                    s[rp::RECLAIMED_LEVELS],
+                    s[rp::RECLAIMED_TEXTURES],
+                    s[rp::GRANTED_TILES],
+                    s[rp::GRANTED_LEVELS],
+                    rp::HELD.held() >> 20,
+                    s[rp::REFUSED],
+                    denied_levels,
+                    on_bytes >> 20,
+                    off_bytes >> 20,
+                    s[rp::SEEN],
+                    s[rp::ASKED_AGAIN],
+                );
+            }
             // New memory waited for ([`resident`], [`mapped`]): their totals since the start are said every
             // 1,000 and 200 calls, which tells nothing of one stretch of the run; the stall of a scene's first
             // seconds is where they cost 3 to 5 ms a call against 0.3 before it (V3d, card at its budget).

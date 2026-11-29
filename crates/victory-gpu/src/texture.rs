@@ -881,7 +881,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         if let Some(tiled) = &copy.tiled
             && !staging.dirty.load(Relaxed)
             && crate::priority::enabled()
-            && tiled.retry_hot(crate::resource::may_retry_hot)
+            && tiled.retry_short(crate::resource::may_retry_hot, crate::resource::may_grant_onscreen)
         {
             staging.dirty.store(true, Relaxed);
             crate::tiles::STATS[10].fetch_add(1, Relaxed);

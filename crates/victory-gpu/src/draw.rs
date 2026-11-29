@@ -3894,11 +3894,14 @@ impl State {
                 };
             if crate::texprio::on()
                 && onscreen.contains(&index)
-                && !same
                 && let Some(copy) = crate::resource::made_copy(resource)
                 && let Some(tiled) = copy.tiled.as_ref()
             {
-                tiled.note_sampled();
+                // (ROOM2: on screen whether or not this pass has anything to upload for it.)
+                tiled.note_seen();
+                if !same {
+                    tiled.note_sampled();
+                }
             }
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);

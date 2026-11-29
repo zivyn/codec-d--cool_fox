@@ -156,6 +156,22 @@ pub(crate) fn seen_within(start: u64, windows: u64) -> bool {
         .is_some_and(|entry| entry.notes.last().is_some_and(|note| note.0 + windows > now))
 }
 
+/// The starts of the textures one of the last `windows` windows noted as sampled (only with `VICTORY_LOD_FEEDBACK=1`; else
+/// none): what [`seen_within`] says of each, for a caller that wants them all (`crate::roomprio`).
+pub(crate) fn seen_starts(windows: u64) -> Vec<u64> {
+    if STATE.load(Ordering::Relaxed) == OFF {
+        return Vec::new();
+    }
+    let now = WINDOWS.load(Ordering::Relaxed);
+    LEVELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, entry)| entry.notes.last().is_some_and(|note| note.0 + windows > now))
+        .map(|(&start, _)| start)
+        .collect()
+}
+
 /// What to do with the texture at `start`, whose floor is `floor` (highest `most`): `gain(target)` is the bytes of
 /// tiles a floor of `target` gives back, a floor that gives back less than [`MIN_GAIN`] is not set. The notes of a
 /// texture the rule moves the floor of are forgotten, and the notes of the window being read and the next are not

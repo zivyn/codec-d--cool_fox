@@ -2408,28 +2408,37 @@ impl HostHeap {
             // hot texture may be asked again when the card takes larger
             // levels for it than for everyone.
             let priority = crate::priority::enabled();
+            // ROOM2 (`crate::roomprio`): the textures on screen are asked for first, and what they lack is what the
+            // reclaim works toward, whether or not a draw reads them through a table.
+            let room_prio = crate::roomprio::acting();
             let (mut hot_want, mut gone) = (0u64, Vec::new());
             let mut eligible: Vec<crate::priority::Waiting> = Vec::new();
             for (&start, (since, cap, texture)) in waiting.iter() {
-                let (heat, deficit) = if priority {
+                let (heat, deficit, onscreen, room_for_it) = if priority {
                     let Some(texture) = texture.upgrade() else {
                         gone.push(start);
                         continue;
                     };
                     match texture.tiled.as_ref() {
-                        Some(tiled) => (tiled.heat(), tiled.deficit()),
-                        None => (crate::priority::Heat::Unknown, 0),
+                        Some(tiled) => {
+                            let onscreen = room_prio && tiled.onscreen(crate::roomprio::onscreen_ms());
+                            let room_for_it =
+                                onscreen && tiled.denied().1.is_some_and(crate::resource::may_grant_onscreen);
+                            (tiled.heat(), tiled.deficit(), onscreen, room_for_it)
+                        }
+                        None => (crate::priority::Heat::Unknown, 0, false, false),
                     }
                 } else {
-                    (crate::priority::Heat::Unknown, 0)
+                    (crate::priority::Heat::Unknown, 0, false, false)
                 };
-                if heat == crate::priority::Heat::Hot {
+                if heat == crate::priority::Heat::Hot || onscreen {
                     hot_want += deficit;
                 }
                 let may = crate::resource::may_retry(*cap)
-                    || (heat == crate::priority::Heat::Hot && crate::resource::may_retry_hot(*cap));
+                    || (heat == crate::priority::Heat::Hot && crate::resource::may_retry_hot(*cap))
+                    || room_for_it;
                 if crate::host::long_ago(*since, 1000, 2) && may {
-                    eligible.push(crate::priority::Waiting { id: start, heat, deficit });
+                    eligible.push(crate::priority::Waiting { id: start, heat, deficit, onscreen });
                 }
             }
             for start in gone {
@@ -2445,6 +2454,10 @@ impl HostHeap {
             let starts: Vec<u64> = eligible[..taken].iter().map(|w| w.id).collect();
             for start in &starts {
                 waiting.remove(start);
+            }
+            let again = eligible[..taken].iter().filter(|w| w.onscreen).count() as u64;
+            if again > 0 {
+                crate::roomprio::STATS[crate::roomprio::ASKED_AGAIN].fetch_add(again, std::sync::atomic::Ordering::Relaxed);
             }
             starts
         };

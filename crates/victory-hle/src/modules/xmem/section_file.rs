@@ -412,8 +412,8 @@ mod tests {
                 const TOLERANCE: u64 = 300 * MB;
                 let size = (TOTAL * PAGE) as u64;
                 let dir = scratch("pattern");
-            // (The first section of a process makes the tables of the runtime and the GPU side: not counted.)
-            pattern(Backing::Reserved, 64);
+                // (The first section of a process makes the tables of the runtime and the GPU side: not counted.)
+                pattern(Backing::Reserved, 64);
                 let (reserved_made, reserved_touched, pages) = pattern(Backing::Reserved, TOTAL);
                 let touched = (pages * PAGE) as u64;
                 let (file_made, file_touched, _) = pattern(Backing::File(&dir), TOTAL);
@@ -551,5 +551,69 @@ mod tests {
                 );
             },
         );
+    }
+
+    /// TEMPORARY probe: what the PC's commit does when a section of the page file is made, mapped and committed.
+    #[test]
+    fn commit_probe_temporary() {
+        alone("commit_probe_temporary", || {
+            use windows_sys::Win32::System::Memory::{
+                FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
+            };
+            let mut report = String::new();
+            let at = |what: &str, since: u64, report: &mut String| {
+                let a = committed().saturating_sub(since) / MB;
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let b = committed().saturating_sub(since) / MB;
+                report.push_str(&format!(
+                    "{what}: {a} MB, after 300 ms {b} MB
+"
+                ));
+            };
+            for size_mb in [256usize, 1024, 2048] {
+                for kind in [SEC_RESERVE, SEC_COMMIT] {
+                    let size = size_mb << 20;
+                    let before = committed();
+                    // SAFETY: plain sections of our own.
+                    let section = unsafe {
+                        CreateFileMappingW(
+                            INVALID_HANDLE_VALUE,
+                            std::ptr::null(),
+                            PAGE_READWRITE | kind,
+                            (size as u64 >> 32) as u32,
+                            size as u32,
+                            std::ptr::null(),
+                        )
+                    };
+                    assert!(!section.is_null());
+                    let name = if kind == SEC_RESERVE {
+                        "reserve"
+                    } else {
+                        "commit"
+                    };
+                    at(&format!("{size_mb} MB {name} made"), before, &mut report);
+                    // SAFETY: a view of the section, committed in part, unmapped.
+                    unsafe {
+                        let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, size).Value;
+                        at(&format!("{size_mb} MB {name} mapped"), before, &mut report);
+                        if kind == SEC_RESERVE {
+                            VirtualAlloc(view, size / 4, MEM_COMMIT, PAGE_READWRITE);
+                            at(
+                                &format!("{size_mb} MB {name} a quarter committed"),
+                                before,
+                                &mut report,
+                            );
+                        }
+                        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
+                        CloseHandle(section);
+                    }
+                    at(&format!("{size_mb} MB {name} closed"), before, &mut report);
+                }
+            }
+            panic!(
+                "PROBE
+{report}"
+            );
+        });
     }
 }

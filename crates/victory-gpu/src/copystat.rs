@@ -1266,6 +1266,8 @@ fn log_memory() {
     tracing::info!("{}", crate::owners::line_classes());
     tracing::info!("{}", crate::owners::line_sites(24));
     tracing::info!("{}", crate::owners::line_lists());
+    // PRELUDE1: the pools of the host's command lists and preludes.
+    tracing::info!("{}", crate::host::pools::line());
 }
 
 /// Microseconds since the first call.

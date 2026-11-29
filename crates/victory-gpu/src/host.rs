@@ -1426,6 +1426,9 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
+    /// The prelude pairs the list leased from the pool of the host for its submissions, handed back at its reset
+    /// (`VICTORY_PRELUDE_POOL`, [`pools`]).
+    lent: pools::Lent,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -4064,6 +4067,7 @@ mod front2;
 mod sendq;
 mod whole;
 mod folded;
+pub(crate) mod pools;
 mod plan;
 pub(crate) mod relax;
 mod scratch;
@@ -4250,6 +4254,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
+                lent: pools::Lent::default(),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -4624,6 +4629,8 @@ impl HostList {
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        // Its submissions ran: the prelude pairs it leased are free for the next submission.
+        self.lent.give_back(0);
         self.has_placed.store(false, Ordering::Relaxed);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -4951,6 +4958,18 @@ impl HostList {
         }
     }
 
+    /// The allocator and list a prelude of this submission is recorded in (as clones of the interfaces). With
+    /// `VICTORY_PRELUDE_POOL=1` they are leased from the pool of the host and handed back at this list's reset, which is
+    /// after its submission ran ([`pools`]); else the pair the list made for itself at its first need and keeps.
+    pub(super) fn prelude_pair(&self, compute: bool) -> Option<Prelude> {
+        if pools::prelude_on() {
+            let pair = pools::lease(compute)?;
+            self.lent.add(compute, pair.clone());
+            return Some(pair);
+        }
+        self.prelude.get_or_init(|| host().and_then(|h| h.make_prelude_of(compute))).clone()
+    }
+
     /// At submission: the list that moves each texture this list uses from
     /// its real state to the one the list starts with; the textures' real
     /// states become those the list ends with. For depth textures with a
@@ -5033,11 +5052,7 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude_of(compute)))
-            .as_ref()
-        else {
+        let Some((allocator, list)) = self.prelude_pair(compute) else {
             fail(format_args!("no host list for a state prelude"));
         };
         crate::drvcall::count(crate::drvcall::K::Prelude, 1);
@@ -5053,13 +5068,13 @@ impl HostList {
             allocator.Reset().and_then(|()| {
                 drop(alloc);
                 let reset = crate::drvcall::time(crate::drvcall::K::ListReset);
-                list.Reset(allocator, None)?;
+                list.Reset(&allocator, None)?;
                 drop(reset);
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
                 for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
+                    record_twin_copy(&list, &depth.texture, twin, *colour);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);

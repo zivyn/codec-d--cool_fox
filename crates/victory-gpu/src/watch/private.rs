@@ -119,15 +119,7 @@ fn streak_wanted() -> u32 {
 
 /// A write fault opened `block` (its [`super::HOTRUN`] entry is `entry` now): a candidate once it did so in each of the
 /// last frames. Called from the handler of a title thread: nothing but a few atomic operations.
-pub(super) fn consider(block: usize, entry: u32, frame: u64, aliased: bool) {
-    tally(
-        if aliased {
-            count::FAULT_ALIASED
-        } else {
-            count::FAULT_PLAIN
-        },
-        1,
-    );
+pub(super) fn consider(block: usize, entry: u32, frame: u64) {
     if level() == 0 || PRIVATE.contains(block) || BACKER.get().is_none() {
         return;
     }
@@ -138,6 +130,18 @@ pub(super) fn consider(block: usize, entry: u32, frame: u64, aliased: bool) {
     {
         tally(count::CANDIDATES, 1);
     }
+}
+
+/// A write fault of the title opened `block`, which had other views (`aliased`) or not: the census of what faults.
+pub(super) fn fault(aliased: bool) {
+    tally(
+        if aliased {
+            count::FAULT_ALIASED
+        } else {
+            count::FAULT_PLAIN
+        },
+        1,
+    );
 }
 
 /// The runtime's way to make runs private and put them back; starts the thread that asks for it.

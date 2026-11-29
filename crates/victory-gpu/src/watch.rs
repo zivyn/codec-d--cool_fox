@@ -1598,7 +1598,7 @@ pub(crate) fn nothing_put(block: usize) -> bool {
 pub(crate) fn opened_for_writing(at: usize) {
     let mut g = guards_to_open(at / BLOCK, at / BLOCK + 1, false);
     if open(&mut g, at, at + 1) != 0 {
-        opened_block(at / BLOCK, false);
+        opened_block(at / BLOCK, None);
     }
 }
 
@@ -2103,17 +2103,20 @@ fn clock_ns() -> u64 {
 }
 
 /// A write fault opened `block`.
-fn opened_block(block: usize, aliased: bool) {
+fn opened_block(block: usize, aliased: Option<bool>) {
     use std::sync::atomic::Ordering::Relaxed;
     put_count(block).store(0, Relaxed);
     OPENED[block % OPENED_SLOTS].store(clock_ns(), Relaxed);
+    if let Some(aliased) = aliased {
+        private::fault(aliased);
+    }
     let watch2 = private::level() != 0;
     if !hot_rest().is_zero() || watch2 {
         let slot = &HOTRUN[block % OPENED_SLOTS];
         let frame = crate::frame::current();
         let entry = hot_after(slot.load(Relaxed), frame);
         slot.store(entry, Relaxed);
-        private::consider(block, entry, frame, aliased);
+        private::consider(block, entry, frame);
     }
 }
 
@@ -4198,7 +4201,7 @@ pub(crate) fn install() {
             let opened = open(&mut g, first * BLOCK, past * BLOCK);
             if opened != 0 {
                 for opened_here in first..past {
-                    opened_block(opened_here, aliased_here && opened_here == block);
+                    opened_block(opened_here, Some(aliased_here && opened_here == block));
                 }
                 drop(g);
                 let before = lean::faulted(block, frame);

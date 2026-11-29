@@ -287,7 +287,7 @@ fn hot_blocks_are_named_to_the_backer_after_their_streak() {
     let mut entry = 0;
     for f in 0..3 {
         entry = hot_after(entry, frame + f);
-        private::consider(block, entry, frame + f, false);
+        private::consider(block, entry, frame + f);
         assert_eq!(
             private::CANDIDATES.contains(block),
             f == 2,
@@ -298,7 +298,7 @@ fn hot_blocks_are_named_to_the_backer_after_their_streak() {
     // Not twice, and not after it was made.
     private::CANDIDATES.remove(block);
     private::PRIVATE.insert(block);
-    private::consider(block, entry, frame + 2, true);
+    private::consider(block, entry, frame + 2);
     assert!(!private::CANDIDATES.contains(block));
     private::PRIVATE.remove(block);
     private::LEVEL_IN_TEST.set(0);

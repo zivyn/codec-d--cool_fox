@@ -804,9 +804,9 @@ pub(crate) fn hypervisor() -> bool {
 fn lock_memory_privilege() -> Option<bool> {
     use windows_sys::Win32::Foundation::{CloseHandle, LUID};
     use windows_sys::Win32::Security::{
-        GetTokenInformation, LookupPrivilegeValueW, OpenProcessToken, TOKEN_QUERY, TokenPrivileges,
+        GetTokenInformation, LookupPrivilegeValueW, TOKEN_QUERY, TokenPrivileges,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     let name: Vec<u16> = "SeLockMemoryPrivilege\0".encode_utf16().collect();
     let mut luid = LUID {
         LowPart: 0,

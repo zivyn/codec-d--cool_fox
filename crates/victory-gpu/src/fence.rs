@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -28,12 +28,24 @@ pub(crate) const FENCE_IIDS: [Iid; 5] = [
     PAGEABLE_IIDS[2],
 ];
 
+/// What a fence keeps where the title reads it: the value, at the fence's GPU address, and the little the title's wait
+/// loops are told of ([`crate::syncshim`]'s fence waits). It lives on a cache line of its own and is never freed (64
+/// bytes a fence, which a title makes few of): a thread that is still looking at the value of a fence the title has
+/// just released looks at memory that is there, as the title itself may.
+#[repr(C, align(64))]
+pub(crate) struct Cell {
+    /// Titles read it straight from memory, at the fence's GPU address.
+    pub(crate) value: AtomicU64,
+    /// When (µs, `syncshim::micros`) the value was last set by [`set`]; 0 before the first.
+    pub(crate) set_us: AtomicU64,
+    /// The type of the queue that last signalled it, plus one (0: none yet).
+    pub(crate) signaller: AtomicU32,
+}
+
 #[repr(C)]
 struct Fence {
     object: Object,
-    /// Titles also read it straight from memory, at the fence's GPU
-    /// address.
-    value: AtomicU64,
+    cell: &'static Cell,
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
@@ -54,7 +66,11 @@ pub(crate) extern "system" fn create(
     tracing::debug!(initial, flags, "fence");
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
-        value: AtomicU64::new(initial),
+        cell: Box::leak(Box::new(Cell {
+            value: AtomicU64::new(initial),
+            set_us: AtomicU64::new(0),
+            signaller: AtomicU32::new(0),
+        })),
         flags,
         waiters: Mutex::new(Vec::new()),
     });
@@ -83,7 +99,7 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
 pub(crate) extern "system" fn completed(this: This) -> u64 {
-    fence(this).value.load(Ordering::Acquire)
+    fence(this).cell.value.load(Ordering::Acquire)
 }
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
@@ -95,7 +111,7 @@ extern "system" fn completed_called(this: This) -> u64 {
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    if fence.value.load(Ordering::Acquire) >= value {
+    if fence.cell.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
             #[cfg(windows)]
             crate::crit::fence_set(event as usize, this as usize, value);
@@ -114,12 +130,12 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             drop(waiters);
             crate::queue::before_sync();
             crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
+            if fence.cell.value.load(Ordering::Acquire) >= value {
                 return S_OK;
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
             loop {
-                let current = fence.value.load(Ordering::Acquire);
+                let current = fence.cell.value.load(Ordering::Acquire);
                 if current >= value {
                     return S_OK;
                 }
@@ -131,7 +147,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                 // SAFETY: wait on the atomic u64 until woken by WakeByAddressAll or timeout.
                 unsafe {
                     windows_sys::Win32::System::Threading::WaitOnAddress(
-                        (&raw const fence.value).cast(),
+                        (&raw const fence.cell.value).cast(),
                         (&raw const current).cast(),
                         size_of::<u64>(),
                         ms.max(1),
@@ -139,7 +155,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                 }
                 crate::queue::release_held(false);
             }
-            if fence.value.load(Ordering::Acquire) >= value {
+            if fence.cell.value.load(Ordering::Acquire) >= value {
                 return S_OK;
             }
             tracing::warn!(value, "blocking fence wait timed out");
@@ -161,7 +177,9 @@ pub(crate) fn set(this: This, value: u64) {
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
+    // (When, before the value: a thread that sees the value reads the time of the set that made it.)
+    fence.cell.set_us.store(now_us(), Ordering::Relaxed);
+    fence.cell.value.store(value, Ordering::Release);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
@@ -175,7 +193,9 @@ pub(crate) fn set(this: This, value: u64) {
     #[cfg(windows)]
     // SAFETY: wake any guest thread polling/blocking via WaitOnAddress on the fence's GPU VA.
     unsafe {
-        windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
+        windows_sys::Win32::System::Threading::WakeByAddressAll(
+            (&raw const fence.cell.value).cast(),
+        );
     }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
@@ -190,9 +210,34 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
 extern "system" fn creation_flags(this: This) -> u32 {
     fence(this).flags
 }
-/// Where the value lives (GPU addresses are CPU addresses).
+/// Where the value lives (GPU addresses are CPU addresses). The title's fence wait asks for it each time it starts
+/// (`GetGpuAddress`, then it reads the value there with `monitorx`/`mwaitx` and `Sleep(0)`): that is where a wait
+/// begins as far as this side can tell ([`crate::syncshim`] notes it for the `Sleep(0)` that follows).
 extern "system" fn gpu_address(this: This) -> u64 {
-    (&raw const fence(this).value) as u64
+    let cell = fence(this).cell;
+    #[cfg(windows)]
+    crate::syncshim::fence_wait_begins(cell);
+    (&raw const cell.value) as u64
+}
+
+/// Microseconds on the clock the shim's waits use (0 where there is none).
+fn now_us() -> u64 {
+    #[cfg(windows)]
+    {
+        crate::syncshim::micros().max(1)
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// The type of the queue that signals `fence` (a list's own type: 0 direct, 2 compute, 3 copy), for the waits' census.
+pub(crate) fn note_signaller(fence: This, queue_type: u32) {
+    if !fence.is_null() {
+        self::fence(fence)
+            .cell
+            .signaller
+            .store(queue_type.saturating_add(1), Ordering::Relaxed);
+    }
 }
 
 /// IUnknown 3, object 4, device child 1, fence 3, fence 1 (2, a console
@@ -246,6 +291,37 @@ mod tests {
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// A set stamps when it was made (the census of the title's fence waits reads it), the queue that signals is noted, and
+    /// the value lives where the title is told (`GetGpuAddress`), on a cache line of its own that is never freed.
+    #[test]
+    fn a_set_is_stamped_and_the_signaller_noted_where_the_title_reads_the_value() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let cell = fence(f).cell;
+        assert_eq!(
+            (
+                cell.set_us.load(Ordering::Relaxed),
+                cell.signaller.load(Ordering::Relaxed)
+            ),
+            (0, 0)
+        );
+        note_signaller(f, 2);
+        assert_eq!(cell.signaller.load(Ordering::Relaxed), 3);
+        note_signaller(std::ptr::null(), 2);
+        set(f, 9);
+        assert_eq!(cell.value.load(Ordering::Acquire), 9);
+        #[cfg(windows)]
+        assert!(cell.set_us.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            slot::<extern "system" fn(This) -> u64>(f, 0x60)(f),
+            (&raw const cell.value) as u64
+        );
+        assert_eq!(std::mem::align_of::<Cell>(), 64);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+        // (The cell outlives the fence.)
+        assert_eq!(cell.value.load(Ordering::Acquire), 9);
     }
 
     #[test]

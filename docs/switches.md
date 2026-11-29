@@ -204,6 +204,7 @@ switch is read.
 | `VICTORY_FAULT_AROUND` | 0 (off) | yes | A write fault opens, with its block, up to n-1 hot blocks beside it (opened by a fault this frame or the last) in one change of protection; 1 only batches the blocks an opening has. |
 | `VICTORY_FAULT_SPIN` | 0 (off) | yes | Microseconds a title thread in the write-fault handler looks for a busy guard stripe before it sleeps on it. |
 | `VICTORY_FAULT_WAIT` | 0 (off) | yes | Microseconds a title thread in the write-fault handler looks at its block, in place of the busy guard stripe, for another thread to open it (the faults that find the block open were 58 % of the title's time in faults). |
+| `VICTORY_FENCE_WAIT` | 0 (off) | no | Microseconds (`=1`: 40) the `Sleep(0)` loop of the title's fence wait looks at the fence's value awake before it blocks on its address (`WaitOnAddress`, 1 ms at most, woken by `fence::set`); 0 gives the yield back to the system as the title asked (live in the A/B; perf/yield1). The same switch makes the census line of the title's fence waits (needs the diagnostics build or `VICTORY_SYNC_STAT=1`). |
 | `VICTORY_FOLD_VIEWS` | off | yes | Folds view heap indexing into raw user data in draws and shaders. |
 | `VICTORY_FUSE_RUNS` (needs `VICTORY_FUSE_DISPATCH=1` at translation) | off | yes | The dispatches of one program that follow one another are one table and one dispatch (integ/validation-26). |
 | `VICTORY_GEOM_BARRIER` | off | no | (fix/geom1) A wait for every earlier shader write (a UAV barrier on every resource) in front of each draw that follows a dispatch of its list with none of the title's barriers, barrier groups or pipeline syncs between them; counted in the `geometry reads per frame` line. `=2` also in front of the first draw of every list. For telling whether torn geometry is compute-against-draw ordering. |
@@ -584,6 +585,7 @@ translation of shaders.
 | `VICTORY_FAULT_BOOK_AT` | 150,210,270 | list |  |  | diag | Seconds after start at which the fault book is written. |
 | `VICTORY_FAULT_SPIN` | 0 (off) | number |  | live |  | Microseconds (at most 1000) a title thread in the write-fault handler looks for a busy guard stripe before it sleeps on it. |
 | `VICTORY_FAULT_WAIT` | 0 (off) | number |  | live |  | Microseconds (at most 2000) a title thread in the write-fault handler looks at its block, in place of the busy guard stripe, for another thread to open it. |
+| `VICTORY_FENCE_WAIT` | 0 (off) | number |  | live |  | Microseconds (`=1`: 40) the `Sleep(0)` loop of the title's fence wait looks at the fence's value awake before it blocks on its address; 0 leaves the yield to the system (perf/yield1). |
 | `VICTORY_FETCH_CHECK` | off | flag |  |  |  | =1 checks fetched pieces by hash against what a flight ended with. |
 | `VICTORY_FETCH_TRIM` | off (on when VICTORY_RAM_LEAN is 1 or 2) | flag |  |  |  | Shrinks the fetch buffers again when a minute never needed a quarter. |
 | `VICTORY_FILL_TITLE` | off | flag |  |  |  | =1 treats small fills of title memory as title data. |

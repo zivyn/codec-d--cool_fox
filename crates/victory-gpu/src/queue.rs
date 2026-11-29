@@ -830,6 +830,11 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
+    // (Which kind of queue signals the fence, for the census of the title's fence waits: `syncshim`.)
+    #[cfg(windows)]
+    if !this.is_null() {
+        crate::fence::note_signaller(fence, queue(this).kind);
+    }
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);

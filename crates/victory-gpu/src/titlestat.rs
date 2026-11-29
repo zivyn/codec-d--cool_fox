@@ -1091,7 +1091,7 @@ mod tests {
         waits.t[W::Object as usize] = (object_ms * 1e6 / tick_ns()) as u64;
         waits.n[W::Object as usize] = 40;
         waits.t[W::Sleep as usize] = (sleep_ms * 1e6 / tick_ns()) as u64;
-        waits.n[W::Sleep as usize] = 3;
+        waits.n[W::Sleep as usize] = if sleep_ms > 0.0 { 3 } else { 0 };
         waits.polls = 200;
         Sample {
             period_ns: period_ms * 1e6,

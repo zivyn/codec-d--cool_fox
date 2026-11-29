@@ -112,6 +112,9 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// What a refresh of it took lately, in microseconds: a moving mean, 0 until one was timed (the order the
+    /// refreshes of a flush are given to the threads in, `VICTORY_REFRESH_PIECES`).
+    refresh_us: std::sync::atomic::AtomicU32,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -1353,8 +1356,29 @@ impl Staging {
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
         let preparing = &crate::host::PREPARING;
-        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        let us = started.elapsed().as_micros() as u64;
+        preparing[2].fetch_add(us, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        self.note_refresh_cost(us);
+    }
+
+    /// A refresh took `us` microseconds: the moving mean (three parts of what it was, one of this) follows. Not atomic
+    /// as a whole: it only orders work.
+    fn note_refresh_cost(&self, us: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let us = us.min(u64::from(u32::MAX)) as u32;
+        let was = self.refresh_us.load(Relaxed);
+        let now = if was == 0 { us.max(1) } else { ((u64::from(was) * 3 + u64::from(us)) / 4).max(1) as u32 };
+        self.refresh_us.store(now, Relaxed);
+    }
+
+    /// What a refresh of it is expected to take, in microseconds: what the last ones took, or, before one was timed, its
+    /// bytes at about 8 KiB a microsecond.
+    pub(crate) fn refresh_cost(&self) -> u64 {
+        match self.refresh_us.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => (self.read >> 13) as u64 + 1,
+            us => u64::from(us),
+        }
     }
 
     fn movie_plane(&self) -> bool {
@@ -2274,6 +2298,7 @@ fn make_staging(
         waiting: std::sync::atomic::AtomicU64::new(0),
         waiting_cap: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        refresh_us: std::sync::atomic::AtomicU32::new(0),
     });
     Some(s)
 }

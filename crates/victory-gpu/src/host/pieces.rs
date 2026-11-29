@@ -31,7 +31,7 @@ use crate::shadow::Shadow;
 use crate::shadow::cut::CutNote;
 use crate::texture::Staging;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 
 const PAGE: usize = crate::watch::PAGE;
 
@@ -56,12 +56,6 @@ const NONE: u32 = u32::MAX;
 /// do not; `VICTORY_REFRESH_PIECES=<n>`, `=1` is [`DEFAULT_CAP`]). May change while the title runs (`VICTORY_AB`): each
 /// flush reads it once.
 pub(super) fn cap() -> u32 {
-    #[cfg(test)]
-    {
-        if let Some(forced) = FORCED.with(|f| f.get()) {
-            return forced;
-        }
-    }
     fn of_text(text: Option<&str>) -> u32 {
         match text.map(str::trim).and_then(|t| t.parse::<u32>().ok()) {
             Some(1) => DEFAULT_CAP,
@@ -70,17 +64,6 @@ pub(super) fn cap() -> u32 {
         }
     }
     crate::ab::live_value!("VICTORY_REFRESH_PIECES", u32, of_text)
-}
-
-#[cfg(test)]
-thread_local! {
-    static FORCED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-}
-
-/// A test's setting, for its thread only.
-#[cfg(test)]
-pub(super) fn force_cap(cap: Option<u32>) {
-    FORCED.with(|f| f.set(cap));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,12 +405,15 @@ pub(super) struct Run<'a> {
 }
 
 impl Run<'_> {
-    /// Takes pieces and runs them until none is left to take.
-    pub(super) fn drive(&self) {
+    /// Takes pieces and runs them until none is left to take. How many it ran.
+    pub(super) fn drive(&self) -> usize {
+        let mut ran = 0;
         while let Some(at) = self.plan.claim() {
             self.piece(at);
             self.plan.release(at);
+            ran += 1;
         }
+        ran
     }
 
     pub(super) fn piece(&self, at: usize) {
@@ -496,8 +482,17 @@ pub(super) fn run(
     }
     // What is left, if the loopers left any (they leave only the pieces of copies that were full, and their threads take
     // those): every thread is done now, so nothing is full.
-    run.drive();
-    finish(plan, spans);
+    let left = run.drive();
+    let noted = finish(plan, spans);
+    count(S_FLUSHES, 1);
+    count(S_PIECES, plan.pieces.len() as u64);
+    count(S_CUT_SPANS, plan.cuts.len() as u64);
+    count(
+        S_CUT_PIECES,
+        plan.pieces.iter().filter(|p| p.kind == Kind::Cut).count() as u64,
+    );
+    count(S_NOTED_WHOLE, noted as u64);
+    count(S_LEFT_TO_LANE, left as u64);
 }
 
 /// Every piece is done: each span that was cut is noted whole, if its pieces took all of it. How many were noted.
@@ -520,4 +515,39 @@ pub(super) fn inline(spans: &[(Arc<Shadow>, usize, usize)], many: bool) {
         }
         Batch::update(shadow, *from, *to);
     }
+}
+
+const S_FLUSHES: usize = 0;
+const S_PIECES: usize = 1;
+const S_CUT_SPANS: usize = 2;
+const S_CUT_PIECES: usize = 3;
+const S_NOTED_WHOLE: usize = 4;
+const S_LEFT_TO_LANE: usize = 5;
+
+/// Since the last frame-rate line: flushes given in pieces, their pieces, the spans cut and the pieces they made, the spans
+/// noted whole after it, and the pieces nobody had taken when the threads were done (the lane ran them: it should be none).
+static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn count(what: usize, n: u64) {
+    STATS[what].fetch_add(n, Ordering::Relaxed);
+}
+
+/// The frame line.
+pub(super) fn line(frames: f64) {
+    let per = |i: usize| STATS[i].swap(0, Ordering::Relaxed) as f64 / frames;
+    let (flushes, pieces, cut, made, noted, left) = (
+        per(S_FLUSHES),
+        per(S_PIECES),
+        per(S_CUT_SPANS),
+        per(S_CUT_PIECES),
+        per(S_NOTED_WHOLE),
+        per(S_LEFT_TO_LANE),
+    );
+    if flushes == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "the front refreshes in pieces per frame (VICTORY_REFRESH_PIECES={}): {flushes:.1} flushes in {pieces:.0} pieces, {cut:.2} spans cut into {made:.1} pieces ({noted:.2} noted whole after it), {left:.2} pieces left for the lane at the end",
+        cap(),
+    );
 }

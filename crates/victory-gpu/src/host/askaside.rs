@@ -43,7 +43,8 @@ pub(super) fn wanted(late: bool, staged: bool, flying: impl FnOnce() -> bool) ->
 
 /// What is offered to a thread and whether it is at it.
 struct State {
-    work: Option<Vec<(usize, usize)>>,
+    /// The ranges, and the ticket the submission came into the line with (0: none, `VICTORY_ASK_AHEAD`).
+    work: Option<(Vec<(usize, usize)>, u64)>,
     busy: bool,
 }
 
@@ -114,12 +115,12 @@ fn start(chan: &'static Chan) {
             crate::cores::keep_helper_on_fast_cores(chan.name);
             crate::cores::prioritize(chan.name, crate::cores::Role::Helper);
             loop {
-                let ranges = {
+                let (ranges, since) = {
                     let mut state = chan.lock();
                     loop {
-                        if let Some(ranges) = state.work.take() {
+                        if let Some(work) = state.work.take() {
                             state.busy = true;
-                            break ranges;
+                            break work;
                         }
                         state = chan.changed.wait(state).unwrap_or_else(|e| e.into_inner());
                     }
@@ -132,7 +133,7 @@ fn start(chan: &'static Chan) {
                     let _done = Done(chan);
                     let _span = crate::timeline::span("the write watch asked, beside the planning");
                     // (An asking that panicked is made again by the submission, which finds none standing.)
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::watch::ask_once(&ranges)));
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::watch::ask_once_since(&ranges, since)));
                 }
                 STATS[if chan.front { FRONT_WORKED } else { WORKED }].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -147,7 +148,7 @@ fn start(chan: &'static Chan) {
 /// An asking that is being made, or was, which the holder waits for when it drops this.
 pub(super) struct Offered(&'static Chan);
 
-fn offer(chan: &'static Chan, ranges: Vec<(usize, usize)>) -> Option<Offered> {
+fn offer(chan: &'static Chan, ranges: Vec<(usize, usize)>, since: u64) -> Option<Offered> {
     start(chan);
     if !chan.alive.load(Ordering::Acquire) {
         return None;
@@ -156,7 +157,7 @@ fn offer(chan: &'static Chan, ranges: Vec<(usize, usize)>) -> Option<Offered> {
     if state.work.is_some() || state.busy {
         return None;
     }
-    state.work = Some(ranges);
+    state.work = Some((ranges, since));
     drop(state);
     chan.changed.notify_all();
     STATS[if chan.front { FRONT_OFFERED } else { OFFERED }].fetch_add(1, Ordering::Relaxed);
@@ -166,12 +167,17 @@ fn offer(chan: &'static Chan, ranges: Vec<(usize, usize)>) -> Option<Offered> {
 /// Offers the asking about `ranges` to the thread; `None` if it has none to give (it is still at the one before, or
 /// there is no thread).
 pub(super) fn begin(ranges: Vec<(usize, usize)>) -> Option<Offered> {
-    offer(&LANE, ranges)
+    begin_since(ranges, 0)
+}
+
+/// [`begin`] for a submission that came into the line with the ticket `since` ([`crate::watch::ask_once_since`]).
+pub(super) fn begin_since(ranges: Vec<(usize, usize)>, since: u64) -> Option<Offered> {
+    offer(&LANE, ranges, since)
 }
 
 /// [`begin`] for the thread of stage A (`VICTORY_STAGE_A_ASK_ASIDE`), on the thread of its own.
 pub(super) fn begin_front(ranges: Vec<(usize, usize)>) -> Option<Offered> {
-    offer(&FRONT, ranges)
+    offer(&FRONT, ranges, 0)
 }
 
 /// Whether the thread of stage A asks beside its planning (`VICTORY_STAGE_A_ASK_ASIDE=1`, with the one asking and not the

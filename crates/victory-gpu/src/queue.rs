@@ -469,6 +469,14 @@ pub(crate) fn heaps_round() -> u64 {
     behind::round()
 }
 
+/// The ticket the submission our thread of [`behind`] prepares now came into the line with, 0 if it has none (the switch
+/// is off, it stood behind a wait of its queue, or it was taken along with one that had none): what the write watch asked
+/// ahead may answer for it (`VICTORY_ASK_AHEAD`).
+#[cfg(windows)]
+pub(crate) fn ask_stamp() -> u64 {
+    behind::stamp()
+}
+
 /// Whether the refreshes of the submission that comes next are begun while
 /// the one being prepared is sent (`VICTORY_PIPELINE_PREPARE=1`).
 #[cfg(windows)]

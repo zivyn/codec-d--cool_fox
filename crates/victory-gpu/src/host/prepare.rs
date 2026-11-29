@@ -484,7 +484,7 @@ impl Host {
                 None => ask_spans(runs, lean_steps()),
             };
             if !ranges.is_empty() {
-                aside = askaside::begin(ranges.clone());
+                aside = askaside::begin_since(ranges.clone(), crate::queue::ask_stamp());
                 if aside.is_some() {
                     aside_ranges = ranges;
                 }
@@ -697,7 +697,9 @@ impl Host {
                         crate::watch::ask_more(&own_ranges);
                     }
                 }
-                None => ask_for_submission(&ranges, &mut asking),
+                // (The ticket the submission came into the line with: what a run of the write watch asked ahead after it
+                // holds is not asked again, `VICTORY_ASK_AHEAD`.)
+                None => ask_for_submission_since(&ranges, &mut asking, crate::queue::ask_stamp()),
             }
             #[cfg(feature = "diagnostics")]
             split.part(0);

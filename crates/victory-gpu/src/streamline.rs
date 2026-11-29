@@ -1630,6 +1630,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
     budget::sr_seen(all, camera.output);
+    crate::lowbudget::output_seen(camera.output);
     if all == 1 || recorded.changed {
         tracing::info!(
             render = ?camera.render,
@@ -1655,6 +1656,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     }
     true
 }
+
+/// Streamline's answer "warning: out of VRAM".
+const OUT_OF_VRAM: i32 = 39;
 
 /// Colour, depth, motion vectors, exposure, reactive mask, (transparency),
 /// output: the host textures DLSS is given and the states they are in.
@@ -1763,6 +1767,12 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
     if code != 0 {
+        if code == OUT_OF_VRAM {
+            // (The system's budget dipped under the card's use: the room is made for the next ones, `crate::lowbudget`.)
+            crate::lowbudget::dlss_out_of_vram(
+                crate::host::host().and_then(|h| h.video_memory_os()),
+            );
+        }
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }
     if let Some(began) = began {
@@ -2846,6 +2856,13 @@ pub(crate) fn effective_budget(os_budget: u64) -> u64 {
     if !budget::on() {
         return os_budget;
     }
+    // (With DLSS or frame generation in the run the layer counts against the lowest budget the system gave lately, less
+    // a margin, not the one of this moment: `crate::lowbudget`.)
+    let os_budget = if FG_READY.load(Acquire) || DLSS_READY.load(Acquire) {
+        crate::lowbudget::counted(os_budget)
+    } else {
+        os_budget
+    };
     budget::effective(os_budget, reserved())
 }
 
@@ -2861,6 +2878,9 @@ fn reserved() -> u64 {
 pub(crate) fn budget_line(os_budget: u64) {
     if budget::on() {
         budget::log(FG_READY.load(Acquire), DLSS_READY.load(Acquire), effective_budget(os_budget), os_budget);
+        if FG_READY.load(Acquire) || DLSS_READY.load(Acquire) {
+            tracing::info!("{}", crate::lowbudget::line(os_budget));
+        }
     }
 }
 

@@ -5870,14 +5870,21 @@ mod tests {
     /// wrote while a submission's one asking stands.
     #[test]
     fn what_is_put_in_beside_the_guards_is_told_at_every_view() {
+        // The frame counter is the process's: other tests advance it, and the notes of where shaders' writes landed are
+        // kept by address, which an earlier test's views may have had. So the window is "since this test began", and a
+        // page that was noted in it before the landing is not counted as proof that it was not landed on.
+        let began = crate::frame::current();
+        let since = || crate::frame::current() - began;
         let (section, one, two) = two_views(BLOCK);
+        let stale = landed_lately(two + 4 * 4096, 16, since());
         writes(two, two + BLOCK, true).expect("a view");
         let (before, _) = writes(two, two + BLOCK, true).expect("a view");
         assert!(published(two, two + BLOCK));
         landed_beside(&[one / 4096 + 3], &[(one + 3 * 4096, 16)]);
         let (_, told) = writes(two, two + BLOCK, true).expect("a view");
         assert!(told.iter().any(|w| w.0 == two / PAGE && w.1 > before), "{told:?} after {before}");
-        assert!(landed_lately(two + 3 * 4096, 16, 1) && !landed_lately(two + 4 * 4096, 16, 1));
+        assert!(landed_lately(two + 3 * 4096, 16, since()));
+        assert!(stale || !landed_lately(two + 4 * 4096, 16, since()));
         drop_views(section, &[one, two], BLOCK);
     }
 

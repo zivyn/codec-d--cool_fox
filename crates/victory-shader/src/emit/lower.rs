@@ -26,6 +26,8 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 pub(super) mod intersect;
 #[path = "view_index.rs"]
 pub(super) mod view_index;
+#[path = "memory_checks.rs"]
+pub(super) mod memory_checks;
 #[path = "lod_feedback.rs"]
 pub(super) mod lod_feedback;
 #[path = "bindless.rs"]
@@ -404,6 +406,8 @@ struct Lower<'a> {
     /// they are globally coherent; a load in a loop that only waits would
     /// be made once otherwise.
     coherent: HashSet<(usize, u32)>,
+    /// The instruction being lowered is a `glc` load or store ([`memory_checks`]).
+    glc: bool,
     /// In the instruction being lowered: the host copy its root view's bytes
     /// are in ([`Lower::root_memory`]).
     root_copy: Option<V>,
@@ -2036,6 +2040,7 @@ impl<'a> Lower<'a> {
             read_phis: HashSet::new(),
             stale: HashSet::new(),
             coherent: HashSet::new(),
+            glc: false,
             root_copy: None,
             page_there: None,
             ordered: if x.native.stage == HwStage::Ps {
@@ -3498,8 +3503,14 @@ impl<'a> Lower<'a> {
             .iter()
             .filter(|d| {
                 let i = &self.x.p.blocks[d.site.0].insts[d.site.1];
+                let name = i.name();
+                // With `VICTORY_STORE_READS_UAV`: any `glc` load or store of dwords, bytes or halves.
+                let kind = name.starts_with("buffer_load_dword")
+                    || memory_checks::store_reads_uav()
+                        && (name.starts_with("buffer_load_") || name.starts_with("buffer_store_"))
+                        && !name.contains("format");
                 matches!(&i.fields, Fields::Buffer { cache, .. } if cache.glc)
-                    && i.name().starts_with("buffer_load_dword")
+                    && kind
                     && self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav)
             })
             .filter_map(|d| self.entry(&d.source))
@@ -3743,7 +3754,8 @@ impl<'a> Lower<'a> {
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        // (With `VICTORY_STORE_READS_UAV`, so are the `glc` loads and stores of any program.)
+        let coherent = if crate::spill::is_spilled(self.x.native) || self.glc_coherent() { 0x4000 } else { 0 };
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
@@ -6465,6 +6477,7 @@ impl<'a> Lower<'a> {
         let offset = inst.machine.offset;
         self.at_offset = offset;
         let name = inst.name();
+        self.note_glc(inst);
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");

@@ -99,6 +99,7 @@ the card.
 | `VICTORY_HOST_MESH_OUTPUT_KIB` | off | cache key (value) | Tells the translator mesh shaders may output this many KiB (default 32). |
 | `VICTORY_HOST_RDNA` | off | cache key (value) | Translate as for an AMD RDNA host (only the exact value 1 turns it on). |
 | `VICTORY_HOST_WAVE` | off | cache key (value) | Same as the host max wave setting: translate for a GPU with waves of at most this many lanes. |
+| `VICTORY_IDXEN_CHECK` | off | cache key (text) | (fix/ups3, from upstream #3670) An indexed access (`idxen`) through a buffer descriptor built around a root view, whose out-of-bounds select is 0 or 1, checks the index against the descriptor's record count: a lane out of range (an index that wrapped to -1 too) loads 0, stores nothing and its atomic does nothing and returns 0. Without it the access goes where the index says. |
 | `VICTORY_KEEP_LOOP_SKIPS` | on (=0 turns off) | cache key (value) | Keeps the early-outs and skips over loops in the translated shader. |
 | `VICTORY_KEPT_SKIPS_WIDE` | on, safe classes at integ/validation-22 (=0 off, =all every class); off unless =1 or =all in integ/validation-23 | cache key (text at integ/validation-22, value in force at integ/validation-23) | Takes the kept loop skips in their wave-wide form (with VICTORY_KEEP_LOOP_SKIPS); a hang suspect, off in integ/validation-23. `=audited` (integ/validation-27, fix/defrag1, with the hang guard on): the form is audited as the program has it, then made wide. |
 | `VICTORY_KEPT_SKIPS_ONLY` | off | cache key (text) | (integ/validation-27, fix/defrag1) With `VICTORY_KEPT_SKIPS_WIDE=audited`: the comma list of program tags (seven hex digits) the audited kept skips' form is taken for; the others keep the old form. Env only. |
@@ -125,6 +126,7 @@ the card.
 | `VICTORY_SHADER_OPT` | 63 (every clean-up pass but bit 64) | cache key (value) | Picks which clean-up passes run over translated shader code; 0 none, else a pass bitmask. |
 | `VICTORY_SHADER_SOURCE_HASH` | n/a | translator reads it, does not change the output | Compile-time hash of the translator source set by build.rs, embedded with env!. |
 | `VICTORY_SHADER_SWITCHES` | n/a | translator reads it, does not change the output | Compile-time list of the VICTORY_ names found in translator source, set by build.rs. |
+| `VICTORY_STORE_READS_UAV` | off | cache key (text) | (fix/ups3, from upstream #3584) A `glc` load or store takes a globally coherent handle where it reaches title memory by address or a table's UAV (`glc` of an atomic asks for the old value and is left alone); the console's `glc` load passes the compute unit's cache and sees other groups' writes. Title memory by address is read through the UAV of the host copy already, the half of the upstream change that moves reads from the raw SRV to the UAV has nothing to do here. Only the structure builder's programs and the loads of waiting loops were coherent before. |
 | `VICTORY_STRICT_JOINS` | off | cache key (text) | Marks joins read through other joins strictly when lowering, instead of the shortcut. |
 | `VICTORY_UNIFORM_LOADS` | 0 | cache key (text) | Treats loads at lane-uniform addresses as alike in every lane (1 LDS reads, 2 buffer loads too). |
 | `VICTORY_VIEW_INDEX` | off | cache key (text) | Root SRVs are read through the view heap by an index placed in the user data. |
@@ -661,6 +663,7 @@ translation of shaders.
 | `VICTORY_IMAGE_WATCH` | off | text |  |  | diag | Debug aid: watches named words at given offsets of the loaded image and reports changes. |
 | `VICTORY_INDIRECT_BATCH` | on, 2 | number |  |  |  | How indirect clamps are batched: 0 each on its own, 1 and 2 batch (2 across dispatches). |
 | `VICTORY_INDIRECT_CARD_BUDGET` | on (=0 turns off) | flag |  |  |  | Keeps the indirect-argument budget in card memory instead of CPU-mapped memory. |
+| `VICTORY_IDXEN_CHECK` | off | flag | yes |  |  | See the cache key table: an indexed access through a root view checks the index against the record count (a lane out of range loads 0, stores nothing, atomic returns 0). |
 | `VICTORY_INDIRECT_FOLD` | off | flag |  | live |  | Folds a run of indirect executions into one job. |
 | `VICTORY_INDIRECT_LOOK` | off | flag |  |  |  | Notes indirect runs for inspection; also on when VICTORY_INDIRECT_RUNS=1. |
 | `VICTORY_INDIRECT_REST` | off | flag |  |  |  | When one indirect record is oversized, the records after it are also dropped instead of still running. |
@@ -1025,6 +1028,7 @@ translation of shaders.
 | `VICTORY_STEP_PLAN` | off | flag |  | live |  | A submission with no copy among its steps is planned in one pass (`plan_fills`), its fills' lists found by address (perf/steps1). |
 | `VICTORY_STEP_VIEWS` | off | flag |  | live |  | The slots of the card's steps retire the buffers they gave up in batches (perf/steps1). |
 | `VICTORY_STORE_BESIDE` | off | flag |  | live |  | Writes title stores to a second place beside the title memory. |
+| `VICTORY_STORE_READS_UAV` | off | flag | yes |  |  | See the cache key table: `glc` loads and stores of title memory by address and of a table's UAV take a globally coherent handle. |
 | `VICTORY_STREAM_NOTICE` | on (=0 turns off) | flag |  |  |  | Tells the GPU side which pages a storage read wrote so earlier texture uploads are redone. |
 | `VICTORY_STREAM_PRIORITY` | on (=0 turns off) | flag |  |  |  | Raises a below-normal streaming thread to above-normal priority. |
 | `VICTORY_STREAM_REUSE` | on (=0 turns off) | flag |  |  |  | Reuses audio and storage stream buffers instead of making and freeing each time. |

@@ -12,6 +12,14 @@ is not there yet.
 copy of the game. It is not affiliated with or endorsed by the game's developer
 or publisher.
 
+## Status
+
+Playable in the prologue, on one PC (RTX 4060 8 GB), and not yet a finished port: about 10 frames a second rendered (about 20
+shown with frame generation), a first start of several minutes, a picture darker than the console's, and nothing past the
+first store tested on a current build. **To play it, read [docs/PLAYING.md](docs/PLAYING.md)**: requirements, first start,
+controls, DLSS and frame generation, saves, screenshots, known issues, troubleshooting and how to report a problem. The
+sections below are the developer's account of how it got here and are older than that guide in places.
+
 ## Download
 
 Builds are made by GitHub Actions on a Windows runner, started by hand. Two kinds of builds

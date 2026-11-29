@@ -204,6 +204,11 @@ pub(super) struct Front {
     /// the line they were planned against: the list that does them goes in front of the submission's.
     taken: Option<card_steps::Taken>,
     generation: u64,
+    /// The generation of the line when the steps looked at what flights write (every entry, planned or not): an entry parked and
+    /// taken after submissions that went first is judged against it ([`plan::parked_stands`], REVIEW11 S1).
+    read_at: u64,
+    /// It stood parked and the lane took it from there (set by [`take_parked`]).
+    parked: bool,
     /// The calls on the host queue the entry's steps would have made (tiles given to textures), held by the thread that did the
     /// stage and made by the lane at its take, in the order the steps ran ([`ordered`]).
     ordered: Vec<ordered::Job>,
@@ -613,7 +618,9 @@ fn take_parked(runs: &[usize], parts: &[usize], entry: Option<u64>) -> Option<Fr
     let entry = entry?;
     let mut parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
     let at = parked.iter().position(|front| front.entry == entry && same(front, runs, parts))?;
-    Some(parked.remove(at))
+    let mut front = parked.remove(at);
+    front.parked = true;
+    Some(front)
 }
 
 /// Whether work for this entry, lists and parts stands parked: such an entry is not asked of anyone again ([`offer`]).
@@ -714,6 +721,12 @@ impl Front {
     /// The entry the line gave it.
     pub(super) fn entry(&self) -> u64 {
         self.entry
+    }
+
+    /// The line's generation its steps read title memory at, if it stood parked and was taken from there: the lane repairs what the
+    /// submissions that went first wrote since ([`Host::repair_stale`]) when the line is not at it any more.
+    pub(super) fn parked_read_at(&self) -> Option<u64> {
+        self.parked.then_some(self.read_at)
     }
 
     /// The plan for the card the thread made, once, and the generation of the line it is against.
@@ -874,12 +887,15 @@ impl Host {
         // else is done, and not committed until the point of no return below.
         let mut ahead: Option<plan::Planned> = None;
         let mut refused: Option<&'static str> = None;
+        // The line's generation at the look at what flights write: what is registered after it, the steps did not see.
+        let mut read_at = 0;
         // The asking of the submission's own lists begun beside the plan (`VICTORY_STAGE_A_ASK_ASIDE`).
         let aside_wanted = askaside::front_wanted();
         let mut aside = AsideAsking::default();
         {
             let (written, copies) = {
                 let line = line();
+                read_at = line.generation;
                 (line.written.clone(), card_steps::copies(&line))
             };
             if !written.is_empty() {
@@ -1053,6 +1069,21 @@ impl Host {
             }
             STATS[WAITS_OK].fetch_add(1, Ordering::Relaxed);
         }
+        // What this entry declares shaders write, and an entry before it that is still doing its stage declares too: the serial lane
+        // declares them in the order of the line, so this entry waits until those are over (they have their numbers, and nothing of
+        // theirs waits for this one). Before its own number and before the plan is committed, so that a wait that runs out (a thread
+        // that does not answer) gives the entry back to the lane, which does it in the serial order: never goes on (REVIEW11 S2).
+        if !order_after.is_empty() && !window::wait_staged(&order_after) {
+            end(&mut asking);
+            if ahead.is_some() {
+                plan::dropped();
+            }
+            return Err(Declined {
+                why: "the entries before it that declare what it declares did not finish their stage in time (the lane does it)".into(),
+                need,
+                kinds: seen.kinds,
+            });
+        }
         // The plan is committed (the descriptor slots made to show its buffer) only now, where nothing is given back after:
         // if a submission was registered since it was made, it did not know what that one writes, and the submission is
         // given back (the thread of submissions plans it).
@@ -1127,12 +1158,6 @@ impl Host {
         }
         let air = line().written.clone();
         batch.refresh_front_skipping(lists, &parts, Some(&certified));
-        // What this entry declares shaders write, and an entry before it that is still doing its stage declares too: the serial lane
-        // declares them in the order of the line, so this entry's steps wait until those are over (they have their numbers, and
-        // nothing of theirs waits for this one).
-        if !order_after.is_empty() {
-            window::wait_staged(&order_after);
-        }
         // The calls on the host queue that the steps make (tiles given to textures) are the lane's to make at its take.
         let holding = ordered::hold();
         for list in lists {
@@ -1155,6 +1180,8 @@ impl Host {
             placed: std::mem::take(&mut batch.placed),
             taken,
             generation,
+            read_at,
+            parked: false,
             ordered: held,
             spent: false,
         })
@@ -1173,7 +1200,10 @@ impl Host {
         let ranges = ask_spans_skipping(&runs, batch.lean, &front2::Certified::default());
         let mut asking: Option<crate::watch::Standing> = None;
         ask_for_submission(&ranges, &mut asking);
-        let air = line().written.clone();
+        let (air, read_at) = {
+            let line = line();
+            (line.written.clone(), line.generation)
+        };
         batch.refresh_front_skipping(&runs, &front.parts, None);
         // (The calls the first time held are dropped with the front; these are made by the lane at its take.)
         let holding = ordered::hold();
@@ -1197,6 +1227,8 @@ impl Host {
             placed: std::mem::take(&mut batch.placed),
             taken: None,
             generation: 0,
+            read_at,
+            parked: front.parked,
             ordered: held,
             spent: false,
         }
@@ -1331,13 +1363,13 @@ mod tests {
     }
 
     fn made(entry: u64, lists: Vec<usize>) -> Front {
-        Front { lists, parts: Vec::new(), entry, number: BIG + entry, placed: Vec::new(), taken: None, generation: 0, ordered: Vec::new(), spent: false }
+        Front { lists, parts: Vec::new(), entry, number: BIG + entry, placed: Vec::new(), taken: None, generation: 0, read_at: 0, parked: false, ordered: Vec::new(), spent: false }
     }
 
     /// The lists the thread prepared must be those the thread of submissions runs, in the same order and parts.
     #[test]
     fn what_was_prepared_is_for_the_same_lists_in_the_same_parts() {
-        let front = Front { lists: vec![0x10, 0x20, 0x30], parts: vec![2], entry: 1, number: BIG + 5, placed: Vec::new(), taken: None, generation: 0, ordered: Vec::new(), spent: false };
+        let front = Front { lists: vec![0x10, 0x20, 0x30], parts: vec![2], entry: 1, number: BIG + 5, placed: Vec::new(), taken: None, generation: 0, read_at: 0, parked: false, ordered: Vec::new(), spent: false };
         let (a, b, c) = (0x10usize, 0x20usize, 0x30usize);
         assert!(same(&front, &[a, b, c], &[2]));
         assert!(!same(&front, &[a, c, b], &[2]), "another order");
@@ -1373,6 +1405,26 @@ mod tests {
         assert!(take_addresses_with(&[0x40], &[], None, in_line).is_none(), "off the lane's thread nothing is parked for it");
         let own = take_addresses_with(&[0x40], &[], Some(21), in_line).expect("its own entry takes it");
         assert_eq!(own.entry(), 21);
+    }
+
+    /// An entry parked (with no plan too) remembers the line it read at, and says so when the lane takes it from there; one taken at
+    /// its own turn does not (REVIEW11 S1: the lane repairs only what went first).
+    #[test]
+    fn a_parked_entry_says_the_line_it_read_at_and_one_taken_at_its_turn_does_not() {
+        let _serial = serial();
+        let in_line = |_: u64| true;
+        let mut parked = made(51, vec![0x70]);
+        parked.read_at = 1234;
+        park(parked);
+        let mut again = take_addresses_with(&[0x70], &[], Some(51), in_line).expect("its own entry takes it");
+        assert_eq!(again.parked_read_at(), Some(1234));
+        assert!(again.take_plan().is_none(), "it has no plan");
+        let mut straight = made(52, vec![0x80]);
+        straight.read_at = 99;
+        *DONE.lock().unwrap() = Some(straight);
+        let straight = take_addresses_with(&[0x80], &[], Some(52), in_line).expect("what was prepared for these lists");
+        assert_eq!(straight.parked_read_at(), None);
+        assert!(!plan::parked_stands(line().generation.wrapping_sub(1)), "a line that is not where the steps read says so");
     }
 
     /// Work whose entry the line let go of will never be taken: it is dropped, its number given up, so that the mark of finished

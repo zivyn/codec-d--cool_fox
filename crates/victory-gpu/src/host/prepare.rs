@@ -490,12 +490,20 @@ impl Host {
         // The steps given to the card: the thread of stage A planned them with the rest of the stage and the plan stands
         // (`VICTORY_STAGE_A_PLAN`: checked against the line, which must not have had a submission registered since), or they
         // are planned here.
+        // (An entry parked and taken later, with a plan or without, was done against an older line: the flights registered since
+        // may write what its CPU steps read. Never a stop; the steps that read them are done again, `repair_stale`.)
+        let parked_at = staged.as_ref().and_then(front::Front::parked_read_at);
         let planned = staged.as_mut().and_then(front::Front::take_plan);
+        if planned.is_none()
+            && let Some(read_at) = parked_at
+            && !plan::parked_stands(read_at)
+        {
+            self.repair_stale(runs, None, read_at);
+        }
         let own = match planned {
             Some((taken, generation)) => {
-                // (An entry parked and taken later has a plan against an older line: never a stop, `plan::stands`.)
                 if !plan::stands(generation) {
-                    self.repair_stale_plan(runs, &taken);
+                    self.repair_stale(runs, Some(&taken), generation);
                 }
                 Some(taken)
             }

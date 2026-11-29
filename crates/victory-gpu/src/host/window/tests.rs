@@ -1014,6 +1014,25 @@ fn an_entry_waits_for_the_stage_of_the_entries_that_declare_what_it_declares() {
     assert!(w.claim(3, true).expect("entry 2").running.is_empty(), "entry 1 declares nothing");
 }
 
+/// REVIEW11 S2: an entry whose wait for the declaration order runs out is told so (it is given back to the lane, never goes on), and
+/// the time out is counted; one whose entries finish in time goes on.
+#[test]
+fn a_wait_for_the_declaration_order_that_runs_out_says_no_and_is_counted() {
+    let w: Window<u64> = Window::new();
+    w.name(&chain(&[1, 2]));
+    assert_eq!(w.offer_first(1, &[101], &[]), Offer::Front);
+    let decl = foot(&[whole::Access::Decl(cell(4), cell(6))]);
+    // `victory-front` has entry 1's number and has not finished its stage.
+    w.committed(1, &[101], &[], decl, 11);
+    let before = STATS[ORDERED_TIMEOUT].load(Ordering::Relaxed);
+    assert!(!wait_staged_in(&w, &[1], std::time::Duration::from_millis(30)), "entry 1 is still doing its steps: the entry may not go on");
+    assert!(STATS[ORDERED_TIMEOUT].load(Ordering::Relaxed) > before, "the timeout is counted");
+    w.front_done(1);
+    let before = STATS[ORDERED_TIMEOUT].load(Ordering::Relaxed);
+    assert!(wait_staged_in(&w, &[1], std::time::Duration::from_millis(30)), "its stage is over now");
+    assert!(STATS[ORDERED_TIMEOUT].load(Ordering::Relaxed) >= before);
+}
+
 /// The lane does an entry itself and numbers it in the window: the entries after it that declare what it declares wait until the
 /// lane says its steps are over.
 #[test]

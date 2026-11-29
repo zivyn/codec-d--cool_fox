@@ -957,12 +957,9 @@ impl Taken {
         self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
     }
 
-    /// What the CPU steps of `runs` that this plan leaves to the CPU read of `written` (what flights write now) that the plan
-    /// was not made against: a step the plan does not take, and that reads what a flight registered after the plan writes, read
-    /// title bytes the flight has not landed. (REVIEW10: a plan parked with its entry is taken after other submissions went first.)
-    pub(super) fn unplanned(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Unplanned {
-        let (does, steps, _) = does_of(written, runs, false);
-        unplanned_in(&does, &steps, |at| self.steps.contains(at))
+    /// Whether the step at `(list address, place)` is done by this.
+    pub(super) fn takes_at(&self, at: &(usize, usize)) -> bool {
+        self.steps.contains(at)
     }
 
     /// The steps it does, for each of `runs`: their places in the list, in order (a list the submission names twice
@@ -990,7 +987,7 @@ impl Taken {
     }
 }
 
-/// The CPU steps of an entry that read what flights write and that its plan for the card does not take ([`Taken::unplanned`]).
+/// The CPU steps of an entry that read what flights write and that its plan for the card does not take ([`unplanned_of`]).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Unplanned {
     /// What the copies and fills among them read and write: the flights that write it must land before they are done again.
@@ -1008,7 +1005,20 @@ impl Unplanned {
     }
 }
 
-/// [`Taken::unplanned`] for the answers of [`does_of`]: `takes` says whether the plan takes the step at a place.
+/// What the CPU steps of `runs` that a plan for the card does not take (`takes`, by list and place; none for an entry with no
+/// plan) read of `written`: what flights write that the steps were not made against. A step that reads what a flight registered
+/// after the steps were done read title bytes the flight had not landed (REVIEW10: an entry parked, and taken after others).
+pub(super) fn unplanned_of<L: onepass::StepList>(
+    written: &[(usize, usize)],
+    runs: &[L],
+    id: impl Fn(&L) -> usize,
+    takes: impl Fn(&(usize, usize)) -> bool,
+) -> Unplanned {
+    let (does, steps, _) = does_of_in(written, runs, false, id);
+    unplanned_in(&does, &steps, takes)
+}
+
+/// [`unplanned_of`] for the answers of [`does_of`]: `takes` says whether the plan takes the step at a place.
 pub(super) fn unplanned_in(does: &[Does], steps: &[(usize, usize)], takes: impl Fn(&(usize, usize)) -> bool) -> Unplanned {
     let mut out = Unplanned::default();
     for (d, at) in does.iter().zip(steps) {

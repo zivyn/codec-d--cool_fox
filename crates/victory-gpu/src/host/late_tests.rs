@@ -210,3 +210,27 @@ fn ranges_touch_where_they_overlap() {
     }
     assert!(!touches(&[], 0, usize::MAX));
 }
+
+/// What a submission registered declared written is remembered after its flight has landed (an entry prepared before it read the
+/// bytes before they landed, REVIEW11 S1): `written_since` says it, and says nothing is known when the line forgot some of what it
+/// is asked about.
+#[test]
+fn what_registrations_wrote_is_remembered_after_they_landed() {
+    let mut line = Line::new();
+    let before = line.generation;
+    let id = line.register_pending(vec![(10, 20)]);
+    let second = line.register_pending(vec![(15, 30), (100, 110)]);
+    line.clear_pending(id);
+    line.clear_pending(second);
+    assert!(line.written.is_empty(), "both landed: nothing is in the air");
+    assert_eq!(line.written_since(before), Some(vec![(10, 30), (100, 110)]));
+    assert_eq!(line.written_since(before + 1), Some(vec![(15, 30), (100, 110)]), "only what was registered after that generation");
+    assert_eq!(line.written_since(line.generation), Some(Vec::new()));
+    // The line keeps the newest registrations; asked about a generation before one it let go of, it says it does not know.
+    for n in 0..700usize {
+        let id = line.register_pending(vec![(1000 + n * 10, 1005 + n * 10)]);
+        line.clear_pending(id);
+    }
+    assert_eq!(line.written_since(before), None, "the first registrations are not remembered any more");
+    assert!(line.written_since(line.generation - 10).is_some_and(|ranges| ranges.len() == 10));
+}

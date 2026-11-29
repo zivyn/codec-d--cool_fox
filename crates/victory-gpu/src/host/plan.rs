@@ -34,8 +34,8 @@
 //!    submissions that wait for their number wait until stage A is taken, `front::lock_quiet`), so a mismatch is not
 //!    expected. Before the commit it gives the submission back (the lane plans it, counted as "redone"); after it the steps
 //!    are done and cannot be undone. An entry parked (the lane sent another first) and taken later meets a changed line:
-//!    never a stop (REVIEW10, S9-PICK): [`Host::repair_stale_plan`] waits for the flights that write what the plan's CPU steps
-//!    read and does those copies and fills again.
+//!    never a stop (REVIEW10, S9-PICK): [`Host::repair_stale`] waits for the flights that write what the plan's CPU steps read
+//!    and does those copies and fills again (the same for an entry parked with no plan, REVIEW11 S1).
 //! 5. **Ownership of upload memory.** The fills the thread does write the destination of each `Step::Fill`, which is memory
 //!    of its list's own scratch chunks or upload buffers (`HostList::scratch`, `upload`), held by the list until it is
 //!    reset after its last execution and taken by no other list; the title's submissions after it are other lists with
@@ -93,8 +93,8 @@ pub(super) fn agrees(planned_at: u64, now: u64) -> bool {
 /// nothing, plans refused, plans given up before the commit because another submission was registered (redone by the
 /// thread of submissions), plans made and given up for another reason, the microseconds the thread planned, plans the
 /// thread of submissions took over.
-static STATS: [std::sync::atomic::AtomicU64; 12] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+static STATS: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 const PLANNED: usize = 0;
 const NOT_BLOCKED: usize = 1;
 const NOTHING: usize = 2;
@@ -109,6 +109,12 @@ const STALE: usize = 8;
 const STALE_COVERED: usize = 9;
 const STALE_REDONE: usize = 10;
 const STALE_STUCK: usize = 11;
+/// The same for entries parked without a plan (REVIEW11 S1): taken after the line moved on, still covered, copies and fills done
+/// again, reads that cannot be done again.
+const PARKED: usize = 12;
+const PARKED_COVERED: usize = 13;
+const PARKED_REDONE: usize = 14;
+const PARKED_STUCK: usize = 15;
 
 /// The reasons plans were refused, with how many times.
 static WHY: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
@@ -128,7 +134,7 @@ pub(super) fn dropped() {
 ///
 /// It is not when another submission was registered since: the entry was parked (the lane sent another first) and comes
 /// later (REVIEW10, S9-PICK: the process stopped here). The plan is committed and the steps it leaves to the CPU are done, so
-/// neither can be dropped: [`Host::repair_stale_plan`] finds what the newer flights write that those steps read, and does that
+/// neither can be dropped: [`Host::repair_stale`] finds what the newer flights write that those steps read, and does that
 /// again on the lane.
 pub(super) fn stands(planned_at: u64) -> bool {
     let now = line().generation;
@@ -137,32 +143,86 @@ pub(super) fn stands(planned_at: u64) -> bool {
     agrees
 }
 
+/// An entry parked WITHOUT a plan is taken (the lane sent others first): whether the line is where it was when its steps read
+/// title memory (`read_at`, the line's generation then). If not, the same repair as for a plan runs ([`Host::repair_stale`],
+/// REVIEW11 S1), and it is counted.
+pub(super) fn parked_stands(read_at: u64) -> bool {
+    let agrees = agrees(read_at, line().generation);
+    if !agrees {
+        STATS[PARKED].fetch_add(1, Ordering::Relaxed);
+    }
+    agrees
+}
+
+/// What the lane does when an entry is taken after the line moved on, over the CPU steps of `runs` (`id`: the number a list goes
+/// by; `takes`: whether a plan for the card takes the step at a list and place, never when there is none).
+///
+/// `since` is what the submissions registered since the entry read title memory declared written (`None`: the line does not
+/// remember all of them, everything is taken as written). A CPU copy or fill that reads or writes it read bytes a flight had not
+/// landed: `wait` is told the ranges and returns when the flights that write them have landed, and then the copies and fills the
+/// plan does not take are done again, in order, over what is there. Returns what the steps left: nothing means the steps read
+/// nothing that was written since.
+fn repair_in<L: onepass::StepList>(
+    runs: &[L],
+    id: impl Fn(&L) -> usize,
+    takes: impl Fn(&(usize, usize)) -> bool,
+    since: Option<Vec<(usize, usize)>>,
+    wait: impl FnOnce(&[(usize, usize)]),
+) -> card_steps::Unplanned {
+    let written = since.unwrap_or_else(|| vec![(0, EVERYTHING)]);
+    if written.is_empty() {
+        return card_steps::Unplanned::default();
+    }
+    let left = card_steps::unplanned_of(&written, runs, &id, &takes);
+    if left.redo != 0 {
+        wait(&left.ranges);
+        let mut batch = Batch::new(lean_steps());
+        for list in runs {
+            let at = id(list);
+            list.steps(|all| redo_steps(all, &mut batch, |i| takes(&(at, i))));
+        }
+        batch.fill();
+    }
+    left
+}
+
+/// The end of the addresses the title can use (and more): what `since` stands for when the line forgot something.
+const EVERYTHING: usize = 1 << 48;
+
 impl Host {
-    /// A plan whose line has moved on since it was made is taken (see [`stands`]): what its entry's CPU steps read of what flights
-    /// write now, which the plan was not made against, was read before those flights landed. The lane waits for the flights that
-    /// write it (the wait it would have made for a submission without a plan) and does the copies and fills the plan does not take
-    /// again over what has landed. Reads that cannot be done again (a texture, a plane) are counted and said once in a while.
-    pub(super) fn repair_stale_plan(&self, runs: &[&HostList], taken: &card_steps::Taken) {
-        let written = line().written.clone();
-        let left = taken.unplanned(&written, runs);
+    /// An entry whose steps read title memory when the line was at generation `since` is taken after the line moved on (it was
+    /// parked, with a plan for the card or without): what its CPU steps read of what flights registered since write, which the
+    /// steps were not made against (flights that landed in between included: [`Line::written_since`]), was read before the
+    /// flights landed. The lane waits for the flights that write it (the wait it would have made for a submission without a plan)
+    /// and does the copies and fills the plan does not take (all of them, with no plan) again over what has landed. Reads that
+    /// cannot be done again (a texture, a plane) are counted and said once in a while.
+    pub(super) fn repair_stale(&self, runs: &[&HostList], taken: Option<&card_steps::Taken>, since: u64) {
+        let written = line().written_since(since);
+        let [covered, redone, stuck] = if taken.is_some() {
+            [STALE_COVERED, STALE_REDONE, STALE_STUCK]
+        } else {
+            [PARKED_COVERED, PARKED_REDONE, PARKED_STUCK]
+        };
+        let left = repair_in(
+            runs,
+            |list| std::ptr::from_ref::<HostList>(*list) as usize,
+            |at| taken.is_some_and(|taken| taken.takes_at(at)),
+            written,
+            |ranges| relay_wait(WHY_READ, |line| !ranges.iter().any(|&(from, to)| touches(&line.written, from, to))),
+        );
         if left.is_empty() {
-            STATS[STALE_COVERED].fetch_add(1, Ordering::Relaxed);
+            STATS[covered].fetch_add(1, Ordering::Relaxed);
             return;
         }
         if left.redo != 0 {
-            relay_wait(WHY_READ, |line| !left.ranges.iter().any(|&(from, to)| touches(&line.written, from, to)));
-            let mut batch = Batch::new(lean_steps());
-            for list in runs {
-                list.redo_copies(&mut batch, |i| taken.takes(list, i));
-            }
-            batch.fill();
-            STATS[STALE_REDONE].fetch_add(1, Ordering::Relaxed);
+            STATS[redone].fetch_add(1, Ordering::Relaxed);
         }
         if left.stuck != 0 {
-            let n = STATS[STALE_STUCK].fetch_add(left.stuck as u64, Ordering::Relaxed);
+            let n = STATS[stuck].fetch_add(left.stuck as u64, Ordering::Relaxed);
             if n < 8 || n.is_power_of_two() {
                 tracing::warn!(
-                    "stage A planned the steps for the card against a line that has changed since (the entry was parked) and {} reads of title memory that flights write now (a texture, a plane) were done before those flights landed: kept",
+                    "stage A did the steps of an entry that was parked ({}) against a line that has changed since and {} reads of title memory that flights write now (a texture, a plane) were done before those flights landed: kept",
+                    if taken.is_some() { "with a plan for the card" } else { "without one" },
                     left.stuck
                 );
             }
@@ -170,30 +230,27 @@ impl Host {
     }
 }
 
-impl HostList {
-    /// Does again the buffer copies and fills of the list that a plan for the card does not take (`taken`, by place), over the
-    /// title memory as it is now, in the order of the list.
-    fn redo_copies(&self, batch: &mut Batch, taken: impl Fn(usize) -> bool) {
-        let deferred = self.deferred();
-        for (i, step) in deferred.copies.iter().enumerate() {
-            match *step {
-                Step::Copy(dst, src, len) if !taken(i) => {
-                    batch.fill();
-                    copy_mapped(dst as *mut u8, src as *const u8, len, true);
-                    crate::watch::wrote(dst, len);
-                    if send::own() {
-                        crate::shadow::send_copied(dst, len);
-                    }
+/// Does again the buffer copies and fills among `steps` that a plan for the card does not take (`taken`, by place), over the
+/// title memory as it is now, in the order of the list.
+fn redo_steps(steps: &[Step], batch: &mut Batch, taken: impl Fn(usize) -> bool) {
+    for (i, step) in steps.iter().enumerate() {
+        match *step {
+            Step::Copy(dst, src, len) if !taken(i) => {
+                batch.fill();
+                copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                crate::watch::wrote(dst, len);
+                if send::own() {
+                    crate::shadow::send_copied(dst, len);
                 }
-                Step::Fill(dst, src, len, _) if !taken(i) => {
-                    if wide_fills() {
-                        batch.fills.push((dst, src, len));
-                    } else {
-                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                    }
-                }
-                _ => {}
             }
+            Step::Fill(dst, src, len, _) if !taken(i) => {
+                if wide_fills() {
+                    batch.fills.push((dst, src, len));
+                } else {
+                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -306,7 +363,7 @@ pub(super) fn frame_line(frames: f64) {
         .map(|(text, n)| format!("{:.2} {text}", *n as f64 / frames))
         .collect();
     tracing::info!(
-        "stage A plans the steps for the card on its thread (VICTORY_STAGE_A_PLAN), per frame: {:.2} planned, {:.2} taken by the thread of submissions, {:.2} found nothing in the way any more, {:.2} found nothing to take, {:.2} refused [{}], {:.2} planned and given up for another reason, {:.2} planned against a line that had changed (redone by the thread of submissions); the thread planned {:.1} ms; {:.2} plans taken after the line moved on (parked entries): {:.2} still covered every read, {:.2} had copies and fills done again, {:.2} reads that cannot be done again",
+        "stage A plans the steps for the card on its thread (VICTORY_STAGE_A_PLAN), per frame: {:.2} planned, {:.2} taken by the thread of submissions, {:.2} found nothing in the way any more, {:.2} found nothing to take, {:.2} refused [{}], {:.2} planned and given up for another reason, {:.2} planned against a line that had changed (redone by the thread of submissions); the thread planned {:.1} ms; {:.2} plans taken after the line moved on (parked entries): {:.2} still covered every read, {:.2} had copies and fills done again, {:.2} reads that cannot be done again; {:.2} entries parked with no plan taken after the line moved on: {:.2} still covered, {:.2} had copies and fills done again, {:.2} reads that cannot be done again",
         s[PLANNED] / frames,
         s[TAKEN] / frames,
         s[NOT_BLOCKED] / frames,
@@ -319,7 +376,11 @@ pub(super) fn frame_line(frames: f64) {
         s[STALE] / frames,
         s[STALE_COVERED] / frames,
         s[STALE_REDONE] / frames,
-        s[STALE_STUCK] / frames
+        s[STALE_STUCK] / frames,
+        s[PARKED] / frames,
+        s[PARKED_COVERED] / frames,
+        s[PARKED_REDONE] / frames,
+        s[PARKED_STUCK] / frames
     );
 }
 
@@ -353,6 +414,58 @@ mod tests {
         // A plan made against the line as it stands now is not stale.
         let now = line().generation;
         assert!(stands(now) || line().generation != now, "the same generation stands unless another test registered in between");
+    }
+
+    /// What a CPU copy or fill read of title memory is done again, after the flights registered since have landed, when the line
+    /// moved on since the entry's steps ran (REVIEW11 S1, an entry parked with no plan): the bytes in the list's memory are the
+    /// ones the serial lane makes, which reads them after the flights landed. A flight that writes other bytes changes nothing.
+    #[test]
+    fn a_parked_entry_with_no_plan_has_the_copies_that_read_what_flights_wrote_since_done_again() {
+        use onepass::StepList;
+        let mut title = vec![1u8; 64];
+        let mut other = vec![7u8; 64];
+        let (mut upload, mut other_upload) = (vec![0u8; 64], vec![0u8; 64]);
+        let (title_at, other_at) = (title.as_mut_ptr() as usize, other.as_mut_ptr() as usize);
+        let steps = vec![Step::Copy(upload.as_mut_ptr() as usize, title_at, 64), Step::Fill(other_upload.as_mut_ptr() as usize, other_at, 64, None)];
+        let runs = [steps];
+        let id = |_: &Vec<Step>| 1usize;
+        // The steps ran (stage A), and the entry was parked.
+        let mut batch = Batch::new(lean_steps());
+        runs[0].steps(|all| redo_steps(all, &mut batch, |_| false));
+        batch.fill();
+        assert_eq!((upload[0], other_upload[0]), (1, 7));
+        let read_at = line().generation;
+        // The lane sent others first: one writes what the copy reads, and it lands before this entry is taken.
+        let flight = line().register_pending_with(vec![(title_at, title_at + 64)], Vec::new());
+        let landed = std::cell::Cell::new(Vec::new());
+        let left = repair_in(&runs, id, |_| false, line().written_since(read_at), |ranges| {
+            landed.set(ranges.to_vec());
+            // (The flight lands: its bytes are in title memory.)
+            title.fill(9);
+        });
+        line().clear_pending(flight);
+        assert_eq!((left.redo, left.stuck), (1, 0), "only the copy reads what was written");
+        assert!(landed.take().iter().any(|&(from, to)| from <= title_at && title_at < to), "it waited for the flight that writes it");
+        assert!(upload.iter().all(|&b| b == 9), "the copy made again over what landed: the serial lane's bytes");
+        assert!(other_upload.iter().all(|&b| b == 7), "the fill of other bytes comes out the same");
+        // A flight that writes something else: the steps are still right, nothing is waited for or redone.
+        let mut elsewhere = vec![0u8; 64];
+        let read_at = line().generation;
+        let flight = line().register_pending_with(vec![(elsewhere.as_mut_ptr() as usize, elsewhere.as_mut_ptr() as usize + 64)], Vec::new());
+        title.fill(5);
+        let left = repair_in(&runs, id, |_| false, line().written_since(read_at), |_| panic!("nothing it reads is written"));
+        line().clear_pending(flight);
+        assert!(left.is_empty());
+        assert!(upload.iter().all(|&b| b == 9), "not touched");
+        // The line forgot what was registered: everything is taken as written, and the copy is made again.
+        let left = repair_in(&runs, id, |_| false, None, |_| {});
+        assert_eq!(left.redo, 2, "the copy and the fill");
+        assert!(upload.iter().all(|&b| b == 5));
+        // What the plan for the card takes is not done by the CPU again.
+        title.fill(3);
+        let left = repair_in(&runs, id, |at| *at == (1, 0), None, |_| {});
+        assert_eq!(left.redo, 1, "the fill");
+        assert!(upload.iter().all(|&b| b == 5));
     }
 
     /// A plan stands against the generation it was made against and no other; the line counts what is registered, and a

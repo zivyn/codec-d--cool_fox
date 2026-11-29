@@ -1082,24 +1082,32 @@ fn gave_back(why: &str) {
     }
 }
 
-/// How long an entry waits, after its number, for an entry before it that declares what it declares to finish its stage. (A thread
-/// that does not answer is not waited for for ever: past this the entry declares anyway and the time is counted.)
+/// How long an entry waits, before its number, for an entry before it that declares what it declares to finish its stage. (A thread
+/// that does not answer is not waited for for ever: past this the entry is given back to the lane, which declares in the serial
+/// order, REVIEW11 S2. A timeout is a hung thread, not a slow one: it is said and counted, and the pilot stops on it.)
 const ORDER_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// An entry that has its number waits until the stage of each of `entries` is over: what both declare is declared in the order of
-/// the line, as the serial lane does. The entries are before it in the chain and have their numbers: nothing they do waits for it.
-pub(super) fn wait_staged(entries: &[u64]) {
-    let (ok, ns) = WINDOW.wait_staged_within(entries, ORDER_LIMIT);
+/// An entry waits until the stage of each of `entries` is over: what both declare is declared in the order of the line, as the
+/// serial lane does. The entries are before it in the chain and have their numbers: nothing they do waits for it. Whether they are
+/// over; if not (the wait ran out) the entry must be given back to the lane, never go on.
+pub(super) fn wait_staged(entries: &[u64]) -> bool {
+    wait_staged_in(&WINDOW, entries, ORDER_LIMIT)
+}
+
+/// [`wait_staged`] in `window`, for at most `most`.
+fn wait_staged_in<F>(window: &Window<F>, entries: &[u64], most: std::time::Duration) -> bool {
+    let (ok, ns) = window.wait_staged_within(entries, most);
     STATS[ORDERED_WAITS].fetch_add(1, Ordering::Relaxed);
     STATS[ORDERED_US].fetch_add(ns / 1000, Ordering::Relaxed);
     if !ok {
         STATS[ORDERED_TIMEOUT].fetch_add(1, Ordering::Relaxed);
         tracing::warn!(
-            "an entry of the window waited {} ms for the stage of entries {:?} (which declare what it declares) and went on: the declarations are not in the order of the line",
+            "S10-STOP: an entry of the window waited {} ms for the stage of entries {:?} (which declare what it declares) and gave up: the entry is given back to the lane",
             ns / 1_000_000,
             entries
         );
     }
+    ok
 }
 
 /// `victory-front` finished the stage of `entry` (or the lane, for an entry it did itself: [`lane_numbered`]).
@@ -1196,7 +1204,7 @@ pub(super) fn frame_line(frames: f64) {
     let (done, back, unclaimed) = (s[DONE], s[GAVE_BACK], s[UNCLAIMED]);
     let all = done + back + unclaimed;
     tracing::info!(
-        "stage A, the window, why entries were not done by it (VICTORY_STAGE_A_WHOLE_GPU={}, VICTORY_STAGE_A_GPU_RANGES={}), per frame: {:.2} done, {:.2} given back by class [{}], {:.2} never claimed before the lane's turn (the depth was full or the chain waited for a number); share done by the window {:.0} %; {:.2} entries declared after an entry before them that declares the same (waited {:.2} ms, {:.2} times the wait ran out)",
+        "stage A, the window, why entries were not done by it (VICTORY_STAGE_A_WHOLE_GPU={}, VICTORY_STAGE_A_GPU_RANGES={}), per frame: {:.2} done, {:.2} given back by class [{}], {:.2} never claimed before the lane's turn (the depth was full or the chain waited for a number); share done by the window {:.0} %; {:.2} entries declared after an entry before them that declares the same (waited {:.2} ms, {:.2} times the wait ran out and the entry was given back to the lane: must be 0)",
         u8::from(whole::gpu_allowed()),
         u8::from(whole::gpu_ranges_on()),
         done / frames,

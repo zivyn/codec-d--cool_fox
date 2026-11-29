@@ -2774,7 +2774,15 @@ struct Line {
     /// the card is against the line as this number says, and stands only while it is the same (a submission registered
     /// since writes what the plan did not know of).
     generation: u64,
+    /// What the registrations since declared written, by the generation each made, the newest last: a flight that was registered
+    /// and has landed since is not in `written` any more, and what an entry prepared before it read is stale all the same
+    /// ([`Line::written_since`]). At most [`RECENT_MOST`]; `recent_lost` is the newest generation let go of.
+    recent: Vec<(u64, Vec<(usize, usize)>)>,
+    recent_lost: u64,
 }
+
+/// The registrations [`Line::recent`] keeps.
+const RECENT_MOST: usize = 256;
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
 // into; touched under the lock.
@@ -2796,7 +2804,20 @@ impl Line {
             pending_copies: Vec::new(),
             pending_next: 0,
             generation: 0,
+            recent: Vec::new(),
+            recent_lost: 0,
         }
+    }
+
+    /// What the submissions registered after generation `generation` declared written, flights that have landed since too (merged),
+    /// or none when the line no longer remembers all of them (then the caller takes everything as written).
+    pub(super) fn written_since(&self, generation: u64) -> Option<Vec<(usize, usize)>> {
+        if self.recent_lost > generation {
+            return None;
+        }
+        let mut out = Vec::new();
+        join_ranges(&mut out, self.recent.iter().filter(|r| r.0 > generation).flat_map(|r| r.1.iter().copied()));
+        Some(out)
     }
 
     /// Declares `ranges` written by a submission being prepared: they are in
@@ -2810,6 +2831,14 @@ impl Line {
     fn register_pending_with(&mut self, ranges: Vec<(usize, usize)>, copies: Vec<card_steps::Writer>) -> u64 {
         self.pending_next += 1;
         self.generation += 1;
+        if !ranges.is_empty() {
+            self.recent.push((self.generation, ranges.clone()));
+            if self.recent.len() > 2 * RECENT_MOST {
+                let cut = self.recent.len() - RECENT_MOST;
+                self.recent_lost = self.recent[cut - 1].0;
+                self.recent.drain(..cut);
+            }
+        }
         join_ranges(&mut self.written, ranges.iter().copied());
         self.pending.push((self.pending_next, ranges));
         if !copies.is_empty() {

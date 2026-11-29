@@ -1182,6 +1182,8 @@ fn own_landed_pages_lose_no_write_of_the_title_whatever_the_interleaving() {
     let (at, held_at) = (memory.at, held.as_ptr() as usize);
     let locks: Vec<Mutex<()>> = (0..BLOCKS).map(|_| Mutex::new(())).collect();
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    // (What this test counts of its own: pages told held, and pages found different. Other tests add to the same counts.)
+    let own_before = OWN.each_ref().map(|o| o.load(Ordering::Relaxed));
     for episode in 0..300u32 {
         // What the card holds: the copy's bytes with new dwords (the third of every four) in some pages.
         let mut now = held.clone();
@@ -1259,4 +1261,6 @@ fn own_landed_pages_lose_no_write_of_the_title_whatever_the_interleaving() {
             );
         }
     }
+    let own_after = OWN.each_ref().map(|o| o.load(Ordering::Relaxed));
+    assert!(own_after[0] > own_before[0], "no block was ever told held: the test did not reach the skip it tests ({own_before:?} -> {own_after:?})");
 }

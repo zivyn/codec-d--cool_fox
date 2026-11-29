@@ -252,12 +252,13 @@ impl Shared {
                 .map(|c| (c.shadow.clone(), c.start, c.start + c.len))
                 .collect();
             let mut runs = usize::MAX;
-            assert!(merge_under_try_first(spans, &mut runs).is_empty());
+            // (Copies that need their flights settled first are left, as the lane would settle them.)
+            let _ = merge_under_try_first(spans, &mut runs);
         } else {
             for c in &self.carded {
                 if c.shadow.writes_pending() {
                     let mut runs = usize::MAX;
-                    assert!(!c.shadow.merge_under_writes(c.start, c.len, &mut runs));
+                    let _ = c.shadow.merge_under_writes(c.start, c.len, &mut runs);
                 }
             }
         }

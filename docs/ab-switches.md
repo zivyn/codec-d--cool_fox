@@ -442,10 +442,29 @@ One live switch, `VICTORY_GUARD_HOT=<ms>` (`ab/registry.rs`, a number; the A pha
 
 ## What integ/validation-36 adds to the A/B (2026-11-29)
 
-integ/validation-35 (9eff7e71e, with 35b) plus, all `--no-ff`, in this order: tools/crit1 (220e40eee), perf/lane6 (b86366625), perf/title1 (fa68b6e2f), perf/gpu6 (c1f0f5461, with gpu5), perf/vram3 (0f0e1bee7), fix/hang1-vram (894f0036b), perf/cold3 (221724418), perf/ind6 (bad700d07, with ind5), fix/flaky4 (064821b68), fix/flaky5 (840769fcd) and feat/rt3 (290fb3089).
+integ/validation-35 (9eff7e71e, with 35b) plus, all `--no-ff`, in this order: tools/crit1 (220e40eee), perf/lane6 (b86366625), perf/title1 (fa68b6e2f), perf/gpu6 (c1f0f5461, with gpu5), perf/vram3 (0f0e1bee7), fix/hang1-vram (894f0036b), perf/cold3 (221724418), perf/ind6 (bad700d07, with ind5), fix/flaky4 (064821b68), fix/flaky5 (840769fcd), feat/rt3 (290fb3089) and perf/heap4 (a77b346de, merged last: the tree is the same as after ind6, which is where the coordinator asked for it).
 
-`ab/registry.rs` has **138 entries** (main's 130 plus `VICTORY_BVH_LAZY`, `VICTORY_EPOCH_TARGETED`, `VICTORY_GUARD_HOT`, `VICTORY_HEAT`, `VICTORY_PLACED_PARTIAL`, `VICTORY_PRESENT_ASIDE`, `VICTORY_SPARSE_TABLES`, `VICTORY_SWEEP_FORCE_MS`; no repeats, sorted). `VICTORY_RT_RESOLVE` changed kind from `OnByDefault` to `Flag` (perf/cold3: it follows the BVH builder, off without it).
+`ab/registry.rs` has **140 entries** (main's 130 plus `VICTORY_BVH_LAZY`, `VICTORY_DYNAMIC_CHUNK`, `VICTORY_REMAKE_NAMED`, `VICTORY_EPOCH_TARGETED`, `VICTORY_GUARD_HOT`, `VICTORY_HEAT`, `VICTORY_PLACED_PARTIAL`, `VICTORY_PRESENT_ASIDE`, `VICTORY_SPARSE_TABLES`, `VICTORY_SWEEP_FORCE_MS`; no repeats, sorted). `VICTORY_RT_RESOLVE` changed kind from `OnByDefault` to `Flag` (perf/cold3: it follows the BVH builder, off without it).
 
 Semantic merges: `syncshim.rs` (crit1 stamps the wait hooks with `crit::now`/`crit::wait_end`, title1 times them with `titlestat::timed`/`blocking`; every hook does both, crit outside, titlestat inside, and `wanted()` is on for either), `host/place.rs` tests (lane6's cover tests and rt3's `copy_ordered` test both kept) and `host.rs` (`present_aside` and rt3's `copy_ordered`/`enhanced_barriers` re-export).
 
+**SPARSE_TABLES (ind5/ind6) and REMAKE_NAMED (heap4) compose, by group** (`State::tables` in `draw.rs`): both make only the entries a program names, in a table made afresh. A group the translator's `HostShader::sparse` note covers, with `VICTORY_SPARSE_TABLES=1`, is made sparse by ind6's rule (`named_only`: key from `RecordHash::of_named` with `sparse::KEY` in the span, fill of `by_descriptor`). `remake_only` (heap4's rule: `VICTORY_REMAKE_NAMED`, key xor `named_hash`, fill of the entries `entry_by` names) applies only to a group that is not sparse, so a group is never made by both and with either switch off the code does what its own branch did. `VICTORY_DYNAMIC_CHUNK` is independent (it only changes where the slots of a fresh table come from; the key and the list's `fresh_tables` note, which is ind5's `TableStamp`, are as before). Not run on a GPU: CI has the synthetic tests of both.
+
 Defaults that move against integ/validation-35b: `VICTORY_ROOM_BOUND` on (fix/hang1-vram), `VICTORY_RT_RESOLVE` follows the builder (off), `VICTORY_RESOLVE_ASYNC` and `VICTORY_PIPELINE_NOW_FIRST` on, `VICTORY_PIPELINE_AHEAD` and `VICTORY_PIPELINE_WIDE` automatic (perf/cold3, group `VICTORY_COLD_START`). Everything else of the new branches is off. `VICTORY_BAKE_ROOM_PERCENT` stays 0.
+
+## What perf/heap4 adds to the A/B (2026-11-28)
+
+Two live switches, both off by default (name them `=<n>` / `=1` in the A/B: A is the old code), and a counter that is on.
+- `VICTORY_DYNAMIC_CHUNK=<slots>` (`draw/chunk.rs`, `State::tables`): a list takes a run of dynamic slots for several of its tables and hands
+  them out of it; the run is the entry of `State::dynamic`, so it is given back whole, with its unused end, when the list has run. A flip at any
+  instant is safe: a list goes on handing out of the run it has and the next run is taken by the new size (0 takes the table's own slots as
+  before); runs are taken only while more than an eighth of the dynamic slots are free (`HostHeap::dynamic_roomy`), so the unused ends cannot
+  starve a list of exact slots. Tests: `draw::chunk::tests` (tables out of one run do not overlap or leave it, the heap is asked once a run; a
+  big table, another heap and a full heap take their own slots; the size parse).
+- `VICTORY_REMAKE_NAMED=1|2` (`State::tables`): a table made afresh for a program that reads it by the descriptors it names alone (no
+  `RootIndexedView`, no overlay, no index it selects) makes only those slots (the gaps below its highest named descriptor are left as they were)
+  and the table's key says which were named, so another program's draw finds its own table, not this one. 1: the tables that reach past the
+  host's slots only; 2: every table made afresh. Tests: `a_table_made_for_named_descriptors_is_told_from_one_made_for_others`.
+- `VICTORY_REMAKE_PROFILE=1` (read once, not live): the tables read in place are timed too. The `title view heap remakes` line (with
+  `title view heap use`) always says how many tables reached past the host's slots, how many slots they made and how many the program names,
+  and where their time went (key and cache, tables found made before, finding slots, making and copying).

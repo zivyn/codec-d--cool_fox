@@ -94,6 +94,12 @@ in that order of size:
   more (tier 3 or not), so no mapping of the title's 1,245,184 slots is direct on it. The line also says the
   ms of all threads spent making those tables (`remake_ms`): the most a block-window mapping of the ring could
   save the draws, since the ring's records are new every frame and would still be mirrored once.
+  Priced on integ/validation-35 (two runs of 466 and 517 s: 37,083 and 43,673 ms of all threads, ~8-9 ms a frame,
+  ~15 us a table of 7.9 slots, about 2 us a slot): a slot's time is the view made for its record (`make_listed` 2.0 us,
+  of which the driver's `Create*View` 1.6 us), which a mapping in place pays too for every new record; what a mapping
+  saves is the key (0.1 us), the dynamic search (1.3 us a table) and the copy, about a sixth of it. So the block-window
+  mapping was not built; `VICTORY_DYNAMIC_CHUNK` takes the search out for every table made afresh (8,100 a frame) and
+  `VICTORY_REMAKE_NAMED` leaves the gaps of the table unmade, both off until the pilot's A/B.
 
 ## Measured and not worth it
 

@@ -2629,6 +2629,20 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    landed_beside_resetting(pages, spans, &[])
+}
+
+/// [`landed_beside`], and the kernel's write watch of the 4 KiB pages `reset` (by number, in order, each once) taken
+/// off them (`VICTORY_LAND_UNWATCH`: pages a landing wrote through the title's own address, which the kernel counts as
+/// written): inside the same hold of the journal as the number is taken from, and before it.
+///
+/// Why there. An asking that read the kernel's bits after the reset and before the note would be numbered below the
+/// note's number, and a write of the title's that it found (made after the reset) would then look older than the copy
+/// that is told it holds the page from that number on: lost. Numbers are taken under the journal, after the kernel is
+/// read, so an asking that reads the bits after the reset below can only take its number after this hold, above ours;
+/// one that read them before has the landing's own bits and the title's older writes, which are above the copy's
+/// number too, and the copy takes them again.
+pub(crate) fn landed_beside_resetting(pages: &[usize], spans: &[(usize, usize)], reset: &[usize]) -> (u64, Vec<(usize, u64)>) {
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
@@ -2648,6 +2662,9 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     }
     {
         let mut j = journal_mut();
+        for run in reset.chunk_by(|a, b| a + 1 == *b) {
+            kernel_reset(run[0] * KERNEL_PAGE, run.len() * KERNEL_PAGE);
+        }
         let now = next_asking();
         noted = now;
         let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(spans.len());

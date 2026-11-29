@@ -5436,9 +5436,19 @@ impl Shadow {
             // such a merge and compared after it would take the card's
             // bytes for the title's.
             let locking = std::time::Instant::now();
-            let Some((merging, mut before)) = self.merge_locks(locks) else {
-                // Not counted: the range is looked at again by the call that follows.
-                return Merged::Busy;
+            // (What is owed in the range is landed outside the locks, as `copy_stale` does: see `try_hold_for_keeping`.)
+            let mut tries = 0u8;
+            let (merging, mut before) = loop {
+                let Some(held) = self.merge_locks(locks) else {
+                    // Not counted: the range is looked at again by the call that follows.
+                    return Merged::Busy;
+                };
+                tries += 1;
+                if tries > 3 || !crate::land::owed::owed_in(a, e - a) {
+                    break held;
+                }
+                drop(held);
+                crate::land::owed::land_range(a, e - a);
             };
             UNDER[0].fetch_add(1, Ordering::Relaxed);
             UNDER[1].fetch_add((e - a) as u64, Ordering::Relaxed);
@@ -6328,7 +6338,21 @@ impl Shadow {
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], mode: u8) -> usize {
         let base = self.start as usize / PAGE;
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        // What is owed over the range is landed before the stamps are held, and looked at again once they are: the
+        // pieces a landing keeps are guarded only while nobody holds them (`try_hold_for_keeping`), so a guard that
+        // is not there now is not there while this thread reads title memory under them, where touching one would
+        // land the piece from inside the lock.
+        // (A few times only: a unit that another thread is landing and this one may not wait for stays owed.)
+        let mut tries = 0u8;
+        let mut copied = loop {
+            let held = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            tries += 1;
+            if tries > 3 || !crate::land::owed::owed_in(from, to - from) {
+                break held;
+            }
+            drop(held);
+            crate::land::owed::land_range(from, to - from);
+        };
         // The pages the ledger holds in the range (the shadow check, `VICTORY_PAGE_REFRESH=1`), and the entries a page
         // taken removes (`settles`, with the copy's lock held).
         let held = if mode == 1 { crate::pagedrive::written(&self.ledger, from, to) } else { Vec::new() };

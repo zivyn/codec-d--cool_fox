@@ -1021,3 +1021,246 @@ fn bench_landing(memory: Memory, every_kernel: bool) {
         println!("land_merge_bench: {memory:?} floor, the card's bytes copied over title memory on one thread: {best:.1} ms, {:.2} GB/s", bytes as f64 / best / 1e6);
     }
 }
+
+/// Memory the kernel watches (a private allocation), 64 KiB aligned.
+struct Watched {
+    at: usize,
+    len: usize,
+}
+
+impl Watched {
+    fn new(len: usize) -> Watched {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: memory of ours, released when it is dropped.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        assert_eq!(at % BLOCK, 0);
+        Watched { at, len }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: committed memory of ours.
+        unsafe { std::slice::from_raw_parts(self.at as *const u8, self.len) }
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: the allocation made in `new`.
+        unsafe { VirtualFree(self.at as _, 0, MEM_RELEASE) };
+    }
+}
+
+/// A copy of `memory` whose CPU side is `held`, every block taken once (as the first refresh of a copy does).
+fn taken_copy(memory: &Watched, held: &mut Vec<u8>) -> std::sync::Arc<crate::shadow::Shadow> {
+    held.resize(memory.len, 0);
+    let copy = crate::shadow::Shadow::unbacked(memory.at as u64, held.as_mut_ptr(), memory.len as u64, true);
+    refresh(&copy, memory, &[]);
+    // (Nothing wrote the memory, but the kernel's bits stand after a first touch by a read of fresh pages: nobody has
+    // written, so they are taken off.)
+    crate::watch::kernel_reset(memory.at, memory.len);
+    copy
+}
+
+/// What a refresh does: asks about the memory, then takes the blocks the journal says were written since they were
+/// taken (or never were), the block's lock (`locks`, one a block, or none) held while it does. Which it took.
+fn refresh(copy: &crate::shadow::Shadow, memory: &Watched, locks: &[Mutex<()>]) -> Vec<bool> {
+    let (now, written) = crate::watch::writes(memory.at, memory.at + memory.len, false).expect("watched");
+    let first = memory.at / BLOCK;
+    (first..(memory.at + memory.len) / BLOCK)
+        .map(|block| {
+            let _held = locks.get(block - first).map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+            let write = written.iter().find(|w| w.0 == block).map_or(0, |w| w.1);
+            copy.model_take(block, write, now)
+        })
+        .collect()
+}
+
+/// A piece of one block (`block`, the number of its 64 KiB of title memory) put where the kernel's bits are clean and
+/// taken off the watch after it if `unwatch`, then noted. `held`: where the copy's CPU side is. `between` runs after the
+/// bytes are in and before the notes: what the title does meanwhile.
+fn land_block(
+    memory: &Watched,
+    copy: &std::sync::Arc<crate::shadow::Shadow>,
+    held: usize,
+    block: usize,
+    now: &[u8],
+    unwatch: bool,
+    between: impl FnOnce(),
+) {
+    let offset = (block - memory.at / BLOCK) * BLOCK;
+    let mut notes = Notes::default();
+    // SAFETY: the card's bytes and the copy's CPU side, a block of each, which nothing else writes meanwhile; memory of ours.
+    unsafe {
+        piece_at(
+            memory.at + offset,
+            now.as_ptr().add(offset),
+            (held + offset) as *mut u8,
+            &[(0, BLOCK)],
+            true,
+            &mut notes,
+            false,
+            unwatch,
+            std::sync::Arc::as_ptr(copy),
+        );
+    }
+    between();
+    notes.flush();
+}
+
+/// A page the card wrote that the copy is told it holds is not taken again by the next refresh (what the switch is
+/// for); one the title wrote a byte of between our bytes going in and the kernel's bits being reset is taken (the bit
+/// is gone, and the copy's CPU side was compared with title memory before it was told); one the title wrote after is
+/// taken as any write is. The first is the point of the switch, the other two what it must not lose.
+#[test]
+fn an_own_landed_page_is_skipped_only_if_no_write_of_the_titles_came_between() {
+    assert!(crate::safecopy::on());
+    let memory = Watched::new(3 * BLOCK);
+    let mut held = Vec::new();
+    let copy = taken_copy(&memory, &mut held);
+    let at = held.as_ptr() as usize;
+    let first = memory.at / BLOCK;
+    // The card's dwords: every fourth, from the third, in the second page of every block.
+    let mut now = vec![0u8; 3 * BLOCK];
+    for block in 0..3 {
+        for i in (PAGE / 4 + 3..2 * PAGE / 4).step_by(4) {
+            let word = block * BLOCK + i * 4;
+            now[word..word + 4].copy_from_slice(&(0x1000 + i as u32 + block as u32).to_le_bytes());
+        }
+    }
+    let write = |block: usize| {
+        // SAFETY: inside the allocation: the second page, a dword the card does not write.
+        unsafe { ((memory.at + (block - first) * BLOCK + PAGE + 8) as *mut u8).write_volatile(0xEE) };
+    };
+    // Block 0: nobody writes. Block 1: the title writes between our bytes and the reset. Block 2: after it.
+    let clean_before: Vec<_> = (first..first + 3).map(crate::watch::kernel_block_clean).collect();
+    let counts = |i: usize| STATS[i].load(Ordering::Relaxed);
+    let (unwatched, dirty, away) = (counts(stat::UNWATCHED), counts(stat::UNWATCH_DIRTY), counts(stat::UNWATCH_NOT_WATCHED));
+    land_block(&memory, &copy, at, first, &now, true, || {});
+    land_block(&memory, &copy, at, first + 1, &now, true, || write(first + 1));
+    land_block(&memory, &copy, at, first + 2, &now, true, || {});
+    write(first + 2);
+    let stamps = copy.taken_stamps(first, first + 3);
+    let (own, taken_counts) = (OWN.each_ref().map(|o| o.load(Ordering::Relaxed)), TAKEN.each_ref().map(|o| o.load(Ordering::Relaxed)));
+    let (asked, written) = crate::watch::writes(memory.at, memory.at + 3 * BLOCK, false).expect("watched");
+    let took: Vec<bool> = (first..first + 3)
+        .map(|b| copy.model_take(b, written.iter().find(|w| w.0 == b).map_or(0, |w| w.1), asked))
+        .collect();
+    assert_eq!(
+        took,
+        [false, true, true],
+        "block 0 is held by the copy, 1 and 2 hold a write of the title's (taken at {stamps:?}, the journal {written:?} at {asked}, blocks from {first}, OWN {own:?}, TAKEN {taken_counts:?}; clean before {clean_before:?}; pieces taken off the watch {}, dirty before {}, not watched {})",
+        counts(stat::UNWATCHED) - unwatched,
+        counts(stat::UNWATCH_DIRTY) - dirty,
+        counts(stat::UNWATCH_NOT_WATCHED) - away
+    );
+    assert!(held == memory.bytes(), "the copy's CPU side is title memory");
+    assert_eq!(memory.bytes()[BLOCK + PAGE + 8], 0xEE);
+    assert_eq!(memory.bytes()[2 * BLOCK + PAGE + 8], 0xEE);
+    // The same piece again, not taken off the watch (as before the switch): the kernel's bits tell, and it is taken.
+    for word in (PAGE / 4 + 3..2 * PAGE / 4).step_by(4) {
+        now[word * 4..word * 4 + 4].copy_from_slice(&7u32.to_le_bytes());
+    }
+    land_block(&memory, &copy, at, first, &now, false, || {});
+    assert!(refresh(&copy, &memory, &[])[0], "put through the title's address and left on the watch: taken again");
+    assert!(held == memory.bytes());
+}
+
+/// Landings of pieces (some taken off the watch, some not, by piece), writes of the title's and refreshes on their own
+/// threads, many times over: when everything is still and one more refresh is made, the copy's CPU side is title
+/// memory: no write was left out of the journal or told to the copy as held. (What the card wrote is in both.)
+#[test]
+fn own_landed_pages_lose_no_write_of_the_title_whatever_the_interleaving() {
+    assert!(crate::safecopy::on());
+    const BLOCKS: usize = 8;
+    const LEN: usize = BLOCKS * BLOCK;
+    let memory = Watched::new(LEN);
+    let mut held = Vec::new();
+    let copy = taken_copy(&memory, &mut held);
+    let (at, held_at) = (memory.at, held.as_ptr() as usize);
+    let locks: Vec<Mutex<()>> = (0..BLOCKS).map(|_| Mutex::new(())).collect();
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    // (What this test counts of its own: pages told held, and pages found different. Other tests add to the same counts.)
+    let own_before = OWN.each_ref().map(|o| o.load(Ordering::Relaxed));
+    for episode in 0..300u32 {
+        // What the card holds: the copy's bytes with new dwords (the third of every four) in some pages.
+        let mut now = held.clone();
+        for _ in 0..24 {
+            let page = random.next() % (LEN / PAGE);
+            for i in (page * 1024 + 3..(page + 1) * 1024).step_by(4) {
+                now[i * 4..i * 4 + 4].copy_from_slice(&(episode * 4096 + i as u32).to_le_bytes());
+            }
+        }
+        let seeds: Vec<u64> = (0..4).map(|_| random.next() as u64 + 1).collect();
+        // Two writers, two landers, the refresher.
+        let start = std::sync::Barrier::new(5);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let writers: Vec<_> = (0..2usize)
+                .map(|w| {
+                    let (start, seed) = (&start, seeds[w]);
+                    s.spawn(move || {
+                        let mut random = Random(seed);
+                        start.wait();
+                        for _ in 0..30 {
+                            let mut word = random.next() % (LEN / 4);
+                            if word % 4 == 3 {
+                                word -= 1;
+                            }
+                            // SAFETY: inside the allocation; a dword the card never writes.
+                            unsafe { &*((at + word * 4) as *const AtomicU32) }.store(random.next() as u32 | 1, Ordering::Relaxed);
+                            if random.next() % 5 == 0 {
+                                std::thread::yield_now();
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let landers: Vec<_> = (0..2usize)
+                .map(|t| {
+                    let (start, now, copy, memory, locks, seed) = (&start, &now, &copy, &memory, &locks, seeds[2 + t]);
+                    s.spawn(move || {
+                        let mut random = Random(seed);
+                        start.wait();
+                        for block in (t..BLOCKS).step_by(2) {
+                            let _held = locks[block].lock().unwrap_or_else(|e| e.into_inner());
+                            // Some pieces taken off the watch and some not: the mode changes from piece to piece.
+                            let unwatch = random.next() % 4 != 0;
+                            let yields = random.next() % 3 == 0;
+                            land_block(memory, copy, held_at, memory.at / BLOCK + block, now, unwatch, || {
+                                if yields {
+                                    std::thread::yield_now();
+                                }
+                            });
+                        }
+                    })
+                })
+                .collect();
+            let refresher = s.spawn(|| {
+                start.wait();
+                while !done.load(Ordering::Relaxed) {
+                    refresh(&copy, &memory, &locks);
+                }
+            });
+            for h in writers.into_iter().chain(landers) {
+                h.join().expect("a thread of the episode");
+            }
+            done.store(true, Ordering::Relaxed);
+            refresher.join().expect("the refresher");
+        });
+        // Still: one more refresh, as the next frame's.
+        refresh(&copy, &memory, &[]);
+        let title = memory.bytes();
+        if let Some(i) = (0..LEN).find(|&i| held[i] != title[i]) {
+            panic!(
+                "episode {episode}: the copy's CPU side differs from title memory at {i:#x} (block {}, page {}): a write was lost",
+                i / BLOCK,
+                i % BLOCK / PAGE
+            );
+        }
+    }
+    let own_after = OWN.each_ref().map(|o| o.load(Ordering::Relaxed));
+    assert!(own_after[0] > own_before[0], "no block was ever told held: the test did not reach the skip it tests ({own_before:?} -> {own_after:?})");
+}

@@ -235,6 +235,7 @@ switch is read.
 | `VICTORY_MAPPING_STRIPES` | off | no | The readers' lock of title memory in stripes by address: a read in place and a change of mapping wait for each other only where their bytes can meet. Read once (process pairs, not the A/B). |
 | `VICTORY_LUX` | unset (the title's own) | no | A value from 1 to 1024 forced as the target of the title's lux block (its luminance passes and its composite's bloom scale read it); unset leaves the title's own range. |
 | `VICTORY_MAKE_ASIDE` | on (=0 turns off) | yes | Makes a buffer's copy aside from its lock; =0 makes it under the lock. |
+| `VICTORY_METER_ASIDE` | off | yes | The frame meter's lines (every second and every fifth, ~14 and ~25 ms of the thread that presents, 1.4 ms a frame of the lane's critical path in CRIT-D1) are said by a thread of ours, not by the lane (perf/crit2). |
 | `VICTORY_MIRROR_FAST` | off | yes | A run of descriptors the title copies (`CopyDescriptorsSimple`) finds its heap once, and a host heap that is made is not asked through the lock of the slots written before it was (perf/hle1). Off: one lookup and one lock for each descriptor. |
 | `VICTORY_ONE_CALL` | off | yes | A submission joined of several parts is given to the queue in one `ExecuteCommandLists` call (integ/validation-26). |
 | `VICTORY_ONE_PASS` | off | yes | Prepare a submission from one pass over the steps instead of four walks. |
@@ -677,6 +678,7 @@ translation of shaders.
 | `VICTORY_MAP_FRESH` | off | flag |  |  |  | Gives pages the guest commits one at a time their own mapping, not a shared one. |
 | `VICTORY_MAP_LEAN` | on (=0 turns off) | flag |  |  |  | When a page is both committed and mapped to the GPU, do each step once instead of twice. |
 | `VICTORY_MAP_THREADS` | on, 1 | number |  |  |  | Threads that map a group of pages side by side; auto picks 1 or 16 by load. |
+| `VICTORY_METER_ASIDE` | off | flag |  | live |  | The frame meter's lines are said by a thread of ours and not by the thread that presents (perf/crit2). |
 | `VICTORY_MIRROR_FAST` | off | flag |  | live |  | Descriptors the title copies are mirrored by runs, without the lock of the pending slots once the host heap is made. |
 | `VICTORY_MASK_NUMBERS` | on (=0 turns off) | flag | yes |  |  | In the retry translation of a program refused for a mask read as data, allow mask numbers. |
 | `VICTORY_MASK_WHY` | off | flag |  |  |  | Prints why a mask has no value of its own, for finding mask refusals. |

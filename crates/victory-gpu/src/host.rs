@@ -615,15 +615,22 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    use crate::crit::p;
+    let mut phase = crate::crit::phase(p::SWEEP_MEMORY);
     crate::residency::refresh();
+    phase.next(p::SWEEP_POOL);
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    phase.next(p::SWEEP_LIBRARY);
     crate::pipeline::trim_library();
+    phase.next(p::SWEEP_SHADOW);
     crate::shadow::let_go_idle();
     crate::heat::poke();
+    phase.next(p::SWEEP_TEXTURE);
     crate::texture::let_go_idle();
+    phase.next(p::SWEEP_RESOURCE);
     crate::resource::let_go_idle();
     crate::resource::sweep_dead();
     crate::resource::compact_pool();
@@ -6512,6 +6519,7 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        let mut phase = crate::crit::phase(crate::crit::p::PRESENT_PREP);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -6786,6 +6794,7 @@ impl Host {
                 list.ResourceBarrier(&post);
             }
             copy.close();
+            phase.next(crate::crit::p::PRESENT_SEND);
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -6798,6 +6807,7 @@ impl Host {
                 }
             };
             crate::crit::host_present(frame, 0);
+            phase.next(crate::crit::p::PRESENT_SL);
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -6837,6 +6847,9 @@ impl Host {
             // (Behind the frame's lists: the ordered thread may still hold the last of them. Here, on the lane, before the call is
             // given to its thread or made: the sends given so far are made by then, as without the thread.)
             sendq::barrier();
+            // (The lane's phase: with the aside off it holds the call and what follows it, `PRESENT_AFTER` stays empty; with the
+            // aside on it holds the hand-off only, the call is on the other thread.)
+            phase.next(crate::crit::p::PRESENT_SC);
             let swap_chain = p.swap_chain.clone();
             let present = present_aside::Later(move || {
                 let called = crate::streamline::present_called(&presenting);
@@ -6855,9 +6868,11 @@ impl Host {
                 present.call();
             }
             showing.next("the frame meter");
+            phase.next(crate::crit::p::PRESENT_METER);
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
+            drop(phase);
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

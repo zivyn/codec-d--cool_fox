@@ -42,6 +42,116 @@ pub const GROUP_NAMES: [&str; GROUPS] = [
     "idle_gate",
 ];
 
+/// The phases of the lane's work that are stamped (`crit::phase`): where in a frame the lane's own time goes. Each is the
+/// time between its stamps with the phases nested in it taken out (a phase that calls another does not count it twice),
+/// so the phases of a frame add up to the lane's time in jobs and steps.
+pub const PHASES: usize = 34;
+pub mod p {
+    /// The lane's choosing of the entry to do (the heads of the queues, what follows it that goes along, the look ahead).
+    pub const STEP: usize = 0;
+    /// A job's own time outside the phases below (the glue of a submission, a signal, a fence set, a wait that is met).
+    pub const JOB: usize = 1;
+    /// Before a submission is prepared: the joins of stage A, the cut of a submission in two.
+    pub const EXEC: usize = 2;
+    /// The submission lock, the joins of the helper threads, what stage A prepared, the asking begun beside.
+    pub const LOCK: usize = 3;
+    /// The steps given to the card (planning), the early offer.
+    pub const PLAN: usize = 4;
+    /// Waiting for the flights the submission reads from, and the heap sync begun.
+    pub const FLIGHTS: usize = 5;
+    /// The sweep (and the settle that makes room for it).
+    pub const SWEEP: usize = 6;
+    /// Gathering what to ask the write watch about.
+    pub const GATHER: usize = 7;
+    /// Asking the write watch.
+    pub const ASK: usize = 8;
+    /// Title bytes under flights' writes (stale ranges, settling for them).
+    pub const STALE: usize = 9;
+    /// The refreshes of copies ahead of writes.
+    pub const AHEAD: usize = 10;
+    /// The lists' steps (`run_deferred`) and the fills.
+    pub const STEPS: usize = 11;
+    /// The last refreshes (the batch's flush, the asking's end).
+    pub const FLUSH: usize = 12;
+    /// The snapshots of ranges shaders may write.
+    pub const SNAP: usize = 13;
+    /// The join of the refreshes begun before the steps.
+    pub const EARLY: usize = 14;
+    /// The copies in the card's memory: what changed goes up ahead of the lists.
+    pub const CARD: usize = 15;
+    /// The heaps' records (the join of the heap-sync thread) and the slots that waited for a texture.
+    pub const HEAPS: usize = 16;
+    /// `ExecuteCommandLists`, the signal and the card's clock.
+    pub const SEND: usize = 17;
+    /// What is noted in the air after the send, the line of flights, the settle it asks for.
+    pub const NOTE: usize = 18;
+    /// A settle of flights (the wait for the card's fence, the copy-back, what the flights left to do).
+    pub const SETTLE: usize = 19;
+    /// The landed lists reset and given back.
+    pub const LAND: usize = 20;
+    /// The present job before its copy is sent: the planes composed, the copy recorded and closed.
+    pub const PRESENT_PREP: usize = 21;
+    /// The present's copy sent (its own submission's phases are inside it).
+    pub const PRESENT_SEND: usize = 22;
+    /// Streamline's markers, constants and tags before the swap chain's call.
+    pub const PRESENT_SL: usize = 23;
+    /// The swap chain's `Present`.
+    pub const PRESENT_SC: usize = 24;
+    /// What follows the call: the returned and ended markers.
+    pub const PRESENT_AFTER: usize = 25;
+    /// The frame meter: the caption and, every second, the lines of statistics.
+    pub const PRESENT_METER: usize = 26;
+    /// Inside the sweep (every 1.5 s at most): the memory status and pressure, the pool's room and spare chunks, the
+    /// pipeline library's trim, the copies, textures and resources let go, the resource pool's compaction.
+    pub const SWEEP_MEMORY: usize = 27;
+    pub const SWEEP_POOL: usize = 28;
+    pub const SWEEP_LIBRARY: usize = 29;
+    pub const SWEEP_SHADOW: usize = 30;
+    pub const SWEEP_TEXTURE: usize = 31;
+    pub const SWEEP_RESOURCE: usize = 32;
+    /// The trace's own collector (`crit::line`, said with the frame meter's lines: the cost of the tracing itself, inside
+    /// the meter's phase on the lane).
+    pub const CRIT_LINE: usize = 33;
+}
+
+/// The names of the phases, for the columns (`lp_<name>_us`, `lpw_<name>_us`) and the summary line.
+pub const PHASE_NAMES: [&str; PHASES] = [
+    "step",
+    "job",
+    "exec",
+    "lock",
+    "plan",
+    "flights",
+    "sweep",
+    "gather",
+    "ask",
+    "stale",
+    "ahead",
+    "steps",
+    "flush",
+    "snap",
+    "early",
+    "card",
+    "heaps",
+    "send",
+    "note",
+    "settle",
+    "land",
+    "present_prep",
+    "present_send",
+    "present_sl",
+    "present_sc",
+    "present_after",
+    "present_meter",
+    "sweep_memory",
+    "sweep_pool",
+    "sweep_library",
+    "sweep_shadow",
+    "sweep_texture",
+    "sweep_resource",
+    "crit_line",
+];
+
 /// The first idle kind of `host::waits::Wait`.
 const IDLE_FROM: usize = 20;
 
@@ -135,7 +245,11 @@ pub mod f {
     /// The lane's waits of the frame by group, then by kind.
     pub const LW_GROUP: usize = 36;
     pub const LW_KIND: usize = LW_GROUP + super::GROUPS;
-    pub const NF: usize = LW_KIND + super::WAIT_KINDS;
+    /// The lane's own phases of the frame (`super::PHASE_NAMES`): the time each took with the phases inside it left
+    /// out, then the part of that time the lane stood waiting (`host::waits`).
+    pub const LP_SELF: usize = LW_KIND + super::WAIT_KINDS;
+    pub const LP_WAIT: usize = LP_SELF + super::PHASES;
+    pub const NF: usize = LP_WAIT + super::PHASES;
 }
 
 use f::*;
@@ -240,6 +354,16 @@ pub fn header() -> String {
     }
     for k in KIND_NAMES {
         h.push_str(",lk_");
+        h.push_str(k);
+        h.push_str("_us");
+    }
+    for k in PHASE_NAMES {
+        h.push_str(",lp_");
+        h.push_str(k);
+        h.push_str("_us");
+    }
+    for k in PHASE_NAMES {
+        h.push_str(",lpw_");
         h.push_str(k);
         h.push_str("_us");
     }
@@ -393,6 +517,32 @@ pub struct Row {
     pub card_gap: f64,
     /// The longest time from a recording's making to its translation's end.
     pub tr_latency: f64,
+    /// The lane's phases in lane frame N: their own time, and the part of it the lane stood waiting.
+    pub phase: PerPhase,
+    pub phase_wait: PerPhase,
+}
+
+/// A number for each of the lane's phases (ms): an array longer than the 32 that `Default` is made for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PerPhase(pub [f64; PHASES]);
+
+impl Default for PerPhase {
+    fn default() -> PerPhase {
+        PerPhase([0.0; PHASES])
+    }
+}
+
+impl std::ops::Index<usize> for PerPhase {
+    type Output = f64;
+    fn index(&self, i: usize) -> &f64 {
+        &self.0[i]
+    }
+}
+
+impl std::ops::IndexMut<usize> for PerPhase {
+    fn index_mut(&mut self, i: usize) -> &mut f64 {
+        &mut self.0[i]
+    }
 }
 
 /// The title's wait at the present that makes a frame lane-bound, at least (ms).
@@ -440,6 +590,11 @@ pub fn row(
     for (g, slot) in lane.iter_mut().enumerate() {
         *slot = ms(cur[LW_GROUP + g]);
     }
+    let (mut phase, mut phase_wait) = (PerPhase::default(), PerPhase::default());
+    for i in 0..PHASES {
+        phase[i] = ms(cur[LP_SELF + i]);
+        phase_wait[i] = ms(cur[LP_WAIT + i]);
+    }
     let cpu = if cycles_per_us > 0.0 && cur[PT_CYC] > prev[PT_CYC] && prev[PT_CYC] != 0 {
         (cur[PT_CYC] - prev[PT_CYC]) as f64 / cycles_per_us / 1000.0
     } else {
@@ -460,6 +615,8 @@ pub fn row(
         card_busy: ms(cur[G_BUSY]),
         card_gap: ms(cur[G_GAP]),
         tr_latency: ms(cur[TR_LAT_MAX]),
+        phase,
+        phase_wait,
     })
 }
 
@@ -550,6 +707,9 @@ pub struct Summary {
     /// Mean of the present thread's waits and processor time (frames that know it).
     pub pt_wait: f64,
     pub pt_cpu: f64,
+    /// Mean of the lane's phases over all frames (ms a frame): their own time, and the part of it spent waiting.
+    pub phase: PerPhase,
+    pub phase_wait: PerPhase,
 }
 
 pub fn summarize(rows: &[Row]) -> Summary {
@@ -592,6 +752,10 @@ pub fn summarize(rows: &[Row]) -> Summary {
         s.tr_latency += r.tr_latency / n;
         s.pt_wait += r.pt_wait / n;
         s.pt_cpu += r.pt_cpu / n;
+        for i in 0..PHASES {
+            s.phase[i] += r.phase[i] / n;
+            s.phase_wait[i] += r.phase_wait[i] / n;
+        }
     }
     s.lane_bound = lane_n;
     s.title_bound = title_n;
@@ -609,6 +773,31 @@ pub fn summarize(rows: &[Row]) -> Summary {
 }
 
 impl Summary {
+    /// The line of the lane's phases (nothing for a window with no frame, or none stamped): each phase's own time a frame
+    /// (waits included, the part that was a wait in brackets), largest first.
+    pub fn phases_line(&self) -> Option<String> {
+        use std::fmt::Write as _;
+        let total: f64 = self.phase.0.iter().sum();
+        if self.frames == 0 || total <= 0.0 {
+            return None;
+        }
+        let mut order: Vec<usize> = (0..PHASES).collect();
+        order.sort_by(|&a, &b| self.phase[b].total_cmp(&self.phase[a]));
+        let mut text = format!(
+            "lane phases, last window (VICTORY_CRIT): {} frames, {total:.1} ms a frame in phases, the lane's own time in each (of it waiting):",
+            self.frames
+        );
+        for i in order {
+            if self.phase[i] >= 0.05 {
+                let _ = write!(text, " {} {:.1}", PHASE_NAMES[i], self.phase[i]);
+                if self.phase_wait[i] >= 0.05 {
+                    let _ = write!(text, " ({:.1})", self.phase_wait[i]);
+                }
+            }
+        }
+        Some(text)
+    }
+
     /// The line the log gets (nothing for a window with no frame).
     pub fn line(&self) -> Option<String> {
         use std::fmt::Write as _;
@@ -701,7 +890,8 @@ mod tests {
     #[test]
     fn the_names_the_units_and_the_header_agree() {
         assert_eq!(FIXED_NAMES.len(), LW_GROUP);
-        assert_eq!(NF, LW_GROUP + GROUPS + WAIT_KINDS);
+        assert_eq!(NF, LW_GROUP + GROUPS + WAIT_KINDS + 2 * PHASES);
+        assert_eq!(PHASE_NAMES.len(), PHASES);
         let cols = header().split(',').count();
         assert_eq!(cols, 2 + NF);
         // Stamps and spans are in microseconds, counts are not.
@@ -711,11 +901,117 @@ mod tests {
         );
         assert!(h.contains(",lw_card_us,"));
         assert!(h.contains(",lk_flights_us,"));
+        assert!(h.contains(",lp_step_us,") && h.contains(",lp_present_meter_us,"));
+        assert!(h.contains(",lpw_flights_us,") && h.ends_with(",lpw_crit_line_us"));
         assert_eq!(unit(T_RET), Unit::Stamp);
         assert_eq!(unit(W_ROOM), Unit::Span);
         assert_eq!(unit(SUBMITS), Unit::Count);
         assert_eq!(unit(PT_CYC), Unit::Count);
         assert_eq!(unit(LW_KIND + 3), Unit::Span);
+    }
+
+    #[test]
+    fn the_phases_have_one_column_each_in_the_order_of_their_ids() {
+        // (Each id is the place of its name: the hooks name a phase by the constant, the file by the name.)
+        let ids = [
+            (p::STEP, "step"),
+            (p::JOB, "job"),
+            (p::EXEC, "exec"),
+            (p::LOCK, "lock"),
+            (p::PLAN, "plan"),
+            (p::FLIGHTS, "flights"),
+            (p::SWEEP, "sweep"),
+            (p::GATHER, "gather"),
+            (p::ASK, "ask"),
+            (p::STALE, "stale"),
+            (p::AHEAD, "ahead"),
+            (p::STEPS, "steps"),
+            (p::FLUSH, "flush"),
+            (p::SNAP, "snap"),
+            (p::EARLY, "early"),
+            (p::CARD, "card"),
+            (p::HEAPS, "heaps"),
+            (p::SEND, "send"),
+            (p::NOTE, "note"),
+            (p::SETTLE, "settle"),
+            (p::LAND, "land"),
+            (p::PRESENT_PREP, "present_prep"),
+            (p::PRESENT_SEND, "present_send"),
+            (p::PRESENT_SL, "present_sl"),
+            (p::PRESENT_SC, "present_sc"),
+            (p::PRESENT_AFTER, "present_after"),
+            (p::PRESENT_METER, "present_meter"),
+            (p::SWEEP_MEMORY, "sweep_memory"),
+            (p::SWEEP_POOL, "sweep_pool"),
+            (p::SWEEP_LIBRARY, "sweep_library"),
+            (p::SWEEP_SHADOW, "sweep_shadow"),
+            (p::SWEEP_TEXTURE, "sweep_texture"),
+            (p::SWEEP_RESOURCE, "sweep_resource"),
+            (p::CRIT_LINE, "crit_line"),
+        ];
+        assert_eq!(ids.len(), PHASES);
+        for (id, name) in ids {
+            assert_eq!(PHASE_NAMES[id], name);
+        }
+        let header = header();
+        let cols: Vec<&str> = header.split(',').collect();
+        assert_eq!(cols[2 + LP_SELF + p::HEAPS], "lp_heaps_us");
+        assert_eq!(cols[2 + LP_WAIT + p::HEAPS], "lpw_heaps_us");
+        assert_eq!(unit(LP_SELF + p::SEND), Unit::Span);
+        assert_eq!(unit(LP_WAIT + p::SEND), Unit::Span);
+        let mut v = [0u64; NF];
+        v[LP_SELF + p::SWEEP] = ticks(12.5);
+        v[LP_WAIT + p::SWEEP] = ticks(3.0);
+        let line = csv_line(1, &v, 0, FREQ, 0);
+        let cells: Vec<&str> = line.split(',').collect();
+        assert_eq!(cells[2 + LP_SELF + p::SWEEP], "12500");
+        assert_eq!(cells[2 + LP_WAIT + p::SWEEP], "3000");
+    }
+
+    #[test]
+    fn the_lane_phases_of_a_window_are_a_line_largest_first_with_what_was_waited() {
+        let mut a = lane_row(100.0, 20.0, 20.0, 60.0);
+        a.phase[p::STEPS] = 30.0;
+        a.phase[p::FLIGHTS] = 10.0;
+        a.phase_wait[p::FLIGHTS] = 8.0;
+        a.phase[p::SEND] = 0.01;
+        let mut b = lane_row(100.0, 20.0, 20.0, 60.0);
+        b.phase[p::STEPS] = 50.0;
+        b.phase[p::FLIGHTS] = 14.0;
+        b.phase_wait[p::FLIGHTS] = 10.0;
+        let s = summarize(&[a, b]);
+        assert!((s.phase[p::STEPS] - 40.0).abs() < 1e-9);
+        let line = s.phases_line().unwrap();
+        assert!(
+            line.contains("2 frames, 52.0 ms a frame in phases"),
+            "{line}"
+        );
+        let (steps, flights) = (line.find("steps 40.0"), line.find("flights 12.0 (9.0)"));
+        assert!(
+            steps.is_some() && flights.is_some() && steps < flights,
+            "{line}"
+        );
+        // (Under 0.05 ms is not said.)
+        assert!(!line.contains("send"));
+        // No phase stamped: no line.
+        assert!(
+            summarize(&[lane_row(100.0, 20.0, 20.0, 60.0)])
+                .phases_line()
+                .is_none()
+        );
+        assert!(summarize(&[]).phases_line().is_none());
+    }
+
+    #[test]
+    fn a_row_reads_the_phases_of_its_record() {
+        let prev = rec(100.0, 90.0, 99.0, 5.0);
+        let mut cur = rec(200.0, 190.0, 199.0, 5.0);
+        cur[LP_SELF + p::ASK] = ticks(4.0);
+        cur[LP_WAIT + p::ASK] = ticks(1.5);
+        let r = row(2, &prev, &cur, FREQ, 0.0).unwrap();
+        assert!((r.phase[p::ASK] - 4.0).abs() < 1e-6);
+        assert!((r.phase_wait[p::ASK] - 1.5).abs() < 1e-6);
+        assert_eq!(r.phase[p::STEP], 0.0);
     }
 
     #[test]

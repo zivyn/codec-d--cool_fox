@@ -370,6 +370,7 @@ impl Trace {
             }
             out.push(line);
         }
+        out.extend(s.phases_line());
         let ranking = path::rank(&self.paths);
         self.paths.clear();
         out.extend(ranking.line());

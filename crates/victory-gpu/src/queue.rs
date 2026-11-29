@@ -573,7 +573,7 @@ pub(crate) fn behind_line(frames: f64) {
     if behind::on() {
         crate::list::thin::line(frames);
         behind::line(frames);
-        crate::crit::line();
+        crate::crit::line_aside();
     }
 }
 

@@ -797,6 +797,8 @@ mod tests {
             rescue: 500,
             again: 10_000,
             most: 3,
+            routine_below: 20_000,
+            routine_most: 4,
         };
         let looker = {
             let (dumped, rescued) = (dumped.clone(), rescued.clone());

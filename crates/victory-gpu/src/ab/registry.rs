@@ -36,6 +36,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_AMBIENT_AIR", Kind::Float),
     ("VICTORY_AMBIENT_DIRECTION", Kind::Float),
     ("VICTORY_AMBIENT_GAIN", Kind::Float),
+    ("VICTORY_AMBIENT_TRUST", Kind::Float),
     ("VICTORY_APU_ASYNC", Kind::Flag),
     ("VICTORY_ASK_ASIDE", Kind::OnByDefault),
     ("VICTORY_ASK_CACHE", Kind::Flag),

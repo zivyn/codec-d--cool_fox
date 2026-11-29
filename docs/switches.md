@@ -349,7 +349,7 @@ translation of shaders.
 | `VICTORY_APU_ASYNC_WAIT_US` | 300 | number |  |  |  | Microseconds a dequeue that finds no result waits for one while commands are being decoded (`VICTORY_APU_ASYNC`); 0: not at all (the title polls). |
 | `VICTORY_AMBIENT_RT` | off | flag |  |  |  | Lets the stand-in run as a floor under the title's own traced light while the structure builder lights (needs `VICTORY_BVH_BUILDER=1`); what the program left is kept up to 64 times the estimate. |
 | `VICTORY_AMBIENT_SHADE` | 1.0,0.6 | list |  |  |  | Strength and radius in metres of the creases' shade in the stand-in light. |
-| `VICTORY_AMBIENT_TRUST` | 4 | number |  |  |  | Bounds what the title's own program left by this multiple of the estimate; 0 drops it. |
+| `VICTORY_AMBIENT_TRUST` | 4 | number |  | live |  | Bounds what the title's own program left by this multiple of the estimate; 0 drops it (the light is the estimate alone). Live in the A/B (`VICTORY_AB=12,VICTORY_AMBIENT_TRUST=0`: A the built-in 4, B the estimate alone), read at each dispatch of the resolve. |
 | `VICTORY_AMBIENT_WATCH` | off | number |  |  | diag | Seconds between lines that say what the stand-in works from (the 64x36 cells of light: mean, least, largest, black count, slow mean) and what the title's diffuse-light image holds after it (mean luma in an 8x4 grid, share of zero texels); 0 is off (FDDARK1). |
 | `VICTORY_ASK_ASIDE` | on (=0 turns off) | flag |  | live |  | Offers the write-watch asking to a side thread and joins it where it used to ask. |
 | `VICTORY_ASK_CACHE` | off | flag |  | live |  | Lets a thread remember more write-watch answers, including windows outside buffers. |

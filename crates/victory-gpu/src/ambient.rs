@@ -48,7 +48,8 @@
 //! before, so the picture moves by more than the multiple in a room the stand-in lights alone.
 //!
 //! `VICTORY_AMBIENT_TRUST=<multiple>` (4) bounds what the program left by that multiple of
-//! the estimate; 0 drops it: the light is the estimate alone (no colour from stale memory).
+//! the estimate; 0 drops it: the light is the estimate alone (no colour from stale memory). Live in the A/B
+//! (diagnostics builds), like the gain.
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
@@ -250,10 +251,16 @@ const TRACED_TRUST: f32 = 64.0;
 /// (`VICTORY_AMBIENT_TRUST=<multiple>`; unset: 4). What it left is bounded in brightness by
 /// this much of the estimate, but keeps its own colour, and in the blocks of memory nothing
 /// wrote that colour is whatever the memory held (it changes from one run to the next).
-/// 0: none of it, the light is the estimate alone.
+/// 0: none of it, the light is the estimate alone. Live in the A/B (`VICTORY_AB=12,VICTORY_AMBIENT_TRUST=0`: A the
+/// built-in 4, B the estimate alone; read at each dispatch of the resolve): in one process, the picture with and
+/// without what the title's own program left (SIL1: whether the dark silhouette on the cell's left wall is in that
+/// light or in a term that comes after it).
 fn trust() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| parse_trust(&std::env::var("VICTORY_AMBIENT_TRUST").unwrap_or_default()))
+    crate::ab::live_value!("VICTORY_AMBIENT_TRUST", f32, parse_trust_text)
+}
+
+fn parse_trust_text(text: Option<&str>) -> f32 {
+    parse_trust(text.unwrap_or_default())
 }
 
 fn parse_trust(set: &str) -> f32 {
@@ -1110,6 +1117,15 @@ mod tests {
         assert_eq!(parse_trust("nan"), 4.0);
         assert_eq!(parse_trust("1000"), 4.0);
         assert_eq!(parse_trust("x"), 4.0);
+    }
+
+    #[test]
+    fn trust_through_the_ab_reads_the_text_or_the_default() {
+        // The unset variable (phase A of an A/B) is the built-in 4; `VICTORY_AB=12,VICTORY_AMBIENT_TRUST=0` names 0 for B.
+        assert_eq!(parse_trust_text(None), 4.0);
+        assert_eq!(parse_trust_text(Some("0")), 0.0);
+        assert_eq!(parse_trust_text(Some("1")), 1.0);
+        assert_eq!(parse_trust_text(Some("junk")), 4.0);
     }
 
     #[test]

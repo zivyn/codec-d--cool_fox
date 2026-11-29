@@ -564,6 +564,7 @@ pub extern "system" fn XApuEnqueueCommand(
     command: *const CommandId,
     total: *mut u32,
 ) -> HRESULT {
+    let _own = victory_gpu::syncshim::own_scope(victory_gpu::syncshim::OWN_AUDIO);
     if handle.is_null() || command.is_null() {
         return E_INVALIDARG;
     }

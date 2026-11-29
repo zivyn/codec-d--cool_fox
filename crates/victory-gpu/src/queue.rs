@@ -682,6 +682,7 @@ extern "system" fn release(this: This) -> u32 {
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    let _own = crate::crit::own::scope(crate::crit::own::Cat::Queue);
     if lists.is_null() {
         return;
     }
@@ -826,6 +827,7 @@ extern "system" fn signal2_x(
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+    let _own = crate::crit::own::scope(crate::crit::own::Cat::Queue);
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -857,6 +859,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
 /// fence there.
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
+    let _own = crate::crit::own::scope(crate::crit::own::Cat::Queue);
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -1307,6 +1310,7 @@ extern "system" fn copy_page_mappings(
     pool_pages: u32,
     _flags: u32,
 ) -> HRESULT {
+    let _own = crate::crit::own::scope(crate::crit::own::Cat::PageMap);
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };

@@ -73,7 +73,8 @@ pub fn enabled() -> bool {
         2 => true,
         1 => false,
         _ => {
-            let on = std::env::var_os("VICTORY_LOCK_STATS").is_some_and(|v| v == "1");
+            // (`VICTORY_TITLE_OWN` counts the waits of these locks too: they are taken out of the scope they happen in.)
+            let on = std::env::var_os("VICTORY_LOCK_STATS").is_some_and(|v| v == "1") || crate::crit::own::on();
             STATE.store(if on { 2 } else { 1 }, Relaxed);
             on
         }
@@ -95,6 +96,7 @@ pub fn note(slot: usize, waited: Option<Duration>) {
         stat.waited.fetch_add(1, Relaxed);
         stat.ns.fetch_add(ns, Relaxed);
         stat.longest.fetch_max(ns, Relaxed);
+        crate::crit::own::lock_wait(ns);
     }
 }
 

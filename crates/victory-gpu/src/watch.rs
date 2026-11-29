@@ -2548,7 +2548,10 @@ fn lock_stripe(stripe: usize) -> std::sync::MutexGuard<'static, ()> {
     let _waiting = lean::Waiting::on(stripe);
     #[cfg(feature = "diagnostics")]
     let (holder, began) = (faultstat::holder(stripe), std::time::Instant::now());
-    let g = waited(3, || STRIPE[stripe].0.lock().unwrap_or_else(|e| e.into_inner()));
+    let g = {
+        let _own = crate::crit::own::scope(crate::crit::own::Cat::FaultWait);
+        waited(3, || STRIPE[stripe].0.lock().unwrap_or_else(|e| e.into_inner()))
+    };
     #[cfg(feature = "diagnostics")]
     faultstat::waited_on(holder, began.elapsed());
     g
@@ -4511,6 +4514,7 @@ pub(crate) fn install() {
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         use faultstat::{Kind, Probe};
         crate::place::note_cpu();
+        let _own = crate::crit::own::scope(crate::crit::own::Cat::Fault);
         let _fault = crate::timeline::span("a fault looked at");
         // (What the trip costs, by kind, in a diagnostics build; and a thread in the handler may look for a busy
         // stripe for a while, `VICTORY_FAULT_SPIN`.)

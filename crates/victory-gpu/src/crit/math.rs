@@ -451,6 +451,7 @@ pub const EV_TWAKE: u64 = 11;
 pub const EV_OURS: u64 = 12;
 pub const EV_THREAD: u64 = 13;
 pub const EV_CALLERS: u64 = 15;
+pub const EV_OWN: u64 = 16;
 
 /// Threads the trace numbers (12 bits).
 pub const THREADS_MOST: u32 = 4096;
@@ -464,6 +465,26 @@ pub fn pack_cycles(us: u64, tidx: u32, cycles: u64) -> u64 {
 /// Length in microseconds, thread number and cycles (units of 1024, 28 bits) out of [`pack_cycles`].
 pub fn unpack_cycles(a: u64) -> (u64, u32, u64) {
     (a & 0xff_ffff, ((a >> 24) & 0xfff) as u32, a >> 36)
+}
+
+/// The words of a kind 16 event (TITLE6): the thread's number, the kind of event it follows, and seven cumulative counters in
+/// microseconds (the first 40 bits, the rest 21 bits each, wrapping: differences of two read right while under 2 s apart).
+pub fn pack_own(src: u64, tidx: u32, c: [u64; 7]) -> [u64; 3] {
+    const M21: u64 = (1 << 21) - 1;
+    let a = (u64::from(tidx) & 0xffff) | ((src & 0xff) << 16) | ((c[0] & ((1 << 40) - 1)) << 24);
+    let b = (c[1] & M21) | ((c[2] & M21) << 21) | ((c[3] & M21) << 42);
+    let cc = (c[4] & M21) | ((c[5] & M21) << 21) | ((c[6] & M21) << 42);
+    [a, b, cc]
+}
+
+/// The kind of event it follows, the thread's number and the counters out of [`pack_own`].
+pub fn unpack_own(a: u64, b: u64, c: u64) -> (u64, u32, [u64; 7]) {
+    const M21: u64 = (1 << 21) - 1;
+    (
+        (a >> 16) & 0xff,
+        (a & 0xffff) as u32,
+        [a >> 24, b & M21, (b >> 21) & M21, (b >> 42) & M21, c & M21, (c >> 21) & M21, (c >> 42) & M21],
+    )
 }
 
 /// The `b` of a wake: its kind (4 bits), what it gave (a semaphore's count, 8 bits, saturating), the thread's number (12
@@ -497,7 +518,7 @@ pub fn pt_wait_parts(b: u64) -> (usize, u64) {
 }
 
 /// What an event line explains, for the head of the file.
-pub const EVENT_KINDS: &str = "kinds: 1 send (a: the card clock's signal value) | 2 done (a: the value, b: when it was sent, us) | 3 lane wait (t: its end, a: its length us, b: the kind of wait, c: who is waited for) | 4 title wait (t: its end, a: its length us, b: 0 present, 1 room, 2 drain, 3 pace) | 5 recording translated (a: when it was made, us) | 6 the present thread waited in an import (t: its end, a: its length us, b: what it waited on shifted left 2 | 0 object 1 address 2 condition variable 3 sleep, c: the title code that called) | 7 a fence of ours set an event the title asked for (a: the event, b: the fence, c: the value) | 8 the title asked a fence to set an event, not reached yet (a: the event, b: the fence, c: the value) | 9 the title set the event the present thread waits on (a: the event, b: the title code that called, c: the thread) | 10 a title thread waited 300 us or more in an import (t: its end, a: us in bits 0-23, thread number in 24-35, its cycles/1024 in 36-63; b and c as kind 6) | 11 a title thread woke what a thread waits on (a: the handle or address, b: kind 0 SetEvent 1 ReleaseSemaphore 2 PulseEvent 3 WakeByAddressSingle 4 WakeByAddressAll 5 WakeConditionVariable 6 WakeAllConditionVariable 7 Nt call in bits 0-3, count 4-11, thread 12-23, its cycles/1024 from bit 24; c: the title code that called) | 12 a title thread was in one of our calls 300 us or more (t: its end, a: as kind 10, b: 0 map pages 1 unmap 2 scatter 3 alias map 4 virtual alloc 5 virtual free, c: pages) | 13 a thread was numbered (a: its number, b: its thread id, c: where it began) | 15 the callers above the one of the event just before it of the same thread (a: thread number | that event's kind << 16, b, c: the two return addresses above it)";
+pub const EVENT_KINDS: &str = "kinds: 1 send (a: the card clock's signal value) | 2 done (a: the value, b: when it was sent, us) | 3 lane wait (t: its end, a: its length us, b: the kind of wait, c: who is waited for) | 4 title wait (t: its end, a: its length us, b: 0 present, 1 room, 2 drain, 3 pace) | 5 recording translated (a: when it was made, us) | 6 the present thread waited in an import (t: its end, a: its length us, b: what it waited on shifted left 2 | 0 object 1 address 2 condition variable 3 sleep, c: the title code that called) | 7 a fence of ours set an event the title asked for (a: the event, b: the fence, c: the value) | 8 the title asked a fence to set an event, not reached yet (a: the event, b: the fence, c: the value) | 9 the title set the event the present thread waits on (a: the event, b: the title code that called, c: the thread) | 10 a title thread waited 300 us or more in an import (t: its end, a: us in bits 0-23, thread number in 24-35, its cycles/1024 in 36-63; b and c as kind 6) | 11 a title thread woke what a thread waits on (a: the handle or address, b: kind 0 SetEvent 1 ReleaseSemaphore 2 PulseEvent 3 WakeByAddressSingle 4 WakeByAddressAll 5 WakeConditionVariable 6 WakeAllConditionVariable 7 Nt call in bits 0-3, count 4-11, thread 12-23, its cycles/1024 from bit 24; c: the title code that called) | 12 a title thread was in one of our calls 300 us or more (t: its end, a: as kind 10, b: 0 map pages 1 unmap 2 scatter 3 alias map 4 virtual alloc 5 virtual free, c: pages) | 13 a thread was numbered (a: its number, b: its thread id, c: where it began) | 15 the callers above the one of the event just before it of the same thread (a: thread number | that event's kind << 16, b, c: the two return addresses above it) | 16 a title thread's counters of time in our code, said with each kind 10 and kind 11 event of the same moment (VICTORY_TITLE_OWN; a: thread number in bits 0-15, the kind 10 or 11 it follows in bits 16-23, its waits in imports of any length in microseconds from bit 24 (cumulative, 40 bits); b: the write-fault handler without its waits, the wait for the guards in it, our memory calls, as cumulative microseconds in 21 bits each from bits 0, 21 and 42 (wrapping: read differences of two); c: the counted locks waited for, our other families of calls (descriptors, queue, page-mapping copies, fences, files, audio), a spare, as b)";
 
 /// One line of the event file for an event of `kind` of frame `frame` that happened at `t` (ticks); `a`, `b`, `c` are as
 /// the kind says (ticks where a duration or a moment is meant).
@@ -1396,7 +1417,7 @@ mod tests {
 
     #[test]
     fn the_head_of_the_event_file_names_every_kind() {
-        for kind in (1..=13).chain([15]) {
+        for kind in (1..=13).chain([15, 16]) {
             assert!(EVENT_KINDS.contains(&format!("{kind} ")), "kind {kind}");
         }
     }

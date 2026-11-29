@@ -217,7 +217,8 @@ fn a_title_copy_flushes_only_the_refreshes_of_its_pages() {
                 let n = if random.below(2) == 0 { len - from } else { 1 + random.below((len - from).min(3000)) };
                 ops.push(Op::Add(c, start + from, n));
             } else {
-                let n = 1 + random.below(if random.below(4) == 0 { 20_000 } else { 300 });
+                let big = random.below(4) == 0;
+                let n = 1 + random.below(if big { 20_000 } else { 300 });
                 ops.push(Op::Copy(region + random.below(LEN - n), n));
             }
         }

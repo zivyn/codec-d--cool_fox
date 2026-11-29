@@ -333,9 +333,12 @@ mod tests {
         }
     }
 
+    fn count(a: &[AtomicU64], s: Site) -> u64 {
+        a[s as usize].load(Ordering::Relaxed)
+    }
+
     #[test]
     fn the_lane_counts_a_join_at_its_site_and_a_flush_by_class_and_another_thread_counts_nothing() {
-        let count = |a: &[AtomicU64], s: Site| a[s as usize].load(Ordering::Relaxed);
         std::thread::spawn(|| {
             let (joins, waits) = (count(&JOINS, Site::Stale), count(&WAITS, Site::Stale));
             let _ = enter(Site::Stale);

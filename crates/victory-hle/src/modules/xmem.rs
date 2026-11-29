@@ -3309,8 +3309,68 @@ mod tests {
     /// `VICTORY_MAP_NOOP`: calls that change nothing (pages shown as they are, unmapping where nothing is mapped)
     /// leave the views as they were and wait for no reader of title memory in place; one that changes something still
     /// waits for the readers.
+    ///
+    /// Runs ALONE IN ITS OWN PROCESS ([`alone`]). It holds a reader of the whole of title memory while calls of its own
+    /// threads take [`PHYSICAL`], and the reader lock and [`PHYSICAL`] are process-wide: any other test of the suite that
+    /// makes a change of mapping at that time holds [`PHYSICAL`] and waits for this reader, so the calls of this test wait
+    /// on [`PHYSICAL`] for a reader that is not dropped until they are through (a 20 s timeout: the flake, and, when the
+    /// test thread itself asked for [`PHYSICAL`] while holding the reader, a deadlock with no timeout: the 20 minute hang).
+    /// Test isolation only: the product's readers (victory-gpu, which cannot call these functions) are short reads in place and
+    /// the title's thread that calls these does not hold a reader.
     #[test]
     fn calls_that_change_nothing_wait_for_no_reader_and_leave_the_views() {
+        alone("calls_that_change_nothing_wait_for_no_reader_and_leave_the_views", calls_that_change_nothing_body);
+    }
+
+    /// Runs `body` (the test `name` of this module) alone in a process of its own: the test program is started again with
+    /// this one test selected, so no other test shares its process-wide state (the reader lock of title memory, [`PHYSICAL`],
+    /// the counters), and it is killed if it does not end in two minutes (a test that can block forever).
+    fn alone(name: &str, body: fn()) {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        const KEY: &str = "VICTORY_TEST_ALONE";
+        if std::env::var_os(KEY).is_some_and(|v| v == name) {
+            return body();
+        }
+        let path = module_path!().split_once("::").map_or(module_path!(), |(_, rest)| rest);
+        let mut child = Command::new(std::env::current_exe().expect("the test program's path"))
+            .args([format!("{path}::{name}").as_str(), "--exact", "--test-threads=1", "--nocapture"])
+            .env(KEY, name)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the test program starts again");
+        fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut bytes);
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+        }
+        let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+        let limit = Instant::now() + Duration::from_secs(120);
+        let status = loop {
+            match child.try_wait().expect("the test program is waited for") {
+                Some(status) => break Some(status),
+                None if Instant::now() > limit => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+        let passed = status.is_some_and(|s| s.success()) && out.contains("1 passed");
+        let how = if status.is_none() { String::from("killed after 120 s") } else { format!("{status:?}") };
+        assert!(passed, "{name} alone: {how}\n{out}\n{err}");
+    }
+
+    fn calls_that_change_nothing_body() {
         use std::sync::mpsc;
         use std::time::Duration;
         let set = AliasSet::take();

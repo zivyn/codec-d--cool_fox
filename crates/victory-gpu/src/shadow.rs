@@ -5584,6 +5584,35 @@ impl Shadow {
         self.gate_by_ledger(from, to) && !crate::land::owed::owed_in(from, to - from)
     }
 
+    /// What [`Shadow::under_quiet`] stops at for `[from, to)` (inside the copy), in words: the first condition that fails, or "quiet".
+    #[cfg(test)]
+    pub(crate) fn under_why(&self, from: usize, to: usize) -> &'static str {
+        if self.place.is_some() {
+            return "the copy is in place";
+        }
+        if crate::pagedrive::mode() != 2 {
+            return "not the driven mode";
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return "not watched";
+        }
+        if !crate::watch::covered(from, to) {
+            return "not covered by the asking";
+        }
+        crate::pagedrive::drain();
+        let ranged = self.ranged(from, to);
+        if ranged == 0 {
+            return "not taken whole";
+        }
+        if self.ledger.any_after(from / PAGE, to.div_ceil(PAGE), ranged) {
+            return "a page noted after the whole take";
+        }
+        if crate::land::owed::owed_in(from, to - from) {
+            return "owed by a flight";
+        }
+        "quiet"
+    }
+
     /// [`Shadow::under_quiet`] of the span a submission refreshes of the copy, counted.
     pub(crate) fn under_quiet_span(&self, from: usize, to: usize) -> bool {
         let quiet = self.under_quiet(from, to);

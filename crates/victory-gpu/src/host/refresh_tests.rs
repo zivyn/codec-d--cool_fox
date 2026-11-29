@@ -787,11 +787,14 @@ fn the_gate_under_flights_leaves_alone_only_what_the_title_did_not_write() {
                 put(last);
             }
             crate::watch::ask_once(&asked);
+            let why = c.shadow.under_why(c.start, c.start + c.len);
             if driven && gate && round % 2 == 0 {
-                assert!(c.shadow.under_quiet(c.start, c.start + c.len), "round {round}: nothing was written, the ledger says so");
+                assert_eq!(why, "quiet", "round {round}: nothing was written, the ledger says so");
+                assert!(c.shadow.under_quiet(c.start, c.start + c.len), "round {round}");
             }
             if driven && gate && round % 2 == 1 {
-                assert!(!c.shadow.under_quiet(c.start, c.start + c.len), "round {round}: a dword was written, the ledger says so");
+                assert_eq!(why, "a page noted after the whole take", "round {round}: a dword was written, the ledger says so");
+                assert!(!c.shadow.under_quiet(c.start, c.start + c.len), "round {round}");
             }
             let found = c.shadow.merge_under_writes_with(c.start, c.len, &mut runs, Locks::Wait);
             crate::watch::ask_once_end();

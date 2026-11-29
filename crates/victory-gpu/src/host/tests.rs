@@ -165,6 +165,61 @@ fn a_retire_batch_goes_to_the_line_whole_and_in_order() {
     assert_eq!(DROPPED.load(Ordering::SeqCst), 41);
 }
 
+/// `VICTORY_STEP_VIEWS`: inside a retire scope a thread keeps what it retires and puts it in the line when the scope
+/// ends, with the number each was retired at (nothing is dropped, nothing waits for a smaller number), and the thread is
+/// as it was before: one that batches already goes on doing so.
+#[test]
+fn a_retire_scope_puts_what_the_thread_kept_in_the_line_when_it_ends() {
+    use super::{RETIRE_BATCH, RETIRE_HERE, RETIRED, Retired};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    struct Marker;
+    impl Drop for Marker {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    // A number no submission reaches: nothing of ours is buried by the others of the test run.
+    const AT: u64 = u64::MAX - 11;
+    let is_ours = |at: u64, kept: &Retired| at == AT && matches!(kept, Retired::Any(any) if any.is::<Marker>());
+    let in_line = || -> usize { RETIRED.iter().map(|q| q.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(at, kept)| is_ours(*at, kept)).count()).sum() };
+    let batching = || RETIRE_HERE.with(std::cell::Cell::get);
+    assert!(!batching());
+    {
+        let _scope = super::retire_scope();
+        assert!(batching());
+        RETIRE_BATCH.with(|batch| {
+            let mut batch = batch.borrow_mut();
+            for _ in 0..5 {
+                batch.0.push((AT, Retired::Any(Box::new(Marker))));
+            }
+        });
+        // Kept by the thread, not in the line, not dropped.
+        assert_eq!((in_line(), DROPPED.load(Ordering::SeqCst)), (0, 0));
+        {
+            // A scope within: the thread goes on batching when it ends, and what it kept is in the line.
+            let _inner = super::retire_scope();
+            assert!(batching());
+        }
+        assert!(batching());
+        assert_eq!(in_line(), 5);
+        RETIRE_BATCH.with(|batch| batch.borrow_mut().0.push((AT, Retired::Any(Box::new(Marker)))));
+    }
+    assert!(!batching());
+    assert_eq!((in_line(), DROPPED.load(Ordering::SeqCst)), (6, 0), "all in the line, in the number they were retired at, none dropped");
+    assert!(RETIRE_BATCH.with(|batch| batch.borrow().0.is_empty()));
+    // A thread that batched already (the translators) is as it was.
+    super::retire_batching_here();
+    drop(super::retire_scope());
+    assert!(batching());
+    RETIRE_HERE.with(|here| here.set(false));
+    // They are dropped with the line, once each.
+    for queue in &RETIRED {
+        queue.lock().unwrap_or_else(|e| e.into_inner()).retain(|(at, kept)| !is_ours(*at, kept));
+    }
+    assert_eq!((in_line(), DROPPED.load(Ordering::SeqCst)), (0, 6));
+}
+
 /// What a thread pays to retire 100,000 objects: a push into the shared line under its one lock each, or a batch of 32
 /// (an ignored test, the `bench_list2` input of the CI), on one thread and on four.
 #[test]

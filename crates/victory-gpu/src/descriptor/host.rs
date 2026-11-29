@@ -7696,6 +7696,43 @@ mod keep_fast_tests {
         assert!(!heap.shows_already(4, a.as_raw() as usize));
     }
 
+    /// `VICTORY_STEP_VIEWS`: slots made by a thread inside a retire scope show what slots made outside one show (the
+    /// same buffer, the same hold on it), and what they gave up is not more than they held.
+    #[test]
+    fn slots_made_in_a_retire_scope_show_what_the_others_show() {
+        let (Some(heap), Some(a), Some(b)) = (HostHeap::new(false, 16), buffer(), buffer()) else {
+            return; // no host GPU
+        };
+        // SAFETY: live buffers.
+        let (ga, gb) = unsafe { (a.GetGPUVirtualAddress(), b.GetGPUVirtualAddress()) };
+        let (held_a, held_b) = (Some(a.clone()), Some(b.clone()));
+        for slot in 0..16u32 {
+            heap.constant_at_held(slot, &a, &held_a, ga, 256);
+        }
+        let before = crate::host::references(&a);
+        for slot in 0..8u32 {
+            heap.constant_at_held(slot, &b, &held_b, gb, 256);
+        }
+        {
+            let _scope = crate::host::retire_scope();
+            for slot in 8..16u32 {
+                heap.constant_at_held(slot, &b, &held_b, gb, 256);
+            }
+        }
+        for slot in 0..16u32 {
+            assert_eq!(heap.kept_in(slot).map(|r| r.as_raw()), Some(b.as_raw()), "slot {slot}");
+        }
+        // The holds on the first went to the line of retired objects (or were dropped at once, nothing running): none is made.
+        assert!(crate::host::references(&a) <= before);
+        // And a slot made again with the same buffer in a scope takes no hold and retires nothing.
+        let held = crate::host::references(&b);
+        {
+            let _scope = crate::host::retire_scope();
+            heap.constant_at_held(3, &b, &held_b, gb, 256);
+        }
+        assert_eq!(crate::host::references(&b), held);
+    }
+
     /// Threads that write the same slots with the same two resources: each slot ends as one of the writes left it, and what
     /// is looked at without the lock is what the slot holds.
     #[test]

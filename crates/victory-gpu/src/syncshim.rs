@@ -128,6 +128,8 @@ fn stat_on() -> bool {
 /// A yield: `real` as the title asked, or, in a streak that went on, a sleep of a millisecond.
 fn yielded(count_as: C, real: impl FnOnce()) {
     count(count_as);
+    // (`VICTORY_TITLE_OWN`: the time of a yield is the processor given away: the thread is ready and not running.)
+    let _own = crate::crit::own::scope(crate::crit::own::Cat::Yield);
     if eases() {
         let (streak, sleeps) = next_yield(STREAK.with(Cell::get), micros());
         STREAK.with(|s| s.set(streak));

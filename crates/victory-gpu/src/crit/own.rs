@@ -39,6 +39,7 @@ pub(crate) enum Cat {
     Fence,
     File,
     Audio,
+    Yield,
 }
 
 impl Cat {
@@ -54,12 +55,13 @@ impl Cat {
             6 => Cat::PageMap,
             7 => Cat::Fence,
             8 => Cat::File,
+            10 => Cat::Yield,
             _ => Cat::Audio,
         }
     }
 }
 
-pub(crate) const CATS: usize = 10;
+pub(crate) const CATS: usize = 11;
 /// The index of the waits in the cumulative arrays (after the categories).
 const WAITS: usize = CATS;
 const NAMES: [&str; CATS] = [
@@ -73,6 +75,7 @@ const NAMES: [&str; CATS] = [
     "fences (value, event on completion)",
     "file reads",
     "audio",
+    "yields (Sleep(0), SwitchToThread: the processor given away)",
 ];
 const NONE: u8 = u8::MAX;
 
@@ -195,7 +198,7 @@ fn ns_to_ticks(ns: u64) -> u64 {
 }
 
 /// The thread's counters in microseconds, as the kind 16 event carries them: the waits; the three of the fault handler
-/// and memory calls; the locks, the other families, a spare.
+/// and memory calls; the locks, the other families, the yields.
 fn counters() -> [u64; 7] {
     let acc = ACC.with(Cell::get);
     let us = |i: usize| super::ticks_to_us(acc[i]);
@@ -210,7 +213,7 @@ fn counters() -> [u64; 7] {
         us(Cat::Mem as usize),
         super::ticks_to_us(other),
         us(Cat::Lock as usize),
-        0,
+        us(Cat::Yield as usize),
     ]
 }
 

@@ -15,8 +15,13 @@
 //! - the copy is known write-watched (`UNWATCHED` clear), and
 //! - a range that holds `[from, to)` was taken whole (the two `ranged` slots, copied here under a sequence number).
 //!
-//! The submission's asking must also cover the span (`watch::covered`): a property of the submission's asking runs,
-//! looked at once for each run in stage 2 and not part of the record.
+//! The span must also be COVERED (`watch::covered`: every block of it published, clean and known by its guard bit, or an asking
+//! that stands holds the range). For private memory the submission's asking notes what the title wrote, so the ledger knows;
+//! for a section view the title's write only unpublishes the block, and it is a refresh's own asking that notes it: until
+//! then the ledger is empty and only the coverage says the span has a write waiting (`Why::Open`). Stage 1 evaluates the
+//! coverage for each span the record would skip (counted and timed apart); stage 2 asks it once for each run of the
+//! asking (private memory) and takes the views' from a bit set where the fault happens (the page -> copies index told at
+//! `unpublish`).
 //!
 //! Stage 1 changes no behaviour. With the switch on it keeps the records, and at each flush of a submission's
 //! refreshes (`Batch::front_go`) says for each span what the record decides, and at each refresh that really takes
@@ -203,8 +208,27 @@ pub(crate) enum Why {
     Unwatched = 3,
     /// No range that holds the span was taken whole (first touch, or a span the two slots have not held).
     Uncovered = 4,
+    /// The record has nothing to take, but the submission's asking and the guards do not cover the span: a title write
+    /// that no asking has found yet (a section view's block the title wrote is unpublished until a refresh's own asking
+    /// notes it: for views the journal learns of a write when a REFRESH asks, not when the submission does).
+    Open = 5,
     /// The copy has no record.
-    NoSlot = 5,
+    NoSlot = 6,
+}
+
+/// [`decide`], and for what it says `Skip` to, whether the span is covered (`watch::covered`: every block of it published,
+/// clean and known by its guard bit, or an asking that stands holds the range). A write the title made since is not in the
+/// ledger until an asking notes it, so without the coverage the record would skip a span that has a write waiting.
+pub(crate) fn decide_covered(slot: u32, from: usize, to: usize) -> Why {
+    let why = decide(slot, from, to);
+    if why != Why::Skip {
+        return why;
+    }
+    let began = Instant::now();
+    let covered = crate::watch::covered(from, to);
+    count(COVER_CHECKS, 1);
+    count(COVER_NS, began.elapsed().as_nanos() as u64);
+    if covered { Why::Skip } else { Why::Open }
 }
 
 /// What the record of `slot` decides for `[from, to)`.
@@ -235,22 +259,24 @@ const FLUSHES: usize = 0;
 const SPANS: usize = 1;
 const COPIES: usize = 2;
 const COPIES_TOUCH: usize = 3;
-/// 6 slots: spans by what the record said at the flush's start (the order of [`Why`]).
+/// 7 slots: spans by what the record said at the flush's start (the order of [`Why`]).
 const SPANS_WHY: usize = 4;
-const LEFT: usize = 10;
-const LEFT_SKIP: usize = 11;
-const FLUSH_NS: usize = 12;
-const TAKES: usize = 13;
-const TAKE_PAGES: usize = 14;
-const TAKE_COPIES: usize = 15;
-/// 6 slots: refreshes that took pages, by what the record said when the refresh began.
-const TAKE_WHY: usize = 16;
-const MISS_STALE: usize = 22;
-const MISS_FIRST: usize = 23;
-const MISS_JOURNAL: usize = 24;
-const TAKE_NS: usize = 25;
-const NO_SLOT: usize = 26;
-const N: usize = 27;
+const LEFT: usize = 11;
+const LEFT_SKIP: usize = 12;
+const FLUSH_NS: usize = 13;
+const TAKES: usize = 14;
+const TAKE_PAGES: usize = 15;
+const TAKE_COPIES: usize = 16;
+/// 7 slots: refreshes that took pages, by what the record said when the refresh began.
+const TAKE_WHY: usize = 17;
+const MISS_STALE: usize = 24;
+const MISS_FIRST: usize = 25;
+const MISS_JOURNAL: usize = 26;
+const TAKE_NS: usize = 27;
+const NO_SLOT: usize = 28;
+const COVER_CHECKS: usize = 29;
+const COVER_NS: usize = 30;
+const N: usize = 31;
 
 static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -312,14 +338,14 @@ pub(crate) fn flush_begin(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize
     let began = Instant::now();
     crate::pagedrive::drain();
     FLUSH_EPOCH.fetch_add(1, Relaxed);
-    let (mut copies, mut touched, mut by) = (0u64, 0u64, [0u64; 6]);
+    let (mut copies, mut touched, mut by) = (0u64, 0u64, [0u64; 7]);
     SEEN.with(|seen| {
         let mut seen = seen.borrow_mut();
         seen.clear();
         seen.resize(2 * WORDS, 0);
         for (shadow, from, to) in spans {
             let slot = shadow.dirty_slot();
-            let why = decide(slot, *from, *to);
+            let why = decide_covered(slot, *from, *to);
             by[why as usize] += 1;
             if (slot as usize) < CAP {
                 let (word, bit) = (slot as usize / 64, 1u64 << (slot % 64));
@@ -356,7 +382,7 @@ pub(crate) fn flush_left(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize,
     let began = Instant::now();
     let skipped = spans
         .iter()
-        .filter(|(shadow, from, to)| decide(shadow.dirty_slot(), *from, *to) == Why::Skip)
+        .filter(|(shadow, from, to)| decide_covered(shadow.dirty_slot(), *from, *to) == Why::Skip)
         .count();
     count(LEFT, spans.len() as u64);
     count(LEFT_SKIP, skipped as u64);
@@ -366,7 +392,7 @@ pub(crate) fn flush_left(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize,
 /// A refresh of `[from, to)` of a copy begins (`Shadow::copy_stale`, the copy's lock held): what the index says. `None` with
 /// the switch off.
 pub(crate) fn entry(slot: u32, from: usize, to: usize) -> Option<Why> {
-    on().then(|| decide(slot, from, to))
+    on().then(|| decide_covered(slot, from, to))
 }
 
 /// A refresh of `[from, to)` of the copy `id` is done. `why` is what [`entry`] said, `cause` the pages it took by cause
@@ -446,8 +472,9 @@ pub(crate) fn line(frames: f64) {
     let per = |i: usize| take(i) as f64 / frames;
     let flushes = per(FLUSHES);
     let (spans, copies, touched) = (per(SPANS), per(COPIES), per(COPIES_TOUCH));
-    let why = [0, 1, 2, 3, 4, 5].map(|i| per(SPANS_WHY + i));
-    let takes_why = [0, 1, 2, 3, 4, 5].map(|i| per(TAKE_WHY + i));
+    let why = [0, 1, 2, 3, 4, 5, 6].map(|i| per(SPANS_WHY + i));
+    let takes_why = [0, 1, 2, 3, 4, 5, 6].map(|i| per(TAKE_WHY + i));
+    let (cover_checks, cover_ms) = (per(COVER_CHECKS), per(COVER_NS) / 1e6);
     let (left, left_skip) = (per(LEFT), per(LEFT_SKIP));
     let (takes, pages, take_copies) = (per(TAKES), per(TAKE_PAGES), per(TAKE_COPIES));
     let (flush_ms, take_ms) = (per(FLUSH_NS) / 1e6, per(TAKE_NS) / 1e6);
@@ -462,10 +489,10 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "dirty lane, shadow (VICTORY_DIRTY_LANE=1), per frame: {flushes:.1} flushes of {spans:.0} spans in {copies:.0} copies (summed over flushes): \
          the index would touch {touched:.0} of the copies ({:.0} %); spans by what the index says: skip {:.0}, dirty {:.0}, flight {:.0}, unwatched {:.0}, \
-         uncovered {:.0}, no record {:.0}; {left:.0} spans left after the walk's prune, {left_skip:.0} of them the index would skip; \
+         uncovered {:.0}, open (clean by the record, a write waits in the guards) {:.0}, no record {:.0}; {left:.0} spans left after the walk's prune, {left_skip:.0} of them the index would skip; \
          the walk took pages in {takes:.0} refreshes ({take_copies:.0} copies, {pages:.0} pages): by what the index said at their start skip {:.1}, dirty {:.1}, flight {:.1}, \
-         unwatched {:.1}, uncovered {:.1}, no record {:.1}; WOULD-BE MISSES so far (all must be 0): {stale} stale, {first} first touch, {journal} by the journal; \
-         the index's own work {flush_ms:.3} ms in the flush hooks and {take_ms:.3} ms in the take hooks (all threads); {live} records live, {free} free, {} copies without one",
+         unwatched {:.1}, uncovered {:.1}, open {:.1}, no record {:.1}; WOULD-BE MISSES so far (all must be 0): {stale} stale, {first} first touch, {journal} by the journal; \
+         the index's own work {flush_ms:.3} ms in the flush hooks (of it {cover_checks:.0} coverage checks, {cover_ms:.3} ms: stage 2 asks it once for each run of the asking) and {take_ms:.3} ms in the take hooks (all threads); {live} records live, {free} free, {} copies without one",
         if copies > 0.0 {
             touched / copies * 100.0
         } else {
@@ -477,12 +504,14 @@ pub(crate) fn line(frames: f64) {
         why[3],
         why[4],
         why[5],
+        why[6],
         takes_why[0],
         takes_why[1],
         takes_why[2],
         takes_why[3],
         takes_why[4],
         takes_why[5],
+        takes_why[6],
         take(NO_SLOT),
     );
 }
@@ -534,6 +563,7 @@ mod tests {
         set(slot, UNWATCHED);
         assert_eq!(decide(slot, 2500, 2600), Why::Unwatched);
         assert_eq!(decide(NONE, 0, 1), Why::NoSlot);
+        assert_eq!(decide_covered(NONE, 0, 1), Why::NoSlot);
         free(slot);
         let again = alloc();
         assert_eq!(flags(again), UNWATCHED);

@@ -22,6 +22,25 @@ struct Over {
     data: usize,
 }
 
+/// The driven mode (the default of the game, not of the library's tests) and the refreshes of a flush done on this thread:
+/// the ledgers are settled by the refreshes only in the driven mode, and a mode is the thread's own.
+struct Driven;
+
+impl Driven {
+    fn on() -> Driven {
+        crate::pagedrive::force_mode(Some(2));
+        crate::refresh1::force_inline(Some(u64::MAX));
+        Driven
+    }
+}
+
+impl Drop for Driven {
+    fn drop(&mut self) {
+        crate::pagedrive::force_mode(None);
+        crate::refresh1::force_inline(None);
+    }
+}
+
 fn bytes(at: usize, len: usize) -> &'static [u8] {
     // SAFETY: the test's own memory, written by nobody while this is looked at (or only by the title's writers, in a check
     // that does not compare).
@@ -31,6 +50,7 @@ fn bytes(at: usize, len: usize) -> &'static [u8] {
 #[test]
 fn the_index_skips_only_what_a_copy_holds_through_aliases_and_writers() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _driven = Driven::on();
     const LEN: usize = 16 * PAGE;
     let rounds: usize = std::env::var("VICTORY_TEST_ROUNDS")
         .ok()
@@ -94,7 +114,7 @@ fn the_index_skips_only_what_a_copy_holds_through_aliases_and_writers() {
         if exact {
             for &(c, from, to) in &spans {
                 let copy = &copies[c];
-                match dirtylane::decide(copy.shadow.dirty_slot(), from, to) {
+                match dirtylane::decide_covered(copy.shadow.dirty_slot(), from, to) {
                     Why::Skip => {
                         stats[0] += 1;
                         assert!(
@@ -203,6 +223,7 @@ fn the_index_skips_only_what_a_copy_holds_through_aliases_and_writers() {
 #[test]
 fn a_flight_declared_to_a_copy_is_in_its_record_until_it_is_copied_back() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _driven = Driven::on();
     const LEN: usize = 8 * PAGE;
     let region = title(LEN, false);
     let c = Carded::new(region, LEN, 3);
@@ -223,7 +244,7 @@ fn a_flight_declared_to_a_copy_is_in_its_record_until_it_is_copied_back() {
     for round in 0..8 {
         crate::watch::ask_once(&[(region, region + LEN)]);
         crate::pagedrive::drain();
-        if dirtylane::decide(slot, region + 100, region + LEN - 100) == Why::Skip {
+        if dirtylane::decide_covered(slot, region + 100, region + LEN - 100) == Why::Skip {
             skipped = true;
             break;
         }

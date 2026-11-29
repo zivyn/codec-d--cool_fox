@@ -3079,10 +3079,17 @@ fn ask_spans_each<L: onepass::StepList>(
 /// The write watch asked about `ranges` for a submission, in place of its
 /// earlier asking if it had one ([`ask_tokens`]).
 fn ask_for_submission(ranges: &[(usize, usize)], asking: &mut Option<crate::watch::Standing>) {
+    ask_for_submission_since(ranges, asking, 0);
+}
+
+/// [`ask_for_submission`] for a submission that came into the line with the ticket `since` (0: none): what a run of the
+/// write watch asked ahead after it holds is not asked again (`VICTORY_ASK_AHEAD`). Not after a wait for flights, which
+/// land title memory: that asking is made with no ticket.
+fn ask_for_submission_since(ranges: &[(usize, usize)], asking: &mut Option<crate::watch::Standing>, since: u64) {
     if ask_tokens() && crate::watch::once() {
-        *asking = Some(crate::watch::ask_standing(ranges, asking.take()));
+        *asking = Some(crate::watch::ask_standing_since(ranges, asking.take(), since));
     } else {
-        crate::watch::ask_once(ranges);
+        crate::watch::ask_once_since(ranges, since);
     }
 }
 

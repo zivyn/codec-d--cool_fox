@@ -120,6 +120,16 @@ pub(super) trait Work: Send {
     fn round(&self) -> u64 {
         0
     }
+    /// Asked as a submission comes into the line (the title's call has been made, and every write it made for it):
+    /// the ticket the write watch asked ahead is compared with (`VICTORY_ASK_AHEAD`; 0: none, it asks for itself).
+    fn stamp(&self) -> u64 {
+        0
+    }
+    /// Whether it makes what stands behind it in its queue wait for something that is not the line's own order, which
+    /// the title's threads may do after its call (a fence, a memory value): a submission behind it takes no stamp.
+    fn waits(&self) -> bool {
+        false
+    }
     /// What the entry that is done after the one being done now is, as the
     /// addresses of its host lists in the order they run, if it is a
     /// submission whose lists are known ([`pipeline_prepare`]).
@@ -142,6 +152,8 @@ struct Entry<W> {
     queue: usize,
     /// What [`Work::round`] said when it came in.
     round: u64,
+    /// What [`Work::stamp`] said when it came in (0: none), and for a group, with what it took along ([`join`]).
+    stamp: u64,
     /// Runs counted for it that came into it ahead of its turn ([`Lane::prefold_with`]): they are not entries any more.
     along: usize,
     /// It took along what it could ahead of its turn and is prepared as it is: nothing more is taken into it.
@@ -169,6 +181,11 @@ struct State<W> {
     held: Option<usize>,
     /// The number of the entry [`Lane::prefold_with`] named last, for [`Lane::deeper_entry`].
     named: Option<u64>,
+}
+
+thread_local! {
+    /// On our thread, while it does an entry: the stamp it came into the line with, and what it took along (0: none).
+    static STAMP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -317,6 +334,11 @@ pub(super) fn round() -> u64 {
     ROUND.get()
 }
 
+/// The stamp ([`Work::stamp`]) of what our thread does now, 0 if none, or if not on our thread.
+pub(super) fn stamp() -> u64 {
+    STAMP.get()
+}
+
 /// Whether a round of the heaps' records is asked for as a submission comes
 /// into the line (`VICTORY_HEAPS_EARLY=1`; off by default): it is made while
 /// the thread prepares what is before it, and the submission's own preparing
@@ -364,7 +386,21 @@ impl<W: Work> Lane<W> {
         let number = state.next;
         state.next += 1;
         let round = what.round();
-        state.items.push_back(Entry { number, queue, round, along: 0, prepared: false, what });
+        let stamp = if what.runs() {
+            // (A fence or a memory value the queue waits for may be signalled by the title after its call: what it wrote
+            // then is what the submission behind it reads.)
+            // (An entry that waits stays in the line until it is met: it is never the one being done.)
+            let stamp = what.stamp();
+            if stamp != 0 && state.items.iter().any(|e| e.queue == queue && e.what.waits()) {
+                crate::watch::preask::poisoned();
+                0
+            } else {
+                stamp
+            }
+        } else {
+            0
+        };
+        state.items.push_back(Entry { number, queue, round, stamp, along: 0, prepared: false, what });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -486,12 +522,12 @@ impl<W: Work> Lane<W> {
 
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
-        let (number, queue, round, runs) = (entry.number, entry.queue, entry.round, usize::from(entry.what.runs()));
+        let (number, queue, round, stamp, runs) = (entry.number, entry.queue, entry.round, entry.stamp, usize::from(entry.what.runs()));
         let parts = entry.what.unfold();
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, round, along: 0, prepared: false, what });
+            state.items.insert(at + i, Entry { number, queue, round, stamp, along: 0, prepared: false, what });
         }
     }
 
@@ -527,14 +563,18 @@ impl<W: Work> Lane<W> {
                 self.lock().items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, round, along, prepared, what } = next;
+            let Entry { number, queue, round, stamp, along, prepared, what } = next;
+            let submission = what.runs();
             match entry.what.take_along(what) {
                 Ok(run) => {
                     added += usize::from(run);
                     entry.round = entry.round.max(round);
+                    if submission {
+                        entry.stamp = crate::watch::preask::join(entry.stamp, stamp);
+                    }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, round, along, prepared, what });
+                    self.lock().items.insert(at, Entry { number, queue, round, stamp, along, prepared, what });
                     break;
                 }
             }
@@ -772,6 +812,7 @@ impl<W: Work> Lane<W> {
             runs += self.gather(&mut entry, 0, limit);
         }
         ROUND.set(entry.round);
+        STAMP.set(entry.stamp);
         let ahead = if pipeline_prepare() {
             // (Its place does not change before our thread is done with this
             // one; only titles' threads add to the end.)
@@ -796,6 +837,7 @@ impl<W: Work> Lane<W> {
         DOING.set(false);
         AHEAD.with(|a| a.borrow_mut().take());
         ROUND.set(0);
+        STAMP.set(0);
         {
             let mut state = self.lock();
             state.running = None;
@@ -947,6 +989,14 @@ impl Work for Job {
 
     fn round(&self) -> u64 {
         if self.runs() && heaps_early() { crate::descriptor::ask_round() } else { 0 }
+    }
+
+    fn stamp(&self) -> u64 {
+        if self.runs() { crate::watch::preask::stamp() } else { 0 }
+    }
+
+    fn waits(&self) -> bool {
+        matches!(self, Job::Wait(..) | Job::Value(..))
     }
 
     fn none_left(&self) {
@@ -1618,6 +1668,9 @@ mod tests {
         /// A submission that says what it is to the one before it in its
         /// queue ([`Work::peek`]) and logs what the one before it saw.
         Peek(&'static str, Log),
+        /// A submission that came in with a ticket (kept in the cell) and logs the stamp it is done with; takes others
+        /// of its kind and plain ones along.
+        Stamped(&'static str, Log, Arc<std::sync::atomic::AtomicU64>),
     }
 
     impl Work for T {
@@ -1643,7 +1696,20 @@ mod tests {
             }
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Round(..) | T::Peek(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Round(..) | T::Peek(..) | T::Stamped(..))
+        }
+        fn waits(&self) -> bool {
+            matches!(self, T::Wait(..))
+        }
+        fn stamp(&self) -> u64 {
+            match self {
+                T::Stamped(_, _, cell) => {
+                    let ticket = crate::watch::preask::ticket();
+                    cell.store(ticket, std::sync::atomic::Ordering::SeqCst);
+                    ticket
+                }
+                _ => 0,
+            }
         }
         fn kind(&self) -> &'static str {
             match self {
@@ -1667,6 +1733,9 @@ mod tests {
         fn take_along(&mut self, next: T) -> Result<bool, T> {
             if let T::Round(..) = self {
                 return if matches!(next, T::Round(..)) { Ok(true) } else { Err(next) };
+            }
+            if let T::Stamped(..) = self {
+                return if matches!(next, T::Stamped(..) | T::Run(..)) { Ok(true) } else { Err(next) };
             }
             let T::Group(names, _, signals) = self else {
                 return Err(next);
@@ -1693,6 +1762,7 @@ mod tests {
                 }
                 T::Run(name, log) | T::Present(name, log) => log.lock().unwrap().push(name.into()),
                 T::Round(name, _, log) => log.lock().unwrap().push(format!("{name} round {}", round())),
+                T::Stamped(name, log, _) => log.lock().unwrap().push(format!("{name} stamp {}", stamp())),
                 T::Peek(name, log) => {
                     let next = take_ahead();
                     log.lock().unwrap().push(format!("{name} saw {next:?}"));
@@ -1797,6 +1867,39 @@ mod tests {
         look(&lane);
         assert_eq!(*log.lock().unwrap(), ["a round 9", "c round 3"]);
         assert_eq!(round(), 0);
+    }
+
+    /// A submission is done with the ticket it came into the line with (`VICTORY_ASK_AHEAD`): the latest of the ones it
+    /// took along, none if one of them has none, and none for one that came in behind a wait of its queue (what the title
+    /// signals after its call is what it reads).
+    #[test]
+    fn a_submission_is_done_with_the_ticket_it_came_in_with_and_a_wait_before_it_takes_it_away() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let cell = || Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let f = fence();
+        let (a, b, c, d, e) = (cell(), cell(), cell(), cell(), cell());
+        lane.push(1, [T::Stamped("a", log.clone(), a.clone()), T::Stamped("b", log.clone(), b.clone())]);
+        lane.push(2, [T::Wait(f, 1), T::Stamped("c", log.clone(), c.clone())]);
+        lane.push(3, [T::Stamped("d", log.clone(), d.clone()), T::Run("plain", log.clone())]);
+        lane.push(4, [T::Stamped("e", log.clone(), e.clone())]);
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        let said = log.lock().unwrap().clone();
+        let seen = |name: &str| -> u64 {
+            said.iter()
+                .find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(" stamp ")).map(|n| n.parse().unwrap()))
+                .unwrap_or_else(|| panic!("{name} was not done: {said:?}"))
+        };
+        let load = |cell: &Arc<std::sync::atomic::AtomicU64>| cell.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(load(&a) != 0 && load(&a) < load(&b), "tickets grow along the line");
+        assert_eq!(seen("a"), load(&b), "a group has the latest ticket");
+        assert!(load(&c) != 0);
+        assert_eq!(seen("c"), 0, "behind a wait: none");
+        assert_eq!(seen("d"), 0, "a group with a submission that has none: none");
+        assert_eq!(seen("e"), load(&e));
+        assert!(load(&e) > load(&d));
+        assert_eq!(stamp(), 0);
     }
 
     /// What a submission is told of the one that comes next is the next of ITS

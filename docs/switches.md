@@ -175,6 +175,8 @@ switch is read.
 | `VICTORY_AMBIENT_DIRECTION` | 1.2 | no | The weight of the directional term of the stand-in's estimate (0 leaves the mean alone). |
 | `VICTORY_AMBIENT_GAIN` | **1.6** (`=1` is the light of integ/validation-31 and before) | no | Scales the light the indirect-light stand-in puts in (share, floor and constant). Default 1.6 from integ/validation-32: measured by EXPO-A1, EXPO3-C1 (closes about half the gap of walls and posters to the console) and EXPO3-N1 (gate passed: +3 to 5 % in the dayroom, no overshoot, no white). |
 | `VICTORY_APU_ASYNC` | off | yes | The title's `XApuEnqueueCommand` queues the command to a thread of ours (`victory-apu`) and returns; the Opus packets are decoded there, in order, and a dequeue that finds no result with commands in the air waits up to `VICTORY_APU_ASYNC_WAIT_US` (300) for one. Off: decoded in the title's call, as before (perf/hle1). |
+| `VICTORY_ASK_AHEAD` | off | yes | A thread asks the write watch every few milliseconds about the ranges submissions asked about lately; a submission does not ask again about a range such a run held that was asked after the submission came into the line. |
+| `VICTORY_ASK_AHEAD_MS` | 6 | yes | Milliseconds the thread of `VICTORY_ASK_AHEAD` rests between askings (read once). |
 | `VICTORY_ASK_ASIDE` | on (=0 turns off) | yes | Offers the write-watch asking to a side thread and joins it where it used to ask. |
 | `VICTORY_ASK_CACHE` | off | yes | Lets a thread remember more write-watch answers, including windows outside buffers. |
 | `VICTORY_ASK_EARLY` | off | yes | Milliseconds between rounds that ask early about pages the title wrote lately; unset is off. |
@@ -352,6 +354,8 @@ translation of shaders.
 | `VICTORY_AMBIENT_SHADE` | 1.0,0.6 | list |  |  |  | Strength and radius in metres of the creases' shade in the stand-in light. |
 | `VICTORY_AMBIENT_TRUST` | 4 | number |  |  |  | Bounds what the title's own program left by this multiple of the estimate; 0 drops it. |
 | `VICTORY_AMBIENT_WATCH` | off | number |  |  | diag | Seconds between lines that say what the stand-in works from (the 64x36 cells of light: mean, least, largest, black count, slow mean) and what the title's diffuse-light image holds after it (mean luma in an 8x4 grid, share of zero texels); 0 is off (FDDARK1). |
+| `VICTORY_ASK_AHEAD` | off | flag |  | live |  | A thread asks the write watch every few milliseconds about the ranges submissions asked about lately; a submission does not ask again about a range such a run held that was asked after the submission came into the line (stamped as it comes in, none behind a wait of its queue or after a wait for flights). |
+| `VICTORY_ASK_AHEAD_MS` | 6 | number |  |  |  | Milliseconds the thread of `VICTORY_ASK_AHEAD` rests between askings (read once). |
 | `VICTORY_ASK_ASIDE` | on (=0 turns off) | flag |  | live |  | Offers the write-watch asking to a side thread and joins it where it used to ask. |
 | `VICTORY_ASK_CACHE` | off | flag |  | live |  | Lets a thread remember more write-watch answers, including windows outside buffers. |
 | `VICTORY_ASK_EARLY` | off | number |  | live |  | Milliseconds between rounds that ask early about pages the title wrote lately; unset is off. |

@@ -89,6 +89,10 @@ on:
         description: Measure the list translators' hot paths in release (victory-gpu, ignored tests list2_bench_*), in the job summary
         type: boolean
         default: false
+      bench_wwatch:
+        description: Measure what the kernel's write-watch asking costs in release (victory-gpu, ignored test wwatch1_bench_*), in the job summary
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -414,6 +418,32 @@ jobs:
             echo "## Landing merge kernels (release, $(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" 2>/dev/null || echo "runner CPU"), $(nproc) logical CPUs)"
             echo '```'
             grep -h "land_merge_bench" "$RUNNER_TEMP/bench.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # What GetWriteWatch costs on the runner: by the size of the range, by the pages it finds and resets, with other
+  # threads running, refused, and the ranges of a submission one by one against one call.
+  bench-wwatch:
+    if: ${{ inputs.bench_wwatch }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
+      - name: Bench
+        run: |
+          set -o pipefail
+          cargo test --release -p victory-gpu --lib --locked -- --ignored --nocapture --test-threads=1 wwatch1_bench 2>&1 | tee "$RUNNER_TEMP/bench.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## GetWriteWatch cost (release, $(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" 2>/dev/null || echo "runner CPU"), $(nproc) logical CPUs)"
+            echo '```'
+            grep -h "wwatch1_bench" "$RUNNER_TEMP/bench.log" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

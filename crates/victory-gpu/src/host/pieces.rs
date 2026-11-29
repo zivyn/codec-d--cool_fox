@@ -386,6 +386,10 @@ fn span_cost(shadow: &Shadow, from: usize, to: usize) -> u32 {
 
 /// The range of a span that is cut (to the copy), or `None`: it is too short for pieces, or the copy may not be cut now.
 fn cut_range(shadow: &Shadow, from: usize, to: usize) -> Option<(usize, usize)> {
+    #[cfg(test)]
+    if TEST_NO_CUT.load(Ordering::Relaxed) {
+        return None;
+    }
     if !shadow.may_be_cut() {
         return None;
     }
@@ -394,6 +398,11 @@ fn cut_range(shadow: &Shadow, from: usize, to: usize) -> Option<(usize, usize)> 
     let (a, b) = (from.max(start), to.min(end));
     (b > a && b - a >= 2 * MIN_PAGES * PAGE).then_some((a, b))
 }
+
+/// For the stress tests that say which part of the scheme a miss comes from: no span is cut.
+#[cfg(test)]
+pub(super) static TEST_NO_CUT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// What the threads run: the plan over the flush's spans and textures.
 pub(super) struct Run<'a> {

@@ -24,8 +24,8 @@ impl Random {
     }
 }
 
-/// One asking at a time (it is one for the process).
-static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One asking at a time (it is one for the process): the lock of the other tests of the refreshes.
+use super::refresh_tests::ONE;
 
 fn region(pages: usize) -> usize {
     // SAFETY: memory of ours, released by the test that asks for it.
@@ -397,7 +397,22 @@ fn drive(plan: &Plan, spans: &[(Arc<Shadow>, usize, usize)], threads: usize, mod
 /// The title writes while copies are refreshed in pieces by several threads, in ranges that cut pages, long and cheap, the
 /// asking standing or not: no write done before the round began is missing from a copy after it, and when the writers are
 /// done and everything is refreshed, each copy is the title's memory. In each mode of `VICTORY_PAGE_REFRESH`.
-fn pieces_keep_what_the_title_wrote(mode: u8, seconds: u64) {
+/// Which parts of the scheme a stress run has on (to say where a miss comes from): a second span of a copy apart from the
+/// first, spans cut, and how many pieces of a copy run at once.
+#[derive(Clone, Copy)]
+struct Knobs {
+    extra: bool,
+    cut: bool,
+    cap: Option<u32>,
+}
+
+const ALL: Knobs = Knobs {
+    extra: true,
+    cut: true,
+    cap: None,
+};
+
+fn pieces_keep_what_the_title_wrote(mode: u8, millis: u64, knobs: Knobs) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     assert!(crate::safecopy::on());
     const N: usize = 64;
@@ -422,7 +437,7 @@ fn pieces_keep_what_the_title_wrote(mode: u8, seconds: u64) {
         let writing = scope.spawn(|| slots.write_until(3, &stop));
         let mut random = Random(0xA5A5_1234_5678_9ABD ^ u64::from(mode));
         let began = std::time::Instant::now();
-        while began.elapsed().as_secs() < seconds && failures.is_empty() {
+        while began.elapsed().as_millis() < u128::from(millis) && failures.is_empty() {
             rounds += 1;
             let (from, to) = if random.below(6) == 0 {
                 (at, at + N * PAGE)
@@ -448,7 +463,7 @@ fn pieces_keep_what_the_title_wrote(mode: u8, seconds: u64) {
                     }
                     spans.push((c.shadow.clone(), a, b));
                     // Another span of the same copy, apart (narrowed refreshes).
-                    if random.below(4) == 0 && b + 2 * PAGE < c.start + c.len {
+                    if knobs.extra && random.below(4) == 0 && b + 2 * PAGE < c.start + c.len {
                         spans.push((
                             c.shadow.clone(),
                             b + PAGE + 5,
@@ -458,7 +473,12 @@ fn pieces_keep_what_the_title_wrote(mode: u8, seconds: u64) {
                 }
             }
             let mut plan = Plan::default();
-            plan.build(&spans, &[], false, 1 + random.below(4) as u32);
+            plan.build(
+                &spans,
+                &[],
+                false,
+                knobs.cap.unwrap_or(1 + random.below(4) as u32),
+            );
             check(&plan, &spans);
             cut_spans += plan.cuts.len();
             drive(&plan, &spans, 1 + random.below(4), mode);
@@ -529,36 +549,88 @@ fn pieces_keep_what_the_title_wrote(mode: u8, seconds: u64) {
     }
     // SAFETY: the region made above, with no thread on it.
     unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    super::pieces::TEST_NO_CUT.store(false, Ordering::Relaxed);
     assert!(rounds > 10, "the test made {rounds} rounds");
-    assert!(cut_spans > 5, "the test cut {cut_spans} spans");
+    assert!(
+        !knobs.cut || cut_spans > 5,
+        "the test cut {cut_spans} spans"
+    );
 }
 
 #[test]
 fn pieces_keep_what_the_title_wrote_in_the_walk_mode() {
-    pieces_keep_what_the_title_wrote(0, 2);
+    pieces_keep_what_the_title_wrote(0, 700, ALL);
 }
 
 #[test]
 fn pieces_keep_what_the_title_wrote_in_the_shadow_mode() {
-    pieces_keep_what_the_title_wrote(1, 2);
+    pieces_keep_what_the_title_wrote(1, 700, ALL);
 }
 
 #[test]
 fn pieces_keep_what_the_title_wrote_in_the_driven_mode() {
-    pieces_keep_what_the_title_wrote(2, 2);
+    pieces_keep_what_the_title_wrote(2, 700, ALL);
 }
 
-/// The same for a long time (the CI's `bench_refresh` job).
+fn stress_seconds() -> u64 {
+    std::env::var("VICTORY_STRESS_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60)
+}
+
+/// The same for a long time, the scheme whole (the CI's `bench_refresh` job).
 #[test]
 #[ignore]
 fn refresh_stress_pieces_no_write_is_missed() {
-    let seconds = std::env::var("VICTORY_STRESS_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(60);
     for mode in [0, 1, 2] {
-        pieces_keep_what_the_title_wrote(mode, seconds / 3 + 1);
+        pieces_keep_what_the_title_wrote(mode, stress_seconds() * 1000 / 3 + 1, ALL);
     }
+}
+
+/// The same with only the runs of spans: no span cut, no second span of a copy, one piece of a copy at a time.
+#[test]
+#[ignore]
+fn refresh_stress_pieces_plain_no_write_is_missed() {
+    pieces_keep_what_the_title_wrote(
+        1,
+        stress_seconds() * 1000,
+        Knobs {
+            extra: false,
+            cut: false,
+            cap: Some(1),
+        },
+    );
+}
+
+/// A copy with two spans apart, run at the same time (no cut).
+#[test]
+#[ignore]
+fn refresh_stress_pieces_two_spans_no_write_is_missed() {
+    pieces_keep_what_the_title_wrote(
+        1,
+        stress_seconds() * 1000,
+        Knobs {
+            extra: true,
+            cut: false,
+            cap: Some(3),
+        },
+    );
+}
+
+/// Spans cut, one span a copy.
+#[test]
+#[ignore]
+fn refresh_stress_pieces_cut_no_write_is_missed() {
+    pieces_keep_what_the_title_wrote(
+        1,
+        stress_seconds() * 1000,
+        Knobs {
+            extra: false,
+            cut: true,
+            cap: Some(3),
+        },
+    );
 }
 
 /// A span refreshed in pieces ends as the same span refreshed by one call: the same bytes, and it is noted whole, so that

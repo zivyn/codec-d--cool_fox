@@ -957,6 +957,14 @@ impl Taken {
         self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
     }
 
+    /// What the CPU steps of `runs` that this plan leaves to the CPU read of `written` (what flights write now) that the plan
+    /// was not made against: a step the plan does not take, and that reads what a flight registered after the plan writes, read
+    /// title bytes the flight has not landed. (REVIEW10: a plan parked with its entry is taken after other submissions went first.)
+    pub(super) fn unplanned(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Unplanned {
+        let (does, steps, _) = does_of(written, runs, false);
+        unplanned_in(&does, &steps, |at| self.steps.contains(at))
+    }
+
     /// The steps it does, for each of `runs`: their places in the list, in order (a list the submission names twice
     /// has them under both).
     pub(super) fn by_list(&self, runs: &[&HostList]) -> Vec<Vec<usize>> {
@@ -980,6 +988,48 @@ impl Taken {
         drop(std::mem::take(&mut *self.own.list.deferred()));
         POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
     }
+}
+
+/// The CPU steps of an entry that read what flights write and that its plan for the card does not take ([`Taken::unplanned`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Unplanned {
+    /// What the copies and fills among them read and write: the flights that write it must land before they are done again.
+    pub(super) ranges: Vec<(usize, usize)>,
+    /// How many copies and fills: done again on the lane, over what has landed.
+    pub(super) redo: usize,
+    /// Other reads (a texture, a plane, vertices): not done again.
+    pub(super) stuck: usize,
+}
+
+impl Unplanned {
+    /// Nothing the plan did not know of is read: the plan stands.
+    pub(super) fn is_empty(&self) -> bool {
+        self.redo == 0 && self.stuck == 0
+    }
+}
+
+/// [`Taken::unplanned`] for the answers of [`does_of`]: `takes` says whether the plan takes the step at a place.
+pub(super) fn unplanned_in(does: &[Does], steps: &[(usize, usize)], takes: impl Fn(&(usize, usize)) -> bool) -> Unplanned {
+    let mut out = Unplanned::default();
+    for (d, at) in does.iter().zip(steps) {
+        if takes(at) {
+            continue;
+        }
+        match *d {
+            Does::Copy { dst, src, len, asked: true } => {
+                out.redo += 1;
+                out.ranges.push((src, src + len));
+                out.ranges.push((dst, dst + len));
+            }
+            Does::Fill { src, len, asked: true, .. } => {
+                out.redo += 1;
+                out.ranges.push((src, src + len));
+            }
+            Does::Read { asked: true, .. } => out.stuck += 1,
+            _ => {}
+        }
+    }
+    out
 }
 
 /// A plan for the card ([`Host::choose_steps`]): the list that does the steps, recorded and closed, and what is to be
@@ -1472,6 +1522,31 @@ mod tests {
     /// What is done on the card, as (place, level), in stage 2.
     fn planned(does: &[Does]) -> Vec<(usize, u32)> {
         plan(does, 2, true, &mut None).unwrap()
+    }
+
+    /// A plan parked with its entry and taken after other submissions went first (REVIEW10): the steps it leaves to the CPU
+    /// that read what flights write now, and that the plan does not take, are found; the ones it takes, and the ones that read
+    /// nothing flights write, are not.
+    #[test]
+    fn a_plan_left_waiting_is_judged_by_what_it_leaves_to_the_cpu() {
+        let does = [
+            copy(0x100, 0x200, 16, false),
+            fill(0x300, 8, true),
+            fill(0x400, 8, true),
+            Does::Read { from: 0x500, to: 0x540, asked: true },
+            Does::Read { from: 0x600, to: 0x640, asked: false },
+        ];
+        let steps = [(7, 0), (7, 1), (7, 2), (7, 3), (7, 4)];
+        // The plan takes the fill at (7, 1) and knew of nothing else: what is left reads what a later flight writes.
+        let left = unplanned_in(&does, &steps, |at| *at == (7, 1));
+        assert_eq!(left, Unplanned { ranges: vec![(0x400, 0x408)], redo: 1, stuck: 1 });
+        assert!(!left.is_empty());
+        // Every asked step is the plan's: nothing was missed.
+        let all = unplanned_in(&does[..3], &steps[..3], |at| matches!(*at, (7, 1) | (7, 2)));
+        assert!(all.is_empty());
+        // A copy asked on either end is redone with both ranges waited for.
+        let copies = unplanned_in(&[copy(0x10, 0x20, 4, true)], &[(1, 0)], |_| false);
+        assert_eq!((copies.redo, copies.ranges), (1, vec![(0x20, 0x24), (0x10, 0x14)]));
     }
 
     /// Only what is asked for is taken, all of it, and a step that stands

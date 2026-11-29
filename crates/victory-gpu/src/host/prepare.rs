@@ -493,7 +493,10 @@ impl Host {
         let planned = staged.as_mut().and_then(front::Front::take_plan);
         let own = match planned {
             Some((taken, generation)) => {
-                plan::check(generation);
+                // (An entry parked and taken later has a plan against an older line: never a stop, `plan::stands`.)
+                if !plan::stands(generation) {
+                    self.repair_stale_plan(runs, &taken);
+                }
                 Some(taken)
             }
             None if late && staged_number.is_none() => self.card_steps(runs, on_compute),

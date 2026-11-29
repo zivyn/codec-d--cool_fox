@@ -366,6 +366,12 @@ struct Aligned(CONTEXT);
 /// Words of a thread's stack copied while it is suspended (256 KB: forty frames of ordinary code are a few KB; a thread whose top
 /// frames are larger is listed as far as the copy goes).
 const COPY_WORDS: usize = 32 * 1024;
+/// Words after the copy that are never written (64 KB, zeros): the buffer is `COPY_WORDS + SLACK_WORDS` long. The walk ends before
+/// the margin at the end of the copy, but the unwinder reads a frame's saved registers at the stack pointer plus the frame's size,
+/// and the frame of a thread whose stack was cut at the copy can be a few KB: over the slack it reads zeros, never past the buffer.
+const SLACK_WORDS: usize = 8 * 1024;
+/// The words of the buffer a dump makes once and every thread is copied into.
+const BUF_WORDS: usize = COPY_WORDS + SLACK_WORDS;
 /// The most threads read in a dump, and the most time a dump takes (a process with thousands of threads, or one that does not let a
 /// thread be read, is not worth stopping the watch for).
 const MOST_THREADS: usize = 2048;
@@ -400,7 +406,7 @@ fn dump_of(why: &str, keep: impl Fn(u32) -> bool) {
 /// resume, over the copy.
 fn dump_numbered(number: u64, why: &str, keep: impl Fn(u32) -> bool) -> (usize, usize) {
     let began = Instant::now();
-    let mut buf = vec![0u64; COPY_WORDS];
+    let mut buf = vec![0u64; BUF_WORDS];
     let mut threads = thread_ids();
     let listed = threads.len();
     threads.truncate(MOST_THREADS);
@@ -498,7 +504,7 @@ unsafe fn read_mem(from: usize, to: *mut u8, n: usize) -> usize {
 /// The name and the stack (instruction first, then the callers' return addresses) of thread `tid`, if it can be read.
 #[cfg(test)]
 fn read(tid: u32) -> Option<(String, Vec<u64>)> {
-    read_with(tid, &mut vec![0u64; COPY_WORDS])
+    read_with(tid, &mut vec![0u64; BUF_WORDS])
 }
 
 /// [`read`] with the buffer the stack is copied into.
@@ -575,8 +581,8 @@ fn read_with(tid: u32, buf: &mut [u64]) -> Option<(String, Vec<u64>)> {
     }
 }
 
-/// With the thread suspended: copies the used part of its stack (from its stack pointer up, to its stack base or the buffer's end)
-/// into `buf`. Returns the bytes copied and the stack base, or `None` if the thread is on a stack that is not its own (or a
+/// With the thread suspended: copies the used part of its stack (from its stack pointer up, to its stack base or `COPY_WORDS` words)
+/// into `buf`, whose last `SLACK_WORDS` words are left alone. Returns the bytes copied and the stack base, or `None` if the thread is on a stack that is not its own (or a
 /// copy that could not be made): then only its instruction is listed.
 fn freeze_stack(teb: usize, context: &CONTEXT, buf: &mut [u64]) -> Option<(usize, usize)> {
     if teb == 0 {
@@ -595,7 +601,9 @@ fn freeze_stack(teb: usize, context: &CONTEXT, buf: &mut [u64]) -> Option<(usize
     if got != size_of::<usize>() || rsp & 7 != 0 || rsp >= high {
         return None;
     }
-    let want = (high - rsp).min(size_of_val(buf));
+    let want = (high - rsp)
+        .min(COPY_WORDS * size_of::<u64>())
+        .min(size_of_val(buf));
     // SAFETY: `buf` is valid for `want` bytes.
     let copied = unsafe { read_mem(rsp, buf.as_mut_ptr().cast(), want) } & !7;
     (copied >= 16).then_some((copied, high))
@@ -1043,6 +1051,62 @@ mod tests {
         assert!(stack.iter().all(|&at| at != 0));
         tx.send(()).unwrap();
         waiter.join().unwrap();
+    }
+
+    /// A frame of 16 KB that calls itself `depth` times and then runs `then`: more than the copy of stack is in use under `then`.
+    #[inline(never)]
+    fn deep_then(depth: u32, then: &mut dyn FnMut()) -> u8 {
+        let mut pad = [0u8; 16 * 1024];
+        pad[(depth as usize * 7) % pad.len()] = depth as u8;
+        let pad = std::hint::black_box(pad);
+        if depth == 0 {
+            then();
+        } else {
+            deep_then(depth - 1, then);
+        }
+        pad[depth as usize % pad.len()]
+    }
+
+    /// REVIEW47 S3-1: the copy of a stack larger than the copy never writes into the slack after it, which the unwinder may read
+    /// when a frame at the end of the copy is a few KB (zeros there, not the heap past the buffer).
+    #[test]
+    fn a_stack_larger_than_the_copy_leaves_the_slack_of_the_buffer_alone() {
+        assert_eq!(BUF_WORDS - COPY_WORDS, 8192);
+        let seen = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let mut seen = None;
+                deep_then(40, &mut || {
+                    let here = 0u64;
+                    // The thread block address, as `read_with` asks for it (only the copy of the own stack is made here).
+                    let mut basic = [0usize; 6];
+                    // SAFETY: writes at most the six words of the structure; the pseudo handle is of this thread.
+                    let status = unsafe {
+                        NtQueryInformationThread(
+                            windows_sys::Win32::System::Threading::GetCurrentThread(),
+                            0,
+                            basic.as_mut_ptr().cast(),
+                            size_of_val(&basic) as u32,
+                            null_mut(),
+                        )
+                    };
+                    assert!(status >= 0);
+                    // SAFETY: zeroed is a valid CONTEXT.
+                    let mut context = Aligned(unsafe { std::mem::zeroed() });
+                    context.0.Rsp = ((&raw const here) as u64) & !7;
+                    let mut buf = vec![u64::MAX; BUF_WORDS];
+                    let window = freeze_stack(basic[1], &context.0, &mut buf);
+                    let slack = buf[COPY_WORDS..].iter().all(|&w| w == u64::MAX);
+                    seen = Some((window.map(|(len, _)| len), slack));
+                });
+                seen
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let (len, slack) = seen.expect("the closure ran");
+        assert_eq!(len, Some(COPY_WORDS * 8), "the copy is cut at COPY_WORDS");
+        assert!(slack, "the slack after the copy was written");
     }
 
     /// The race of REVIEW46 S1b: every thread of the process is read while threads start and exit all the time (the crash of

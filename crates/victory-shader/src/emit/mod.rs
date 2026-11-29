@@ -426,6 +426,41 @@ pub fn legacy_assume() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LEGACY_ASSUME").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_ALU_DIET`: a set of [`alu_diet_bits`] (decimal or `0x` hex; 0, none, when unset)
+/// for the places where the console's float instruction is spelled out in several operations
+/// to keep an edge case of it, and the program's own operand rules the edge case out, so one
+/// host operation gives the same bits. Exact: where a bit says otherwise it names the one
+/// difference (the sign of a zero). Off by default. Part of the translation: the shader cache
+/// keys on it.
+pub fn alu_diet() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = lower::TEST_ALU_DIET.get() {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_ALU_DIET").ok();
+        parse_set(value.as_deref(), 0, alu_diet_bits::ALL)
+    })
+}
+
+/// The bits of [`alu_diet`].
+pub mod alu_diet_bits {
+    /// `v_mul_legacy_f32` and the like (`0 x anything = 0`) where the operands say the product
+    /// needs no test of its zeros: a number times itself (the host's product); a factor that is
+    /// a constant number other than 0, or two factors the program itself keeps finite (the
+    /// host's multiply-add with +0, which turns the zero of a zero factor into +0, as the
+    /// console's does). The same bits as the spelled out form, except the sign of a zero that
+    /// a product of two nonzero factors underflows (or flushes) to: +0 here.
+    pub const LEGACY: u32 = 1;
+    /// `v_max_f32` and `v_min_f32` (and the 3-operand forms made of them) where the operands
+    /// say the two zeros are never met (a constant that is not 0), where an operand is the
+    /// other (the host's op alone), and `max(0, x)` (a compare and a select): no code that
+    /// orders -0 below +0. The same bits as the spelled out form.
+    pub const MAX_MIN: u32 = 2;
+    pub const ALL: u32 = 3;
+}
+
 /// `VICTORY_NAN_SAFE`: a set of [`nan_safe_bits`] (decimal or `0x` hex; 0, none, when unset)
 /// for the places where the title's float code depends on what a NaN or an infinity does and
 /// the host driver may not do the same: the NaN is spelled out in integer arithmetic (a

@@ -456,7 +456,9 @@ pub(super) fn offer() -> bool {
     // Done whole already, by the second thread, beside the submission before it (`VICTORY_STAGE_A_WHOLE`): nothing is asked of
     // this thread; the lane takes what was done when its turn comes ([`take`]).
     // (Or by a thread of the window, `VICTORY_STAGE_A_DEPTH`, which names the entries after it too.)
-    let done_already = if window_on { window::offer(&chain) == window::Offer::Pool } else { whole::named(entry, &lists, &parts) };
+    // (With the depth flipped down while entries of the window stand numbered, the thread that has the entry still does it: given to
+    // this thread it would be done twice, beside the one that has it.)
+    let done_already = if window_on { window::offer(&chain) == window::Offer::Pool } else { window::holds(entry, &lists, &parts) || whole::named(entry, &lists, &parts) };
     if done_already {
         OFFERED_EVER.store(true, Ordering::Release);
         LANE.with(|l| l.set(true));
@@ -599,6 +601,11 @@ pub(super) fn mismatches_taken() -> u64 {
 impl Front {
     pub(super) fn number(&self) -> u64 {
         self.number
+    }
+
+    /// Whether a plan for the card was committed with it (`VICTORY_STAGE_A_PLAN`).
+    pub(super) fn planned(&self) -> bool {
+        self.taken.is_some()
     }
 
     /// The lists it was done for (addresses, in order) and where their parts begin.

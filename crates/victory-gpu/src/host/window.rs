@@ -259,6 +259,19 @@ impl<F> Window<F> {
         offer
     }
 
+    /// Whether a thread of the window has the entry (claimed, being done, or done and not taken), whatever the depth says now:
+    /// the switch may be flipped down while entries stand numbered, and the entry must not be done a second time by
+    /// `victory-front` beside (or after) the thread that has it.
+    pub(super) fn holds(&self, entry: u64, lists: &[usize], parts: &[usize]) -> bool {
+        self.lock().slots.iter().any(|s| {
+            s.entry == entry
+                && s.lists == lists
+                && s.parts == parts
+                && !s.by_front
+                && matches!(s.st, St::Claimed | St::Running | St::Ready)
+        })
+    }
+
     /// The first entry in the chain that a thread of the window may do now, claimed for it: the entry before it has its number,
     /// fewer than `depth` entries have a number and are not taken, and nobody waits for a number of their own (`may_start`).
     pub(super) fn claim(&self, depth: usize, may_start: bool) -> Option<Claim> {
@@ -581,6 +594,34 @@ pub(super) fn pending() -> bool {
     WINDOW.pending()
 }
 
+/// Whether a thread of the window has this entry (the depth may have been flipped down since it was named): it is then not
+/// offered to `victory-front` ([`front::offer`]).
+pub(super) fn holds(entry: u64, lists: &[usize], parts: &[usize]) -> bool {
+    WINDOW.any.load(Ordering::Acquire) && WINDOW.holds(entry, lists, parts)
+}
+
+/// What the lane does with an entry whose steps read or wrote title memory that was announced written since its number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Repair {
+    Nothing,
+    Redo,
+    Keep,
+}
+
+/// Done again only when nothing was written since, or the steps give the same twice and the entry has no plan for the card
+/// (`VICTORY_STAGE_A_PLAN`): the plan's slots are committed and its list goes in front of the submission's, and a redo makes a
+/// new `Front` with neither, so the steps the card does would be done by the CPU over the bytes flights have not landed, and the
+/// descriptor slots would show the plan's buffer, back in the pool.
+fn repair(dirty: bool, redoable: bool, planned: bool) -> Repair {
+    if !dirty {
+        Repair::Nothing
+    } else if redoable && !planned {
+        Repair::Redo
+    } else {
+        Repair::Keep
+    }
+}
+
 /// At the lane's turn, from `front::take`: what `victory-front` did for these lists (`own`), or what the window did, done again if
 /// the title wrote into what it read; the entries that were never taken parked.
 pub(super) fn take(
@@ -602,22 +643,37 @@ pub(super) fn take(
         front::park(stray);
     }
     let front = match (own, taken.front) {
-        (Some(own), _) => own,
+        (Some(own), Some(done)) => {
+            // (Both: what `victory-front` did is for other lists than the lane's turn and the window's is for these, or both are
+            // for these. The one made for the lane's lists is used, the other kept for its own or, if it is the same, let go.)
+            let wanted = |f: &front::Front| front::same_lists(f.lists(), f.parts(), lists, parts);
+            if wanted(&done) && !wanted(&own) {
+                STATS[TAKEN].fetch_add(1, Ordering::Relaxed);
+                front::mismatched(&own, lists.len(), parts.len());
+                front::park(own);
+                done
+            } else {
+                own
+            }
+        }
+        (Some(own), None) => own,
         (None, Some(done)) => {
             STATS[TAKEN].fetch_add(1, Ordering::Relaxed);
             done
         }
         (None, None) => return None,
     };
-    if !taken.dirty {
-        return Some(front);
+    match repair(taken.dirty, taken.redoable, front.planned()) {
+        Repair::Nothing => Some(front),
+        Repair::Redo => {
+            STATS[REDONE].fetch_add(1, Ordering::Relaxed);
+            Some(redo(front))
+        }
+        Repair::Keep => {
+            STATS[UNREPAIRED].fetch_add(1, Ordering::Relaxed);
+            Some(front)
+        }
     }
-    if taken.redoable {
-        STATS[REDONE].fetch_add(1, Ordering::Relaxed);
-        return Some(redo(front));
-    }
-    STATS[UNREPAIRED].fetch_add(1, Ordering::Relaxed);
-    Some(front)
 }
 
 /// The stage A of an entry done again (title memory it read was written since): the same number and lists, the steps made over

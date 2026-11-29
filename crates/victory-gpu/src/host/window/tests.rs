@@ -633,3 +633,45 @@ fn the_depth_is_read_as_a_number_between_one_and_the_most() {
     assert_eq!(parse_depth(Some("99")), MOST_DEPTH);
     assert_eq!(parse_depth(Some("many")), 1);
 }
+
+/// With the depth flipped down (the A/B) entries that a thread of the window has numbered, is doing or has done still stand: the
+/// offer asks the window, not the depth, who has an entry, or `victory-front` would do the same entry a second time beside the
+/// thread that has it (two numbers, the steps twice, the first number never sent).
+#[test]
+fn an_entry_a_thread_of_the_window_has_is_held_whatever_the_depth_says_until_the_lane_takes_it() {
+    let w: Window<u64> = Window::new();
+    w.name(&chain(&[1, 2, 3, 4]));
+    assert!(!w.holds(2, &[102], &[]), "named: nobody has it");
+    w.offer_first(1, &[101], &[]);
+    w.committed(1, &[101], &[], foot(&[]), 11);
+    assert!(!w.holds(1, &[101], &[]), "the one `victory-front` does is not the window's");
+    let two = w.claim(3, true).expect("entry 2");
+    assert!(w.holds(2, &[102], &[]), "claimed");
+    assert!(!w.holds(2, &[102], &[1]), "other parts are other lists");
+    assert!(!w.holds(2, &[999], &[]), "other lists");
+    w.committed(2, &[102], &[], foot(&[]), 12);
+    assert!(w.holds(2, &[102], &[]), "numbered, being done");
+    assert!(!w.holds(3, &[103], &[]), "the one after it is named only");
+    assert!(w.finish_ok(two.entry, 12).is_ok());
+    assert!(w.holds(2, &[102], &[]), "done, waiting for the lane");
+    let _ = w.take(&[102], &[]);
+    assert!(!w.holds(2, &[102], &[]), "taken: the lane has it");
+    // Given back before its number: the lane's (or `victory-front`'s), not the window's.
+    let three = w.claim(3, true).expect("entry 3");
+    assert!(w.holds(3, &[103], &[]));
+    w.finish_err(three.entry);
+    assert!(!w.holds(3, &[103], &[]));
+}
+
+/// What the lane does with an entry the title wrote into since its number: nothing if it did not, again if the steps give the
+/// same twice, and never again for an entry with a plan for the card (a redo makes a `Front` with no plan, and the slots the plan
+/// committed would show its buffer, given back).
+#[test]
+fn an_entry_with_a_plan_for_the_card_is_never_done_again() {
+    assert_eq!(repair(false, true, false), Repair::Nothing);
+    assert_eq!(repair(false, false, true), Repair::Nothing);
+    assert_eq!(repair(true, true, false), Repair::Redo);
+    assert_eq!(repair(true, false, false), Repair::Keep, "its steps read what steps write");
+    assert_eq!(repair(true, true, true), Repair::Keep, "planned for the card");
+    assert_eq!(repair(true, false, true), Repair::Keep);
+}

@@ -3655,6 +3655,12 @@ impl State {
                         host.texture_slot_recheck(index, write, frame + 2, (at, len), print, looks, uploaded);
                         continue;
                     }
+                    // MOSAIC1 (`VICTORY_MOSAIC=2`): a source that was as noisy as random bytes at its last upload is
+                    // looked at again next frame, until it changes (the title has filled it) or the time is up.
+                    if crate::mosaic::look_again(at, crate::host::now_ms()) {
+                        host.texture_slot_recheck(index, write, frame + 1, (at, len), print, looks, uploaded);
+                        continue;
+                    }
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)

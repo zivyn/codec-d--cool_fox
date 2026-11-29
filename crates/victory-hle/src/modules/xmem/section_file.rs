@@ -412,6 +412,8 @@ mod tests {
                 const TOLERANCE: u64 = 300 * MB;
                 let size = (TOTAL * PAGE) as u64;
                 let dir = scratch("pattern");
+            // (The first section of a process makes the tables of the runtime and the GPU side: not counted.)
+            pattern(Backing::Reserved, 64);
                 let (reserved_made, reserved_touched, pages) = pattern(Backing::Reserved, TOTAL);
                 let touched = (pages * PAGE) as u64;
                 let (file_made, file_touched, _) = pattern(Backing::File(&dir), TOTAL);

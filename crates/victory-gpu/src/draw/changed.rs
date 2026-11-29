@@ -1,0 +1,179 @@
+//! What the texture pass found of a texture picked by index whose title memory changed after its upload with nothing
+//! to tell of it (the looks of `RECHECK_FRAMES`): which look found it, how long it may have shown the old bytes, which
+//! of the fingerprint's three windows changed, and what is worth a warning.
+//!
+//! A look that finds the bytes changed uploads the texture again, so the picture is only behind by the frames between
+//! the write and the look. How far behind decides whether a finding is the title filling a texture it just wrote the
+//! view of (early looks: expected, about four frames) or rewriting one in place long after (late looks: the title does
+//! it without a notice, the look is the only thing that finds it, and the texture is wrong for up to the look's gap).
+//! Only the late ones are a warning; all of them are counted (`VICTORY_RECHECK_REPORT=all` keeps the old log of every
+//! finding at `warn`).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// Looks the schedule has (`RECHECK_FRAMES`).
+pub(super) const LOOKS: usize = 5;
+
+/// The first look that is late: the memory changed 16 frames or more after the upload (looks 0 and 1 find the fill that
+/// follows a view written; the title streams by the clock, not by frames).
+pub(super) const LATE: usize = 2;
+
+/// Findings by the look that made them.
+pub(crate) static FOUND: [AtomicU64; LOOKS] = [const { AtomicU64::new(0) }; LOOKS];
+/// Frames each finding may have been behind, summed by look: the look's gap (the frames from the look before, or from
+/// the upload for the first look) is the most.
+pub(crate) static BEHIND: [AtomicU64; LOOKS] = [const { AtomicU64::new(0) }; LOOKS];
+/// The longest such gap met so far.
+pub(crate) static BEHIND_MOST: AtomicU64 = AtomicU64::new(0);
+/// Findings by the windows that differ, as a mask (1 start, 2 middle, 4 end; 0: no baseline for the slot).
+pub(crate) static WINDOWS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// The fingerprint's windows when the slot was last uploaded or found changed.
+static BASELINE: Mutex<Option<HashMap<u32, [u64; 3]>>> = Mutex::new(None);
+
+/// Slot `index`'s windows now are `parts`, as of its upload (or of the finding that uploaded it again).
+pub(super) fn baseline(index: u32, parts: [u64; 3]) {
+    BASELINE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(index, parts);
+}
+
+/// The windows of slot `index` as they were taken last, and that is replaced by `now`.
+pub(super) fn swap_baseline(index: u32, now: [u64; 3]) -> Option<[u64; 3]> {
+    BASELINE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(index, now)
+}
+
+/// The mask of the windows that differ (1 start, 2 middle, 4 end); 0 if there is no `before`.
+pub(super) fn windows_differing(before: Option<[u64; 3]>, now: [u64; 3]) -> u8 {
+    before.map_or(0, |old| (0..3).filter(|&k| old[k] != now[k]).fold(0, |mask, k| mask | 1 << k))
+}
+
+/// The most frames a texture found by look `looks` can have shown old bytes: the look's own gap, which is the frames
+/// since the upload for the first look and the schedule's wait for the others.
+pub(super) fn gap(looks: usize, since_upload: u64, schedule: &[u64]) -> u64 {
+    if looks == 0 { since_upload } else { schedule.get(looks).copied().unwrap_or(0) }
+}
+
+/// What a finding gets in the log: its level and whether it is logged at all. `n` is the findings of its class so far
+/// (this one not counted). Late findings are a warning, the first few and then one in a thousand; early ones are
+/// information, the first few and then one in five thousand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Report {
+    Quiet,
+    Info,
+    Warn,
+}
+
+pub(super) fn report(looks: usize, n: u64, all: bool) -> Report {
+    if all {
+        return Report::Warn;
+    }
+    if looks >= LATE {
+        if n < 16 || n.is_multiple_of(1000) { Report::Warn } else { Report::Quiet }
+    } else if n < 8 || n.is_multiple_of(5000) {
+        Report::Info
+    } else {
+        Report::Quiet
+    }
+}
+
+/// `VICTORY_RECHECK_REPORT=all`: every finding up to the old limits is a warning, as before.
+pub(super) fn report_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RECHECK_REPORT").is_ok_and(|v| v.trim() == "all"))
+}
+
+/// Counts a finding by look `looks` that was `gap` frames behind at most, with the windows `mask` that differ. Returns
+/// the findings of its class before this one (late and early ones are counted apart).
+pub(super) fn count(looks: usize, gap: u64, mask: u8) -> u64 {
+    let look = looks.min(LOOKS - 1);
+    FOUND[look].fetch_add(1, Ordering::Relaxed);
+    BEHIND[look].fetch_add(gap, Ordering::Relaxed);
+    BEHIND_MOST.fetch_max(gap, Ordering::Relaxed);
+    WINDOWS[usize::from(mask & 7)].fetch_add(1, Ordering::Relaxed);
+    let class = if look >= LATE { LATE..LOOKS } else { 0..LATE };
+    class.map(|k| FOUND[k].load(Ordering::Relaxed)).sum::<u64>() - 1
+}
+
+/// The line of the memory report: findings by look, how far behind, and which windows changed.
+pub(crate) fn line() -> String {
+    let found: Vec<u64> = FOUND.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let behind: Vec<String> = FOUND
+        .iter()
+        .zip(&BEHIND)
+        .map(|(n, b)| match n.load(Ordering::Relaxed) {
+            0 => "-".to_string(),
+            n => format!("{:.0}", b.load(Ordering::Relaxed) as f64 / n as f64),
+        })
+        .collect();
+    let windows: Vec<u64> = WINDOWS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    format!(
+        "textures picked by index found changed after their upload with nothing to tell of it, since the start, by the \
+         look that found them (4, 16, 56, 176, 576 frames after the upload): {found:?}, at most {behind:?} frames behind \
+         on average, the longest {}; by the windows of the fingerprint that differ (none known, start, middle, \
+         start+middle, end, start+end, middle+end, all): {windows:?}",
+        BEHIND_MOST.load(Ordering::Relaxed)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_windows_that_differ_are_a_mask() {
+        let a = [1, 2, 3];
+        assert_eq!(windows_differing(None, a), 0);
+        assert_eq!(windows_differing(Some(a), a), 0);
+        assert_eq!(windows_differing(Some(a), [9, 2, 3]), 1);
+        assert_eq!(windows_differing(Some(a), [1, 9, 3]), 2);
+        assert_eq!(windows_differing(Some(a), [1, 2, 9]), 4);
+        assert_eq!(windows_differing(Some(a), [9, 9, 9]), 7);
+    }
+
+    #[test]
+    fn the_baseline_of_a_slot_is_what_was_taken_last() {
+        assert_eq!(swap_baseline(0xdead_0001, [1, 2, 3]), None);
+        assert_eq!(swap_baseline(0xdead_0001, [4, 5, 6]), Some([1, 2, 3]));
+        baseline(0xdead_0001, [7, 8, 9]);
+        assert_eq!(swap_baseline(0xdead_0001, [0, 0, 0]), Some([7, 8, 9]));
+    }
+
+    #[test]
+    fn a_finding_is_behind_by_its_looks_gap() {
+        let schedule = [4, 12, 40, 120, 400];
+        assert_eq!(gap(0, 7, &schedule), 7, "the first look: since the upload");
+        assert_eq!(gap(1, 99, &schedule), 12);
+        assert_eq!(gap(4, 99, &schedule), 400);
+        assert_eq!(gap(9, 99, &schedule), 0, "no such look");
+    }
+
+    #[test]
+    fn only_the_late_findings_are_a_warning_and_few_of_them_are_logged() {
+        assert_eq!(report(0, 0, false), Report::Info);
+        assert_eq!(report(1, 7, false), Report::Info);
+        assert_eq!(report(1, 8, false), Report::Quiet);
+        assert_eq!(report(1, 5000, false), Report::Info);
+        assert_eq!(report(2, 0, false), Report::Warn);
+        assert_eq!(report(4, 15, false), Report::Warn);
+        assert_eq!(report(3, 16, false), Report::Quiet);
+        assert_eq!(report(3, 1000, false), Report::Warn);
+        assert_eq!(report(0, 12345, true), Report::Warn, "the old log");
+    }
+
+    #[test]
+    fn findings_are_counted_by_class() {
+        // Early and late classes are counted apart; the number returned is the class's findings before this one.
+        let early = FOUND[0].load(Ordering::Relaxed) + FOUND[1].load(Ordering::Relaxed);
+        let late: u64 = (LATE..LOOKS).map(|k| FOUND[k].load(Ordering::Relaxed)).sum();
+        let a = count(1, 12, 4);
+        let b = count(3, 120, 2);
+        let c = count(7, 400, 0);
+        // Other tests may count too: only what this one added is exact.
+        assert!(a >= early);
+        assert!(b >= late);
+        assert!(c >= late + 1);
+        assert!(BEHIND_MOST.load(Ordering::Relaxed) >= 400);
+        assert!(line().contains("found changed after their upload"));
+    }
+}

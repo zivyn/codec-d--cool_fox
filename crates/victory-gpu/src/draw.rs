@@ -1358,6 +1358,7 @@ macro_rules! once {
 pub(crate) mod access;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod bufnan;
+pub(crate) mod changed;
 pub(crate) mod fold;
 pub(crate) mod fuse;
 pub(crate) mod ready;
@@ -3626,7 +3627,9 @@ impl State {
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
-                if crate::texture::fingerprint(at, len) == print {
+                let (now, parts) = crate::texture::fingerprint_parts(at, len);
+                if now == print {
+                    changed::baseline(index, parts);
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
@@ -3648,7 +3651,15 @@ impl State {
                     again_in = 1;
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
+                // Which look found it, how far behind the picture may have been, which windows differ: counted for every
+                // finding (`changed`); the log is for the late ones (the title rewrote the texture in place long after
+                // its upload) and a few early ones (it filled the memory after writing the view).
+                let look = usize::from(looks);
+                let behind = changed::gap(look, frame.saturating_sub(uploaded), &RECHECK_FRAMES);
+                let windows = changed::windows_differing(changed::swap_baseline(index, parts), parts);
+                let class_n = changed::count(look, behind, windows);
+                let level = changed::report(look, class_n, changed::report_all());
+                if level != changed::Report::Quiet {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -3656,17 +3667,34 @@ impl State {
                         View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
                         _ => 0,
                     });
-                    tracing::warn!(
-                        first_level = first,
-                        blocks_shown_elsewhere = elsewhere.len(),
-                        slot = index,
-                        address = format_args!("{at:#x}"),
-                        bytes = len,
-                        frames_after_upload = frame.saturating_sub(uploaded),
-                        looks,
-                        changed = n + 1,
-                        "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
-                    );
+                    macro_rules! found {
+                        ($log:ident, $what:literal) => {
+                            tracing::$log!(
+                                first_level = first,
+                                blocks_shown_elsewhere = elsewhere.len(),
+                                slot = index,
+                                address = format_args!("{at:#x}"),
+                                bytes = len,
+                                frames_after_upload = frame.saturating_sub(uploaded),
+                                looks,
+                                frames_behind_at_most = behind,
+                                windows_changed = windows,
+                                changed = n + 1,
+                                $what
+                            )
+                        };
+                    }
+                    if level == changed::Report::Warn {
+                        found!(
+                            warn,
+                            "a texture picked by index changed long after its upload with nothing to tell of it: uploaded again"
+                        );
+                    } else {
+                        found!(
+                            info,
+                            "a texture picked by index was filled after its upload with nothing to tell of it, as a title does after writing the view: uploaded again"
+                        );
+                    }
                 }
             }
             let mut partly = None;
@@ -3845,7 +3873,8 @@ impl State {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                 match memory {
                     Some((at, len)) => {
-                        let print = crate::texture::fingerprint(at, len);
+                        let (print, parts) = crate::texture::fingerprint_parts(at, len);
+                        changed::baseline(index, parts);
                         host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                     }
                     None => host.texture_slot_done(index, write, again),
@@ -3976,7 +4005,8 @@ impl State {
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
-                    let print = crate::texture::fingerprint(at, len);
+                    let (print, parts) = crate::texture::fingerprint_parts(at, len);
+                    changed::baseline(index, parts);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),

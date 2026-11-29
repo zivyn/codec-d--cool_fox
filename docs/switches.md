@@ -848,6 +848,7 @@ translation of shaders.
 | `VICTORY_READ_PROBE` | off | flag |  |  |  | Probe pages of buffers only shaders touch to see if the title CPU reads them. |
 | `VICTORY_READ_WATCH` | n/a | flag |  |  |  | Names a past run option in a comment. |
 | `VICTORY_REAL_OCCLUSION` | off | flag |  |  |  | Run occlusion queries on the host instead of faking them. |
+| `VICTORY_RECHECK_REPORT` | off | `all` |  |  |  | `all` logs every texture found changed after its upload at warn (the old log); unset warns only for late findings. |
 | `VICTORY_RECHECK_SOON` | on (=0 turns off) | flag |  |  |  | Recheck again in the next frame instead of after four. |
 | `VICTORY_RECORD` | off | path |  |  | diag | Folder where a frame of D3D12 work is recorded for replay. |
 | `VICTORY_RECORD_ALWAYS` | off | flag |  |  | diag | Record every trigger instead of one capture. |

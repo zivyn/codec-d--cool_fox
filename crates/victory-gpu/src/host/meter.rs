@@ -451,6 +451,14 @@ impl Lines {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
             }
+            {
+                let [same, changed] = [0, 1].map(|i| crate::draw::HEAP_TEXTURES_RECHECKED[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    target: "victory_gpu::host",
+                    "{same} looks at uploaded textures picked by index found their memory as it was, {changed} found it changed; {}",
+                    crate::draw::changed::line()
+                );
+            }
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] =
                     [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));

@@ -63,6 +63,10 @@ static BANNED: LazyLock<Mutex<HashMap<usize, std::time::Instant>>> = LazyLock::n
 /// What it did, since the start: runs made, runs put back, blocks made private, pages skipped because shown at more than
 /// one address, because not mapped, runs too short, units banned, a DirectStorage write under way, a failure of the host;
 /// microseconds making runs and putting them back.
+/// Why the last making failed (0: none, 1 a DirectStorage write under way, 2 a page not mapped, 3 no window on the section,
+/// 4 a thread could not be stopped, 5 the host refused the memory): for the tests and the log.
+static WHY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const MADE: usize = 0;
 const GIVEN: usize = 1;
@@ -293,6 +297,7 @@ fn make(physical: &mut Physical, start: usize, n: usize) -> bool {
     let len = n * PAGE;
     let Ok(_ds) = DS.try_write() else {
         count(DS_BUSY, 1);
+        WHY.store(1, Ordering::Relaxed);
         return false;
     };
     let began = std::time::Instant::now();
@@ -300,6 +305,7 @@ fn make(physical: &mut Physical, start: usize, n: usize) -> bool {
         .map(|i| physical.slice_at(start + i * PAGE))
         .collect::<Option<Vec<Slice>>>()
     else {
+        WHY.store(2, Ordering::Relaxed);
         return false;
     };
     // Where the section's bytes are, looked up before anything changes (nothing is looked up or allocated when threads stand).
@@ -308,6 +314,7 @@ fn make(physical: &mut Physical, start: usize, n: usize) -> bool {
         .map(|slice| slice.section.window(slice.index, 1))
         .collect::<Option<Vec<usize>>>()
     else {
+        WHY.store(3, Ordering::Relaxed);
         return false;
     };
     // The title's accesses to the range wait for the change; readers in place of it are held off.
@@ -361,6 +368,7 @@ fn make(physical: &mut Physical, start: usize, n: usize) -> bool {
     let frozen_ok = frozen.is_some();
     drop(frozen);
     if !got {
+        WHY.store(if frozen_ok { 5 } else { 4 }, Ordering::Relaxed);
         tracing::warn!(at = format_args!("{start:#x}"), n, frozen = frozen_ok, error = %std::io::Error::last_os_error(), "WATCH2: a run could not be made private");
         count(FAILED, 1);
         map_runs(physical, start, &slices);
@@ -486,8 +494,23 @@ pub(super) fn register() {
 /// For tests: make the run at `start` private now; put the run at `start` back.
 #[cfg(test)]
 pub(super) fn make_now(start: usize, n: usize) -> bool {
-    let mut physical = physical();
-    make(&mut physical, start, n)
+    // (A DirectStorage write of another test, under way, is waited for: the making is left for later when one is.)
+    for _ in 0..2000 {
+        let mut physical = physical();
+        WHY.store(0, Ordering::Relaxed);
+        if make(&mut physical, start, n) {
+            return true;
+        }
+        drop(physical);
+        if WHY.load(Ordering::Relaxed) != 1 {
+            panic!(
+                "a run could not be made: why {}",
+                WHY.load(Ordering::Relaxed)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
 }
 
 #[cfg(test)]
@@ -747,7 +770,15 @@ mod tests {
         // Page 10 of the unit is also at another address.
         map_at(pool, &pages[10..11]);
         let hot: Vec<usize> = [3usize, 20, 29].iter().map(|p| start / PAGE + p).collect();
-        let made = BACKER.promote(&hot);
+        // (A DirectStorage write of another test, under way, leaves a run for the next call.)
+        let mut made = 0;
+        for _ in 0..2000 {
+            made += BACKER.promote(&hot);
+            if made == UNIT - 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         // 0..10 and 11..UNIT are runs; each holds a hot block.
         assert_eq!(made, UNIT - 1, "{made}");
         for p in 0..UNIT {

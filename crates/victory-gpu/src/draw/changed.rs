@@ -30,6 +30,32 @@ pub(crate) static BEHIND_MOST: AtomicU64 = AtomicU64::new(0);
 /// Findings by the windows that differ, as a mask (1 start, 2 middle, 4 end; 0: no baseline for the slot).
 pub(crate) static WINDOWS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// Slots found changed by a late look (`LATE` on): the title rewrites their memory in place long after the upload.
+static LATE_SLOTS: Mutex<Option<std::collections::HashSet<u32>>> = Mutex::new(None);
+
+/// Slot `index` was found changed by a late look.
+pub(super) fn note_late(index: u32) {
+    LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(index);
+}
+
+/// Whether slot `index` was ever found changed by a late look.
+pub(crate) fn was_late(index: u32) -> bool {
+    LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|slots| slots.contains(&index))
+}
+
+/// `VICTORY_TEX_RECHECK_LATE=<frames>` (1: 120): a slot found changed late keeps being looked at that often while it
+/// is resident, after the schedule's last look, instead of never again (a write after the fifth look was never found).
+pub(super) fn late_every() -> Option<u64> {
+    static EVERY: OnceLock<Option<u64>> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_TEX_RECHECK_LATE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| if n == 1 { 120 } else { n })
+    })
+}
+
 /// The fingerprint's windows when the slot was last uploaded or found changed.
 static BASELINE: Mutex<Option<HashMap<u32, [u64; 3]>>> = Mutex::new(None);
 
@@ -159,6 +185,14 @@ mod tests {
         assert_eq!(report(3, 16, false), Report::Quiet);
         assert_eq!(report(3, 1000, false), Report::Warn);
         assert_eq!(report(0, 12345, true), Report::Warn, "the old log");
+    }
+
+    #[test]
+    fn a_slot_found_changed_late_is_remembered() {
+        assert!(!was_late(0xdead_0002));
+        note_late(0xdead_0002);
+        assert!(was_late(0xdead_0002));
+        assert!(!was_late(0xdead_0003));
     }
 
     #[test]

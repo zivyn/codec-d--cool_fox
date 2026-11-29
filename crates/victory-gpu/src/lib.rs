@@ -185,6 +185,8 @@ mod readprobe;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod texwatch;
 
 #[cfg(windows)]
 pub use host::on_failure;

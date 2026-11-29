@@ -3493,6 +3493,9 @@ impl State {
             host.texture_slots_bake_written(frame);
         }
         host.texture_slots_short(frame);
+        // Slots whose texture's memory was written after they were looked at clean (`VICTORY_TEX_WATCH`, `crate::texwatch`):
+        // due now, and brought up to date in this very pass.
+        host.texture_slots_watched(frame);
         // The slots of textures whose first level with memory (levels on
         // demand), or whose host copy for one with more levels, changed since
         // the last pass are made again from it; those whose new view's upload
@@ -3631,6 +3634,12 @@ impl State {
                 if now == print {
                     changed::baseline(index, parts);
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                    // As it was: from here on a write to its memory is told (`VICTORY_TEX_WATCH`), the looks go on as a
+                    // backstop. A pass that has armed enough looks again in two frames, at the same look.
+                    if crate::texwatch::arm(index, at, len, frame) == crate::texwatch::Arm::Later {
+                        host.texture_slot_recheck(index, write, frame + 2, (at, len), print, looks, uploaded);
+                        continue;
+                    }
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
@@ -3638,7 +3647,8 @@ impl State {
                         // `VICTORY_HEAP_RECHECK_EVERY=<frames>` (diagnostic, off): after the
                         // last scheduled look the memory is still looked at that often, for
                         // the whole run; the title may fill it later than the schedule.
-                        None => match recheck_every() {
+                        // `VICTORY_TEX_RECHECK_LATE=<frames>`: the same for the slots that were found changed late.
+                        None => match recheck_every().or_else(|| changed::late_every().filter(|_| changed::was_late(index))) {
                             Some(wait) => {
                                 host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, uploaded)
                             }
@@ -3658,6 +3668,9 @@ impl State {
                 let behind = changed::gap(look, frame.saturating_sub(uploaded), &RECHECK_FRAMES);
                 let windows = changed::windows_differing(changed::swap_baseline(index, parts), parts);
                 let class_n = changed::count(look, behind, windows);
+                if look >= changed::LATE {
+                    changed::note_late(index);
+                }
                 let level = changed::report(look, class_n, changed::report_all());
                 if level != changed::Report::Quiet {
                     // Whether its pages are the title's at other addresses
@@ -3707,6 +3720,7 @@ impl State {
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
+                    crate::texwatch::disarm(index);
                     host.texture_slot_gone(index);
                     host.texture_slot_later(index, write, frame, most);
                     continue;

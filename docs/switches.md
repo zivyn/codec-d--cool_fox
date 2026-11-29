@@ -278,6 +278,8 @@ switch is read.
 | `VICTORY_PLAN_DENSE` | on (=0 turns off) | yes | A table plan answers which declared resource sits at a descriptor from an array by descriptor number, not by a binary search; same entry. |
 | `VICTORY_PRECISE_BARRIERS` | off | yes | Hold the title UAV waits as precise barriers. |
 | `VICTORY_PRECISE_LOOK` | off | yes | Make and keep precise write ranges beside the declarations. |
+| `VICTORY_PRECISE_VIEWS` | off | yes | A buffer view no store of the shader goes through is not declared written (perf/card2); every other view is declared whole, as before: the declaration of `VICTORY_PRECISE_WRITES` without the byte ranges. |
+| `VICTORY_PRECISE_VIEWS_CHECK` (with `VICTORY_PRECISE_VIEWS`) | off | no | The views `VICTORY_PRECISE_VIEWS` leaves undeclared are compared all the same (not landed): a piece found changed in one is a warning and a count in the frame line; 0 is what makes the switch sound. Costs the compare the switch saves: not for a timed run (perf/card2). |
 | `VICTORY_PRECISE_WRITES` | off | yes | Declare buffer views as the precise ranges a shader writes. |
 | `VICTORY_PRELUDE_FOLD` | off | yes | The state preludes of the lists of a submission sent ahead are one list ahead of all of them for the textures no earlier list of the submission names (the rest stay in the list's own prelude): fewer allocator and list resets, closes and entries in the call of `ExecuteCommandLists` (perf/driver1). |
 | `VICTORY_PRELUDE_POOL` | off | yes | PRELUDE1: a prelude pair (command allocator and list) is leased for each submission from one pool of the host and handed back when the list's submission has run (its reset), not made for each list and kept for its life; the pool is capped (1024 a type) and trimmed (`VICTORY_POOL_TRIM_S`). Off by default: about -0.8 to -1.1 GB of RAM expected (perf/prelude1). |
@@ -845,6 +847,8 @@ translation of shaders.
 | `VICTORY_POOL_CONCURRENT` | off | flag |  | live |  | Batches of several callers (the lane and the relay) are at a pool of kept threads at once, not one at a time (perf/lanewait1). |
 | `VICTORY_PRECISE_BARRIERS` | off | flag |  | live |  | Hold the title UAV waits as precise barriers. |
 | `VICTORY_PRECISE_LOOK` | off | flag |  | live |  | Make and keep precise write ranges beside the declarations. |
+| `VICTORY_PRECISE_VIEWS` | off | flag |  | live |  | A buffer view no store of the shader goes through is not declared written (perf/card2); every other view is declared whole, as before. |
+| `VICTORY_PRECISE_VIEWS_CHECK` | off | flag |  |  |  | The views `VICTORY_PRECISE_VIEWS` leaves undeclared are compared all the same, and a change found there is a warning (perf/card2). |
 | `VICTORY_PRECISE_WAITS` | n/a | flag |  |  |  | Names a stage of the precise barrier model. |
 | `VICTORY_PRECISE_WRITES` | off | flag |  | live |  | Declare buffer views as the precise ranges a shader writes. |
 | `VICTORY_PRELUDE_FOLD` | off | flag |  | live |  | The state preludes of a submission are one list ahead for the textures no earlier list of it names (perf/driver1). |

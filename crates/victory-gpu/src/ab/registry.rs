@@ -149,6 +149,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_POOL_CONCURRENT", Kind::Flag),
     ("VICTORY_PRECISE_BARRIERS", Kind::Flag),
     ("VICTORY_PRECISE_LOOK", Kind::Flag),
+    ("VICTORY_PRECISE_VIEWS", Kind::Flag),
     ("VICTORY_PRECISE_WRITES", Kind::Flag),
     ("VICTORY_PRELUDE_FOLD", Kind::Flag),
     ("VICTORY_PRELUDE_POOL", Kind::Flag),

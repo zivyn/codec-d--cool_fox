@@ -232,28 +232,25 @@ pub(crate) fn judge(at: u64, now: u64, score: Option<Noise>) -> Verdict {
     let mut guard = SUSPECTS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     if score.suspect() {
-        match map.get_mut(&at) {
-            Some(known) => {
-                known.score = score.score;
-                Verdict::Quiet
-            }
-            None if map.len() >= MOST_SUSPECTS => {
-                COUNTS[UNFOLLOWED].fetch_add(1, Relaxed);
-                Verdict::Noisy(COUNTS[NOISY].fetch_add(1, Relaxed) + 1)
-            }
-            None => {
-                map.insert(
-                    at,
-                    Suspect {
-                        since: now,
-                        score: score.score,
-                        looks: 0,
-                    },
-                );
-                FOLLOWED.store(map.len(), Relaxed);
-                Verdict::Noisy(COUNTS[NOISY].fetch_add(1, Relaxed) + 1)
-            }
+        if let Some(known) = map.get_mut(&at) {
+            known.score = score.score;
+            return Verdict::Quiet;
         }
+        let nth = COUNTS[NOISY].fetch_add(1, Relaxed) + 1;
+        if map.len() >= MOST_SUSPECTS {
+            COUNTS[UNFOLLOWED].fetch_add(1, Relaxed);
+        } else {
+            map.insert(
+                at,
+                Suspect {
+                    since: now,
+                    score: score.score,
+                    looks: 0,
+                },
+            );
+            FOLLOWED.store(map.len(), Relaxed);
+        }
+        Verdict::Noisy(nth)
     } else if let Some(known) = map.remove(&at) {
         FOLLOWED.store(map.len(), Relaxed);
         let lasted = now.saturating_sub(known.since);

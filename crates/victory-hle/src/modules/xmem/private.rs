@@ -302,14 +302,35 @@ fn make(physical: &mut Physical, start: usize, n: usize) -> bool {
     else {
         return false;
     };
+    // Where the section's bytes are, looked up before anything changes (nothing is looked up or allocated when threads stand).
+    let Some(from) = slices
+        .iter()
+        .map(|slice| slice.section.window(slice.index, 1))
+        .collect::<Option<Vec<usize>>>()
+    else {
+        return false;
+    };
     // The title's accesses to the range wait for the change; readers in place of it are held off.
     let _change = changing(false, physical, || vec![(start, len)]);
     unmap(physical, start, len);
     physical
         .holes
         .retain(|&at, _| !(start..start + len).contains(&at));
-    // The range is one placeholder when one view was the whole of it, or several side by side that are joined first.
-    let replace = || {
+    // One placeholder: the views side by side are joined (this fails when the range already is one, which is as well).
+    // SAFETY: placeholders of ours, which the views were unmapped into.
+    unsafe {
+        VirtualFree(
+            start as *mut c_void,
+            len,
+            MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+        )
+    };
+    // Private memory in place of the placeholder is there, writable and empty, at once; a thread that comes to it before the
+    // bytes are in (it has no fault to hold it) would read zeros and have its writes overwritten. So no other thread runs
+    // from before the memory is put there until it is filled.
+    let frozen = victory_gpu::freeze_others();
+    let mut got = false;
+    if frozen.is_some() {
         // SAFETY: the placeholder is the range, whole; write-watched memory in its place.
         let at = unsafe {
             VirtualAlloc2(
@@ -322,51 +343,25 @@ fn make(physical: &mut Physical, start: usize, n: usize) -> bool {
                 0,
             )
         };
-        at as usize == start
-    };
-    let mut joined = true;
-    let mut got = replace();
-    if !got {
-        // SAFETY: placeholders of ours, which the views were unmapped into.
-        joined = unsafe {
-            VirtualFree(
-                start as *mut c_void,
-                len,
-                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
-            )
-        } != 0;
-        got = joined && replace();
-    }
-    let mut filled = got;
-    if got {
-        for (i, slice) in slices.iter().enumerate() {
-            let to = (start + i * PAGE) as *mut u8;
-            match slice.section.window(slice.index, 1) {
+        got = at as usize == start;
+        if got {
+            for (i, &from) in from.iter().enumerate() {
                 // SAFETY: a page of the new memory; committed bytes of the section's view (the view of the title that was
                 // there is unmapped, the pages hold what it wrote).
-                Some(from) => unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to, PAGE) },
-                None => match View::map(slice, 1) {
-                    // SAFETY: as above.
-                    Some(mut view) => unsafe {
-                        std::ptr::copy_nonoverlapping(view.bytes().as_ptr(), to, PAGE)
-                    },
-                    None => filled = false,
-                },
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        from as *const u8,
+                        (start + i * PAGE) as *mut u8,
+                        PAGE,
+                    )
+                };
             }
         }
-        if !filled {
-            // SAFETY: back to a placeholder.
-            unsafe {
-                VirtualFree(
-                    start as *mut c_void,
-                    len,
-                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-                )
-            };
-        }
     }
-    if !filled {
-        tracing::warn!(at = format_args!("{start:#x}"), n, joined, got, error = %std::io::Error::last_os_error(), "WATCH2: a run could not be made private");
+    let frozen_ok = frozen.is_some();
+    drop(frozen);
+    if !got {
+        tracing::warn!(at = format_args!("{start:#x}"), n, frozen = frozen_ok, error = %std::io::Error::last_os_error(), "WATCH2: a run could not be made private");
         count(FAILED, 1);
         map_runs(physical, start, &slices);
         return false;

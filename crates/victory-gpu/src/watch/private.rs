@@ -397,3 +397,112 @@ pub(super) fn lines(frames: f64) -> Vec<String> {
 }
 
 const _: () = assert!(PAGE == BLOCK && KERNEL_PAGE == 4096);
+
+/// Every other thread of the process, suspended until this is dropped: what the runtime needs to put private memory in place
+/// of a placeholder and fill it before any thread can touch the empty pages (a thread that arrives between the two, with no
+/// fault to hold it, reads zeros and has its writes overwritten by the fill).
+///
+/// Between [`freeze_others`] and the drop the caller does no allocation and takes no lock (a suspended thread may hold the
+/// heap's or ours): raw system calls and copies of bytes already looked up.
+pub struct Frozen {
+    /// The threads' handles and whether each was suspended (all are closed at the drop).
+    threads: Vec<(*mut std::ffi::c_void, bool)>,
+}
+
+// SAFETY: handles of threads of this process, used by the thread that made this.
+unsafe impl Send for Frozen {}
+
+/// Suspends every other thread of the process. `None` if one that exists could not be (it is let go again).
+pub fn freeze_others() -> Option<Frozen> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread,
+        THREAD_SUSPEND_RESUME,
+    };
+    // SAFETY: plain queries of this process.
+    let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+    let mut ids: Vec<u32> = Vec::new();
+    // Twice: a thread made while the first was read is in the second.
+    for _ in 0..2 {
+        // SAFETY: a snapshot of the system's threads, closed below; the entry is plain data with its size set.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid && entry.th32ThreadID != me {
+                    ids.push(entry.th32ThreadID);
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let mut frozen = Frozen {
+        threads: Vec::with_capacity(ids.len()),
+    };
+    for id in ids {
+        // SAFETY: a thread of this process, opened to suspend it; one that ended meanwhile is not there.
+        let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, id) };
+        if handle.is_null() {
+            // SAFETY: plain.
+            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                return None;
+            }
+            continue;
+        }
+        frozen.threads.push((handle, false));
+    }
+    // From here no allocation and no lock until the drop.
+    let mut refused = false;
+    for (handle, suspended) in &mut frozen.threads {
+        // SAFETY: handles opened above.
+        if unsafe { SuspendThread(*handle) } == u32::MAX {
+            // SAFETY: plain.
+            refused |= unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        } else {
+            *suspended = true;
+        }
+    }
+    if refused {
+        for (handle, suspended) in &frozen.threads {
+            // SAFETY: handles opened above.
+            unsafe {
+                if *suspended {
+                    ResumeThread(*handle);
+                }
+                CloseHandle(*handle);
+            }
+        }
+        frozen.threads.clear();
+        return None;
+    }
+    Some(frozen)
+}
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::ResumeThread;
+        for (handle, suspended) in &self.threads {
+            // SAFETY: handles opened by [`freeze_others`].
+            unsafe {
+                if *suspended {
+                    ResumeThread(*handle);
+                }
+                CloseHandle(*handle);
+            }
+        }
+    }
+}

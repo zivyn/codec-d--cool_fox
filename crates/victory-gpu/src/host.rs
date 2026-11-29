@@ -7132,6 +7132,7 @@ impl Host {
         // (`VICTORY_VRAM_CLAMP_MB`: the budget the layer reads is that if it is lower: a starved accounting on
         // purpose, `crate::room`.)
         own.Budget = crate::room::clamped(own.Budget);
+        crate::room::used_seen(own.CurrentUsage);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -7177,6 +7178,7 @@ impl Host {
         };
         let mut own = all(&own);
         own[0] = crate::room::clamped(own[0]);
+        crate::room::used_seen(own[1]);
         Some([own, all(&shared)])
     }
 

@@ -81,6 +81,11 @@ pub(crate) fn clamped(budget: u64) -> u64 {
     budget
 }
 
+/// The card's use, as the system counts it, was read.
+pub(crate) fn used_seen(used: u64) {
+    USED.store(used, Relaxed);
+}
+
 fn clamp_with(budget: u64, clamp: Option<u64>) -> u64 {
     clamp.map_or(budget, |c| budget.min(c))
 }
@@ -200,6 +205,17 @@ pub(crate) fn govern_with(budget: u64, backoff: u64) -> u64 {
     budget - backoff.min(budget / 100 * MOST_PCT)
 }
 
+/// The share of the budget (percent) the card's use must have reached for trouble to count as the card's: a slow
+/// `MakeResident` has other causes (the PC's memory being paged to pin pages, a scanner), and the budget lowered for
+/// those would only blur textures. Normal runs hold the texture line at 90 %.
+const TIGHT_PCT: u64 = 90;
+
+/// Whether the card, using `used` of a budget of `budget`, is tight enough for trouble to be taken as its own. An
+/// unknown use (0, nothing read yet) is not tight: nothing is lowered on a guess.
+pub(crate) fn card_is_tight(budget: u64, used: u64) -> bool {
+    used != 0 && used >= budget / 100 * TIGHT_PCT
+}
+
 /// Whether something new of `bytes` would take the card, using `used` of a lowered budget of `budget`, past
 /// [`DENY_PCT`] of it.
 pub(crate) fn denies_for(budget: u64, used: u64, bytes: u64) -> bool {
@@ -211,6 +227,10 @@ static GOV: Mutex<Governor> = Mutex::new(Governor::new());
 static BACKOFF: AtomicU64 = AtomicU64::new(0);
 /// The budget the layer last read from the system (clamped), for the steps.
 static BUDGET: AtomicU64 = AtomicU64::new(0);
+/// The card's use as the system last counted it for this process (bytes), for [`card_is_tight`].
+static USED: AtomicU64 = AtomicU64::new(0);
+/// Trouble not taken as the card's (it had room).
+static IGNORED: AtomicU64 = AtomicU64::new(0);
 /// Room that the free-room figure of the last budget notification left, to see it grow.
 static FREE: AtomicU64 = AtomicU64::new(0);
 /// The back-off went from none to some or the other way: the priorities of the heaps are to be set again.
@@ -259,6 +279,11 @@ pub(crate) fn distress(cause: Cause) {
     CAUSES[cause as usize].fetch_add(1, Relaxed);
     let budget = BUDGET.load(Relaxed);
     if budget == 0 {
+        return;
+    }
+    // (With room on the card the trouble is not its: nothing is lowered.)
+    if !card_is_tight(budget, USED.load(Relaxed)) {
+        IGNORED.fetch_add(1, Relaxed);
         return;
     }
     let change = GOV
@@ -369,7 +394,7 @@ pub(crate) fn line() -> String {
     let (ran_out, refused) = crate::degrade::room_totals();
     format!(
         "vram room (VICTORY_ROOM_GOVERN={}): the layer counts {} MB less of the card's budget (peak {} MB; {} steps down, {} back); \
-         trouble seen: {} waits ran out, {} slow MakeResident; waits for new memory that ran out {} and refused at once {} since the start; \
+         trouble seen: {} waits ran out, {} slow MakeResident ({} of them with the card under {} % of its budget: not acted on); waits for new memory that ran out {} and refused at once {} since the start; \
          refused for lack of room: {} card copies of title buffers, {} heaps of tiles; {} title buffers or unordered-access buffers \
          with no memory at all; the system's budget notifications {} ({} with room that came back){}{}",
         u8::from(governing()),
@@ -379,6 +404,8 @@ pub(crate) fn line() -> String {
         STEPS[1].load(Relaxed),
         CAUSES[0].load(Relaxed),
         CAUSES[1].load(Relaxed),
+        IGNORED.load(Relaxed),
+        TIGHT_PCT,
         ran_out,
         refused,
         DENIED[0].load(Relaxed),
@@ -492,6 +519,18 @@ mod tests {
         assert!(!denies(Some([BUDGET_7G, BUDGET_7G * 2, 0, 0]), 64 << 10, Kind::CardCopy));
         assert!(!distressed());
         assert_eq!(govern(BUDGET_7G), BUDGET_7G);
+    }
+
+    /// Trouble with room on the card (a slow `MakeResident` for want of the PC's memory) is not the card's.
+    #[test]
+    fn trouble_counts_as_the_cards_only_when_the_card_is_tight() {
+        assert!(!card_is_tight(BUDGET_7G, 0));
+        assert!(!card_is_tight(BUDGET_7G, BUDGET_7G / 2));
+        assert!(!card_is_tight(BUDGET_7G, BUDGET_7G / 100 * 89));
+        assert!(card_is_tight(BUDGET_7G, BUDGET_7G / 100 * 90));
+        // The hang run: 7,018 of 7,094 MB.
+        assert!(card_is_tight(BUDGET_7G, 7018 * MB));
+        assert!(card_is_tight(BUDGET_7G, BUDGET_7G * 2));
     }
 
     #[test]

@@ -194,11 +194,13 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
         None => {
             // A new heap is not made past the layer's lowered budget (`crate::room`): those levels stay empty, the
             // texture keeps what it has (the tail of its chain), until room comes back.
-            if crate::room::denies(
-                crate::host::host().and_then(|h| h.video_memory()),
-                u64::from(HEAP_TILES) * TILE,
-                crate::room::Kind::TileHeap,
-            ) {
+            if crate::room::distressed()
+                && crate::room::denies(
+                    crate::host::host().and_then(|h| h.video_memory()),
+                    u64::from(HEAP_TILES) * TILE,
+                    crate::room::Kind::TileHeap,
+                )
+            {
                 return None;
             }
             let desc = D3D12_HEAP_DESC {

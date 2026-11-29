@@ -292,6 +292,44 @@ pub const EV_PT_WAIT: u64 = 6;
 pub const EV_FENCE_SET: u64 = 7;
 pub const EV_FENCE_ASK: u64 = 8;
 pub const EV_PT_WOKEN: u64 = 9;
+pub const EV_TWAIT: u64 = 10;
+pub const EV_TWAKE: u64 = 11;
+pub const EV_OURS: u64 = 12;
+pub const EV_THREAD: u64 = 13;
+pub const EV_CALLERS: u64 = 15;
+
+/// Threads the trace numbers (12 bits).
+pub const THREADS_MOST: u32 = 4096;
+
+/// The `a` of a title thread's wait or call of ours: its length in microseconds (24 bits, saturating), the thread's number
+/// (12 bits) and the thread's processor cycles in units of 1024 (28 bits, wrapping: differences of < 60 s read right).
+pub fn pack_cycles(us: u64, tidx: u32, cycles: u64) -> u64 {
+    us.min(0xff_ffff) | ((u64::from(tidx) & 0xfff) << 24) | (((cycles >> 10) & 0x0fff_ffff) << 36)
+}
+
+/// Length in microseconds, thread number and cycles (units of 1024, 28 bits) out of [`pack_cycles`].
+pub fn unpack_cycles(a: u64) -> (u64, u32, u64) {
+    (a & 0xff_ffff, ((a >> 24) & 0xfff) as u32, a >> 36)
+}
+
+/// The `b` of a wake: its kind (4 bits), what it gave (a semaphore's count, 8 bits, saturating), the thread's number (12
+/// bits) and its cycles in units of 1024 (40 bits).
+pub fn pack_wake(kind: u64, count: u64, tidx: u32, cycles: u64) -> u64 {
+    (kind & 0xf)
+        | count.min(255) << 4
+        | (u64::from(tidx) & 0xfff) << 12
+        | ((cycles >> 10) & 0xff_ffff_ffff) << 24
+}
+
+/// Kind, count, thread number and cycles (units of 1024) out of [`pack_wake`].
+pub fn unpack_wake(b: u64) -> (u64, u64, u32, u64) {
+    (
+        b & 0xf,
+        (b >> 4) & 0xff,
+        ((b >> 12) & 0xfff) as u32,
+        b >> 24,
+    )
+}
 
 /// The `b` of a present thread's wait: what it waited on (the handle, the address, or the time of a sleep) shifted past
 /// the two bits of the kind of wait (0 object, 1 address, 2 condition variable, 3 sleep).
@@ -305,7 +343,7 @@ pub fn pt_wait_parts(b: u64) -> (usize, u64) {
 }
 
 /// What an event line explains, for the head of the file.
-pub const EVENT_KINDS: &str = "kinds: 1 send (a: the card clock's signal value) | 2 done (a: the value, b: when it was sent, us) | 3 lane wait (t: its end, a: its length us, b: the kind of wait, c: who is waited for) | 4 title wait (t: its end, a: its length us, b: 0 present, 1 room, 2 drain, 3 pace) | 5 recording translated (a: when it was made, us) | 6 the present thread waited in an import (t: its end, a: its length us, b: what it waited on shifted left 2 | 0 object 1 address 2 condition variable 3 sleep, c: the title code that called) | 7 a fence of ours set an event the title asked for (a: the event, b: the fence, c: the value) | 8 the title asked a fence to set an event, not reached yet (a: the event, b: the fence, c: the value) | 9 the title set the event the present thread waits on (a: the event, b: the title code that called, c: the thread)";
+pub const EVENT_KINDS: &str = "kinds: 1 send (a: the card clock's signal value) | 2 done (a: the value, b: when it was sent, us) | 3 lane wait (t: its end, a: its length us, b: the kind of wait, c: who is waited for) | 4 title wait (t: its end, a: its length us, b: 0 present, 1 room, 2 drain, 3 pace) | 5 recording translated (a: when it was made, us) | 6 the present thread waited in an import (t: its end, a: its length us, b: what it waited on shifted left 2 | 0 object 1 address 2 condition variable 3 sleep, c: the title code that called) | 7 a fence of ours set an event the title asked for (a: the event, b: the fence, c: the value) | 8 the title asked a fence to set an event, not reached yet (a: the event, b: the fence, c: the value) | 9 the title set the event the present thread waits on (a: the event, b: the title code that called, c: the thread) | 10 a title thread waited 300 us or more in an import (t: its end, a: us in bits 0-23, thread number in 24-35, its cycles/1024 in 36-63; b and c as kind 6) | 11 a title thread woke what a thread waits on (a: the handle or address, b: kind 0 SetEvent 1 ReleaseSemaphore 2 PulseEvent 3 WakeByAddressSingle 4 WakeByAddressAll 5 WakeConditionVariable 6 WakeAllConditionVariable 7 Nt call in bits 0-3, count 4-11, thread 12-23, its cycles/1024 from bit 24; c: the title code that called) | 12 a title thread was in one of our calls 300 us or more (t: its end, a: as kind 10, b: 0 map pages 1 unmap 2 scatter 3 alias map 4 virtual alloc 5 virtual free, c: pages) | 13 a thread was numbered (a: its number, b: its thread id, c: where it began) | 15 the callers above the one of the event just before it of the same thread (a: thread number | that event's kind << 16, b, c: the two return addresses above it)";
 
 /// One line of the event file for an event of `kind` of frame `frame` that happened at `t` (ticks); `a`, `b`, `c` are as
 /// the kind says (ticks where a duration or a moment is meant).
@@ -1001,8 +1039,29 @@ mod tests {
     }
 
     #[test]
+    fn a_title_threads_wait_and_wake_survive_the_packing() {
+        let cyc = 123_456_789_000u64;
+        let a = pack_cycles(25_000, 17, cyc);
+        let (us, t, c) = unpack_cycles(a);
+        assert_eq!((us, t), (25_000, 17));
+        assert_eq!(c, (cyc >> 10) & 0x0fff_ffff);
+        // The length saturates, the thread number keeps 12 bits, the cycles wrap (28 bits of units of 1024).
+        assert_eq!(unpack_cycles(pack_cycles(u64::MAX, 4095, 0)).0, 0xff_ffff);
+        assert_eq!(unpack_cycles(pack_cycles(1, 4095, 0)).1, 4095);
+        let wrap = (1u64 << 38) + (5 << 10);
+        assert_eq!(unpack_cycles(pack_cycles(1, 1, wrap)).2, 5);
+        let b = pack_wake(1, 3, 99, cyc);
+        let (kind, count, t, c) = unpack_wake(b);
+        assert_eq!((kind, count, t), (1, 3, 99));
+        assert_eq!(c, cyc >> 10);
+        assert_eq!(unpack_wake(pack_wake(0, 9_999, 1, 0)).1, 255);
+        // A kind and a count do not leak into the thread number.
+        assert_eq!(unpack_wake(pack_wake(15, 255, 0, 0)).2, 0);
+    }
+
+    #[test]
     fn the_head_of_the_event_file_names_every_kind() {
-        for kind in 1..=9 {
+        for kind in (1..=13).chain([15]) {
             assert!(EVENT_KINDS.contains(&format!("{kind} ")), "kind {kind}");
         }
     }

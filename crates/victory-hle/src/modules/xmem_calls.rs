@@ -105,6 +105,8 @@ impl Drop for Timed {
         PAGES[i].fetch_add(self.pages as u64, Ordering::Relaxed);
         NS[i].fetch_add(ns, Ordering::Relaxed);
         LONGEST[i].fetch_max(ns, Ordering::Relaxed);
+        #[cfg(windows)]
+        victory_gpu::syncshim::title_call(i as u64, ns, self.pages as u64);
         report_if_due();
     }
 }

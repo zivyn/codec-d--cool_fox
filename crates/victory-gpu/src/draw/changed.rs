@@ -45,15 +45,16 @@ pub(crate) fn was_late(index: u32) -> bool {
 
 /// `VICTORY_TEX_RECHECK_LATE=<frames>` (1: 120): a slot found changed late keeps being looked at that often while it
 /// is resident, after the schedule's last look, instead of never again (a write after the fifth look was never found).
+///
+/// Live in the A/B (`VICTORY_AB=10,VICTORY_TEX_RECHECK_LATE=120`): read at each look, the A phases are off.
 pub(super) fn late_every() -> Option<u64> {
-    static EVERY: OnceLock<Option<u64>> = OnceLock::new();
-    *EVERY.get_or_init(|| {
-        std::env::var("VICTORY_TEX_RECHECK_LATE")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&n| n > 0)
-            .map(|n| if n == 1 { 120 } else { n })
-    })
+    crate::ab::live_value!("VICTORY_TEX_RECHECK_LATE", Option<u64>, late_every_of)
+}
+
+fn late_every_of(text: Option<&str>) -> Option<u64> {
+    text.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| if n == 1 { 120 } else { n })
 }
 
 /// The fingerprint's windows when the slot was last uploaded or found changed.

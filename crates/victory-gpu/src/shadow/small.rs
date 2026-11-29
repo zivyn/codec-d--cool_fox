@@ -247,7 +247,7 @@ mod tests {
         let l = on(256);
         let (most, cap_full) = (512 * MIB, 512 * MIB);
         // The cap is full: a copy of the general budget is turned down, a small one is not.
-        assert!(!admit(MIB, cap_full, 0, most, BIG, l));
+        assert!(!admit(512 * KIB, cap_full, 0, most, BIG, l));
         assert!(admit(K64, cap_full, 0, most, BIG, l));
         assert!(admit(256 * KIB, cap_full, 0, most, BIG, l));
         // 256 KiB and under is small, 320 KiB is not.

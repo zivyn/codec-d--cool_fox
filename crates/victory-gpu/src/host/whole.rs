@@ -127,6 +127,9 @@ pub(super) enum Access {
     /// A range `[from, to)` a list declares shaders write (`Step::GpuWrite`): bookkeeping on the copy it is in. Two entries may
     /// declare ranges that overlap (in the order of the line); nothing else may touch a declared range.
     Decl(usize, usize),
+    /// Title memory the lane writes once the list has run (a read back, an occlusion result, a value written when done): a step
+    /// of an entry after that reads it must see what the card gave, which is not there when the steps are done ahead.
+    Late(usize, usize),
     /// A step that may do anything (`Step::Run`, a host step).
     Unknown,
 }
@@ -142,7 +145,9 @@ pub(super) struct Foot {
     gpu: Vec<(usize, usize)>,
     /// The ranges the list's declarations say shaders write, sorted and joined (STAGE10: the range, not the copy).
     decl: Vec<(usize, usize)>,
-    /// `gpu` and `decl` together, sorted and joined: what is left to shaders, whichever way it was said.
+    /// Title memory written once the lists have run (`backs`, `writes` of the list), sorted and joined (REVIEW10).
+    late: Vec<(usize, usize)>,
+    /// `gpu`, `decl` and `late` together, sorted and joined: what is left to the card, whichever way it was said.
     shaded: Vec<(usize, usize)>,
     /// (copy, from, to): the ranges of host copies refreshed, sorted and joined.
     refreshed: Vec<(usize, usize, usize)>,
@@ -213,6 +218,7 @@ impl Foot {
             }
             Access::Gpu(from, to) if from < to => self.gpu.push(widen(from, to)),
             Access::Decl(from, to) if from < to => self.decl.push(widen(from, to)),
+            Access::Late(from, to) if from < to => self.late.push(widen(from, to)),
             Access::Unknown => self.unknown = true,
             _ => {}
         }
@@ -220,12 +226,13 @@ impl Foot {
 
     /// Sorted and joined: what [`Foot::conflicts`] needs.
     pub(super) fn finish(mut self) -> Foot {
-        for ranges in [&mut self.reads, &mut self.writes, &mut self.gpu, &mut self.decl] {
+        for ranges in [&mut self.reads, &mut self.writes, &mut self.gpu, &mut self.decl, &mut self.late] {
             let more = std::mem::take(ranges);
             join_ranges(ranges, more);
         }
         let mut shaded = self.gpu.clone();
         shaded.extend_from_slice(&self.decl);
+        shaded.extend_from_slice(&self.late);
         self.shaded = Vec::new();
         join_ranges(&mut self.shaded, shaded);
         self.refreshed.sort_unstable();
@@ -252,6 +259,7 @@ impl Foot {
             out.writes.extend_from_slice(&foot.writes);
             out.gpu.extend_from_slice(&foot.gpu);
             out.decl.extend_from_slice(&foot.decl);
+            out.late.extend_from_slice(&foot.late);
             out.refreshed.extend_from_slice(&foot.refreshed);
             out.unknown |= foot.unknown;
         }
@@ -347,6 +355,14 @@ impl Foot {
             let deferred = list.deferred();
             for step in &deferred.copies {
                 foot.note(step);
+            }
+            // (What the lane writes into title memory once the list has run: read backs and occlusion results, values written when
+            // done. A flight registered for the line says them (`plan::pending_writers`); an entry numbered ahead is not one yet.)
+            for &(_, at, [row, rows, pitch]) in &deferred.backs {
+                foot.push(Access::Late(at, at + rows.saturating_sub(1) * pitch + row));
+            }
+            for &(at, _, bytes) in &deferred.writes {
+                foot.push(Access::Late(at, at + bytes));
             }
             for back in &deferred.texture_backs {
                 let (from, to) = back.range();
@@ -1232,6 +1248,22 @@ mod tests {
         assert_eq!(second.refuse_with(&next_grain, true), None);
         // An entry that declares is refused only when the switch for declarations says so.
         assert!(window.refuse_with(&next_grain, false).is_some());
+    }
+
+    /// REVIEW10: title memory the lane writes once a list has run (read backs, occlusion results, values written when done) is
+    /// not what a later entry's steps may read or write ahead; two such writes are not a conflict (the lane makes them in order).
+    #[test]
+    fn what_the_lane_writes_after_a_list_has_run_is_not_read_ahead() {
+        let f = |accesses: &[Access]| Foot::from_accesses(accesses.iter().copied());
+        let late = f(&[Access::Late(5 * G, 5 * G + 64)]);
+        for other in [Access::Read(5 * G + 8, 5 * G + 16), Access::Write(5 * G + 8, 5 * G + 16), Access::Refresh(3, 5 * G, 6 * G)] {
+            let o = f(&[other]);
+            assert!(late.conflicts(&o).is_some(), "{other:?} after a late write");
+            assert!(o.conflicts(&late).is_some(), "{other:?} before a late write");
+        }
+        assert_eq!(late.conflicts(&f(&[Access::Read(9 * G, 9 * G + 8)])), None, "elsewhere");
+        assert_eq!(late.conflicts(&f(&[Access::Late(5 * G + 8, 5 * G + 16)])), None, "two late writes are made in order by the lane");
+        assert!(Foot::union_of([&late]).conflicts(&f(&[Access::Read(5 * G, 5 * G + 1)])).is_some(), "the union keeps them");
     }
 
     /// What a `Host` step does to the footprint is told by its kind: notes for later touch nothing, a read of title memory is a

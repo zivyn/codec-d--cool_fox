@@ -23,6 +23,9 @@ pub mod structure;
 #[cfg(test)]
 mod footprint_tests;
 
+#[cfg(all(test, windows))]
+mod quiet_tests;
+
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{

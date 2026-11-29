@@ -2019,11 +2019,35 @@ mod tests {
         assert!(cut.n == 3 && cut.truncated, "{cut:?}");
     }
 
+    /// Spins until `stop` is set, in a loop of nothing but `pause`s and the test of the flag, written in assembly:
+    /// where a stopped thread is found in a loop built by the compiler (unoptimized, `pause` is a call to a
+    /// function) depends on the processor and on where its interrupt lands, and the profiler is to mark the
+    /// instruction after a `pause` (or at one), which here is every place of the loop but the jump.
     #[inline(never)]
     fn spin_here(stop: &AtomicBool) {
         INSIDE_SPIN.store(here(), Ordering::SeqCst);
-        while !stop.load(Ordering::Relaxed) {
-            std::hint::spin_loop();
+        // (The loop is in a function of its own, so that `spin_here` is a caller on the stack, named as a function
+        // entry, as a thread's callers are.)
+        spin_pauses(stop);
+        std::hint::black_box(());
+    }
+
+    #[inline(never)]
+    fn spin_pauses(stop: &AtomicBool) {
+        let flag = std::ptr::from_ref(stop).cast::<u8>();
+        // SAFETY: only reads the flag, a byte (an atomic bool is one), which is valid for the whole call.
+        unsafe {
+            std::arch::asm!(
+                "2:",
+                "pause",
+                "pause",
+                "pause",
+                "pause",
+                "cmp byte ptr [{flag}], 0",
+                "je 2b",
+                flag = in(reg) flag,
+                options(nostack, readonly)
+            );
         }
     }
 
@@ -2038,13 +2062,30 @@ mod tests {
             .name("victory-prof-spin-3".into())
             .spawn(|| spin_here(&SPIN_STOP))
             .unwrap();
+        let ready = std::sync::Arc::new(AtomicBool::new(false));
         let waiter = std::thread::Builder::new()
             .name("victory-prof-wait-5".into())
-            .spawn(move || {
-                let _ = rx.recv();
+            .spawn({
+                let ready = ready.clone();
+                move || {
+                    ready.store(true, Ordering::SeqCst);
+                    let _ = rx.recv();
+                }
             })
             .unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        // Both threads are running, with their names, before the profiler looks at the process's threads (on a loaded
+        // runner a fixed sleep did not always give them the time).
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(60);
+            while !done() {
+                assert!(Instant::now() < until, "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait("the spinner did not start", &|| {
+            INSIDE_SPIN.load(Ordering::SeqCst) != 0
+        });
+        wait("the waiter did not start", &|| ready.load(Ordering::SeqCst));
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("p.folded");
         let cfg = Config::from_env("1000", &env(&[]), dir.path())
@@ -2057,11 +2098,29 @@ mod tests {
             .unwrap();
         let mut state = State::new(cfg, no_phase).unwrap();
         state.begin_window();
-        for round in 0..300 {
+        // At least 300 rounds, and on until the samples the test looks for are there (at most a minute): the
+        // waiter may not have reached its wait at the first rounds, and where the processor leaves a thread
+        // that is stopped is not for the test to say.
+        let until = Instant::now() + Duration::from_secs(60);
+        for round in 0.. {
             // The waiter does not run: it is sampled by force, now and then (and, not having run for a
             // while, it is looked at one round in eight in between).
             state.sample_round(round % 100 == 0);
             std::thread::sleep(Duration::from_millis(1));
+            if round >= 300 && round % 50 == 0 {
+                let folded = state.render().0;
+                let has = |group: &str, mark: &str| {
+                    folded
+                        .lines()
+                        .any(|l| l.starts_with(group) && l.contains(mark))
+                };
+                if (has("victory-prof-spin;", ";[spin] ")
+                    && has("victory-prof-wait;", ";[syscall];[unseen] "))
+                    || Instant::now() > until
+                {
+                    break;
+                }
+            }
         }
         state.write().unwrap();
         SPIN_STOP.store(true, Ordering::SeqCst);

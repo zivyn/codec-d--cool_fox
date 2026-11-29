@@ -647,6 +647,8 @@ const LAP_SLOTS: usize = 4096;
 struct Pending {
     first: u64,
     kinds: Vec<u8>,
+    /// Which list each is among those seen ([`label_of`]; 0: not a title list).
+    labels: Vec<u32>,
     starts: Vec<bool>,
 }
 
@@ -673,6 +675,8 @@ struct Laps {
     submissions: u64,
     bracket: u64,
     calls: u64,
+    /// Ticks, lists and the longest list of each title list by what it binds ([`label_of`]).
+    by_label: std::collections::HashMap<u32, (u64, u64, u64)>,
 }
 
 // SAFETY: free-threaded objects and a mapping only read behind a lock.
@@ -717,6 +721,12 @@ impl Laps {
                 self.ticks[k][later] += ticks;
                 self.count[k][later] += 1;
                 self.longest[k] = self.longest[k].max(ticks);
+                if k == usize::from(lap::TITLE) || k == usize::from(lap::TITLE_C) {
+                    let e = self.by_label.entry(p.labels.get(j).copied().unwrap_or(0)).or_insert((0, 0, 0));
+                    e.0 += ticks;
+                    e.1 += 1;
+                    e.2 = e.2.max(ticks);
+                }
             }
         }
     }
@@ -731,9 +741,10 @@ impl Host {
         lists: &mut Vec<Option<ID3D12CommandList>>,
         firsts: &mut [usize],
         kinds: &[u8],
+        labels: &[u32],
         parts: &[usize],
     ) {
-        if !laps_on() || kinds.len() != lists.len() || lists.is_empty() || lists.len() > LAP_SLOTS / 8 {
+        if !laps_on() || kinds.len() != lists.len() || labels.len() != lists.len() || lists.is_empty() || lists.len() > LAP_SLOTS / 8 {
             return;
         }
         let mut made = LAPS_MADE.lock().unwrap_or_else(|e| e.into_inner());
@@ -767,7 +778,7 @@ impl Host {
             *f *= 2;
         }
         laps.head += n as u64;
-        laps.pending.push_back(Pending { first, kinds: kinds.to_vec(), starts });
+        laps.pending.push_back(Pending { first, kinds: kinds.to_vec(), labels: labels.to_vec(), starts });
     }
 
     fn make_laps(&self) -> windows::core::Result<Laps> {
@@ -809,6 +820,7 @@ impl Host {
                 submissions: 0,
                 bracket: 0,
                 calls: 0,
+                by_label: Default::default(),
             })
         }
     }
@@ -935,6 +947,7 @@ pub(super) fn line(frames: f64) {
     if on() {
         overlap_line();
     }
+    timed_lists_line(frames);
     {
         let mut s = STAMPED.lock().unwrap_or_else(|e| e.into_inner());
         if s.0 > 0 {
@@ -1012,6 +1025,14 @@ pub(super) fn line(frames: f64) {
             l.count = Default::default();
             l.longest = Default::default();
             (l.submissions, l.bracket, l.calls) = (0, 0, 0);
+            let rows: Vec<(u32, f64, u64, f64)> = l
+                .by_label
+                .drain()
+                .map(|(label, (t, c, m))| (label, t as f64 / l.ticks_per_ms, c, m as f64 / l.ticks_per_ms))
+                .collect();
+            if let Some(text) = top_lists_text("by the laps, untimed (VICTORY_CARD_SPANS=2)", rows, frames, TOP_LISTS) {
+                tracing::info!("{text}");
+            }
         }
     }
     let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1033,9 +1054,128 @@ pub(super) fn line(frames: f64) {
     }
 }
 
+/// The title lists the top-lists lines name.
+const TOP_LISTS: usize = 12;
+
+/// Most lists named; a list past it is the label 0.
+const LABELS_MOST: usize = 8192;
+
+/// Whether the title lists are labelled (the laps are on).
+pub(super) fn laps_wanted() -> bool {
+    laps_on()
+}
+
+/// What a list's pipelines are called together: FNV-1a over their names in order (the set is ordered, so the
+/// same pipelines make the same number in every process).
+fn names_hash(names: &std::collections::BTreeSet<String>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for name in names {
+        for b in name.bytes().chain(std::iter::once(0xff)) {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+#[derive(Default)]
+struct Labels {
+    by_hash: std::collections::HashMap<u64, u32>,
+    /// By label minus one: the hash, how many pipelines the list binds, the first's name.
+    names: Vec<(u64, usize, String)>,
+}
+
+static LABELS: Mutex<Option<Labels>> = Mutex::new(None);
+
+/// The label of a list that binds `names`: 1 and up, the same for the same pipelines; 0 when too many are known.
+pub(super) fn label_of(names: &std::collections::BTreeSet<String>) -> u32 {
+    let hash = names_hash(names);
+    let mut made = LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    let labels = made.get_or_insert_with(Labels::default);
+    if let Some(&label) = labels.by_hash.get(&hash) {
+        return label;
+    }
+    if labels.names.len() >= LABELS_MOST {
+        return 0;
+    }
+    labels.names.push((hash, names.len(), names.iter().next().cloned().unwrap_or_default()));
+    let label = labels.names.len() as u32;
+    labels.by_hash.insert(hash, label);
+    label
+}
+
+/// What a label is called in a line: the hash of its pipelines (the key to join an untimed run's lines with a timed
+/// one's), how many it binds and the first's name.
+fn label_text(label: u32) -> String {
+    let made = LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    match label.checked_sub(1).and_then(|i| made.as_ref().and_then(|l| l.names.get(i as usize))) {
+        Some((hash, count, first)) => format!("list {hash:016x} ({count} pipelines, the first {first})"),
+        None => "lists not named".to_owned(),
+    }
+}
+
+/// Title lists timed one by one (`VICTORY_GPU_TIMING=1`): by label, the sum of their commands' milliseconds, the lists
+/// and the longest.
+static TIMED_LISTS: Mutex<Option<std::collections::HashMap<u32, (f64, u64, f64)>>> = Mutex::new(None);
+
+/// A title list's commands, timed alone, took `ms` in all.
+pub(super) fn timed_list(label: u32, ms: f64) {
+    let mut made = TIMED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let e = made.get_or_insert_with(Default::default).entry(label).or_insert((0.0, 0, 0.0));
+    e.0 += ms;
+    e.1 += 1;
+    e.2 = e.2.max(ms);
+}
+
+fn timed_lists_line(frames: f64) {
+    let rows: Vec<(u32, f64, u64, f64)> = {
+        let mut made = TIMED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        match made.as_mut() {
+            Some(m) => m.drain().map(|(label, (ms, n, longest))| (label, ms, n, longest)).collect(),
+            None => return,
+        }
+    };
+    if let Some(text) = top_lists_text("by their commands timed one by one (VICTORY_GPU_TIMING=1)", rows, frames, TOP_LISTS) {
+        tracing::info!("{text}");
+    }
+}
+
+/// The text of the line for the lists that took most: `rows` are (label, milliseconds in all, lists, the longest in
+/// milliseconds) over `frames` frames. Nothing when there are none.
+fn top_lists_text(what: &str, mut rows: Vec<(u32, f64, u64, f64)>, frames: f64, most: usize) -> Option<String> {
+    if rows.is_empty() || frames <= 0.0 {
+        return None;
+    }
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let all: f64 = rows.iter().map(|r| r.1).sum();
+    let kinds = rows.len();
+    let top: f64 = rows.iter().take(most).map(|r| r.1).sum();
+    let named: Vec<String> = rows
+        .iter()
+        .take(most)
+        .map(|&(label, ms, n, longest)| {
+            format!(
+                "{} {:.2} ms in {:.1} ({:.0} us each, the longest {:.2} ms)",
+                label_text(label),
+                ms / frames,
+                n as f64 / frames,
+                if n > 0 { ms * 1e3 / n as f64 } else { 0.0 },
+                longest
+            )
+        })
+        .collect();
+    Some(format!(
+        "title lists that took most per frame {what}: the {} of {kinds} kinds of list that took most add up to {:.2} of {:.2} ms: {}",
+        named.len(),
+        top / frames,
+        all / frames,
+        named.join("; ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Clock, Gaps, Sums, between, merged, overlap, split_stretch};
+    use super::{Clock, Gaps, Sums, between, label_of, merged, names_hash, overlap, split_stretch, top_lists_text};
 
     #[test]
     fn stretches_that_touch_or_overlap_are_one() {
@@ -1133,5 +1273,39 @@ mod tests {
         assert_eq!(between(0, 150), None);
         assert_eq!(between(150, 100), None);
         assert_eq!(between(100, 100), Some(0));
+    }
+
+    fn set(names: &[&str]) -> std::collections::BTreeSet<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_list_is_named_by_its_pipelines_whatever_the_order_they_were_met_in() {
+        assert_eq!(names_hash(&set(&["b", "a"])), names_hash(&set(&["a", "b"])));
+        assert_ne!(names_hash(&set(&["a", "b"])), names_hash(&set(&["ab"])));
+        assert_ne!(names_hash(&set(&["a"])), names_hash(&set(&[])));
+        let one = label_of(&set(&["gpu5-label-test-a", "gpu5-label-test-b"]));
+        let again = label_of(&set(&["gpu5-label-test-b", "gpu5-label-test-a"]));
+        let other = label_of(&set(&["gpu5-label-test-c"]));
+        assert!(one > 0 && other > 0);
+        assert_eq!(one, again);
+        assert_ne!(one, other);
+    }
+
+    #[test]
+    fn the_lists_that_took_most_are_told_largest_first_with_the_whole_beside_them() {
+        let a = label_of(&set(&["gpu5-top-test-a"]));
+        let b = label_of(&set(&["gpu5-top-test-b"]));
+        let c = label_of(&set(&["gpu5-top-test-c"]));
+        // Over 2 frames: a 40 ms in 4 lists, b 10 ms in 2, c 2 ms in 2.
+        let rows = vec![(b, 10.0, 2, 6.0), (a, 40.0, 4, 15.0), (c, 2.0, 2, 1.5)];
+        let text = top_lists_text("test", rows, 2.0, 2).expect("a line");
+        assert!(text.contains("the 2 of 3 kinds of list that took most add up to 25.00 of 26.00 ms"), "{text}");
+        let (first, second) = (text.find("gpu5-top-test-a").expect("a named"), text.find("gpu5-top-test-b").expect("b named"));
+        assert!(first < second, "{text}");
+        assert!(!text.contains("gpu5-top-test-c"), "{text}");
+        assert!(text.contains("20.00 ms in 2.0 (10000 us each, the longest 15.00 ms)"), "{text}");
+        assert!(top_lists_text("test", Vec::new(), 2.0, 2).is_none());
+        assert!(top_lists_text("test", vec![(a, 1.0, 1, 1.0)], 0.0, 2).is_none());
     }
 }

@@ -349,6 +349,11 @@ impl Plane {
         count(ALIASED, aliased);
     }
 
+    /// Whether a note is queued or being applied.
+    pub(crate) fn queued(&self) -> bool {
+        self.held.load(Acquire) != 0
+    }
+
     /// The copies with a page held and the pages held, now.
     pub(crate) fn gauge(&self) -> (u64, u64) {
         let index = self.index.read().unwrap_or_else(|e| e.into_inner());
@@ -390,7 +395,9 @@ pub(crate) fn noted(page: usize, now: u64) {
 
 /// Every note made so far is in the ledgers.
 pub(crate) fn drain() {
-    if !tracking() {
+    // (Nothing queued is the usual answer to the 18,000 calls a frame of the looks and the refreshes: no look at the views,
+    // whose lock every thread that asks would share.)
+    if !tracking() || !PLANE.queued() {
         return;
     }
     let aliases = crate::inplace::any_aliases();
@@ -519,9 +526,7 @@ pub(crate) fn compare_under(journal: &[usize], ledger: &[usize], at: (usize, usi
 
 fn missed(what: &str, at: (usize, usize)) {
     // (The first few say where; the line's count says how many.)
-    if STATS[LOOK_MISSED].load(Relaxed)
-        + STATS[LIST_MISSED].load(Relaxed)
-        + STATS[UNDER_MISSED].load(Relaxed)
+    if total(LOOK_MISSED) + total(LIST_MISSED) + total(UNDER_MISSED)
         <= 8
     {
         tracing::warn!(
@@ -564,23 +569,48 @@ const GATES: usize = 17;
 const GATE_HITS: usize = 18;
 const GATE_MISSED: usize = 19;
 
-/// Counters; those of the shadow check are cumulative in the line, the others per frame.
-static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+/// Counters; those of the shadow check are cumulative in the line, the others per frame. Each thread counts in a stripe of
+/// its own (a cache line of its own, as the threads that look at spans a frame has 6,000 of, each counting two or three:
+/// one shared line made every count a wait for the line).
+#[repr(align(128))]
+struct Stripe([AtomicU64; 20]);
+
+const STRIPES: usize = 16;
+
+static STATS: [Stripe; STRIPES] = [const { Stripe([const { AtomicU64::new(0) }; 20]) }; STRIPES];
+
+fn stripe() -> &'static Stripe {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static MINE: usize = NEXT.fetch_add(1, Relaxed) % STRIPES;
+    }
+    &STATS[MINE.with(|mine| *mine)]
+}
 
 fn count(what: usize, n: u64) {
-    STATS[what].fetch_add(n, Relaxed);
+    stripe().0[what].fetch_add(n, Relaxed);
+}
+
+/// A counter, summed over the stripes.
+fn total(what: usize) -> u64 {
+    STATS.iter().map(|s| s.0[what].load(Relaxed)).sum()
+}
+
+/// A counter, summed over the stripes and set to 0.
+fn take(what: usize) -> u64 {
+    STATS.iter().map(|s| s.0[what].swap(0, Relaxed)).sum()
 }
 
 /// What the shadow check has found since the start: (looks missed, pages of refreshes missed, pages under flights
 /// missed). All 0 when the ledger holds what the journal calls stale.
 pub(crate) fn missed_total() -> [u64; 4] {
-    [LOOK_MISSED, LIST_MISSED, UNDER_MISSED, GATE_MISSED].map(|i| STATS[i].load(Relaxed))
+    [LOOK_MISSED, LIST_MISSED, UNDER_MISSED, GATE_MISSED].map(total)
 }
 
 /// Mode 1: the log of a span the gate said needs no look and the journal calls stale, made before it is counted by
 /// [`gate_checked`] (the first sixteen say everything; the line's count says how many).
 pub(crate) fn gate_missed(report: &str) {
-    if STATS[GATE_MISSED].load(Relaxed) < 16 {
+    if total(GATE_MISSED) < 16 {
         tracing::warn!("page refresh: the gate would have left a span stale: {report}");
     }
 }
@@ -627,7 +657,7 @@ pub(crate) fn gate_hit() {
 pub(crate) fn compared_total() -> u64 {
     [LOOKS, LISTS, UNDERS]
         .iter()
-        .map(|&i| STATS[i].load(Relaxed))
+        .map(|&i| total(i))
         .sum()
 }
 
@@ -636,7 +666,7 @@ pub(crate) fn compared_total() -> u64 {
 pub(crate) fn driven_total() -> u64 {
     [ANSWERED, LISTED]
         .iter()
-        .map(|&i| STATS[i].load(Relaxed))
+        .map(|&i| total(i))
         .sum()
 }
 
@@ -645,7 +675,7 @@ pub(crate) fn line(frames: f64) {
     if !tracking() {
         return;
     }
-    let per = |i: usize| STATS[i].swap(0, Relaxed) as f64 / frames;
+    let per = |i: usize| take(i) as f64 / frames;
     let (copies, pages) = PLANE.gauge();
     let [looks_missed, lists_missed, unders_missed, gates_missed] = missed_total();
     let (looks, lists, unders, extras) = (

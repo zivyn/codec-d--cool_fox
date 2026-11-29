@@ -89,8 +89,26 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
 /// (a title buffer the structure builder has not been given to write).
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
+/// In a directory entry's first dword, with `VICTORY_BVH_PROBE=1` at translation: the page is
+/// there and read as usual, and an access to it notes its number in the faults list all the
+/// same. The host puts the flag on the pages it wants to know the use of (a reference bit that
+/// loses no access, `bvhres.rs`), and takes it off again once they were seen or a few frames have
+/// passed. Without the switch the flag is not looked at, so a page that carries it is read as
+/// any other and nothing is noted.
+pub const MEMORY_PROBE: u32 = 1 << 30;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
+/// The root UAV `u<SLOT_LOD_FEEDBACK>` in [`ROOT_CBV_SPACE`] of a shader translated with `VICTORY_LOD_FEEDBACK=1`
+/// (`lod_feedback.rs`): a raw buffer of [`LOD_FEEDBACK_COUNT`] dwords the host keeps, dword `i` the least level of
+/// detail, in eighths of a level and relative to the first level the host's view starts at, that a sample of the
+/// texture at view heap slot `i` asked for in the frames the host lets the shaders note ([`USER_LOD_WINDOW`]);
+/// `0xFFFFFFFF`: not sampled. The shader takes the minimum with an atomic, one for each wave.
+pub const SLOT_LOD_FEEDBACK: u8 = 248;
+/// Dwords of the [`SLOT_LOD_FEEDBACK`] buffer: heap indices are clamped to it.
+pub const LOD_FEEDBACK_COUNT: u32 = 1 << 20;
+/// `RootType::Other` code of a user-data dword the host computes: not 0 in the frames in which shaders translated
+/// with `VICTORY_LOD_FEEDBACK=1` note the levels of detail they sample at (`VICTORY_MINLOD_EVERY`).
+pub const USER_LOD_WINDOW: u32 = 0x10A;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;
@@ -153,6 +171,9 @@ pub const FUSE_WIDTH: u32 = 65535;
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    /// `[earlydepthstencil]`: the depth test runs before the shader, as the hardware does for a shader that cannot
+    /// tell the difference (a declared flag, not one the validator collects).
+    pub const FORCE_EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -307,6 +328,12 @@ pub(crate) struct Shader {
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
+    /// Samples note their levels of detail (`lod_feedback.rs`): the shader has a root UAV written by atomics, which
+    /// without `[earlydepthstencil]` would turn the depth test of every pixel it draws from before to after it.
+    pub lod_notes: bool,
+    /// A pixel shader that discards what the program asked it to or writes its own depth, coverage or stencil: the
+    /// depth test cannot be moved before it.
+    pub early_z_unsafe: bool,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
     /// A compute shader with this thread-group size.
@@ -366,6 +393,8 @@ impl Shader {
             root_heap_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
+            lod_notes: false,
+            early_z_unsafe: false,
             nonuniform_handles: 0,
             threads: None,
             wave_size: None,
@@ -871,6 +900,16 @@ impl Shader {
         // A pixel shader with an SV_StencilRef output (as DXC collects it).
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
+        }
+        // A pixel shader that notes the levels it samples at writes an unordered view, which moves its depth test
+        // after it unless it is declared early: one that cannot tell the difference (no discard of the program's,
+        // no depth, coverage or stencil output) says so (SV_Coverage 14, SV_Depth 17 to 19, SV_StencilRef 20).
+        if self.pixel
+            && self.lod_notes
+            && !self.early_z_unsafe
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17..=20))
+        {
+            self.flags |= flags::FORCE_EARLY_DEPTH_STENCIL;
         }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).

@@ -86,6 +86,9 @@ pub struct Asked {
     pub reactive: bool,
     /// `VICTORY_STREAMLINE_LOG=<folder>`: Streamline's own log there, verbose.
     pub log_dir: Option<PathBuf>,
+    /// The folder Streamline and NGX keep their own files in when no verbose log is asked for
+    /// ([`Asked::keep_files_in`]): on the data drive, never a place of their own choosing.
+    pub files_dir: Option<PathBuf>,
     /// `VICTORY_FRAMEGEN_HUDLESS=0`: with frame generation, no colour
     /// without the interface is copied or tagged where the title draws its
     /// interface into the frame (Series X).
@@ -169,6 +172,7 @@ impl Asked {
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
+            files_dir: None,
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
             fsr_framegen,
@@ -184,6 +188,20 @@ impl Asked {
 
     pub fn any(&self) -> bool {
         self.dlss || self.framegen
+    }
+
+    /// Where the files go when the environment named neither `VICTORY_HOME` nor
+    /// `VICTORY_STREAMLINE_DIR`: NVIDIA's files are looked for in `<home>/nvidia-sdk/Streamline/bin/x64`
+    /// (`home`, if the caller has one), and Streamline's and NGX's own files go to `files`.
+    pub fn keep_files_in(&mut self, home: Option<&Path>, files: &Path) {
+        let named = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        if let Some(home) = home
+            && !named("VICTORY_HOME")
+            && !named("VICTORY_STREAMLINE_DIR")
+        {
+            self.dir = choose::sdk_dir(home);
+        }
+        self.files_dir = Some(files.to_path_buf());
     }
 }
 
@@ -317,6 +335,7 @@ struct Functions {
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
+    reflex_sleep: Option<abi::SlReflexSleep>,
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
@@ -726,7 +745,13 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     let sl = SL.get_or_init(|| sl);
     let dir_wide: Vec<u16> = wide(&asked.dir);
     let paths = [dir_wide.as_ptr()];
-    let log_wide = asked.log_dir.as_deref().map(wide);
+    // The verbose log's folder if one was asked for, else the folder of the data drive: with none,
+    // Streamline and NGX pick a place themselves.
+    let logs_to = asked.log_dir.as_deref().or(asked.files_dir.as_deref());
+    if let Some(dir) = logs_to {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let log_wide = logs_to.map(wide);
     // Frame generation presents from the line's thread, in order with the
     // submissions: without the line it is not loaded at all.
     let framegen_asked = asked.framegen && (!require_line || line_asked());
@@ -1179,6 +1204,9 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
         functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
         functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
+        if reflex_sleep_asked() {
+            functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
+        }
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
         log_version(sl, abi::FEATURE_REFLEX, "Reflex");
         let have = functions.dlssg_set_options.is_some()
@@ -1191,7 +1219,8 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
                     base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
                     mode: abi::REFLEX_LOW_LATENCY,
                     frame_limit_us: 0,
-                    use_markers_to_optimize: false,
+                    // (`VICTORY_REFLEX_SLEEP=1`: Reflex also reads the markers, to time the sleep.)
+                    use_markers_to_optimize: reflex_sleep_asked(),
                     virtual_key: 0,
                     id_thread: 0,
                 };
@@ -2158,6 +2187,8 @@ fn framegen_estimate(get_state: abi::SlDlssgGetState, planes: &Planes<'_>, gener
 pub(crate) struct Presenting {
     token: *mut abi::FrameToken,
     frame: u32,
+    /// The markers of the title's side were sent from the title's thread ([`title_markers`]).
+    titled: bool,
 }
 
 /// Before our swap chain's Present of title frame `frame`: with frame
@@ -2201,14 +2232,25 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             diag::spoof_foreground();
         }
     });
+    let titled = title_markers();
     let mut calls = calls();
-    if calls.simulating != Some(frame) {
-        mark(abi::SIMULATION_START);
+    if titled {
+        // The simulation's markers came from the title's thread ([`title_sim_end`], [`title_sim_start`]); here is
+        // the submission: from the end of the last present to this one, what our line sends to the card.
+        if calls.simulating != Some(frame) {
+            mark(abi::RENDER_SUBMIT_START);
+        }
+        calls.simulating = None;
+        mark(abi::RENDER_SUBMIT_END);
+    } else {
+        if calls.simulating != Some(frame) {
+            mark(abi::SIMULATION_START);
+        }
+        calls.simulating = None;
+        mark(abi::SIMULATION_END);
+        mark(abi::RENDER_SUBMIT_START);
+        mark(abi::RENDER_SUBMIT_END);
     }
-    calls.simulating = None;
-    mark(abi::SIMULATION_END);
-    mark(abi::RENDER_SUBMIT_START);
-    mark(abi::RENDER_SUBMIT_END);
     let fresh = {
         let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         latest
@@ -2336,7 +2378,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let on = on && wanted != 0 && !budget::held_back(crate::host::now_ms(), || crate::host::host().and_then(|h| h.video_memory_os()));
     let times = if on { wanted } else { 0 };
     if on != calls.framegen_on || times != calls.framegen_times {
-        let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
+        let mut options = abi::DlssgOptions::new(if on { framegen_mode() } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
         let mut generated = wanted.max(2) - 1;
@@ -2424,7 +2466,80 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     drop(calls);
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame })
+    Some(Presenting { token, frame, titled })
+}
+
+/// `VICTORY_FG_MODE=auto`: DLSS Frame Generation's `eAuto` (Streamline paces and decides when to generate) in place
+/// of `eOn`; a comparison for the pilot, off unless asked. Read once.
+fn framegen_mode() -> u32 {
+    static MODE: OnceLock<u32> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let auto = std::env::var("VICTORY_FG_MODE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("auto"));
+        if auto {
+            tracing::info!("DLSS Frame Generation: mode eAuto (VICTORY_FG_MODE=auto): Streamline's own pacing, and its own choice of when to generate");
+        }
+        if auto { abi::DLSSG_AUTO } else { abi::DLSSG_ON }
+    })
+}
+
+/// `VICTORY_REFLEX_SLEEP=1`: the title's thread calls `slReflexSleep` before each frame's simulation begins (the way
+/// Streamline's guide paces a title: it blocks until the driver's best time to start from the render and queue times
+/// it measured), with Reflex reading the markers. Implies [`title_markers`]. Read once, at the start.
+fn reflex_sleep_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFLEX_SLEEP").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_FG_MARKERS=1` (live in the A/B): the latency markers are sent where each thing happens. Streamline's
+/// frame pacing reads them (the frame's simulation, its submission and its present, by the frame's index), and our
+/// present job, which runs on the line's thread behind the title, used to send all six in a row: a simulation as long
+/// as the whole frame, a submission of no length. With this: the simulation's end from the title's thread when it
+/// calls Present, its next start when that call returns, and the submission's start and end from the line's thread
+/// around the frame's sends (the last present's end to this present's start).
+pub(crate) fn title_markers() -> bool {
+    reflex_sleep_asked() || crate::ab::live_flag!("VICTORY_FG_MARKERS")
+}
+
+/// The title's thread calls Present for frame `frame`: its simulation is over.
+pub(crate) fn title_sim_end(frame: u64) {
+    title_mark(frame, abi::SIMULATION_END, false);
+}
+
+/// The title's Present for the frame before `frame` returned: `frame`'s simulation begins.
+pub(crate) fn title_sim_start(frame: u64) {
+    title_mark(frame, abi::SIMULATION_START, true);
+}
+
+fn title_mark(frame: u64, which: u32, sleep: bool) {
+    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) || !title_markers() {
+        return;
+    }
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let Some(marker) = functions.pcl_set_marker else { return };
+    let began = std::time::Instant::now();
+    let Some(token) = frame_token(sl, frame as u32) else { return };
+    if sleep && let Some(sleeps) = functions.reflex_sleep {
+        let slept = std::time::Instant::now();
+        // SAFETY: a token of ours, before the frame's first marker.
+        let code = unsafe { sleeps(token) };
+        spent(T_SLEEP, slept);
+        if code != 0 {
+            once!(warn, "frame generation: slReflexSleep: {} ({code})", abi::result_name(code));
+        }
+    }
+    // SAFETY: a marker for a token of ours.
+    unsafe { marker(which, token) };
+    diag::marker();
+    spent(T_TITLE_MARKS, began);
+}
+
+/// The sync interval of our swap chain's Present: 1 with `VICTORY_FG_SYNC=1` (live in the A/B) while frame
+/// generation is on, so Streamline's pacer lines its frames up with the display's vertical blanks; 0 otherwise.
+pub(crate) fn present_interval() -> u32 {
+    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return 0;
+    }
+    u32::from(crate::ab::live_flag!("VICTORY_FG_SYNC") && calls().framegen_on)
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -2432,7 +2547,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
 // (and the longest), after it (of them asking frame generation's state); on
 // the threads that record upscalings, recording one (of them waiting for our
 // lock); recording the copy of the colour without the interface.
-static TIMES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static TIMES: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 const T_BEFORE: usize = 0;
 const T_MARKERS: usize = 1;
 const T_PRESENT: usize = 2;
@@ -2442,6 +2557,9 @@ const T_STATE: usize = 5;
 const T_UPSCALE: usize = 6;
 const T_UPSCALE_LOCK: usize = 7;
 const T_COPY: usize = 8;
+/// The title's thread: in the markers it sends there ([`title_markers`]), and asleep in `slReflexSleep`.
+const T_TITLE_MARKS: usize = 9;
+const T_SLEEP: usize = 10;
 
 fn spent(slot: usize, since: std::time::Instant) {
     TIMES[slot].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
@@ -2531,7 +2649,7 @@ pub(crate) fn shown_per_frame() -> u32 {
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame }) = presenting else { return };
+    let Some(Presenting { token, frame, titled }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
     let began = std::time::Instant::now();
@@ -2541,7 +2659,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     let mut calls = calls();
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
         // SAFETY: as above, for the next frame.
-        unsafe { marker(abi::SIMULATION_START, next) };
+        unsafe { marker(if titled { abi::RENDER_SUBMIT_START } else { abi::SIMULATION_START }, next) };
         diag::marker();
         calls.simulating = Some(frame.wrapping_add(1));
     }
@@ -2925,6 +3043,14 @@ pub(crate) fn line(frames: f64) {
                 ms(T_UPSCALE),
                 ms(T_UPSCALE_LOCK),
                 ms(T_COPY)
+            );
+        }
+        if title_markers() && on + off > 0 {
+            let ms = |slot: usize| t[slot] as f64 / 1000.0 / frames;
+            tracing::info!(
+                "DLSS Frame Generation, markers from the title's thread (VICTORY_FG_MARKERS): {:.3} ms a frame in them, {:.2} ms a frame asleep in slReflexSleep (VICTORY_REFLEX_SLEEP)",
+                ms(T_TITLE_MARKS),
+                ms(T_SLEEP)
             );
         }
         // Every tenth line (about ten seconds): the colour without the

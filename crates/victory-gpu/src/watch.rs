@@ -32,7 +32,10 @@ use std::sync::{Condvar, Mutex, RwLock};
 
 mod faultstat;
 mod lean;
+mod private;
 mod stripes;
+
+pub use private::{Frozen, PrivateBacker, freeze_others, set_private_backer, title_memory_private, title_memory_unprivate};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -95,6 +98,18 @@ impl Journal {
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     let j = journal();
     pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
+}
+
+/// For the tests of the runtime's crate: [`writes`] of view or private memory, guarding what it can.
+#[doc(hidden)]
+pub fn title_memory_asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes(start, end, true)
+}
+
+/// For the tests of the runtime's crate: [`parts_written`].
+#[doc(hidden)]
+pub fn title_memory_parts(pages: &[(usize, u64)]) -> Vec<u16> {
+    parts_written(pages)
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
@@ -333,7 +348,9 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 /// thread and by block, and who held the stripes the title's faults waited for.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn fault_lines(frames: f64) -> Vec<String> {
-    faultstat::lines(frames)
+    let mut lines = faultstat::lines(frames);
+    lines.extend(private::lines(frames));
+    lines
 }
 
 /// The page ranges some thread is asking about: asking forgets what it
@@ -1125,6 +1142,11 @@ pub(crate) fn writes_with(start: usize, end: usize, guarded: bool, list: bool) -
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
+    // Some of it is private memory the runtime made of hot views (WATCH2): the kernel for those blocks, the guards for
+    // the rest.
+    if private::any(first, last) {
+        return private::writes_mixed(first, last, guarded, list);
+    }
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
@@ -1576,7 +1598,7 @@ pub(crate) fn nothing_put(block: usize) -> bool {
 pub(crate) fn opened_for_writing(at: usize) {
     let mut g = guards_to_open(at / BLOCK, at / BLOCK + 1, false);
     if open(&mut g, at, at + 1) != 0 {
-        opened_block(at / BLOCK);
+        opened_block(at / BLOCK, None);
     }
 }
 
@@ -1900,6 +1922,69 @@ fn rest() -> std::time::Duration {
 thread_local! {
     /// [`rest`], for what this thread asks.
     static REST_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// [`hot_rest`], for what this thread asks.
+    static HOT_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// How long a block the title writes in every frame is left open (`VICTORY_GUARD_HOT=<milliseconds>`, 0 and off unless
+/// given; live in the A/B).
+///
+/// TITLE1. The title takes some 320 write faults a frame, and they are nearly the same blocks every frame: it writes its
+/// constants and list records in arrays, each block once a frame. Each fault costs a change of protection (24 us), the
+/// exception's round trip, and for most of them a wait for a stripe (207-280 us) that is a sleep of a title thread, in which
+/// the thread that waits is not running game code; and every change of protection of a page of this process sends the
+/// processors that run its threads a TLB shootdown. [`rest`] leaves a block open for 3 ms after a fault so that the
+/// askings that come in a burst do not guard it again at once; a block that was opened by a fault in each of the last
+/// [`HOT_STREAK`] frames rests for this long instead, a frame or two, and then the title's writes to it in the following
+/// frames do not fault. What it costs: the block counts as written at every asking in that time (a copy of its 64 KiB is
+/// compared with what the card has, a read of memory that was written in the frame anyway), and it is guarded again at the
+/// first asking after the time is up, so nothing is missed.
+fn hot_rest() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        HOT_IN_TEST.get()
+    }
+    #[cfg(not(test))]
+    {
+        let ms = crate::ab::live_value!("VICTORY_GUARD_HOT", u64, |v| {
+            v.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0).min(2000)
+        });
+        std::time::Duration::from_millis(ms)
+    }
+}
+
+/// Frames in a row that a fault opened a block before it counts as hot.
+const HOT_STREAK: u32 = 3;
+const HOT_FRAME_MASK: u32 = 0x00FF_FFFF;
+
+/// Per block (a slot is its number modulo [`OPENED_SLOTS`]): the frame a fault last opened it, plus one, in the upper 24
+/// bits, and in how many frames in a row, in the lower 8.
+static HOTRUN: [std::sync::atomic::AtomicU32; OPENED_SLOTS] = [const { std::sync::atomic::AtomicU32::new(0) }; OPENED_SLOTS];
+
+/// The entry of a block after a fault opened it in `frame`, given what it was.
+fn hot_after(old: u32, frame: u64) -> u32 {
+    let f = frame.wrapping_add(1) as u32 & HOT_FRAME_MASK;
+    let (was, streak) = (old >> 8, old & 0xFF);
+    let streak = if old == 0 {
+        1
+    } else if f == was {
+        streak.max(1)
+    } else if f == (was + 1) & HOT_FRAME_MASK {
+        (streak + 1).min(0xFF)
+    } else {
+        1
+    };
+    f << 8 | streak
+}
+
+/// Whether an entry says the block was opened by a fault in each of the last [`HOT_STREAK`] frames, the last one `frame` or
+/// the frame before.
+fn hot_in(entry: u32, frame: u64) -> bool {
+    if entry == 0 {
+        return false;
+    }
+    let f = frame.wrapping_add(1) as u32 & HOT_FRAME_MASK;
+    (entry & 0xFF) >= HOT_STREAK && (f.wrapping_sub(entry >> 8) & HOT_FRAME_MASK) <= 1
 }
 
 /// What the guards know of the blocks, a bit each: read by anyone without a
@@ -1997,6 +2082,16 @@ fn changing_add(first: usize, last: usize) {
     ranges_counted(&r);
 }
 
+/// Whether the runtime is changing what `block` shows right now: it is in the ranges of the change (`title_memory_unmapping`).
+/// A title thread that faults there waits for the change to be over, not for the memory to be there: private memory that
+/// replaces a placeholder is there, writable and empty, before the bytes of the views are copied into it (WATCH2).
+fn being_changed(block: usize) -> bool {
+    if RANGES_HELD.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return false;
+    }
+    ranges().changing.iter().any(|&(first, last)| (first..last).contains(&block))
+}
+
 fn changing_clear() {
     let mut r = ranges();
     r.changing.clear();
@@ -2018,19 +2113,38 @@ fn clock_ns() -> u64 {
 }
 
 /// A write fault opened `block`.
-fn opened_block(block: usize) {
+fn opened_block(block: usize, aliased: Option<bool>) {
     use std::sync::atomic::Ordering::Relaxed;
     put_count(block).store(0, Relaxed);
     OPENED[block % OPENED_SLOTS].store(clock_ns(), Relaxed);
+    if let Some(aliased) = aliased {
+        private::fault(aliased);
+    }
+    let watch2 = private::level() != 0;
+    if !hot_rest().is_zero() || watch2 {
+        let slot = &HOTRUN[block % OPENED_SLOTS];
+        let frame = crate::frame::current();
+        let entry = hot_after(slot.load(Relaxed), frame);
+        slot.store(entry, Relaxed);
+        private::consider(block, entry, frame);
+    }
 }
 
 /// Whether `block` is left open for now: the title has just written it.
 fn rests(block: usize, rest: std::time::Duration) -> bool {
-    if rest.is_zero() {
+    let hot = hot_rest();
+    if rest.is_zero() && hot.is_zero() {
         return false;
     }
     let at = OPENED[block % OPENED_SLOTS].load(std::sync::atomic::Ordering::Relaxed);
-    at != 0 && clock_ns().saturating_sub(at) < rest.as_nanos() as u64
+    if at == 0 {
+        return false;
+    }
+    let age = clock_ns().saturating_sub(at);
+    age < rest.as_nanos() as u64
+        || (!hot.is_zero()
+            && age < hot.as_nanos() as u64
+            && hot_in(HOTRUN[block % OPENED_SLOTS].load(std::sync::atomic::Ordering::Relaxed), crate::frame::current()))
 }
 
 /// The guards' bookkeeping is one set of bits for all of title memory
@@ -2515,6 +2629,20 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    landed_beside_resetting(pages, spans, &[])
+}
+
+/// [`landed_beside`], and the kernel's write watch of the 4 KiB pages `reset` (by number, in order, each once) taken
+/// off them (`VICTORY_LAND_UNWATCH`: pages a landing wrote through the title's own address, which the kernel counts as
+/// written): inside the same hold of the journal as the number is taken from, and before it.
+///
+/// Why there. An asking that read the kernel's bits after the reset and before the note would be numbered below the
+/// note's number, and a write of the title's that it found (made after the reset) would then look older than the copy
+/// that is told it holds the page from that number on: lost. Numbers are taken under the journal, after the kernel is
+/// read, so an asking that reads the bits after the reset below can only take its number after this hold, above ours;
+/// one that read them before has the landing's own bits and the title's older writes, which are above the copy's
+/// number too, and the copy takes them again.
+pub(crate) fn landed_beside_resetting(pages: &[usize], spans: &[(usize, usize)], reset: &[usize]) -> (u64, Vec<(usize, u64)>) {
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
@@ -2534,6 +2662,9 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     }
     {
         let mut j = journal_mut();
+        for run in reset.chunk_by(|a, b| a + 1 == *b) {
+            kernel_reset(run[0] * KERNEL_PAGE, run.len() * KERNEL_PAGE);
+        }
         let now = next_asking();
         noted = now;
         let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(spans.len());
@@ -3400,19 +3531,89 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// wait for each other only where their bytes can meet (`watch/stripes.rs`). Then [`MAPPING`] is not taken at all.
 static STRIPED: stripes::Lock = stripes::Lock::new();
 
-/// Whether the readers' lock of title memory is in stripes by address (`VICTORY_MAPPING_STRIPES=1`; read once: it
-/// is not a switch of `VICTORY_AB`, a read that holds one lock is not kept from a change that holds the other). The
-/// tests run with it on.
+/// Whether the runtime should name the ranges of a change of mapping ([`title_memory_remapping_of`]): the readers' lock
+/// of title memory is in stripes by address (`VICTORY_MAPPING_STRIPES=1`), or may be at any instant (`VICTORY_AB` names
+/// it, diagnostics builds: [`stripes_live`]). The tests run with it on.
 pub fn title_memory_striped() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_MAPPING_STRIPES").is_some_and(|v| v == "1"));
-    cfg!(test) || *ON
+    cfg!(test) || stripes_now() || stripes_live()
+}
+
+/// Whether the reads of title memory take the stripes now (the switch is on; in the A/B, the phase says).
+fn stripes_now() -> bool {
+    #[cfg(test)]
+    match LIVE_IN_TEST.get() {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    crate::ab::live_flag!("VICTORY_MAPPING_STRIPES")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread's reads and changes take as the A/B would: 0 as every test does (the stripes, the switch fixed),
+    /// 1 the switch is being flipped and this phase is off (reads take the one lock), 2 the same and this phase is on.
+    static LIVE_IN_TEST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `VICTORY_AB` names `VICTORY_MAPPING_STRIPES`: the one lock and the stripes are in use by turns, and a change
+/// of mapping holds both (the one lock, then the stripes of its ranges), so that it waits for a read of either kind that
+/// began before a flip; a read holds the kind of the phase, and a read inside another read the kind of the outer
+/// ([`Reading`]), so that no thread waits for the lock it does not hold while holding the other. Always false in tests
+/// and in builds without diagnostics, where the switch is read once.
+fn stripes_live() -> bool {
+    #[cfg(test)]
+    if LIVE_IN_TEST.get() != 0 {
+        return true;
+    }
+    #[cfg(all(not(test), feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::ab::bit("VICTORY_MAPPING_STRIPES").is_some())
+    }
+    #[cfg(not(all(not(test), feature = "diagnostics")))]
+    {
+        false
+    }
+}
+
+thread_local! {
+    /// The reads of title memory this thread holds now, and whether they are in the stripes (only while
+    /// [`stripes_live`]: a read inside another takes the kind of lock the outer one did).
+    static HOLDING: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, false)) };
+}
+
+/// Whether a read that begins now takes the stripes.
+fn reads_striped() -> bool {
+    if !stripes_live() {
+        return title_memory_striped();
+    }
+    let (depth, outer) = HOLDING.get();
+    if depth > 0 { outer } else { stripes_now() }
+}
+
+/// A read took the lock of kind `striped` (only while [`stripes_live`]).
+fn holding_begins(striped: bool) {
+    if stripes_live() {
+        let (depth, outer) = HOLDING.get();
+        HOLDING.set((depth + 1, if depth > 0 { outer } else { striped }));
+    }
+}
+
+/// A read let go (only while [`stripes_live`]).
+fn holding_ends() {
+    if stripes_live() {
+        let (depth, outer) = HOLDING.get();
+        HOLDING.set((depth.saturating_sub(1), outer));
+    }
 }
 
 /// What a change of mapping holds, by the lock it is in.
 enum Writing {
     One(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>),
     Striped(#[allow(dead_code)] stripes::HeldAlone<'static>),
+    /// Both, while the A/B flips the switch ([`stripes_live`]): the one lock first, then the stripes.
+    Both(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>, #[allow(dead_code)] stripes::HeldAlone<'static>),
 }
 
 /// What the runtime holds while it changes what title memory shows
@@ -3521,6 +3722,9 @@ static MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// forgetting a guarded block and its unmapping). It waits here instead.
 /// Memory that is not there with no change under way is not waited for.
 fn came_back(at: usize, write: bool) -> bool {
+    if being_changed(at / BLOCK) {
+        change_done();
+    }
     let there = || {
         if !write {
             return readable_view(at);
@@ -3547,7 +3751,8 @@ fn readable_view(at: usize) -> bool {
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0
         && info.State == MEM_COMMIT
-        && info.Type == MEM_MAPPED
+        // (Private memory that was a view a moment ago: a run the runtime made private, WATCH2.)
+        && (info.Type == MEM_MAPPED || private::PRIVATE.contains(at / BLOCK))
         && matches!(info.Protect & !PAGE_GUARD, PAGE_READONLY | PAGE_READWRITE)
 }
 
@@ -3597,7 +3802,12 @@ fn remapping(ranges: Option<&[(usize, usize)]>) -> Remapping {
     let held = if title_memory_striped() {
         let mask = ranges.map_or(stripes::Mask::ALL, |r| r.iter().fold(stripes::Mask::NONE, |m, &(at, len)| m.with(at, len)));
         mapping_stats::striped_change(mask.count());
-        Writing::Striped(STRIPED.write(&mask))
+        if stripes_live() {
+            let one = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+            Writing::Both(one, STRIPED.write(&mask))
+        } else {
+            Writing::Striped(STRIPED.write(&mask))
+        }
     } else {
         Writing::One(MAPPING.write().unwrap_or_else(|e| e.into_inner()))
     };
@@ -3623,9 +3833,18 @@ enum Reads {
     Striped(#[allow(dead_code)] stripes::Held<'static>),
 }
 
+impl Reading {
+    /// Whether the read holds stripes (and not the one lock).
+    #[cfg(test)]
+    fn in_stripes(&self) -> bool {
+        matches!(self.held, Reads::Striped(_))
+    }
+}
+
 impl Drop for Reading {
     fn drop(&mut self) {
         mapping_stats::read(self.site, self.since.elapsed());
+        holding_ends();
     }
 }
 
@@ -3648,7 +3867,8 @@ pub fn title_memory_reading_of(at: usize, len: usize) -> Reading {
 
 fn reading(range: Option<(usize, usize)>, site: &'static std::panic::Location<'static>) -> Reading {
     let asked = std::time::Instant::now();
-    let held = if title_memory_striped() {
+    let striped = reads_striped();
+    let held = if striped {
         let held = match range {
             Some((at, len)) => STRIPED.read(&stripes::Mask::of(at, len)),
             None => STRIPED.read_all(),
@@ -3661,6 +3881,7 @@ fn reading(range: Option<(usize, usize)>, site: &'static std::panic::Location<'s
     let waited = asked.elapsed();
     mapping_stats::read_waited(waited);
     crate::lockstat::note(crate::lockstat::id::MAPPING_READ, (waited.as_micros() > 20).then_some(waited));
+    holding_begins(striped);
     Reading { held, since: std::time::Instant::now(), site }
 }
 
@@ -3679,8 +3900,12 @@ pub fn title_memory_reading_now_of(at: usize, len: usize) -> Option<Reading> {
 }
 
 fn reading_now(range: Option<(usize, usize)>, site: &'static std::panic::Location<'static>) -> Option<Reading> {
-    let held = |held| Some(Reading { held, since: std::time::Instant::now(), site });
-    if title_memory_striped() {
+    let striped = reads_striped();
+    let held = |held| {
+        holding_begins(striped);
+        Some(Reading { held, since: std::time::Instant::now(), site })
+    };
+    if striped {
         let got = match range {
             Some((at, len)) => STRIPED.try_read(&stripes::Mask::of(at, len)),
             None => STRIPED.try_read_all(),
@@ -4062,6 +4287,10 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // (Memory the runtime is changing may be there before it is what the title left in it: after the change.)
+        if ours.is_none() && being_changed(block) {
+            change_done();
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -4092,10 +4321,11 @@ pub(crate) fn install() {
             let mut g = guards_to_open(first, past, false);
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
+            let aliased_here = g.aliased.contains(block);
             let opened = open(&mut g, first * BLOCK, past * BLOCK);
             if opened != 0 {
                 for opened_here in first..past {
-                    opened_block(opened_here);
+                    opened_block(opened_here, Some(aliased_here && opened_here == block));
                 }
                 drop(g);
                 let before = lean::faulted(block, frame);
@@ -4156,6 +4386,9 @@ fn writable(at: usize) -> bool {
 }
 
 #[cfg(test)]
+mod private_tests;
+
+#[cfg(test)]
 mod parts_tests {
     use super::*;
 
@@ -4192,10 +4425,30 @@ mod parts_tests {
 mod stamp_tests {
     use super::*;
 
+    /// Runs `body` on the blocks from `base`, again on others if it fails. A stamp is kept in a slot of the block's
+    /// number modulo [`STAMPS`], which every stamp of every test in the process shares (blocks of the views other
+    /// tests map, 16 GiB apart, fall in the same slots), so a stamp of another test's in a slot of `body`'s blocks
+    /// after its `tick()` makes a check that nothing touched them since false, as it should be (a slot that is
+    /// shared only makes notes void sooner). Such a stamp is rare and does not come twice into the same slots, so
+    /// the last of the tries is the one that counts: a check that really fails fails in all of them. (The two tests
+    /// here start in slots far apart: each other's stamps are not the ones that come.)
+    fn on_blocks_not_shared(base: usize, body: impl Fn(usize)) {
+        const TRIES: usize = 8;
+        for attempt in 0..TRIES - 1 {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(base + attempt * 0x10))).is_ok() {
+                return;
+            }
+        }
+        body(base + (TRIES - 1) * 0x10);
+    }
+
     #[test]
     fn what_opens_or_notes_a_block_voids_what_was_known_of_it() {
         // Blocks no memory has: only their bits and stamps.
-        let first = 0x6000_0000usize;
+        on_blocks_not_shared(0x6000_0000usize, what_opens_or_notes_a_block_voids_what_was_known_of_it_at);
+    }
+
+    fn what_opens_or_notes_a_block_voids_what_was_known_of_it_at(first: usize) {
         let (start, end) = (first * BLOCK, (first + 4) * BLOCK);
         for block in first..first + 4 {
             PUBLISHED.set(block);
@@ -4230,7 +4483,10 @@ mod stamp_tests {
 
     #[test]
     fn announced_writes_void_what_is_known_of_marked_blocks_and_landings_do_not() {
-        let first = 0x6100_0000usize;
+        on_blocks_not_shared(0x6100_2000usize, announced_writes_void_what_is_known_of_marked_blocks_at);
+    }
+
+    fn announced_writes_void_what_is_known_of_marked_blocks_at(first: usize) {
         let (start, end) = (first * BLOCK + 100, (first + 4) * BLOCK - 100);
         // Not marked: nothing is known of it.
         let before = tick();
@@ -5491,6 +5747,57 @@ mod tests {
         drop_views(section, &[one, two], BLOCK);
     }
 
+    /// A block is hot when a fault opened it in each of the last three frames, the last one this frame or the one before;
+    /// a gap, or a frame counter that wraps, starts over (`VICTORY_GUARD_HOT`).
+    #[test]
+    fn a_block_that_faulted_in_three_frames_in_a_row_is_hot_for_a_frame_or_two() {
+        let mut entry = 0u32;
+        assert!(!hot_in(entry, 10));
+        for (frame, hot_now) in [(10u64, false), (11, false), (12, true)] {
+            entry = hot_after(entry, frame);
+            assert_eq!(hot_in(entry, frame), hot_now, "frame {frame}");
+        }
+        // Faulting again in the same frame does not count twice; a frame later it is the fourth.
+        assert_eq!(hot_after(entry, 12) & 0xFF, 3);
+        assert_eq!(hot_after(entry, 13) & 0xFF, 4);
+        // Still hot a frame after its last fault, not two.
+        assert!(hot_in(entry, 13) && !hot_in(entry, 14));
+        // A gap starts the streak again.
+        let after_gap = hot_after(entry, 20);
+        assert_eq!(after_gap & 0xFF, 1);
+        assert!(!hot_in(after_gap, 20));
+        // The counter wraps in 24 bits: the streak goes on across the wrap.
+        let top = u64::from(HOT_FRAME_MASK) - 1;
+        let mut e = 0;
+        for f in [top, top + 1, top + 2] {
+            e = hot_after(e, f);
+        }
+        assert!(hot_in(e, top + 2));
+    }
+
+    /// With the switch on, a hot block rests for the long time and an ordinary one for the short; with it off nothing is new.
+    #[test]
+    fn a_hot_block_rests_longer_and_the_others_as_before() {
+        let (hot_block, plain_block) = (0x7_1000usize, 0x7_2000usize);
+        for frame in 100..103 {
+            HOTRUN[hot_block % OPENED_SLOTS].store(hot_after(HOTRUN[hot_block % OPENED_SLOTS].load(std::sync::atomic::Ordering::Relaxed), frame), std::sync::atomic::Ordering::Relaxed);
+        }
+        // Both were opened a moment ago; the clock says so for both.
+        for b in [hot_block, plain_block] {
+            OPENED[b % OPENED_SLOTS].store(clock_ns(), std::sync::atomic::Ordering::Relaxed);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let short = std::time::Duration::from_millis(1);
+        HOT_IN_TEST.set(std::time::Duration::ZERO);
+        assert!(!rests(hot_block, short) && !rests(plain_block, short), "short time over, switch off");
+        HOT_IN_TEST.set(std::time::Duration::from_secs(3600));
+        // (The frame the test sees is the frame counter's: the entry says frames 100-102, so only when it is that near is it hot.)
+        let entry = HOTRUN[hot_block % OPENED_SLOTS].load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(rests(hot_block, short), hot_in(entry, crate::frame::current()));
+        assert!(!rests(plain_block, short));
+        HOT_IN_TEST.set(std::time::Duration::ZERO);
+    }
+
     /// What is put in beside a guard is told at every view, once, and the
     /// block stays read-only; until it has had its share.
     #[test]
@@ -5744,14 +6051,21 @@ mod tests {
     /// wrote while a submission's one asking stands.
     #[test]
     fn what_is_put_in_beside_the_guards_is_told_at_every_view() {
+        // The frame counter is the process's: other tests advance it, and the notes of where shaders' writes landed are
+        // kept by address, which an earlier test's views may have had. So the window is "since this test began", and a
+        // page that was noted in it before the landing is not counted as proof that it was not landed on.
+        let began = crate::frame::current();
+        let since = || crate::frame::current() - began;
         let (section, one, two) = two_views(BLOCK);
+        let stale = landed_lately(two + 4 * 4096, 16, since());
         writes(two, two + BLOCK, true).expect("a view");
         let (before, _) = writes(two, two + BLOCK, true).expect("a view");
         assert!(published(two, two + BLOCK));
         landed_beside(&[one / 4096 + 3], &[(one + 3 * 4096, 16)]);
         let (_, told) = writes(two, two + BLOCK, true).expect("a view");
         assert!(told.iter().any(|w| w.0 == two / PAGE && w.1 > before), "{told:?} after {before}");
-        assert!(landed_lately(two + 3 * 4096, 16, 1) && !landed_lately(two + 4 * 4096, 16, 1));
+        assert!(landed_lately(two + 3 * 4096, 16, since()));
+        assert!(stale || !landed_lately(two + 4 * 4096, 16, since()));
         drop_views(section, &[one, two], BLOCK);
     }
 
@@ -5849,6 +6163,53 @@ mod mapping_tests {
         assert!(taken.change_holds[0] >= 1, "{taken:?}");
         // Taken: counted from nothing again.
         assert!(mapping_stats::take().readers.iter().all(|r| r.0 != site));
+    }
+
+    /// `VICTORY_MAPPING_STRIPES` flipped by the A/B while reads are under way (the thread's `LIVE_IN_TEST` stands for the
+    /// phase): a change holds both locks, so it waits for a read of either kind that began before the flip, and not for a
+    /// read of the stripes of other bytes; a read inside another takes the outer one's kind whatever the phase says now.
+    #[test]
+    fn a_change_waits_for_a_read_of_either_kind_while_the_switch_flips() {
+        use super::{LIVE_IN_TEST, stripes::Mask, title_memory_reading_of, title_memory_remapping_of};
+        const AT: usize = 0x7000_0000_0000;
+        const MB: usize = 1 << 20;
+        for phase in [1u8, 2] {
+            LIVE_IN_TEST.set(phase);
+            let reading = title_memory_reading_of(AT, 4 * MB);
+            assert_eq!(reading.in_stripes(), phase == 2);
+            // The phase flips; a read inside takes the kind of the outer one.
+            LIVE_IN_TEST.set(3 - phase);
+            let inner = title_memory_reading_of(AT + 8 * MB, MB);
+            assert_eq!(inner.in_stripes(), phase == 2, "the inner read follows the outer one");
+            drop(inner);
+            let done = Arc::new(AtomicBool::new(false));
+            let change = |at: usize, len: usize, flag: Arc<AtomicBool>| {
+                std::thread::spawn(move || {
+                    // Whichever phase this thread is in, a change holds both.
+                    LIVE_IN_TEST.set(1 + (at as u8 & 1));
+                    let _changing = title_memory_remapping_of(&[(at, len)]);
+                    flag.store(true, Ordering::SeqCst);
+                })
+            };
+            let waiting = change(AT + MB, MB, done.clone());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!done.load(Ordering::SeqCst), "a change went past a read of its bytes (phase {phase})");
+            // A read of bytes of other stripes goes in while the change waits (in the phase of the stripes; in the one
+            // lock's, every read waits behind a change that waits).
+            let far = AT + 1024 * MB;
+            if phase == 2 && !Mask::of(far, MB).intersects(&Mask::of(AT + MB, MB)) {
+                std::thread::spawn(move || {
+                    LIVE_IN_TEST.set(2);
+                    let _other = title_memory_reading_of(far, MB);
+                })
+                .join()
+                .unwrap();
+            }
+            drop(reading);
+            waiting.join().unwrap();
+            assert!(done.load(Ordering::SeqCst));
+        }
+        LIVE_IN_TEST.set(0);
     }
 
     /// Reads that name their bytes and changes that name theirs, over a few hundred megabytes of addresses (the
@@ -6574,7 +6935,30 @@ mod many_askers_tests {
         assert!(by_bits.into_inner() > 0, "the bits answered none");
         // All unmapped: known whole, and nothing but holes.
         writes(at, end, true).expect("a view");
-        assert!(super::published(at, end));
+        if !super::published(at, end) {
+            // What each block is known as (P: bit of PUBLISHED, B: of BESIDE; the guards' sets: clean, absent, held,
+            // protected), and whether another asking publishes it: for the next failure's log, on one line.
+            let known = |b: usize| {
+                let g = super::guards_for(b, b + 1, false);
+                format!(
+                    "{}{}{}{}{}{}",
+                    if super::PUBLISHED.all(b, b + 1) { 'P' } else { '-' },
+                    if super::BESIDE.any(b, b + 1) { 'B' } else { '-' },
+                    if g.clean.contains(b) { 'c' } else { '-' },
+                    if g.absent.contains(b) { 'a' } else { '-' },
+                    if g.held.contains(b) { 'h' } else { '-' },
+                    if g.protected.contains(b) { 'p' } else { '-' },
+                )
+            };
+            let state = |from: usize| (0..BLOCKS).map(|i| known(from / PAGE + i)).collect::<Vec<_>>().join(" ");
+            let first = state(at);
+            writes(at, end, true).expect("a view");
+            panic!(
+                "all unmapped and asked about, not known whole: {first} ; after another asking ({}): {}",
+                super::published(at, end),
+                state(at)
+            );
+        }
         super::title_memory_unmapping(at, BLOCKS * PAGE);
     }
 

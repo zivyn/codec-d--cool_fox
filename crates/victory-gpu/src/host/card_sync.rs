@@ -82,8 +82,19 @@ impl Host {
         };
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.0 += 1;
+        if crate::crit::on() {
+            static CRIT_WATCH: std::sync::Once = std::sync::Once::new();
+            CRIT_WATCH.call_once(|| {
+                if let Err(e) =
+                    std::thread::Builder::new().name("victory-crit-card".into()).spawn(move || crit_watch(clock))
+                {
+                    tracing::warn!(error = %e, "no thread for the critical-path trace's card stamps (VICTORY_CRIT)");
+                }
+            });
+            crate::crit::card_sent(state.0);
+        }
         CARD_IDLE.store(false, Ordering::Relaxed);
-        // SAFETY: our queue and the clock's fence.
+        // SAFETY: our queue and the clock's fence. (sendq: the sender's own call, or behind the caller's barrier)
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
         if let Some((since, worked_then)) = state.1.take() {
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -362,7 +373,8 @@ impl Host {
                     sync_lap(2, &mut lap);
                     // Behind the copy of the sends over the bus, if it is
                     // on the copy queue (`VICTORY_SEND_COPYQ`).
-                    // (Behind what the other queue must have done first.)
+                    // (Behind what the other queue must have done first, and behind the sends the ordered thread was given.)
+                    sendq::barrier();
                     if let Some(route) = route.as_mut() {
                         route.waits(self);
                     }
@@ -550,5 +562,39 @@ impl Host {
         if !relay() || work.out == 0 {
             work.taken = 0;
         }
+    }
+}
+
+/// `VICTORY_CRIT`: the thread that stamps when the card finished each send. It waits for the oldest send not yet found
+/// done, and when the clock's fence has reached it says so for every send up to the fence's value (they were done
+/// before it looked). At the highest priority: a late wake is a late stamp.
+fn crit_watch(clock: &'static CardClock) {
+    // SAFETY: a plain event of our own.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return;
+    };
+    // SAFETY: this thread's own priority.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+        )
+    };
+    loop {
+        let first = crate::crit::first_pending();
+        // SAFETY: the clock's fence and this thread's event.
+        let completed = unsafe {
+            if clock.fence.GetCompletedValue() < first && clock.fence.SetEventOnCompletion(first, event).is_ok() {
+                WaitForSingleObject(event, INFINITE);
+            }
+            clock.fence.GetCompletedValue()
+        };
+        let now = crate::crit::ticks();
+        if completed < first {
+            // (The fence did not get there: a lost device, or an event that could not be set. Not a tight loop.)
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            continue;
+        }
+        crate::crit::sends_done(completed, now);
     }
 }

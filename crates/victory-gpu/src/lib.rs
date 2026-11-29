@@ -22,10 +22,13 @@ mod background;
 #[cfg(windows)]
 mod lux;
 #[cfg(windows)]
+mod exposure;
+#[cfg(windows)]
 mod bufscan;
 mod asked;
 mod changes;
 pub mod defaults;
+mod degrade;
 pub mod lockstat;
 #[cfg(windows)]
 mod claims;
@@ -44,6 +47,8 @@ mod copystat;
 mod faultbook;
 #[cfg(windows)]
 mod cores;
+#[cfg(windows)]
+mod lane7;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -75,6 +80,8 @@ mod precompiled;
 mod picked;
 #[cfg(windows)]
 mod pool;
+#[cfg(windows)]
+mod ram;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
@@ -86,6 +93,8 @@ mod precise;
 mod lazy_wait;
 #[cfg(windows)]
 mod priority;
+#[cfg(windows)]
+mod lodfeed;
 #[cfg(windows)]
 mod vram;
 pub mod query;
@@ -107,7 +116,11 @@ mod memory;
 #[cfg(windows)]
 mod sizes;
 #[cfg(windows)]
+mod bvhres;
+#[cfg(windows)]
 mod pagedrive;
+#[cfg(windows)]
+mod refresh1;
 #[cfg(windows)]
 mod placedcache;
 #[cfg(windows)]
@@ -124,12 +137,18 @@ pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
 #[cfg(windows)]
+mod heat;
+#[cfg(windows)]
 mod hotkeys;
+#[cfg(windows)]
+mod pace;
 mod switch;
 pub use switch::on as env_on;
 #[cfg(windows)]
 pub mod ab;
 mod opcost;
+#[cfg(windows)]
+mod texpace;
 mod viewat;
 #[cfg(windows)]
 mod echo;
@@ -137,11 +156,16 @@ mod echo;
 mod tdr;
 #[cfg(windows)]
 mod texture;
+pub mod screenshot;
 pub mod timeline;
 #[cfg(windows)]
 pub mod syncshim;
 #[cfg(windows)]
 pub mod titlewrite;
+#[cfg(windows)]
+pub mod titlecpu;
+#[cfg(windows)]
+mod titlestat;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
@@ -150,6 +174,8 @@ mod threadcpu;
 mod sched;
 #[cfg(windows)]
 mod place;
+#[cfg(windows)]
+mod crit;
 #[cfg(windows)]
 mod readprobe;
 #[cfg(windows)]
@@ -196,7 +222,7 @@ pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
 pub use watch::mapping_stats;
 #[cfg(windows)]
 pub use watch::{
-    Remapping, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_reading_now_of,
+    Frozen, PrivateBacker, Remapping, freeze_others, set_private_backer, title_memory_asked, title_memory_parts, title_memory_private, title_memory_unprivate, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_reading_now_of,
     title_memory_reading_of, title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_striped,
     title_memory_splitting, title_memory_unmapping, title_memory_unpin_wait, title_memory_written,
     writing as kernel_will_write,

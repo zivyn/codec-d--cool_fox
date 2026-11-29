@@ -195,6 +195,12 @@ pub fn seed_compute(dir: &Path, containers: impl IntoIterator<Item = Vec<u8>>) -
     append(&dir, &new).map_or(0, |()| added)
 }
 
+/// Whether a run with this process's switches leaves the ray-tracing hit shading out (the default while there is
+/// no structure builder): `victory warm` has no pipeline of those programs to make.
+pub fn resolves_left_out() -> bool {
+    super::make::hits_left_out()
+}
+
 /// Which programs a run leaves out (see `make::left_out`), as text: `seed_compute` skips them, so
 /// a book seeded under other switches lacks the ones left out then.
 pub fn left_out_signature() -> String {
@@ -609,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ray_programs_are_seeded_by_default() {
+    fn the_probe_ray_activation_is_seeded_by_default_and_the_hit_shading_follows_the_builder() {
         let set = |name| std::env::var(name).ok();
         if set("VICTORY_RT_RESOLVE").is_some() || set("VICTORY_ACTIVATE_RAYS").is_some() || set("VICTORY_BVH_BUILDER").is_some() {
             return; // the switches of this process are not the defaults
@@ -621,10 +627,11 @@ mod tests {
             b"x CS_RaytracingResolve_0123abcd x".to_vec(),
             b"y CS_ScreenProbes_ActivateRays_0123abcd y".to_vec(),
         ];
-        // The hit shading and the activation of probe rays are in the warm list without any run.
-        assert_eq!(seed_compute(&dir, all), 3);
-        assert_eq!(keys(&dir).len(), 3);
-        assert_eq!(left_out_signature(), "hit shading left out: false, probe ray activation left out: false");
+        // The activation of probe rays is in the warm list without any run; the hit shading (the ~1,000 biggest
+        // programs) is not while there is no structure builder, as in a run: it is left out there too.
+        assert_eq!(seed_compute(&dir, all), 2);
+        assert_eq!(keys(&dir).len(), 2);
+        assert_eq!(left_out_signature(), "hit shading left out: true, probe ray activation left out: false");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

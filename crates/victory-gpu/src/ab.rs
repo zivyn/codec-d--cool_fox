@@ -390,6 +390,12 @@ pub fn bits() -> u32 {
     BITS.load(Relaxed)
 }
 
+/// Whether a `VICTORY_AB` list is running (diagnostics builds): the lines that come every so many seconds can come
+/// every second then, so that each is of one phase and goes to its arm by its time, like the lines "A/B second".
+pub fn running() -> bool {
+    asked().is_some()
+}
+
 /// A switch that is off unless its variable is `1`; with `VICTORY_AB` naming it (diagnostics builds), off and on
 /// while the title runs. Read at any instant it says what the phase now is: where a decision must not change half
 /// way, the caller reads it once and keeps the answer.

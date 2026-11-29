@@ -46,6 +46,11 @@ pub(crate) struct Usage {
     /// The time the draws spent making tables afresh because they reach past
     /// the host's slots, in ns (all threads; [`Usage::remake`]).
     remake_ns: AtomicU64,
+    /// What those remakes are made of, in ns by [`Stage`], and how many there were, how many slots they made
+    /// (`entries`) and how many of those the program names (`named`: what a table read only for the views it
+    /// names would make).
+    stage_ns: [AtomicU64; STAGES],
+    remakes: [AtomicU64; 3],
     /// What [`Usage::line`] said last (a hash of the counters).
     said: AtomicU64,
 }
@@ -60,6 +65,8 @@ impl Usage {
             tables: [const { AtomicU64::new(0) }; 2],
             table_top: AtomicU32::new(0),
             remake_ns: AtomicU64::new(0),
+            stage_ns: [const { AtomicU64::new(0) }; STAGES],
+            remakes: [const { AtomicU64::new(0) }; 3],
             said: AtomicU64::new(0),
         }
     }
@@ -123,7 +130,12 @@ impl Usage {
     /// the host's slots took ([`Numbers::remake_ns`]): the most a direct
     /// mapping of the title's whole heap could save the draws.
     pub(crate) fn remake(&self) -> Remake<'_> {
-        Remake(self, std::time::Instant::now())
+        let now = std::time::Instant::now();
+        Remake {
+            usage: self,
+            begun: now,
+            last: now,
+        }
     }
 
     /// The numbers: highest slot written, blocks written, blocks written
@@ -155,6 +167,9 @@ impl Usage {
             tables: [self.tables[0].load(Relaxed), self.tables[1].load(Relaxed)],
             table_top: self.table_top.load(Relaxed).saturating_sub(1),
             remake_ns: self.remake_ns.load(Relaxed),
+            stage_ns: std::array::from_fn(|i| self.stage_ns[i].load(Relaxed)),
+            remakes: std::array::from_fn(|i| self.remakes[i].load(Relaxed)),
+            in_place: [PLACE_NS.load(Relaxed), PLACE_ENTRIES.load(Relaxed)],
         }
     }
 
@@ -179,6 +194,7 @@ impl Usage {
             u64::from(n.table_top),
             n.remake_ns >> 20,
             pinned as u64,
+            n.remakes[0],
         ] {
             hash = (hash ^ v).wrapping_mul(0x100_0000_01b3);
         }
@@ -208,7 +224,73 @@ impl Usage {
             n.table_top,
             n.remake_ns / 1_000_000,
         );
+        if n.remakes[0] != 0 {
+            let ms = |stage: Stage| n.stage_ns[stage as usize] / 1_000_000;
+            let per = |ns: u64, of: u64| {
+                if of == 0 {
+                    0.0
+                } else {
+                    ns as f64 / of as f64 / 1000.0
+                }
+            };
+            tracing::info!(
+                remakes = n.remakes[0],
+                slots = n.remakes[1],
+                named = n.remakes[2],
+                "title view heap remakes (the tables made afresh because they reach past the host's slots): {} of them, {} slots made ({} of them named by the program), {:.1} us each; where the time went (ms of all threads): {} on the table's key and the list's own cache, {} on the ones the list had made already, {} finding dynamic slots, {} making and copying the slots; {}",
+                n.remakes[0],
+                n.remakes[1],
+                n.remakes[2],
+                per(n.remake_ns, n.remakes[0]),
+                ms(Stage::Key),
+                ms(Stage::Hit),
+                ms(Stage::Alloc),
+                ms(Stage::Fill),
+                if n.in_place[1] == 0 {
+                    "(VICTORY_REMAKE_PROFILE=1 times the tables read in place for comparison)"
+                        .to_owned()
+                } else {
+                    format!(
+                        "read in place (timed, VICTORY_REMAKE_PROFILE=1): {} entries in {} ms, {:.2} us an entry",
+                        n.in_place[1],
+                        n.in_place[0] / 1_000_000,
+                        per(n.in_place[0], n.in_place[1])
+                    )
+                }
+            );
+        }
     }
+}
+
+/// The parts of making a table afresh, as [`Remake::mark`] splits the time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Up to the table's key and the list's cache having been asked.
+    Key,
+    /// The list had made it before: its entries brought up to date again.
+    Hit,
+    /// Finding the dynamic slots.
+    Alloc,
+    /// Making the slots from the records, and copying the descriptors.
+    Fill,
+}
+
+const STAGES: usize = 4;
+
+/// Time and entries of the tables read in place, when [`profile`] is on (all heaps).
+static PLACE_NS: AtomicU64 = AtomicU64::new(0);
+static PLACE_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the tables read in place are timed too (`VICTORY_REMAKE_PROFILE=1`), to price a remake against them.
+pub(crate) fn profile() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAKE_PROFILE").is_some_and(|v| v == "1"))
+}
+
+/// `entries` read in place took `ns` (one draw's tables).
+pub(crate) fn in_place(ns: u64, entries: u64) {
+    PLACE_NS.fetch_add(ns, Relaxed);
+    PLACE_ENTRIES.fetch_add(entries, Relaxed);
 }
 
 /// [`Usage::numbers`].
@@ -223,16 +305,42 @@ pub(crate) struct Numbers {
     pub tables: [u64; 2],
     pub table_top: u32,
     pub remake_ns: u64,
+    pub stage_ns: [u64; STAGES],
+    /// Remakes, slots they made, slots of them the program names.
+    pub remakes: [u64; 3],
+    /// Nanoseconds and entries of the tables read in place (timed with `VICTORY_REMAKE_PROFILE=1`).
+    pub in_place: [u64; 2],
 }
 
 /// See [`Usage::remake`].
-pub(crate) struct Remake<'a>(&'a Usage, std::time::Instant);
+pub(crate) struct Remake<'a> {
+    usage: &'a Usage,
+    begun: std::time::Instant,
+    last: std::time::Instant,
+}
+
+impl Remake<'_> {
+    /// The time since the guard began or the last mark was `stage`'s.
+    pub(crate) fn mark(&mut self, stage: Stage) {
+        let now = std::time::Instant::now();
+        self.usage.stage_ns[stage as usize]
+            .fetch_add(now.duration_since(self.last).as_nanos() as u64, Relaxed);
+        self.last = now;
+    }
+
+    /// The table made `slots` slots, `named` of them the program's.
+    pub(crate) fn made(&self, slots: u32, named: u32) {
+        self.usage.remakes[0].fetch_add(1, Relaxed);
+        self.usage.remakes[1].fetch_add(u64::from(slots), Relaxed);
+        self.usage.remakes[2].fetch_add(u64::from(named), Relaxed);
+    }
+}
 
 impl Drop for Remake<'_> {
     fn drop(&mut self) {
-        self.0
+        self.usage
             .remake_ns
-            .fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+            .fetch_add(self.begun.elapsed().as_nanos() as u64, Relaxed);
     }
 }
 
@@ -293,6 +401,34 @@ mod tests {
             });
         });
         assert!(u.numbers(0).remake_ns >= first + 1_000_000);
+    }
+
+    /// The marks split a guard's time by stage, the entries are counted once a table, and the total stays the guard's.
+    #[test]
+    fn a_remake_is_split_by_stage() {
+        let u = Usage::new();
+        {
+            let mut r = u.remake();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            r.mark(Stage::Key);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            r.mark(Stage::Fill);
+            r.made(8, 5);
+        }
+        {
+            let mut r = u.remake();
+            r.mark(Stage::Hit);
+            r.made(4, 4);
+        }
+        let n = u.numbers(0);
+        assert!(n.stage_ns[Stage::Key as usize] >= 2_000_000);
+        assert!(n.stage_ns[Stage::Fill as usize] >= 3_000_000);
+        assert_eq!(n.stage_ns[Stage::Alloc as usize], 0);
+        assert!(
+            n.remake_ns >= n.stage_ns.iter().sum::<u64>() - 1_000_000,
+            "the total holds every stage"
+        );
+        assert_eq!(n.remakes, [2, 12, 9]);
     }
 
     /// Blocks are counted from the block the host's slots end in: a block

@@ -695,6 +695,14 @@ pub fn title_memory_views(views: &[(usize, usize, usize, u64)]) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    // `VICTORY_MAP_TELL`: most calls find nothing there (the pages the runtime maps were unmapped before), and the
+    // write lock that finds that out waits for every reader of the views (each write fault of the title reads them)
+    // and keeps the next ones behind it. A look under the shared lock says the same. Only the runtime changes the
+    // views, one call at a time under its own lock, and this is called under it: nothing comes between the look and
+    // the return.
+    if crate::ab::live_flag!("VICTORY_MAP_TELL") && !views_touch(&views(), at, len) {
+        return;
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -720,6 +728,13 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             }
         }
     }
+}
+
+/// Whether a view of `v` touches `[at, at + len)`.
+fn views_touch(v: &Views, at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len);
+    v.views.range(..=at).next_back().is_some_and(|(base, view)| *base + view.0 > at)
+        || (end > at.saturating_add(1) && v.views.range(at + 1..end).next().is_some())
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other
@@ -750,6 +765,28 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
 /// of a page when one is noted written, and looks for views only if there are any).
 pub(crate) fn any_aliases() -> bool {
     views().pages_twice > 0
+}
+
+/// What the title's views are now, for the census of WATCH2 (is the memory that faults aliased?): views, physical pages
+/// shown, pages shown at more than one address, and how many pages are shown at 2, 3, 4, 5-8, 9-64 and more addresses.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census() -> (usize, usize, usize, Vec<usize>) {
+    let v = views();
+    let mut by = vec![0usize; 6];
+    for shown in v.pages.values() {
+        let n = shown.len();
+        let slot = match n {
+            0 | 1 => continue,
+            2 => 0,
+            3 => 1,
+            4 => 2,
+            5..=8 => 3,
+            9..=64 => 4,
+            _ => 5,
+        };
+        by[slot] += 1;
+    }
+    (v.views.len(), v.pages.len(), v.pages_twice, by)
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that

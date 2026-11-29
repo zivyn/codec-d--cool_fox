@@ -310,6 +310,22 @@ pub(crate) fn first_viewed(start: u64) -> Option<u32> {
         .min()
 }
 
+/// For view heap slots (`crate::lodfeed`): the start of the placed texture each views, and the level its title
+/// view starts at: `(slot, start, first level)`, for those that view one.
+pub(crate) fn placed_slots(slots: &[u32]) -> Vec<(u32, u64, u32)> {
+    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(slots.len());
+    for spans in heaps.iter().filter_map(std::sync::Weak::upgrade) {
+        let spans = spans.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in slots {
+            if let Some(&start) = spans.by_slot.get(&slot) {
+                out.push((slot, start, spans.first.get(&slot).map_or(0, |f| f.0)));
+            }
+        }
+    }
+    out
+}
+
 /// Levels on demand (`crate::tiles`): where the placed textures start
 /// whose first level with memory changed since a texture pass last took
 /// them ([`HostHeap::texture_views_remade`]).
@@ -1931,6 +1947,16 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        self.dynamic_asked(n, false)
+    }
+
+    /// As [`HostHeap::dynamic`] for a run a list may do without (`VICTORY_DYNAMIC_CHUNK`): when there is none, nothing
+    /// is said or counted as a table that could not be made.
+    pub(crate) fn dynamic_run(&self, n: u32) -> Option<u32> {
+        self.dynamic_asked(n, true)
+    }
+
+    fn dynamic_asked(&self, n: u32, quiet: bool) -> Option<u32> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -1968,12 +1994,16 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            if !quiet {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
+                if !quiet {
+                    add(C::DynamicRefused, 1);
+                }
                 add(C::DynamicNs, started.elapsed().as_nanos() as u64);
             }
             return None;
@@ -1991,6 +2021,13 @@ impl HostHeap {
             tracing::info!(used, of = self.dynamic, "dynamic descriptor slots taken at once, a new most");
         }
         Some(self.count + first as u32)
+    }
+
+    /// Whether the dynamic slots have room to spare: more than an eighth of them free. A list takes a run of them
+    /// for several tables only then (`VICTORY_DYNAMIC_CHUNK`), so the unused end of its runs cannot take the last of
+    /// the room from lists that need exact slots.
+    pub(crate) fn dynamic_roomy(&self) -> bool {
+        self.free.load(std::sync::atomic::Ordering::Relaxed) > self.dynamic / 8
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -6639,6 +6676,23 @@ mod tests {
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
     }
 
+    /// A list takes runs of dynamic slots only while more than an eighth of them are free.
+    #[test]
+    fn dynamic_slots_are_roomy_until_seven_eighths_are_taken() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        assert!(heap.dynamic_roomy());
+        let all = heap.dynamic;
+        let most = heap.dynamic(all - all / 8 - 1).unwrap();
+        assert!(heap.dynamic_roomy(), "an eighth and one are free");
+        let more = heap.dynamic(2).unwrap();
+        assert!(!heap.dynamic_roomy(), "an eighth less one are free");
+        heap.release(more, 2);
+        heap.release(most, all - all / 8 - 1);
+        assert!(heap.dynamic_roomy());
+    }
+
     /// A view the title makes by a call of the API at a slot past the title
     /// slots the host has (a capped host view heap) is pinned in the dynamic
     /// slot of its index: no table is given the slot, and giving back a range
@@ -6895,9 +6949,9 @@ mod tests {
 pub(crate) struct Listed {
     pub(crate) kind: Option<victory_shader::native::ResourceType>,
     pub(crate) texture: bool,
-    /// Read at this epoch of the list ([`crate::host::HostList::epoch`]) with
+    /// Read with the list's clocks at this stamp ([`crate::host::gens`]) and
     /// this depth target tested: up to date; and whether it is that target's.
-    pub(crate) ready: (u64, usize, bool),
+    pub(crate) ready: (crate::host::gens::Stamp, usize, bool),
     /// The title's slot last noted for it, and whether the draw read it.
     pub(crate) tabled: Option<(u32, bool)>,
 }
@@ -6980,7 +7034,7 @@ struct ListView {
 
 impl ListView {
     fn of(made: std::rc::Rc<ListMade>) -> ListView {
-        let listed = Listed { kind: made.kind, texture: made.texture, ready: (0, 0, false), tabled: None };
+        let listed = Listed { kind: made.kind, texture: made.texture, ready: (crate::host::gens::Stamp::NEVER, 0, false), tabled: None };
         ListView { made, listed }
     }
 }

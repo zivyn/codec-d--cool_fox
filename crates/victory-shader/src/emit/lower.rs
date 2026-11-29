@@ -26,6 +26,8 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 pub(super) mod intersect;
 #[path = "view_index.rs"]
 pub(super) mod view_index;
+#[path = "lod_feedback.rs"]
+pub(super) mod lod_feedback;
 #[path = "bindless.rs"]
 pub(super) mod bindless;
 #[path = "overlay.rs"]
@@ -80,6 +82,8 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The table entries only windows read ([`bindless`]).
     pub bindless: Vec<(u8, u32)>,
+    /// The root slots whose tables are read only at the entries the resource list names ([`overlay`]).
+    pub sparse: Vec<u8>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
     /// Heap handles made with a non-uniform index.
@@ -2894,8 +2898,10 @@ impl<'a> Lower<'a> {
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         let bindless = self.bindless.only_windows();
+        let sparse = self.sparse_find();
         Ok(Lowered {
             bindless,
+            sparse,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -3655,7 +3661,9 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        use super::shader::{
+            MEMORY_FAULTS, MEMORY_PAGES, MEMORY_PROBE, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE,
+        };
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -3685,13 +3693,21 @@ impl<'a> Lower<'a> {
         );
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
-        let mask = k(self, !MEMORY_READ_ONLY);
+        let probe = intersect::bvh_probe();
+        let mask = k(self, if probe { !(MEMORY_READ_ONLY | MEMORY_PROBE) } else { !MEMORY_READ_ONLY });
         let copy = self.s.m.bin(c, Bin::And, number, mask);
         // A page without a copy: its number, at a place by the number. In a
         // branch: the notes lie in the PC's memory, and a store there with
         // every node of every ray would be most of what a trace does.
         let zero = k(self, 0);
         let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
+        if probe {
+            // (`VICTORY_BVH_PROBE`: a page the host is watching is read as any other and noted too.)
+            let flag = k(self, MEMORY_PROBE);
+            let bit = self.s.m.bin(c, Bin::And, number, flag);
+            let watched = self.s.m.cmp(c, pred::NE, bit, zero);
+            missing = self.s.m.bin(c, Bin::Or, missing, watched);
+        }
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
@@ -9320,6 +9336,7 @@ impl<'a> Lower<'a> {
             let kill = self.s.m.bin(c, Bin::Xor, g, t);
             self.s
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            self.s.early_z_unsafe = true;
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
@@ -9713,6 +9730,7 @@ impl<'a> Lower<'a> {
                     let t = self.s.m.bool(true);
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                    self.s.early_z_unsafe = true;
                 }
                 Term::Ret
             }

@@ -159,6 +159,10 @@ mod bindless_tests;
 #[cfg(all(test, windows))]
 mod overlay_tests;
 #[cfg(all(test, windows))]
+mod sparse_tests;
+#[cfg(all(test, windows))]
+mod lod_feedback_tests;
+#[cfg(all(test, windows))]
 mod fuse_tests;
 #[cfg(all(test, windows))]
 mod loop_limit_tests;
@@ -191,11 +195,17 @@ pub use lower::fuse::{
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_PROBE, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     FUSE_MEMBERS, FUSE_ROWS, FUSE_WIDTH, SLOT_FUSE, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, SLOT_VIEW_WINDOWS,
     SLOT_WINDOWS_COUNT, USER_WINDOW_BASE, WINDOW_COPIES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_ROOT_VIEW_INDEX, USER_TABLE_OVERLAY, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit, LOD_FEEDBACK_COUNT, SLOT_LOD_FEEDBACK, USER_LOD_WINDOW,
 };
+
+/// Whether the samples of the shaders translated now note the level of detail they ask for (`VICTORY_LOD_FEEDBACK=1`,
+/// `lod_feedback.rs`): the host binds the buffer they write and reads it ([`SLOT_LOD_FEEDBACK`]).
+pub fn lod_feedback() -> bool {
+    lower::lod_feedback::on()
+}
 
 /// Whether table buffers are read through windows (`VICTORY_BINDLESS_BUFFERS=1`): the host makes the table of
 /// windows for the shaders translated so.
@@ -747,6 +757,10 @@ pub struct HostShader {
     /// The table entries (root parameter, offset in dwords) the shader reads through the host's windows
     /// alone (`VICTORY_BINDLESS_BUFFERS`): their views need not be made for it.
     pub bindless: Vec<(u8, u32)>,
+    /// The root slots whose tables the program reads only at constant entries its resource list names: the host
+    /// makes only those entries of a table it makes afresh (`VICTORY_SPARSE_TABLES`). Metadata: the code emitted is
+    /// the same; not in the `Debug` text (which `translate --list` hashes).
+    pub sparse: Vec<u8>,
 }
 
 /// As the derive wrote it, but for `bindless`, which is named only when it holds something: `translate --list`
@@ -1734,6 +1748,7 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         bindless: l.bindless,
+        sparse: l.sparse,
     };
     Ok((shader, wave_size))
 }
@@ -2563,6 +2578,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             bindless: Vec::new(),
+            sparse: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2576,6 +2592,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 bindless: Vec::new(),
+                sparse: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3245,6 +3262,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             bindless: Vec::new(),
+            sparse: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3400,6 +3418,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 bindless: Vec::new(),
+                sparse: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3817,6 +3836,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             bindless: Vec::new(),
+            sparse: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

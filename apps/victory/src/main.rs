@@ -227,6 +227,9 @@ enum Console {
 
 fn main() -> Result<()> {
     victory_core::logging::init("info");
+    // No Windows Error Reporting dump on C: for a crash of ours (VICTORY_WER=1 allows it).
+    #[cfg(windows)]
+    victory_loader::keep_wer_out();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
@@ -347,6 +350,7 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {}", status(&cfg.game_dir));
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
+    println!("files root  : {}  (home, logs, temp: the default of whatever is not named)", cfg.layout.root.display());
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
     }

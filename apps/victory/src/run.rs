@@ -41,6 +41,76 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+/// Says where every file goes (one line), moves the process' `TEMP` and `TMP` off the system drive
+/// (`victory_core::Config::temp_redirect`), and names the folders an earlier version left in the user
+/// profile. Nothing is written to the user profile: a path is there only if the user named it.
+#[cfg(windows)]
+fn keep_files_off_the_profile(cfg: &victory_core::Config) {
+    let system = std::env::var_os("SystemDrive");
+    for line in cfg.where_files_go(system.as_deref()) {
+        println!("{line}");
+    }
+    let (temp, tmp) = (std::env::var_os("TEMP"), std::env::var_os("TMP"));
+    if let Some(to) = cfg.temp_redirect(temp.as_deref(), tmp.as_deref(), system.as_deref()) {
+        let made = victory_core::ensure_outside_repo(to)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| std::fs::create_dir_all(to).map_err(anyhow::Error::from));
+        match made {
+            Ok(()) => {
+                // SAFETY: nothing else has started yet (the title, the GPU and the loader come after).
+                unsafe {
+                    std::env::set_var("TEMP", to);
+                    std::env::set_var("TMP", to);
+                }
+            }
+            Err(e) => eprintln!("temporary      {} could not be used: {e:#}", to.display()),
+        }
+    }
+    let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    // A player's saves from an earlier version (under the user profile) are copied to the new place, once, before
+    // the title starts: the new data folder would otherwise show a new game. Nothing is overwritten or deleted.
+    let mut saves_looked_after = false;
+    if !cfg.data_dir_named
+        && let Some(local) = &local
+    {
+        let old = local.join("victory").join("data");
+        if old != cfg.data_dir
+            && old.is_dir()
+            && victory_core::ensure_outside_repo(&cfg.data_dir).is_ok()
+        {
+            match victory_core::config::copy_earlier_saves(&old, &cfg.data_dir) {
+                Ok(copied) => {
+                    saves_looked_after = true;
+                    if copied.files > 0 {
+                        println!(
+                            "earlier saves  copied {} files ({:.1} MB) from {} to {}; the earlier folder is left as it was, delete it when you are sure",
+                            copied.files,
+                            copied.bytes as f64 / 1e6,
+                            old.display(),
+                            cfg.data_dir.display()
+                        );
+                    }
+                }
+                Err(e) => eprintln!(
+                    "earlier saves  could not be copied from {} to {}: {e}; copy the folder by hand to keep what is in it",
+                    old.display(),
+                    cfg.data_dir.display()
+                ),
+            }
+        }
+    }
+    for (old, now) in cfg.earlier_folders(local.as_deref(), |p| p.is_dir()) {
+        if saves_looked_after && now == cfg.data_dir {
+            continue;
+        }
+        println!(
+            "earlier files  {} is from an earlier version and is no longer used; copy it to {} to keep what is in it",
+            old.display(),
+            now.display()
+        );
+    }
+}
+
 /// Gives the title's settings file the frame rate `VICTORY_TARGET_FPS` names,
 /// if it is set (`victory_game::fps`).
 #[cfg(windows)]
@@ -95,7 +165,12 @@ pub fn run(
         // device, the caches) takes the space the title's 32-bit memory needs.
         victory_hle::modules::xmem::low_guards::install();
     }
-    let cfg = victory_core::Config::load()?;
+    let mut cfg = victory_core::Config::load()?;
+    if cfg.game_dir.is_none() {
+        // No game named: the one being run decides which drive the files are on.
+        cfg.use_game_dir(exe.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")));
+    }
+    keep_files_off_the_profile(&cfg);
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
@@ -106,6 +181,7 @@ pub fn run(
     // one line here saying why. `VICTORY_DLSS=0` turns it off, `=1` forces it.
     let mut asked = victory_hle::streamline::Asked::from_env_with(cfg.cache_dir_named.then_some(cfg.cache_dir.as_path()))
         .map_err(anyhow::Error::msg)?;
+    asked.keep_files_in(cfg.default_home(), &cfg.layout.logs);
     asked.series_s = matches!(console, Console::SeriesS);
     let available = victory_hle::streamline::init(&asked);
     if let Some(note) = victory_hle::streamline::upscaling_note() {
@@ -282,6 +358,10 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The title's Bink exports go through the movie skipper when
+    // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
+    // the FidelityFX interposer, which only looks at its own DLL.
+    let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -560,6 +640,9 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // As at startup: Bink imports of DLLs loaded later too
+                // (VICTORY_SKIP_BINK; bound as before otherwise).
+                let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

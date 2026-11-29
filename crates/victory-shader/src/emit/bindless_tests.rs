@@ -116,6 +116,7 @@ fn build_program(on: bool, code: &[u32]) -> HostShader {
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
         bindless: lowered.bindless,
+        sparse: lowered.sparse,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

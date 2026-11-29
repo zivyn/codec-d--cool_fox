@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::*;
 use crate::descriptor::host::HostHeap;
+use crate::host::gens::{Stamp, Use};
 
 /// Whether the host serves overlays (`VICTORY_OVERLAY_HOST=1`; the A/B flips it).
 pub(super) fn on() -> bool {
@@ -64,9 +65,9 @@ pub(super) struct Entry {
     pub k: u32,
     /// The title's record of the descriptor when the base was made (None: no view's record).
     pub record: Option<[u32; 3]>,
-    /// The list's epoch and the depth target tested then, and whether the view was of that target: what
-    /// `readable` need not be asked again for an SRV ([`HostList::epoch`]).
-    pub ready: (u64, usize, bool),
+    /// The list's clocks ([`crate::host::gens`]) and the depth target tested then, and whether the view was of that
+    /// target: what `readable` need not be asked again for an SRV.
+    pub ready: (Stamp, usize, bool),
     /// Whether the view is a texture's (known once it was looked at).
     pub texture: Option<bool>,
 }
@@ -164,7 +165,7 @@ pub(super) fn fill_entry(f: &Fill, k: u32, index: u32) {
         let was = (listed.ready, listed.tabled);
         if let Some(kind) = kind {
             let tested = TESTED_DEPTH.get();
-            if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+            if kind == ResourceType::Srv && listed.ready.1 == tested.0 && super::ready::holds(list, &listed.ready.0, Use::Listed) {
                 if listed.ready.2 {
                     TESTED_DEPTH.set((tested.0, true));
                 }
@@ -175,7 +176,7 @@ pub(super) fn fill_entry(f: &Fill, k: u32, index: u32) {
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
                 if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                    listed.ready = (list.epoch(), tested.0, depth);
+                    listed.ready = (super::ready::stamp_of(list, &view), tested.0, depth);
                 }
             }
         }
@@ -350,7 +351,7 @@ impl State {
                 continue;
             };
             let tested = TESTED_DEPTH.get();
-            if kind == ResourceType::Srv && e.ready.0 == list.epoch() && e.ready.1 == tested.0 {
+            if kind == ResourceType::Srv && e.ready.1 == tested.0 && super::ready::holds(list, &e.ready.0, Use::Overlay) {
                 if e.ready.2 {
                     TESTED_DEPTH.set((tested.0, true));
                 }
@@ -368,7 +369,7 @@ impl State {
                     let depth = TESTED_DEPTH.get().1;
                     TESTED_DEPTH.set((tested.0, tested.1 || depth));
                     if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                        e.ready = (list.epoch(), tested.0, depth);
+                        e.ready = (super::ready::stamp_of(list, &view), tested.0, depth);
                     }
                     e.texture = Some(crate::descriptor::host::is_texture_view(&view));
                 }
@@ -408,7 +409,7 @@ impl State {
             .map(|d| Entry {
                 k: d.0,
                 record: crate::descriptor::record_at(table + u64::from(d.0) * 32),
-                ready: (u64::MAX, 0, false),
+                ready: (Stamp::NEVER, 0, false),
                 texture: None,
             })
             .collect();
@@ -432,7 +433,7 @@ mod tests {
             skipped: 0,
             entries: records
                 .iter()
-                .map(|&(k, record)| Entry { k, record, ready: (u64::MAX, 0, false), texture: None })
+                .map(|&(k, record)| Entry { k, record, ready: (Stamp::NEVER, 0, false), texture: None })
                 .collect(),
         }
     }

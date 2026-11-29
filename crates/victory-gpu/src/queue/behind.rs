@@ -169,6 +169,12 @@ struct State<W> {
     held: Option<usize>,
     /// The number of the entry [`Lane::prefold_with`] named last, for [`Lane::deeper_entry`].
     named: Option<u64>,
+    /// Whether that entry was named past an older submission or present that is held (`VICTORY_STAGE_A_PICK`): the entry
+    /// after it is not the one the lane does after it, so nothing is named after it.
+    named_past: bool,
+    /// An entry named past an older one that is held, until the lane does it: no other submission or present is done
+    /// before it (`step`), whatever the older one is freed by meanwhile. Its stage A has its number already.
+    pinned: Option<u64>,
 }
 
 thread_local! {
@@ -253,20 +259,53 @@ pub(super) fn lookahead() -> bool {
     crate::ab::live_flag!("VICTORY_STAGE_A_LOOKAHEAD")
 }
 
+/// Whether, when the oldest submission of the line is held (a wait that is not met, lists not translated), the one named is the
+/// submission the lane does next instead, pinned (`VICTORY_STAGE_A_PICK=1`, with the look ahead; off by default). Read once for
+/// each naming.
+pub(super) fn pick() -> bool {
+    lookahead() && crate::ab::live_flag!("VICTORY_STAGE_A_PICK")
+}
+
+/// Why nothing is named when a present stands before the submission in the line: on its own queue (the lane would stand at
+/// the present job, which waits for frame pacing and the card), or on another queue.
+const PRESENT_OWN: &str = "a submission stands behind a present of its queue";
+const PRESENT_BEFORE: &str = "a present of another queue stands before the submission in the line";
+/// Why nothing is named when the lists of the submission at hand are not translated yet.
+const NOT_TRANSLATED: &str = "the first of the line is a submission whose lists are not translated yet";
+
+/// Since the last frame-rate line: times the oldest submission was held and another queue had one the lane would do next
+/// (what `VICTORY_STAGE_A_PICK` would have named, counted when it is off).
+static POSSIBLE: AtomicU64 = AtomicU64::new(0);
+
 /// Since the last frame-rate line: submissions named by [`prefold`]: in all, those that were not the first of the line,
 /// those that were of another queue than the one being done, and those with signals or met waits of their own queue before them.
-static NAMED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static NAMED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-fn named(at: usize, other_queue: bool, own: bool) {
+thread_local! {
+    /// On our thread, while it does a present: the submission it offers to stage A is named from the present's own submission
+    /// to the host (the copy to the back buffer), after the present has its number.
+    static IN_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn named(at: usize, other_queue: bool, own: bool, past: bool) {
     NAMED[0].fetch_add(1, Relaxed);
     NAMED[1].fetch_add(u64::from(at > 0), Relaxed);
     NAMED[2].fetch_add(u64::from(other_queue), Relaxed);
     NAMED[3].fetch_add(u64::from(own), Relaxed);
+    NAMED[4].fetch_add(u64::from(IN_PRESENT.get()), Relaxed);
+    NAMED[5].fetch_add(u64::from(past), Relaxed);
 }
 
-/// What [`named`] counted since the last call: named, past other entries, of another queue, past entries of its own queue.
-pub(super) fn named_taken() -> [u64; 4] {
-    std::array::from_fn(|i| NAMED[i].swap(0, Relaxed))
+/// What [`named`] counted since the last call: named, past other entries, of another queue, past entries of its own queue,
+/// named while the lane was at a present, named past an older submission or present that is held (pinned), and (counted when
+/// the pick is off) the times the oldest submission was held and the pick would have named another.
+pub(super) fn named_taken() -> [u64; 7] {
+    let mut out: [u64; 7] = [0; 7];
+    for (i, n) in NAMED.iter().enumerate() {
+        out[i] = n.swap(0, Relaxed);
+    }
+    out[6] = POSSIBLE.swap(0, Relaxed);
+    out
 }
 
 /// Since the last frame-rate line: why [`prefold`] named no submission, by reason.
@@ -301,6 +340,15 @@ pub(super) fn deeper_entry() -> Option<(u64, Vec<usize>)> {
         return None;
     }
     LANE.deeper_entry_with(lookahead())
+}
+
+/// While our thread does an entry and [`prefold`] named a submission with the look ahead: the one after it, named, taken
+/// along into and marked prepared ([`Lane::prefold_after`]).
+pub(super) fn prefold_after() -> Option<(u64, Vec<usize>, Vec<usize>)> {
+    if !DOING.get() {
+        return None;
+    }
+    LANE.prefold_after()
 }
 
 /// Tests: stage A's question answers yes.
@@ -348,6 +396,8 @@ impl<W: Work> Lane<W> {
                 runs: 0,
                 held: None,
                 named: None,
+                named_past: false,
+                pinned: None,
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
@@ -407,23 +457,41 @@ impl<W: Work> Lane<W> {
     /// Waits until everything in the line that is free to run has been done
     /// (what comes in after this call may not be).
     pub(super) fn drain(&self) {
+        self.drain_with(|| crate::degrade::begin(crate::degrade::Site::Drain));
+    }
+
+    /// [`Lane::drain`] with the start of its bounded wait given. `true`: the wait ran out or was refused.
+    fn drain_with(&self, begin: impl FnOnce() -> crate::degrade::Start) -> bool {
         let folded: Vec<W::Ask> =
             self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
         folded.iter().for_each(W::settle);
         let mut state = self.lock();
         if state.items.is_empty() && state.running.is_none() && state.held.is_none() {
-            return;
+            return false;
         }
         state.asked += 1;
         let ticket = state.asked;
         self.work.notify_one();
-        while state.served < ticket {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        // Bounded (`crate::degrade`): a lane that is stuck inside a call of the card's or the system's would hold the
+        // title's thread here for as long as it stands, and the title ends itself after 30 s without a frame.
+        crate::degrade::wait_while_with(begin, &self.moved, state, |s| s.served < ticket).1
     }
 
-    /// Waits until at most `most` presents are in the line.
+    /// Waits until at most `most` presents are in the line, as long as the bound allows (`crate::degrade`): a lane
+    /// that does not move leaves the present to go on with more in the line.
     pub(super) fn wait_presents(&self, most: usize) {
+        self.wait_presents_with(most, || crate::degrade::begin(crate::degrade::Site::PresentLine));
+    }
+
+    /// [`Lane::wait_presents`] with the start of its bounded wait given. `true`: the wait ran out or was refused.
+    fn wait_presents_with(&self, most: usize, begin: impl FnOnce() -> crate::degrade::Start) -> bool {
+        let state = self.lock();
+        crate::degrade::wait_while_with(begin, &self.moved, state, |s| s.presents > most).1
+    }
+
+    /// Waits until at most `most` presents are in the line, as long as it takes (the way without the line is next).
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn wait_presents_all(&self, most: usize) {
         let mut state = self.lock();
         while state.presents > most {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -431,12 +499,11 @@ impl<W: Work> Lane<W> {
     }
 
     /// Waits until at most `most` submissions are in the line, or what is
-    /// left of it stands at something.
+    /// left of it stands at something, as long as the bound allows
+    /// (`crate::degrade`).
     pub(super) fn wait_runs(&self, most: usize) {
-        let mut state = self.lock();
-        while state.runs > most && state.served < state.asked {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        let state = self.lock();
+        let _ = crate::degrade::wait_while(crate::degrade::Site::RunsLine, &self.moved, state, |s| s.runs > most && s.served < s.asked);
     }
 
     /// Looks at the line for as long as the process runs.
@@ -471,6 +538,7 @@ impl<W: Work> Lane<W> {
                 (state.asked, state.next)
             };
             crate::sched::lane_sync();
+            crate::lane7::lane_sync();
             self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
@@ -550,12 +618,25 @@ impl<W: Work> Lane<W> {
     /// it is [`Lane::look_ahead`]: the oldest submission of the line, past waits, signals and presents of other queues, and
     /// past signals and waits that are met on its own.
     fn prefold_with(&self, look: bool) -> Option<(u64, Vec<usize>, Vec<usize>)> {
+        self.prefold_picking(look, look && pick())
+    }
+
+    /// [`Lane::prefold_with`]; with `pick` the submission the lane does next when the oldest is held, pinned
+    /// ([`Lane::look_ahead_with`]).
+    fn prefold_picking(&self, look: bool, pick: bool) -> Option<(u64, Vec<usize>, Vec<usize>)> {
+        let mut past = false;
         let (mut entry, at, limit) = loop {
             // (Before the lane's lock: it asks the host.)
             let looked = if look {
-                match self.look_ahead() {
-                    Ok(at) => Some(at),
+                match self.look_ahead_with(pick) {
+                    Ok((at, older)) => {
+                        past = older;
+                        Some(at)
+                    }
                     Err(why) => {
+                        if !pick && self.look_ahead_with(true).is_ok() {
+                            POSSIBLE.fetch_add(1, Relaxed);
+                        }
                         no_next(why);
                         return None;
                     }
@@ -605,6 +686,7 @@ impl<W: Work> Lane<W> {
             let entry = state.items.remove(at)?;
             state.held = Some(entry.queue);
             state.named = Some(entry.number);
+            state.named_past = past;
             break (entry, at, state.next);
         };
         // (The queue stays `running`, or `held`: a thread that gives it something meanwhile puts it in the line.)
@@ -618,13 +700,121 @@ impl<W: Work> Lane<W> {
         let queue = entry.queue;
         // (Before it, `at` entries stand, so the counts are of what stands before it.)
         let own = state.items.iter().take(at).any(|e| e.queue == queue);
+        // Past an older submission that is held: the lane does this one first, whatever frees the older one before.
+        if found.is_some() && past {
+            state.pinned = Some(entry.number);
+        }
         state.items.insert(at, entry);
         state.held = None;
         let other_queue = state.running.is_some_and(|running| running != queue);
         drop(state);
         if found.is_some() {
-            named(at, other_queue, own);
+            named(at, other_queue, own, past);
         }
+        found
+    }
+
+    /// While the entry [`Lane::prefold_with`] named last (E1, with the look ahead) is prepared and stands at its place: names
+    /// the submission the lane does right after it (E2), takes along what follows it, marks it prepared and says what it is
+    /// (its number, the host lists it will run and where its parts begin), exactly as [`Lane::prefold_with`] would name it were
+    /// E1 out of the line: E2 is the next submission of the line after E1, and what stands before it on its own queue, but for
+    /// E1, is a signal or a wait that is met now (a present, a submission that is not known, a wait that is not met name
+    /// nothing: the lane would not do E2 next, or its lists would not be known). Nothing between E1 and E2 is a submission
+    /// (E2 is the first that is), so no other submission goes in between; and E2 is prepared, so nothing more is taken into
+    /// it and the lists named are the lists it runs (`VICTORY_STAGE_A_WHOLE` does their steps before it is done).
+    pub(super) fn prefold_after(&self) -> Option<(u64, Vec<usize>, Vec<usize>)> {
+        let (mut entry, at, limit) = loop {
+            let (at, gates) = {
+                let state = self.lock();
+                let Some(named) = state.named else {
+                    return None;
+                };
+                let Some(first) = state.items.iter().position(|e| e.prepared && e.number == named) else {
+                    return None;
+                };
+                if state.named_past {
+                    // (Named past an older entry that is held: what the lane does after it is not the next in the line.)
+                    drop(state);
+                    no_next("the submission named is past an older one that is held");
+                    return None;
+                }
+                let Some(after) = state.items.iter().skip(first + 1).position(|e| e.what.runs()) else {
+                    drop(state);
+                    no_next("no submission stands after the one named");
+                    return None;
+                };
+                let at = first + 1 + after;
+                let queue = state.items[at].queue;
+                let mut gates = Vec::new();
+                let mut held_back = None;
+                for (i, before) in state.items.iter().enumerate().take(at) {
+                    if i == first {
+                        continue;
+                    }
+                    if before.queue != queue {
+                        // (A present of another queue between E1 and E2: see `look_ahead`.)
+                        if i > first && before.what.shows() {
+                            held_back = Some(PRESENT_BEFORE);
+                            break;
+                        }
+                        continue;
+                    }
+                    match before.what.gate() {
+                        Gate::Go => {}
+                        Gate::Met(ask, why) => gates.push((ask, why)),
+                        Gate::No(why) => {
+                            held_back = Some(why);
+                            break;
+                        }
+                    }
+                }
+                if let Some(why) = held_back {
+                    drop(state);
+                    no_next(why);
+                    return None;
+                }
+                (at, gates)
+            };
+            // (Without the lane's lock: the answer may be the host's, as in `look_ahead`. Nothing but this thread takes an entry
+            // out of the line and what comes in goes to the end, so the entry is where it was.)
+            if let Some((_, why)) = gates.iter().find(|(ask, _)| !W::met_now(ask)) {
+                no_next(why);
+                return None;
+            }
+            let state = self.lock();
+            let first = &state.items[at];
+            if first.what.folded() {
+                // (A submission whose lists were translated since: unfolded here, as when its turn comes.)
+                let ask = first.what.ask();
+                drop(state);
+                if !ask.is_none_or(|ask| W::met(&ask)) {
+                    no_next("the submission after the one named is one whose lists are not translated yet");
+                    return None;
+                }
+                let mut state = self.lock();
+                let entry = state.items.remove(at)?;
+                Self::unfold(&mut state, at, entry);
+                continue;
+            }
+            if !first.what.runs() || first.what.peek().is_none() {
+                let why = if first.what.runs() { "the submission after the one named has lists that are not known" } else { first.what.kind() };
+                drop(state);
+                no_next(why);
+                return None;
+            }
+            let mut state = state;
+            let entry = state.items.remove(at)?;
+            state.held = Some(entry.queue);
+            break (entry, at, state.next);
+        };
+        if !entry.prepared {
+            entry.along += self.gather(&mut entry, at, limit);
+            entry.prepared = true;
+        }
+        let found = entry.what.peek().map(|lists| (entry.number, lists, entry.what.parts()));
+        let mut state = self.lock();
+        state.items.insert(at, entry);
+        state.held = None;
         found
     }
 
@@ -634,31 +824,104 @@ impl<W: Work> Lane<W> {
     /// behind the first of its queue and is younger), when everything that stands before it **on its own queue** is a
     /// signal or a wait that is met now (such an entry goes first, by itself, and the submission after it; one that is not
     /// met would hold its queue for the time the card or the CPU takes, and any younger submission of another queue would go
-    /// first in the meantime: the order cannot be told). The entries of other queues before it are waits that are not met,
-    /// signals and presents: none of them is a submission. If not, why. The place does not change while our thread is at
-    /// an entry: nothing but it takes an entry out of the line, and what comes in goes to the end.
+    /// first in the meantime: the order cannot be told). The entries of other queues before it are waits that are not met
+    /// and signals: none of them is a submission; **a present of any queue before it names nothing** (the present's own
+    /// submission to the host takes the next number and the stage A that was done: `look_ahead_with`). If not, why. The place
+    /// does not change while our thread is at an entry: nothing but it takes an entry out of the line, and what comes in goes
+    /// to the end.
     fn look_ahead(&self) -> Result<usize, &'static str> {
-        let (at, gates) = {
+        self.look_ahead_with(false).map(|(at, _)| at)
+    }
+
+    /// [`Lane::look_ahead`]; with `pick` (`VICTORY_STAGE_A_PICK`) the submission the lane does next *given what is met now*
+    /// when the oldest submission stands behind something that holds its queue (a wait that is not met, lists not translated
+    /// yet): the oldest submission of a queue that is clear, which is what [`Lane::step`] does while the older one is held
+    /// (it takes the oldest of the first entries that are free to go). That is only so while the older one stays held, which
+    /// the card or the CPU may end at any time, so the second answer says whether the one named is **past an older
+    /// submission** and has to be pinned ([`State::pinned`]): the lane then does it first whatever else becomes free.
+    /// A present before it, of any queue, names nothing in either mode.
+    fn look_ahead_with(&self, pick: bool) -> Result<(usize, bool), &'static str> {
+        enum Seen<A> {
+            Go,
+            Met(A, &'static str),
+            No(&'static str),
+            Present,
+            Run(Option<A>),
+        }
+        // What the line holds, oldest first, as the lane's lock shows it (what is asked of the host comes after).
+        let (line, own_after) = {
             let state = self.lock();
-            let Some(at) = state.items.iter().position(|e| e.what.runs()) else {
+            if !state.items.iter().any(|e| e.what.runs()) {
                 return Err(if state.items.is_empty() { "the line is empty" } else { "no submission is in the line" });
-            };
-            let queue = state.items[at].queue;
-            let mut gates = Vec::new();
-            for before in state.items.iter().take(at).filter(|e| e.queue == queue) {
-                match before.what.gate() {
-                    Gate::Go => {}
-                    Gate::Met(ask, why) => gates.push((ask, why)),
-                    Gate::No(why) => return Err(why),
-                }
             }
-            (at, gates)
+            let line: Vec<(usize, Seen<W::Ask>)> = state
+                .items
+                .iter()
+                .map(|e| {
+                    let seen = if e.what.shows() {
+                        Seen::Present
+                    } else if e.what.runs() {
+                        Seen::Run(if e.what.folded() { e.what.ask() } else { None })
+                    } else {
+                        match e.what.gate() {
+                            Gate::Go => Seen::Go,
+                            Gate::Met(ask, why) => Seen::Met(ask, why),
+                            Gate::No(why) => Seen::No(why),
+                        }
+                    };
+                    (e.queue, seen)
+                })
+                .collect();
+            // (For the reason a present is counted under: whether a submission of its own queue stands behind it.)
+            let own_after: Vec<bool> = (0..line.len())
+                .map(|i| state.items.iter().skip(i + 1).any(|e| e.queue == state.items[i].queue && e.what.runs()))
+                .collect();
+            (line, own_after)
         };
         // (Without the lane's lock: the answer may be the host's, as in `step`.)
-        match gates.iter().find(|(ask, _)| !W::met_now(ask)) {
-            Some((_, why)) => Err(why),
-            None => Ok(at),
+        let mut held: Vec<(usize, &'static str)> = Vec::new();
+        let mut older = false;
+        let mut first_held: Option<&'static str> = None;
+        for (at, (queue, seen)) in line.iter().enumerate() {
+            if let Some(&(_, why)) = held.iter().find(|h| h.0 == *queue) {
+                // Behind something that holds its queue: a submission or a present here is an older one that is held (it may
+                // go before the one named once what holds it is met, so without a pin nothing is named).
+                if matches!(seen, Seen::Run(_) | Seen::Present) {
+                    older = true;
+                    if !pick {
+                        return Err(why);
+                    }
+                }
+                continue;
+            }
+            match seen {
+                Seen::Go => {}
+                Seen::Met(ask, why) => {
+                    if !W::met_now(ask) {
+                        first_held.get_or_insert(*why);
+                        held.push((*queue, *why));
+                    }
+                }
+                Seen::No(why) => {
+                    first_held.get_or_insert(*why);
+                    held.push((*queue, *why));
+                }
+                Seen::Present => {
+                    return Err(if own_after[at] { PRESENT_OWN } else { PRESENT_BEFORE });
+                }
+                Seen::Run(Some(ask)) if !W::met(ask) => {
+                    // Lists not translated yet: held until they are, and the submission's place is not known.
+                    first_held.get_or_insert(NOT_TRANSLATED);
+                    held.push((*queue, NOT_TRANSLATED));
+                    older = true;
+                    if !pick {
+                        return Err(NOT_TRANSLATED);
+                    }
+                }
+                Seen::Run(_) => return Ok((at, older)),
+            }
         }
+        Err(first_held.unwrap_or("no submission is in the line"))
     }
 
     /// While the entry being done is, and the first of the line is the one [`Lane::prefold_with`] named (a submission of the
@@ -690,6 +953,9 @@ impl<W: Work> Lane<W> {
         if !look {
             return None;
         }
+        if state.named_past {
+            return None;
+        }
         let at = state.items.iter().position(|e| e.prepared && Some(e.number) == state.named)?;
         let next = state.items.iter().skip(at + 1).find(|e| e.what.runs())?;
         if next.what.folded() {
@@ -701,15 +967,29 @@ impl<W: Work> Lane<W> {
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
-        // Each queue's first entry, oldest first.
-        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+        let mut phase = crate::crit::phase(crate::crit::p::STEP);
+        // Each queue's first entry, oldest first, and whether the pin holds it back.
+        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
         let mut folded = false;
+        // Whether an entry is pinned (named past an older one that is held) and waits for its turn.
+        let mut pinned = false;
         {
-            let state = self.lock();
+            let mut state = self.lock();
+            if let Some(number) = state.pinned {
+                // (The pinned one is done, or was taken out of the line some other way: nothing is pinned.)
+                if state.items.iter().any(|e| e.number == number) {
+                    pinned = true;
+                } else {
+                    state.pinned = None;
+                }
+            }
+            let only = state.pinned;
             for e in state.items.iter().take_while(|e| e.number < limit) {
                 if !heads.iter().any(|h| h.1 == e.queue) {
-                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
+                    // What calls the host (a submission, a present) other than the pinned one waits for it.
+                    let held = only.is_some_and(|n| e.number != n && ((e.what.runs() && !e.what.folded()) || e.what.shows()));
+                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows(), held));
                     folded |= e.what.folded();
                 }
             }
@@ -717,10 +997,13 @@ impl<W: Work> Lane<W> {
         let Some(&(first, ..)) = heads.first() else {
             return false;
         };
-        let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
-            Some(ask) => W::met(ask),
-            // A present comes behind everything given before it.
-            None => !shows || *number == first || !super::forces(),
+        let ready = heads.iter().find(|(number, _, ask, shows, held)| {
+            !held
+                && match ask {
+                    Some(ask) => W::met(ask),
+                    // A present comes behind everything given before it.
+                    None => !shows || *number == first || !super::forces(),
+                }
         });
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
@@ -730,6 +1013,10 @@ impl<W: Work> Lane<W> {
                 // frames (`super::present`). (Not while there is work whose
                 // parts are not known: it may be what is waited for.)
                 if folded {
+                    return false;
+                }
+                // (A pinned entry is done first, by a look that comes with it, and what is held back for it is not forced.)
+                if pinned {
                     return false;
                 }
                 let state = self.lock();
@@ -748,6 +1035,9 @@ impl<W: Work> Lane<W> {
                 return false;
             };
             state.running = Some(entry.queue);
+            if state.pinned == Some(entry.number) {
+                state.pinned = None;
+            }
             entry
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()) + entry.along);
@@ -776,7 +1066,7 @@ impl<W: Work> Lane<W> {
             // one; only titles' threads add to the end.)
             // (With the look ahead: the submission stage A will be offered, which is not always the next of this queue.)
             let named = if lookahead() {
-                self.look_ahead().ok().and_then(|at| self.lock().items.get(at).and_then(|e| e.what.peek()))
+                self.look_ahead_with(pick()).ok().and_then(|(at, _)| self.lock().items.get(at).and_then(|e| e.what.peek()))
             } else {
                 None
             };
@@ -787,7 +1077,11 @@ impl<W: Work> Lane<W> {
         AHEAD.with(|a| *a.borrow_mut() = ahead);
         DOING.set(true);
         entry.what.seen(entry.queue);
+        let stamped = crate::crit::lane_job();
+        phase.next(crate::crit::p::JOB);
         entry.what.go(forced);
+        phase.next(crate::crit::p::STEP);
+        crate::crit::lane_job_end(stamped);
         DOING.set(false);
         AHEAD.with(|a| a.borrow_mut().take());
         ROUND.set(0);
@@ -1127,6 +1421,8 @@ impl Work for Job {
             }
             Job::Present(texture, overlay, shown, called) => {
                 ramp_reset();
+                IN_PRESENT.set(true);
+                crate::crit::lane_present(shown.frame, false);
                 STATS[LAG].fetch_add(called.elapsed().as_micros() as u64, Relaxed);
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
@@ -1141,7 +1437,9 @@ impl Work for Job {
                     });
                 }
                 // (A frame of the lane is over: what it waited for in it goes to the percentiles.)
+                IN_PRESENT.set(false);
                 crate::host::waits::frame_done();
+                crate::crit::lane_present(shown.frame, true);
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
@@ -1323,7 +1621,7 @@ pub(super) fn on() -> bool {
 /// done first. (At a present, by the title's thread that submits.)
 #[cfg(feature = "diagnostics")]
 pub(super) fn leave() {
-    LANE.wait_presents(0);
+    LANE.wait_presents_all(0);
     LANE.drain();
 }
 
@@ -1343,6 +1641,7 @@ fn started() -> bool {
             crate::threadcpu::register("submit");
             crate::host::waits::this_is_the_lane();
             crate::sched::this_is_the_lane();
+            crate::lane7::adopt_this_thread();
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
@@ -1398,13 +1697,16 @@ pub(super) fn drain() {
         return;
     }
     let began = Instant::now();
+    let blocked_from = crate::crit::now();
     LANE.drain();
     STATS[DRAINING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     STATS[DRAINS].fetch_add(1, Relaxed);
+    crate::crit::blocked(crate::crit::DRAIN, blocked_from);
 }
 
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
+    let _stamp = crate::crit::submit();
     let queue = this as usize;
     if crate::list::thin::on() {
         let recordings = crate::list::thin::submitted(lists);
@@ -1432,9 +1734,11 @@ pub(super) fn submit(this: This, lists: &[This]) {
 fn room(queued: u64) {
     if queued > runs_most() as u64 {
         let began = Instant::now();
+        let blocked_from = crate::crit::now();
         let _waiting = crate::timeline::span("a submission waits for room in the line");
         LANE.wait_runs(runs_most());
         STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        crate::crit::blocked(crate::crit::ROOM, blocked_from);
     }
 }
 
@@ -1500,11 +1804,15 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
+    let frame = shown.frame;
+    crate::crit::title_present(frame);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown, Instant::now())]);
     let began = Instant::now();
+    let waiting_from = crate::crit::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    crate::crit::title_present_ret(frame, if waiting_from == 0 { 0 } else { crate::crit::ticks().saturating_sub(waiting_from) });
 }
 
 /// The values the lists' bottom-of-pipe writes put in memory, as (address,
@@ -1897,23 +2205,238 @@ mod tests {
         let lane = Lane::new();
         let log: Log = Default::default();
         let f = fence();
-        // Queue 3 stands at a wait and a present, queue 2 has a submission, queue 1 is being done and has another behind.
-        lane.push(3, [T::Wait(f, 9), T::Present("present", log.clone())]);
+        // Queue 3 stands at a wait that is not met, queue 2 has a submission, queue 1 is being done and has another behind.
+        lane.push(3, [T::Wait(f, 9)]);
         lane.push(2, [T::Peek("cc", log.clone())]);
         lane.push(1, [T::Peek("a", log.clone())]);
         lane.lock().running = Some(1);
         assert!(lane.prefold_with(false).is_none(), "the first of the line is of another queue");
         let (number, lists, parts) = lane.prefold_with(true).expect("queue 2's submission is the oldest");
-        assert_eq!((number, lists, parts), (2, vec![2, b'c' as usize], Vec::new()));
+        assert_eq!((number, lists, parts), (1, vec![2, b'c' as usize], Vec::new()));
         {
             let state = lane.lock();
-            assert_eq!(state.items.len(), 4, "nothing was taken out of the line");
+            assert_eq!(state.items.len(), 3, "nothing was taken out of the line");
             let marked: Vec<bool> = state.items.iter().map(|e| e.prepared).collect();
-            assert_eq!(marked, [false, false, true, false], "only the one named is marked, at its place");
-            assert!(state.held.is_none());
+            assert_eq!(marked, [false, true, false], "only the one named is marked, at its place");
+            assert!(state.held.is_none() && state.pinned.is_none() && !state.named_past);
         }
         // Asked again it is the same one.
-        assert_eq!(lane.prefold_with(true).unwrap().0, 2);
+        assert_eq!(lane.prefold_with(true).unwrap().0, 1);
+    }
+
+    /// A present before the submission, of whatever queue, names nothing: the present's own submission to the host takes the
+    /// next number and what stage A did, so it would stop the process, and it is the present's submission that offers the
+    /// one after it. A present behind it names it. (Before, only a present of its own queue held it back.)
+    #[test]
+    fn a_present_of_any_queue_before_the_submission_names_nothing() {
+        let log: Log = Default::default();
+        let f = fence();
+        for (before, other_queue, why) in [(1usize, true, PRESENT_BEFORE), (2, false, PRESENT_OWN)] {
+            let lane = Lane::new();
+            lane.push(before, [T::Present("present", log.clone())]);
+            lane.push(2, [T::Peek("a", log.clone())]);
+            lane.lock().running = Some(3);
+            assert!(lane.prefold_with(true).is_none(), "{other_queue}");
+            assert_eq!(lane.look_ahead(), Err(why));
+            assert!(lane.lock().items.iter().all(|e| !e.prepared), "nothing was marked");
+        }
+        // Behind it: named.
+        let lane = Lane::new();
+        lane.push(2, [T::Peek("a", log.clone())]);
+        lane.push(1, [T::Present("present", log.clone())]);
+        lane.lock().running = Some(3);
+        assert_eq!(lane.prefold_with(true).map(|n| n.0), Some(0));
+        // A present that stands behind a wait that is not met on its own queue may be done before the submission once the
+        // wait is met: not named without the pin, named and pinned with it.
+        let lane = Lane::new();
+        lane.push(1, [T::Wait(f, 9), T::Present("present", log.clone())]);
+        lane.push(2, [T::Peek("a", log.clone())]);
+        lane.lock().running = Some(3);
+        assert!(lane.prefold_picking(true, false).is_none());
+        assert_eq!(lane.look_ahead(), Err("a test wait is not met"));
+        let (_, _, _) = lane.prefold_picking(true, true).expect("with the pin");
+        assert_eq!(lane.lock().pinned, Some(2));
+    }
+
+    /// With the pick the submission named is the one the lane does next while the older one is held, pinned: nothing else
+    /// that calls the host goes before it, the older one included once what held it is met. Without it nothing is named,
+    /// and the count says the pick would have.
+    #[test]
+    fn the_submission_the_lane_does_next_is_named_and_pinned_while_the_oldest_is_held() {
+        let log: Log = Default::default();
+        let f = fence();
+        let build = |f: usize| {
+            let lane = Lane::new();
+            lane.push(1, [T::Wait(f, 9), T::Peek("e", log.clone())]);
+            lane.push(2, [T::Signal(fence(), 1, log.clone()), T::Peek("xx", log.clone())]);
+            lane.lock().running = Some(3);
+            lane
+        };
+        let lane = build(f);
+        assert!(lane.prefold_picking(true, false).is_none(), "the oldest is held");
+        assert_eq!(lane.look_ahead(), Err("a test wait is not met"));
+        assert_eq!(lane.look_ahead_with(true), Ok((3, true)), "the pick would have named the other queue's");
+        let lane = build(f);
+        let (number, lists, _) = lane.prefold_picking(true, true).expect("queue 2 is clear");
+        assert_eq!((number, lists), (3, vec![2, b'x' as usize]));
+        {
+            let state = lane.lock();
+            assert_eq!((state.pinned, state.named_past), (Some(3), true));
+            assert_eq!(state.items.len(), 4, "nothing was taken out");
+        }
+        // The entry after it is not told: the lane does the older one next if what holds it is met.
+        assert!(lane.prefold_after().is_none());
+        assert!(lane.deeper_entry_with(true).is_none());
+        // What held the older one is met before the lane looks: the named goes first all the same, and the pin is gone.
+        crate::fence::set(f as This, 9);
+        lane.lock().running = None;
+        look(&lane);
+        let done: Vec<String> = log.lock().unwrap().iter().filter_map(|l| l.split(' ').next().map(String::from)).collect();
+        assert_eq!(done, ["signal", "xx", "e"], "{done:?}");
+        assert!(lane.lock().pinned.is_none() && lane.lock().items.is_empty());
+        // With the older one not met the lane does the same, and never forces it for a present that comes later.
+        log.lock().unwrap().clear();
+        let lane = build(fence());
+        lane.prefold_picking(true, true).expect("queue 2 is clear");
+        lane.push(3, [T::Present("present", log.clone())]);
+        lane.lock().running = None;
+        look(&lane);
+        assert_eq!(log.lock().unwrap().iter().filter(|l| l.starts_with("xx")).count(), 1);
+        assert!(lane.lock().pinned.is_none());
+    }
+
+    /// Random lines of three queues with presents, waits that are met and not, and signals: what is named (the oldest
+    /// submission, or with the pick the one the lane does next while the oldest is held) is the first submission the lane
+    /// does, nothing that calls the host is done between the naming and its turn (so what stage A prepared at the naming,
+    /// which depends on what the submissions before it did and nothing else, is what the serial lane prepares at its turn),
+    /// each queue's submissions go in their order, and the whole log is the old lane's when the fences do not move after the
+    /// naming (when they do, the older one may be freed first: the old lane does it first, the pinned lane does not).
+    #[test]
+    fn what_is_named_past_the_held_equals_the_serial_lane_whatever_the_line_and_the_fences_do() {
+        const NAMES: [&str; 12] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |most: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % most
+        };
+        // (queue, kind, a, b): kind 0 submission `NAMES[a]`, 1 wait for value a, 2 signal a, 3 present.
+        let (mut picked_past, mut named_first, mut declined, mut same_log, mut reordered) = (0, 0, 0, 0, 0);
+        for round in 0..700 {
+            let mut program: Vec<(usize, u8, usize)> = Vec::new();
+            let (mut made, mut signals) = (0, 0);
+            for _ in 0..5 + next(8) {
+                let queue = 1 + next(3) as usize;
+                program.push(match next(9) {
+                    0..=3 if made < NAMES.len() => {
+                        made += 1;
+                        (queue, 0, made - 1)
+                    }
+                    4 | 5 => (queue, 1, next(5) as usize),
+                    6 | 7 => {
+                        signals += 1;
+                        (queue, 2, signals)
+                    }
+                    8 if next(3) == 0 => (queue, 3, 0),
+                    _ => (queue, 1, next(3) as usize),
+                });
+            }
+            let start = next(3);
+            let build = |log: &Log| {
+                let lane = Lane::new();
+                let (f, g) = (fence(), fence());
+                crate::fence::set(f as This, start);
+                for &(queue, kind, a) in &program {
+                    lane.push(
+                        queue,
+                        [match kind {
+                            0 => T::Peek(NAMES[a], log.clone()),
+                            1 => T::Wait(f, a as u64),
+                            2 => T::Signal(g, a as u64, log.clone()),
+                            _ => T::Present("present", log.clone()),
+                        }],
+                    );
+                }
+                (lane, f)
+            };
+            let (old_log, new_log): (Log, Log) = Default::default();
+            let (old, old_f) = build(&old_log);
+            let (lane, f) = build(&new_log);
+            let running = 1 + next(3) as usize;
+            lane.lock().running = Some(running);
+            let Some((number, lists, _)) = lane.prefold_picking(true, true) else {
+                declined += 1;
+                continue;
+            };
+            let named = lane
+                .lock()
+                .items
+                .iter()
+                .find_map(|e| match &e.what {
+                    T::Peek(name, _) if e.number == number => Some(*name),
+                    _ => None,
+                })
+                .expect("a submission");
+            assert_eq!(lists, vec![named.len(), named.as_bytes()[0] as usize]);
+            let (pinned, past) = {
+                let state = lane.lock();
+                (state.pinned, state.named_past)
+            };
+            assert_eq!(pinned.is_some(), past, "round {round}");
+            picked_past += usize::from(past);
+            named_first += usize::from(!past);
+            // Time goes by while the lane is at the one being done: the fence may move (for both lanes alike).
+            let moved = next(2) == 0;
+            if moved {
+                let by = next(6);
+                crate::fence::set(f as This, value(f) + by);
+                crate::fence::set(old_f as This, value(old_f) + by);
+            }
+            lane.lock().running = None;
+            look(&lane);
+            old.lock().running = None;
+            look(&old);
+            // (What a submission saw of the next is a hint that tests of the pipeline may turn on for all: its name is enough.)
+            let norm = |log: &Log| -> Vec<String> {
+                log.lock().unwrap().iter().map(|l| if l.starts_with('r') { l.split(' ').next().unwrap().to_string() } else { l.clone() }).collect()
+            };
+            let new_done = norm(&new_log);
+            let old_done = norm(&old_log);
+            let first_run = new_done.iter().position(|l| l.starts_with('r'));
+            let first_run = first_run.unwrap_or_else(|| panic!("round {round}: no submission was done: {new_done:?}"));
+            assert_eq!(new_done[first_run], named, "round {round}: {named} was named, {new_done:?}");
+            assert!(
+                new_done[..first_run].iter().all(|l| l.starts_with("signal")),
+                "round {round}: something that calls the host went between the naming and its turn: {new_done:?}"
+            );
+            assert!(lane.lock().pinned.is_none(), "round {round}: the pin is let go");
+            // The same entries were done, each queue's submissions in the same order, the signals too.
+            let queue_of = |name: &str| program.iter().find(|&&(_, kind, a)| kind == 0 && NAMES[a] == name).map(|p| p.0);
+            let subs = |log: &[String], queue: usize| -> Vec<String> {
+                log.iter()
+                    .filter(|l| l.starts_with('r'))
+                    .cloned()
+                    .filter(|n| queue_of(n) == Some(queue))
+                    .collect()
+            };
+            for queue in 1..=3 {
+                assert_eq!(subs(&new_done, queue), subs(&old_done, queue), "round {round} queue {queue}: {new_done:?} / {old_done:?}");
+            }
+            let mut a = new_done.clone();
+            let mut b = old_done.clone();
+            a.sort();
+            b.sort();
+            assert_eq!(a, b, "round {round}: the same things were done");
+            if new_done == old_done {
+                same_log += 1;
+            } else {
+                // (Only when the pin kept the named before an older one that the fence freed meanwhile.)
+                assert!(moved && past, "round {round}: the order differs without the fence moving or a pin: {new_done:?} / {old_done:?}");
+                reordered += 1;
+            }
+        }
+        assert!(picked_past > 10 && named_first > 30 && declined > 30 && same_log > 50, "{picked_past} {named_first} {declined} {same_log} {reordered}");
     }
 
     /// What stands before the submission on its own queue goes first and is not taken along into it: signals and waits that
@@ -1943,7 +2466,7 @@ mod tests {
         // Not met, a present, or a submission that is no more than a submission, before it.
         for (before, why) in [
             (T::Wait(f, 9), "a test wait is not met"),
-            (T::Present("present", log.clone()), "a test present"),
+            (T::Present("present", log.clone()), PRESENT_OWN),
             (T::Run("plain", log.clone()), "the first of the line is a submission whose lists are not known"),
         ] {
             let lane = Lane::new();
@@ -2187,5 +2710,175 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    /// HANG1, a lane that is stuck inside a call that does not come back (the card's or the system's, with the card at
+    /// its budget): the title's thread that waits for it (a present, a drain before a synchronous submission) is not
+    /// held for as long as the lane stands. It comes back "degraded" within the bound, and the ones that follow at
+    /// once; when the lane moves again the waits are as they were.
+    #[test]
+    fn a_lane_that_is_stuck_does_not_hold_the_title_past_the_bound() {
+        static GATE: crate::degrade::Gate = crate::degrade::Gate::new();
+        let bound = Duration::from_millis(150);
+        let start = || crate::degrade::begin_with(&GATE, Some(bound), "test lane", "the thread goes on");
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let log: Log = Default::default();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        // The submission stands (stuck) and two presents are behind it.
+        lane.push(1, [T::Slow("stuck", log.clone(), gate.clone())]);
+        lane.push(1, [T::Present("present 1", log.clone())]);
+        lane.push(1, [T::Present("present 2", log.clone())]);
+        while lane.lock().running.is_none() {
+            std::thread::yield_now();
+        }
+        let began = Instant::now();
+        assert!(lane.wait_presents_with(1, start), "the lane did not move: degraded");
+        let first = began.elapsed();
+        assert!(first >= bound && first < bound * 20, "within the bound: {first:?}");
+        // The drain of a synchronous submission, and the next present: refused at once, no wait.
+        let began = Instant::now();
+        assert!(lane.drain_with(start));
+        assert!(lane.wait_presents_with(0, start));
+        assert!(began.elapsed() < bound, "refused at once: {:?}", began.elapsed());
+        assert!(log.lock().unwrap().is_empty(), "nothing was done: it was only not waited for");
+        // The lane moves again: everything is done in order, and a wait that is made now is waited for as always.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        lane.drain();
+        assert_eq!(*log.lock().unwrap(), ["stuck", "present 1", "present 2"]);
+        assert_eq!(GATE.totals().0, 1, "one wait ran out; the others were refused");
+    }
+
+    /// The submission named after the one named first (`VICTORY_STAGE_A_WHOLE` does its steps before the lane gets to it) is the
+    /// one the lane does right after it, with exactly the lists it was named with: at random, lines of waits (met and not),
+    /// signals, presents and submissions over three queues, the lane doing any of them; where it names one, running the line
+    /// does the first named and then the second, with no submission between, and the second has the lists it was given.
+    #[test]
+    fn the_submission_named_after_the_named_is_the_one_the_lane_does_next() {
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: u64) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 % n
+            }
+        }
+        let (mut named_two, mut named_none) = (0, 0);
+        for seed in 1..=400u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let lane = Lane::new();
+            let log: Log = Default::default();
+            let (met, unmet, sink) = (fence(), fence(), fence());
+            crate::fence::set(met as This, 5);
+            let mut names: Vec<(u64, &'static str)> = Vec::new();
+            let mut value = 0;
+            for i in 0..(3 + rng.below(12)) {
+                let queue = 1 + rng.below(3) as usize;
+                let name: &'static str = Box::leak(format!("s{i}").into_boxed_str());
+                let what = match rng.below(9) {
+                    0 => T::Wait(met, 1 + rng.below(5)),
+                    1 => T::Wait(unmet, 9),
+                    2 => {
+                        value += 1;
+                        T::Signal(sink, value, log.clone())
+                    }
+                    3 => T::Present(Box::leak(format!("p{i}").into_boxed_str()), log.clone()),
+                    _ => T::Group(vec![name], log.clone(), Vec::new()),
+                };
+                let is_submission = matches!(what, T::Group(..));
+                lane.push(queue, [what]);
+                if is_submission {
+                    names.push((lane.lock().items.back().unwrap().number, name));
+                }
+            }
+            lane.lock().running = Some(1 + rng.below(3) as usize);
+            let name_of = |number: u64| names.iter().find(|(n, _)| *n == number).map(|(_, name)| *name);
+            let Some((first, ..)) = lane.prefold_with(true) else {
+                named_none += 1;
+                continue;
+            };
+            let before: Vec<(u64, bool)> = lane.lock().items.iter().map(|e| (e.number, e.prepared)).collect();
+            let Some((second, lists, _)) = lane.prefold_after() else {
+                // Nothing named: nothing marked, nothing taken.
+                let after: Vec<(u64, bool)> = lane.lock().items.iter().map(|e| (e.number, e.prepared)).collect();
+                assert_eq!(before, after, "seed {seed}: a naming that finds nothing changes nothing");
+                assert!(lane.lock().held.is_none());
+                continue;
+            };
+            named_two += 1;
+            assert_ne!(first, second, "seed {seed}");
+            {
+                let state = lane.lock();
+                assert!(state.held.is_none(), "seed {seed}");
+                let marked: Vec<u64> = state.items.iter().filter(|e| e.prepared).map(|e| e.number).collect();
+                assert!(marked.contains(&first) && marked.contains(&second), "seed {seed}: both are marked: {marked:?}");
+                assert_eq!(marked.len(), 2, "seed {seed}: only those two");
+            }
+            // (The lists it was named with are what a Group of its names says: one per name, in order.)
+            let second_name = name_of(second).expect("a submission");
+            assert!(lists.len() >= 1 && lists[0] == second_name.len(), "seed {seed}: the lists named");
+            // Asked again nothing moves: the second is still the one named after the first.
+            assert_eq!(lane.prefold_after().map(|f| f.0), Some(second), "seed {seed}");
+            // The lane does the line: the first submission it does is the first named, the next the second.
+            lane.lock().running = None;
+            look(&lane);
+            let submissions: Vec<String> =
+                log.lock().unwrap().iter().filter(|l| l.starts_with('s') && !l.starts_with("signal")).cloned().collect();
+            let first_name = name_of(first).expect("a submission");
+            assert!(submissions.len() >= 2, "seed {seed}: {submissions:?}");
+            assert!(submissions[0].starts_with(first_name), "seed {seed}: {submissions:?} but {first_name} was named first");
+            assert!(submissions[1].starts_with(second_name), "seed {seed}: {submissions:?} but {second_name} was named second");
+        }
+        assert!(named_two > 15, "the line gave two names {named_two} times of 400 ({named_none} without even one)");
+    }
+
+    /// The submission after the one named: not named past a present, a wait that is not met or a submission on its own queue
+    /// that the lane would do first, and named, taken along into and marked, when what stands before it is a signal or a met wait.
+    #[test]
+    fn the_submission_after_the_named_is_named_only_when_the_lane_does_it_next() {
+        let log: Log = Default::default();
+        let (f, g) = (fence(), fence());
+        crate::fence::set(f as This, 1);
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        // Queue 1: the named takes three along and is full; the next of the queue takes the one after it along.
+        let lane = Lane::new();
+        lane.push(1, [part("a"), part("bb"), part("cc"), part("dd"), part("ee")]);
+        lane.lock().running = Some(2);
+        assert!(lane.prefold_after().is_none(), "nothing was named first");
+        let (n1, lists1, _) = lane.prefold_with(true).expect("the first");
+        assert_eq!(lists1, vec![1, 2, 2]);
+        let (n2, lists, parts) = lane.prefold_after().expect("the second");
+        assert!(n2 > n1);
+        assert_eq!((lists, parts), (vec![2, 2], Vec::new()), "what follows it is taken along");
+        assert_eq!(lane.lock().items.iter().filter(|e| e.prepared).count(), 2);
+        // Another queue's submission behind a signal and a wait that is met is named; the wait and the signal go first.
+        let lane = Lane::new();
+        lane.push(1, [part("a")]);
+        lane.push(3, [T::Signal(g, 1, log.clone()), T::Wait(f, 1), part("zzz")]);
+        lane.lock().running = Some(2);
+        lane.prefold_with(true).expect("the first");
+        let (_, lists, _) = lane.prefold_after().expect("the second, past a signal and a wait that is met");
+        assert_eq!(lists, vec![3]);
+        // A present of the second's queue in front of it: not named.
+        let lane = Lane::new();
+        lane.push(1, [part("a"), T::Present("present", log.clone()), part("bb")]);
+        lane.lock().running = Some(2);
+        lane.prefold_with(true).expect("the first");
+        no_next_taken();
+        assert!(lane.prefold_after().is_none());
+        assert!(no_next_taken().iter().any(|(why, _)| *why == "a test present"));
+        // A wait that is not met on the second's queue, even one in front of the first, holds it.
+        let lane = Lane::new();
+        let unmet = fence();
+        lane.push(3, [T::Wait(unmet, 9)]);
+        lane.push(1, [part("a")]);
+        lane.push(3, [part("bb")]);
+        lane.lock().running = Some(2);
+        lane.prefold_with(true).expect("the first: its own queue has nothing before it");
+        assert!(lane.prefold_after().is_none(), "queue 3 stands at a wait that is not met");
+        crate::fence::set(unmet as This, 9);
+        assert!(lane.prefold_after().is_some(), "met now");
     }
 }

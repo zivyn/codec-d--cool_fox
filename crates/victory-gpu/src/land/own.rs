@@ -110,7 +110,7 @@ pub(crate) fn held() -> u64 {
 
 /// Since the last frame-rate line: bytes of pieces by class; pieces kept new, replaced, given back to be landed
 /// now, refused for the memory cap; bytes copied out.
-static STATS: [AtomicU64; CLASSES + 7] = [const { AtomicU64::new(0) }; CLASSES + 7];
+static STATS: [AtomicU64; CLASSES + 8] = [const { AtomicU64::new(0) }; CLASSES + 8];
 const NEW: usize = CLASSES;
 const REPLACED: usize = CLASSES + 1;
 const GIVEN: usize = CLASSES + 2;
@@ -119,6 +119,9 @@ const COPIED: usize = CLASSES + 4;
 const OFFERED: usize = CLASSES + 5;
 /// Kept pieces landed at once because a copy over them had taken their bytes by the time the guard was armed.
 const RECHECKED: usize = CLASSES + 6;
+/// Bytes of pieces that were not kept because another thread held a lock of their copy that a guard must not be armed
+/// under (`Shadow::try_hold_for_keeping`): landed as before.
+const BUSY: usize = CLASSES + 7;
 
 /// What lands a piece from `stored`: the merge `land_card_with` makes of a fetched piece, leaving out `skips`.
 pub(crate) fn lander(
@@ -134,7 +137,9 @@ pub(crate) fn lander(
         // SAFETY: the stored bytes, which stay until this returns; the copy is held here; `u64::MAX`: no send is
         // newer than the fetch that `skips` stands for.
         unsafe { shadow.land_card_skipping(&[(lo, hi, at)], u64::MAX, &skips, &mut notes, true) };
-        notes.flush();
+        // (No copy is told it holds the pages: this runs on the thread that touched the piece, which may hold a lock
+        // of the copy's stamps.)
+        notes.flush_owed();
     })
 }
 
@@ -201,6 +206,17 @@ pub(crate) fn offer_in(
             rest.push(piece);
             continue;
         }
+        if !pending {
+            owed::land_over(from, n);
+        }
+        // A new guard is armed with the copy's locks held shared (`Shadow::try_hold_for_keeping`).
+        let hold = if pending { None } else { piece.0.try_hold_for_keeping() };
+        if !pending && hold.is_none() {
+            drop(hold);
+            STATS[BUSY].fetch_add(n as u64, Ordering::Relaxed);
+            rest.push(piece);
+            continue;
+        }
         // SAFETY: the fetch buffer, mapped, with these bytes in it: the copy into it has run.
         let src = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
         let stored = Stored::of(src);
@@ -208,7 +224,10 @@ pub(crate) fn offer_in(
         let skips = piece.0.owe_skips(lo, hi, after);
         let land = lander(piece.0.clone(), lo, hi, stored, skips);
         let (touched, forced) = tellers(&piece.0);
-        match owed::keep(key, from, to, land, touched, forced) {
+        let kept = owed::keep(key, from, to, land, touched, forced);
+        // (Not held while a piece that was not kept is landed here: that landing takes the lock of landings.)
+        drop(hold);
+        match kept {
             Ok(owed::Kept::New) => {
                 STATS[NEW].fetch_add(1, Ordering::Relaxed);
                 armed.push((key, from, to, piece.0.clone()));
@@ -273,7 +292,7 @@ pub(crate) fn line(frames: f64) {
             .collect()
     };
     tracing::info!(
-        "kept pieces landed per frame: {:.1} units guarded ({:.1} MB), {:.2} touched by the title or another thread of the process ({:.2} ms landing them in the handler, {:.2} waits for another thread's landing), {:.2} landed by our own readers (a refresh of a copy over them, a copy of the title's; each counts against its copy's VICTORY_LAND_OWN_FORCED), {:.1} not armed",
+        "kept pieces landed per frame: {:.1} units guarded ({:.1} MB), {:.2} touched by the title or another thread of the process ({:.2} ms landing them in the handler, {:.2} waits for another thread's landing), {:.2} landed by our own readers (a refresh of a copy over them, a copy of the title's; each counts against its copy's VICTORY_LAND_OWN_FORCED), {:.1} not armed, {:.2} waits given up after 250 ms (must be 0)",
         o[owed::UNITS_N],
         mb(o[owed::BYTES]),
         o[owed::TOUCHES],
@@ -281,9 +300,10 @@ pub(crate) fn line(frames: f64) {
         o[owed::WAITS],
         o[owed::FORCED],
         o[owed::UNARMED],
+        o[owed::GAVE_UP],
     );
     tracing::info!(
-        "pieces left on the card per frame (VICTORY_LAND_OWN={}, VICTORY_LAND_OWN_UNTAKEN={}): {:.0} offered; kept new {:.1} (guards armed), replaced {:.1} (no guard, no merge), landed at once because they could not be kept {:.1}, landed at once because a copy over them had taken their bytes {:.1}; {:.1} MB copied out; by class of what was offered: ownable {:.1} MB, ownable under copies that never took it {:.1}, overlapped by a copy that took it {:.1}, seen read {:.1}, not private {:.1}, not default-heap {:.1}, forced often {:.1}, over the memory cap {:.1}; {} units and {:.1} MB held now (cap {} MB)",
+        "pieces left on the card per frame (VICTORY_LAND_OWN={}, VICTORY_LAND_OWN_UNTAKEN={}): {:.0} offered; kept new {:.1} (guards armed), replaced {:.1} (no guard, no merge), landed at once because they could not be kept {:.1}, landed at once because a copy over them had taken their bytes {:.1}; {:.1} MB copied out; by class of what was offered: ownable {:.1} MB, ownable under copies that never took it {:.1}, overlapped by a copy that took it {:.1}, seen read {:.1}, not private {:.1}, not default-heap {:.1}, forced often {:.1}, over the memory cap {:.1}, copy locks held {:.1}; {} units and {:.1} MB held now (cap {} MB)",
         u8::from(on()),
         u8::from(untaken_on()),
         s[OFFERED],
@@ -300,6 +320,7 @@ pub(crate) fn line(frames: f64) {
         mb(s[4]),
         mb(s[5]),
         mb(s[CAPPED]),
+        mb(s[BUSY]),
         owed::kept_count(),
         mb(held() as f64),
         most() >> 20,

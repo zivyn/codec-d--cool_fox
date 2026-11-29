@@ -123,8 +123,8 @@ static DONE_CV: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 /// Since the last frame-rate line: units, their bytes, touches that landed one
 /// (and the microseconds they took), waits for another thread's landing, units
 /// landed after the title was told and the microseconds that took.
-pub(crate) static STATS: [std::sync::atomic::AtomicU64; 11] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+pub(crate) static STATS: [std::sync::atomic::AtomicU64; 12] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 pub(crate) const UNITS_N: usize = 0;
 pub(crate) const BYTES: usize = 1;
 pub(crate) const TOUCHES: usize = 2;
@@ -140,6 +140,11 @@ pub(crate) const CHECKED: usize = 8;
 pub(crate) const DIFFERING: usize = 9;
 /// Kept units landed by one of our own readers.
 pub(crate) const FORCED: usize = 10;
+/// Waits for another thread's landing that were given up after [`PATIENCE`].
+pub(crate) const GAVE_UP: usize = 11;
+/// How long a thread waits for another's landing of a unit it touched: for a lock the lander needs and the waiting
+/// thread holds, never. The access goes on after it (the page's guard went with the touch).
+const PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The page ranges (from, to; whole pages) that cover `ranges` (from, to),
 /// where those that share a page are one: a page of two units would be unguarded
@@ -380,8 +385,20 @@ fn ensure(unit: &Unit) {
         Err(_) if LANDING_DEPTH.get() > 0 => {}
         Err(_) => {
             STATS[WAITS].fetch_add(1, Ordering::Relaxed);
+            let began = std::time::Instant::now();
             let mut held = DONE_CV.0.lock().unwrap_or_else(|e| e.into_inner());
             while unit.state.load(Ordering::SeqCst) != DONE {
+                if began.elapsed() > PATIENCE {
+                    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    STATS[GAVE_UP].fetch_add(1, Ordering::Relaxed);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            from = format_args!("{:#x}", unit.from),
+                            "a thread gave up waiting for another thread's landing of a unit it touched (a lock of the lander's is held by the waiting thread?)"
+                        );
+                    }
+                    break;
+                }
                 held = DONE_CV
                     .1
                     .wait_timeout(held, std::time::Duration::from_millis(2))
@@ -483,6 +500,26 @@ pub(crate) fn finished_lately(at: usize) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|&(from, to, when)| within(from, to) && now.duration_since(when) < GRACE)
+}
+
+/// Whether a unit that is not done lies over any page of `[at, at + len)`: what a thread that holds a lock of a
+/// copy asks after it holds it, before it reads title memory there (a unit armed after it asked cannot be, see
+/// `Shadow::try_hold_for_keeping`).
+pub(crate) fn owed_in(at: usize, len: usize) -> bool {
+    ACTIVE.load(Ordering::SeqCst) != 0 && !units_in(at, len).is_empty()
+}
+
+/// Lands what is owed over the pages `[at, at + len)` (rounded out to whole pages), without counting it against the
+/// copy that owed it: the units a piece about to be kept shares a page with, which [`keep`] lands first as well, here
+/// before the copy's locks are held (that landing takes the lock of landings).
+pub(crate) fn land_over(at: usize, len: usize) {
+    if ACTIVE.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let (a, b) = (at / PAGE * PAGE, (at + len).next_multiple_of(PAGE));
+    for unit in units_in(a, b - a) {
+        ensure(&unit);
+    }
 }
 
 /// Whether any unit is owed.
@@ -1277,6 +1314,79 @@ mod tests {
         let rest = crate::land::own::offer_in(vec![(copy.clone(), 3 * PAGE, 4 * PAGE, (3 * PAGE) as u64)], data, 0, &index, &fresh);
         assert_eq!(rest.len(), 1);
         finish_kept();
+        release(at);
+    }
+    /// What is owed over a range is seen by `owed_in` until it is landed, and only over the pages it covers.
+    #[test]
+    fn what_is_owed_over_a_range_is_seen_until_it_is_landed() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let at = memory(3);
+        assert!(!owed_in(at, 3 * PAGE));
+        let refused = register(vec![(at + PAGE, at + 2 * PAGE, Box::new(|| {}), quiet())]);
+        assert!(refused.is_empty());
+        assert!(owed_in(at, 3 * PAGE));
+        assert!(owed_in(at + 2 * PAGE - 1, 1));
+        assert!(!owed_in(at, PAGE), "the page before");
+        assert!(!owed_in(at + 2 * PAGE, PAGE), "the page after");
+        land_range(at + PAGE, 1);
+        assert!(!owed_in(at, 3 * PAGE), "landed: not owed any more");
+        release(at);
+    }
+
+    /// A piece is not kept (a guard is not armed) while another thread holds a lock of its copy that a landing from
+    /// inside it would wait for; it goes back to be landed as before, and is kept when the lock is free.
+    #[test]
+    fn a_piece_is_not_kept_while_another_thread_holds_a_lock_of_its_copy() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(crate::safecopy::on());
+        let at = memory(2);
+        let mut side = vec![0u8; 2 * PAGE];
+        let copy = crate::shadow::Shadow::unbacked(at as u64, side.as_mut_ptr(), (2 * PAGE) as u64, true);
+        copy.mark_gpu_only();
+        let fetch = vec![0x41u8; 2 * PAGE];
+        let data = fetch.as_ptr() as usize;
+        let only = |copy: &Arc<crate::shadow::Shadow>| {
+            let copy = copy.clone();
+            move || crate::shadow::OverlapIndex::of_copies(&[copy.clone()])
+        };
+        let (index, fresh) = (only(&copy)(), only(&copy));
+        let kept = kept_count();
+        {
+            let _alone = copy.hold_merging();
+            let rest = crate::land::own::offer_in(vec![(copy.clone(), 0, PAGE, 0u64)], data, 0, &index, &fresh);
+            assert_eq!(rest.len(), 1, "given back, to be landed now");
+            assert_eq!(kept_count(), kept);
+        }
+        let rest = crate::land::own::offer_in(vec![(copy.clone(), 0, PAGE, 0u64)], data, 0, &index, &fresh);
+        assert!(rest.is_empty());
+        assert_eq!(kept_count(), kept + 1);
+        finish_kept();
+        release(at);
+    }
+
+    /// A thread that touches a unit another thread is landing waits for it, but not for ever: when the lander is
+    /// held up by something the waiting thread holds, the wait ends after [`PATIENCE`] and the access goes on.
+    #[test]
+    fn a_wait_for_another_threads_landing_ends() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let at = memory(1);
+        let refused = register(vec![(
+            at,
+            at + PAGE,
+            Box::new(|| std::thread::sleep(std::time::Duration::from_millis(900))),
+            quiet(),
+        )]);
+        assert!(refused.is_empty());
+        let gave_up = STATS[GAVE_UP].load(Ordering::Relaxed);
+        let lander = std::thread::spawn(move || land_range(at, 1));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let began = std::time::Instant::now();
+        land_range(at, 1);
+        let waited = began.elapsed();
+        assert!(waited < std::time::Duration::from_millis(700), "waited for the lander: {waited:?}");
+        assert!(waited >= std::time::Duration::from_millis(200), "gave up at once: {waited:?}");
+        assert!(STATS[GAVE_UP].load(Ordering::Relaxed) > gave_up);
+        lander.join().unwrap();
         release(at);
     }
 }

@@ -324,6 +324,9 @@ struct Offered {
     entry: u64,
     next: Vec<usize>,
     after: u64,
+    /// Where the parts of the entry begin, if the thread may do the whole of its stage A (`VICTORY_STAGE_A_WHOLE`: the entry
+    /// was named marked prepared, and the submission before plans nothing for the card).
+    parts: Option<Vec<usize>>,
 }
 
 static GATE: prefetch::Gate<Offered> = prefetch::Gate::new();
@@ -362,8 +365,9 @@ const CERTS: usize = 17;
 /// After the submission before the next has its number and its steps begin: asks the thread to do the asking and the
 /// refreshes of the entry after the next (`entry`: its number and host lists, as the addresses the line gave) beside them.
 /// `runs` are the lists of the submission being prepared (addresses), `plan` what its planning's own list does, `after` the
-/// number it took. Whether it was offered.
-pub(super) fn offer(runs: &[usize], plan: Held, entry: (u64, &[usize]), after: u64) -> bool {
+/// number it took. With `parts` the thread may do the whole of the entry's stage A when the footprints leave each other alone
+/// ([`whole`]). Whether it was offered.
+pub(super) fn offer(runs: &[usize], plan: Held, entry: (u64, &[usize]), after: u64, parts: Option<&[usize]>) -> bool {
     if !on() {
         return false;
     }
@@ -371,7 +375,7 @@ pub(super) fn offer(runs: &[usize], plan: Held, entry: (u64, &[usize]), after: u
     *DONE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     start();
     OFFERED_EVER.store(true, Ordering::Release);
-    match GATE.offer(Offered { runs: runs.to_vec(), plan, entry: entry.0, next: entry.1.to_vec(), after }) {
+    match GATE.offer(Offered { runs: runs.to_vec(), plan, entry: entry.0, next: entry.1.to_vec(), after, parts: parts.map(<[usize]>::to_vec) }) {
         Ok(()) => {
             STATS[OFFERED].fetch_add(1, Ordering::Relaxed);
             true
@@ -394,6 +398,16 @@ pub(super) fn join() {
         STATS[WAITED].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         waits::note(waits::Wait::StageA, began.elapsed().as_nanos() as u64);
     }
+}
+
+/// [`join`] at the top of the submission whose lists are `lists` (addresses): not for the whole stage A of the entry after it, once
+/// the thread has its number ([`whole::beside_other`]): its footprint and the submission's leave each other alone, and the
+/// lane waits for it at its own turn.
+pub(super) fn join_for(lists: &[usize]) {
+    if whole::beside_other(lists) {
+        return;
+    }
+    join();
 }
 
 /// What the thread left, once, for the offer of the entry it was made for.
@@ -434,6 +448,13 @@ fn start() {
 /// The work: what the submission before does ([`Held`]), the spans of the entry after it that it leaves alone and nothing in the
 /// air writes, asked and refreshed as the early offer's are.
 fn work(offered: Offered) -> Option<Cert> {
+    // The whole of the entry's stage A, if the submission before leaves it alone: then there is nothing for a certificate.
+    if let Some(parts) = offered.parts.as_deref()
+        && whole::on()
+        && whole_run(&offered, parts)
+    {
+        return None;
+    }
     // SAFETY: the lists of the submission before are the first of the line until the lane has joined this thread
     // (`join`, before it takes anything of it); those of the entry after it stay in the line at their place (named by
     // `deeper_next_entry`), taken out only by the lane's own step, which is after the take of the submission before.
@@ -463,6 +484,32 @@ fn work(offered: Offered) -> Option<Cert> {
     }
     prefetch::run(free.clone());
     Some(Cert { entry: offered.entry, lists: offered.next, after: offered.after, spans: free })
+}
+
+/// The whole stage A of the entry, beside the submission before: whether it was done (and is left for the lane in [`whole`]).
+fn whole_run(offered: &Offered, parts: &[usize]) -> bool {
+    whole::offered();
+    let began = std::time::Instant::now();
+    // SAFETY: as in `work`: the lists of the submission before are the first of the line until the lane has joined this thread.
+    let runs: Vec<&HostList> = offered.runs.iter().map(|&at| unsafe { &*(at as *const HostList) }).collect();
+    let ctx = whole::Ctx { before: whole::Foot::of(&runs), after: offered.after };
+    // (A panic after the number is taken leaves steps that cannot be given back: as on the thread of stage A, it stops the process.)
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        front::whole_stage(offered.entry, offered.next.clone(), parts.to_vec(), &ctx)
+    }));
+    match result {
+        Ok(Ok(front)) => {
+            whole::store(offered.entry, front);
+            whole::finished();
+            whole::done(began.elapsed());
+            true
+        }
+        Ok(Err(why)) => {
+            whole::gave_back(why.why(), began.elapsed());
+            false
+        }
+        Err(_) => fail(format_args!("the whole of stage A of a submission panicked")),
+    }
 }
 
 /// For the frame-rate line.

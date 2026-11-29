@@ -28,9 +28,13 @@ mod current;
 use current::Current;
 mod overlap;
 mod own;
+mod promote;
 mod snap;
 pub(crate) mod zero;
+#[cfg(test)]
+mod refresh1_tests;
 pub(crate) use overlap::{OverlapIndex, overlap_index};
+pub(crate) use promote::heat_pass;
 pub(crate) use own::{CLASSES, OwnClass};
 
 /// A title buffer's host copy.
@@ -57,6 +61,12 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// The latest asking after which a refresh took the whole copy (0: none has), set after `ranged` is: a range of the
+    /// copy that is not in `ranged`'s lock's reach is known to have been taken whole when this is not 0 (perf/refresh1,
+    /// `VICTORY_REFRESH_FASTGATE`). Only grows.
+    whole: AtomicU64,
+    /// How many ranges `pending` holds, kept by whoever changes it under its lock (read without the lock).
+    pending_n: std::sync::atomic::AtomicUsize,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges a look found nothing new in, and still holds
@@ -146,6 +156,14 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     /// With `crate::land::own`: how many landings of this copy's kept pieces our own readers forced.
     own_forced: std::sync::atomic::AtomicU32,
+    /// What lists bound of the copy lately ([`crate::heat`], `VICTORY_HEAT=1`).
+    heat: crate::heat::Cell,
+    /// A pass of the heat thread put this copy's card side there ([`promote`]); its bytes are counted in
+    /// [`crate::heat::promoted_bytes`], not in the first-come copies' own.
+    promoted: bool,
+    /// A pass of the heat thread replaced this copy in the tables: no list recorded from now on binds it. A write declared
+    /// to it then is a coherence incident ([`crate::heat::incident`]).
+    superseded: std::sync::atomic::AtomicBool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -541,6 +559,7 @@ pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+        + crate::heat::promoted_bytes()
 }
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
@@ -553,7 +572,8 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.0.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
-        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+        + crate::heat::promoted_bytes();
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
 }
@@ -1265,10 +1285,26 @@ pub(crate) fn relay() -> bool {
 /// [`Shadow::writing`] counts a declared range for ([`Flights`]).
 static PREPARED: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// The same, for the steps this thread does: the thread of submissions, the thread of stage A and the one that does the
+    /// whole stage A of the entry after the next (`VICTORY_STAGE_A_WHOLE`) each prepare a submission of their own at the
+    /// same time, and none of them may count its declarations for another's.
+    static PREPARED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A submission's preparing begins (`crate::host`, under the submission
 /// lock).
 pub(crate) fn preparing(number: u64) {
     PREPARED.store(number, Ordering::Relaxed);
+    PREPARED_HERE.with(|n| n.set(number));
+}
+
+/// The number the ranges declared by this thread's steps are counted for.
+fn prepared_here() -> u64 {
+    match PREPARED_HERE.with(std::cell::Cell::get) {
+        0 => PREPARED.load(Ordering::Relaxed),
+        number => number,
+    }
 }
 
 /// With [`relay`]: the number of the last send of changed ranges to the
@@ -3226,7 +3262,9 @@ impl Drop for Shadow {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if window {
+            if self.promoted {
+                crate::heat::promoted_sub(card.size);
+            } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -3516,7 +3554,7 @@ mod narrow_tests {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
     /// The tests ask ahead, which is the process's one.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Refreshing two spans apart, not the range between, loses no write: the
     /// title's write outside them is told by the next refresh that refers to
@@ -4629,6 +4667,35 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Where the card finds the copy and whether it is a window, for the count of what lists bind
+    /// ([`crate::host::bus`], `VICTORY_BUS_USE=1`).
+    pub(crate) fn bus_class(&self) -> crate::host::bus::Class {
+        use crate::host::bus::{Class, Place};
+        let place = if self.card.is_some() || self.mapped {
+            Place::Card
+        } else if self.place.is_some() {
+            Place::InPlace
+        } else {
+            Place::Pc
+        };
+        Class { window: self.window, place }
+    }
+
+    /// A list binds `len` bytes at `address` of the copy (`fresh`: the first time in the list); counted for the heat
+    /// ([`crate::heat`], `VICTORY_HEAT=1`).
+    pub(crate) fn heat_bind(&self, address: u64, len: u64, fresh: bool) {
+        self.heat.bind(address.saturating_sub(self.start), len, fresh);
+    }
+
+    /// Shaders of a list are declared to write `len` bytes of the copy; and a copy a pass of the heat thread replaced
+    /// being written is told ([`crate::heat::incident`]).
+    pub(crate) fn heat_write(&self, len: u64) {
+        self.heat.write(len);
+        if self.superseded.load(Ordering::Relaxed) {
+            crate::heat::incident();
+        }
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -4684,6 +4751,8 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            whole: AtomicU64::new(0),
+            pending_n: std::sync::atomic::AtomicUsize::new(0),
             watched: AtomicU8::new(0),
             settled: Settled::default(),
             quiet: Mutex::default(),
@@ -4712,6 +4781,9 @@ impl Shadow {
             mapped: false,
             place: None,
             own_forced: std::sync::atomic::AtomicU32::new(0),
+            heat: crate::heat::Cell::new(),
+            promoted: false,
+            superseded: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -4827,7 +4899,7 @@ impl Shadow {
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
         if relay() {
-            self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
+            self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, prepared_here());
         }
         // Dispatches declare the same ranges thousands of times.
         if pending.contains(&range) {
@@ -4838,6 +4910,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.pending_n.store(pending.len(), Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -4862,6 +4935,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.pending_n.store(pending.len(), Ordering::Release);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = before.get_or_insert_with(|| pooled(total));
@@ -5160,6 +5234,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.pending_n.store(pending.len(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -5361,9 +5436,19 @@ impl Shadow {
             // such a merge and compared after it would take the card's
             // bytes for the title's.
             let locking = std::time::Instant::now();
-            let Some((merging, mut before)) = self.merge_locks(locks) else {
-                // Not counted: the range is looked at again by the call that follows.
-                return Merged::Busy;
+            // (What is owed in the range is landed outside the locks, as `copy_stale` does: see `try_hold_for_keeping`.)
+            let mut tries = 0u8;
+            let (merging, mut before) = loop {
+                let Some(held) = self.merge_locks(locks) else {
+                    // Not counted: the range is looked at again by the call that follows.
+                    return Merged::Busy;
+                };
+                tries += 1;
+                if tries > 3 || !crate::land::owed::owed_in(a, e - a) {
+                    break held;
+                }
+                drop(held);
+                crate::land::owed::land_range(a, e - a);
             };
             UNDER[0].fetch_add(1, Ordering::Relaxed);
             UNDER[1].fetch_add((e - a) as u64, Ordering::Relaxed);
@@ -5696,6 +5781,11 @@ impl Shadow {
         if from >= to || self.place.is_some() {
             return false;
         }
+        // The commonest answer of the driven mode from the copy's own atomics (`VICTORY_REFRESH_FASTGATE`).
+        if crate::refresh1::fast_gate_on() && crate::pagedrive::mode() == 2 && self.fast_gate(from, to) {
+            crate::pagedrive::gate_hit();
+            return true;
+        }
         let held = settled_on()
             && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
             && self.settled.holds(from, to, self.settled.epoch(), |tick| crate::watch::untouched_since(from, to, tick));
@@ -5744,6 +5834,27 @@ impl Shadow {
                 gate
             }
         }
+    }
+
+    /// [`Shadow::page_gate`] for the copy that holds no page at all in its ledger, was taken whole once, and has no range
+    /// declared to shaders, which is what most of the thousands of copies a frame looks at are: the copy's own atomics and
+    /// the one look at the coverage, none of the locks of the copy (`ranged`, `pending`, the ledger's). Whenever it says
+    /// yes `page_gate` says yes: the ledger holding nothing means no page of the range is noted after any asking, `whole`
+    /// not 0 means a range that holds this one was taken whole (`ranged` is not 0), and no declared range means no flight
+    /// touches it. The coverage is read first, the notes queued drained after it and the ledger last, as in
+    /// [`Shadow::gate_by_ledger`].
+    fn fast_gate(&self, from: usize, to: usize) -> bool {
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+            || self.whole.load(Ordering::Acquire) == 0
+            || self.pending_n.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        if !crate::watch::covered(from, to) {
+            return false;
+        }
+        crate::pagedrive::drain();
+        self.ledger.len() == 0
     }
 
     /// Whether `[from, to)` (inside the copy) needs no look at all, from the copy's ledger alone: the memory is watched,
@@ -6227,7 +6338,21 @@ impl Shadow {
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], mode: u8) -> usize {
         let base = self.start as usize / PAGE;
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        // What is owed over the range is landed before the stamps are held, and looked at again once they are: the
+        // pieces a landing keeps are guarded only while nobody holds them (`try_hold_for_keeping`), so a guard that
+        // is not there now is not there while this thread reads title memory under them, where touching one would
+        // land the piece from inside the lock.
+        // (A few times only: a unit that another thread is landing and this one may not wait for stays owed.)
+        let mut tries = 0u8;
+        let mut copied = loop {
+            let held = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            tries += 1;
+            if tries > 3 || !crate::land::owed::owed_in(from, to - from) {
+                break held;
+            }
+            drop(held);
+            crate::land::owed::land_range(from, to - from);
+        };
         // The pages the ledger holds in the range (the shadow check, `VICTORY_PAGE_REFRESH=1`), and the entries a page
         // taken removes (`settles`, with the copy's lock held).
         let held = if mode == 1 { crate::pagedrive::written(&self.ledger, from, to) } else { Vec::new() };
@@ -6333,6 +6458,9 @@ impl Shadow {
             ranged[0] = (from, to, now);
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
+            }
+            if from <= start && to >= end {
+                self.whole.fetch_max(now, Ordering::Release);
             }
         }
         bytes
@@ -7376,7 +7504,7 @@ pub(crate) fn world_line(frames: f64) {
         return;
     }
     tracing::info!(
-        "what moved the state of the copies of title memory per frame ({:.2} in all): buffers registered {:.2}, unregistered {:.2}, taken out in place {:.2}, copies of buffers made {:.2} ({:.2} on a second ask), windows let go of {:.2}, windows taken out in place {:.2}, windows made {:.2}, copies of views' own bytes made or let go {:.2}",
+        "what moved the state of the copies of title memory per frame ({:.2} in all): buffers registered {:.2}, unregistered {:.2}, taken out in place {:.2}, copies of buffers made {:.2} ({:.2} on a second ask), windows let go of {:.2}, windows taken out in place {:.2}, windows made {:.2}, copies of views' own bytes made or let go {:.2}, copies replaced by heat (VICTORY_HEAT) {:.2}",
         c.iter().sum::<f64>(),
         c[0],
         c[1],
@@ -7386,7 +7514,8 @@ pub(crate) fn world_line(frames: f64) {
         c[5],
         c[6],
         c[7],
-        c[8]
+        c[8],
+        c[9]
     );
 }
 
@@ -8239,6 +8368,23 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    by_address_in(start, len, Placement::Auto).map(|(shadow, _)| shadow)
+}
+
+/// Where a copy by address's card side is to be made ([`by_address_in`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Placement {
+    /// On the card while it has room and the layer's own share is not used up, else in the PC's memory.
+    Auto,
+    /// On the card whatever the budget says (the caller keeps its own: `crate::bvhres`); in the PC's
+    /// memory only if the card cannot make it.
+    Card,
+    /// In the PC's memory, read over the bus: the cold tier.
+    Host,
+}
+
+/// [`by_address`] with a placement, and whether the card side came out in the card's own memory.
+pub(crate) fn by_address_in(start: u64, len: u64, placement: Placement) -> Option<(Arc<Shadow>, bool)> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -8260,14 +8406,19 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     static OVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let over = *OVER.get_or_init(|| std::env::var_os("VICTORY_MEMORY_CARD_OVER").is_some_and(|v| v == "1"));
     let video = host.video_memory();
-    let room = over || video.is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = match placement {
+        Placement::Card => true,
+        Placement::Host => false,
+        Placement::Auto => over || video.is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97),
+    };
     let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)
     } else {
         None
     };
-    if on_card.is_none() {
+    let in_card = on_card.is_some();
+    if on_card.is_none() && placement != Placement::Host {
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::warn!(
@@ -8305,7 +8456,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     });
     let shadow = Arc::new(shadow);
     carded_note(&shadow);
-    Some(shadow)
+    Some((shadow, in_card))
 }
 
 /// Copies of title memory outside buffers, by (start, length).
@@ -8313,6 +8464,7 @@ static LOOSE: crate::lockstat::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> =
     crate::lockstat::RwLock::new(crate::lockstat::id::LOOSE, BTreeMap::new());
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    let _time = crate::opcost::time(crate::opcost::Op::Loose);
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.

@@ -248,8 +248,16 @@ mod tests {
             )
         };
         assert!(!thread.is_null());
-        let (frames, _) = frames_of(thread);
-        // Waiting in the kernel, several frames down from the thread start.
+        // Waiting in the kernel, several frames down from the thread start. (The thread sent its id before it
+        // got to its wait, so it may be looked at too early: look again until it is there, for up to a minute.)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let frames = loop {
+            let (frames, _) = frames_of(thread);
+            if frames.len() >= 3 || std::time::Instant::now() > until {
+                break frames;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
         assert!(frames.len() >= 3, "{frames:?}");
         assert!(start_of(thread) != 0);
         // SAFETY: opened above.

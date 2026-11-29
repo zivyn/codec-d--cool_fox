@@ -45,12 +45,29 @@ pub(super) fn line(frames: f64) {
     let sum = |way: usize| all.iter().map(|(_, m)| m.bytes[way]).sum::<u64>();
     // Copies that only move one way.
     let only = |way: usize| all.iter().filter(|(_, m)| m.bytes[1 - way] == 0).map(|(_, m)| m.bytes[way]).sum::<u64>();
-    tracing::info!(
-        "landings in title memory looked at by refreshes per frame (VICTORY_LAND_ECHO=0: sent up): {:.1} MB held already and left, \
-         {:.1} MB the title's too",
+    let (echo_held, echo_title) = (
         mb(crate::shadow::ECHO[0].swap(0, std::sync::atomic::Ordering::Relaxed)),
         mb(crate::shadow::ECHO[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
     );
+    tracing::info!(
+        "landings in title memory looked at by refreshes per frame (VICTORY_LAND_ECHO=0: sent up): {:.1} MB held already and left, {:.1} MB the title's too",
+        echo_held,
+        echo_title,
+    );
+    let (skipped, differed) = (
+        mb(crate::land::OWN[0].swap(0, std::sync::atomic::Ordering::Relaxed)),
+        mb(crate::land::OWN[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
+    );
+    if crate::land::unwatch_on() || skipped + differed > 0.0 {
+        tracing::info!(
+            "own-landed pages per frame (VICTORY_LAND_UNWATCH={}): {:.2} MB put into clean write-watched memory and found equal to the copy's CPU side after the kernel's bits were reset (the copy is told it holds them and the refresh does not read them), {:.2} MB found different (a write of the title's before the reset: the refresh takes them as before); the refreshes still read {:.2} MB of landed pages ({:.2} of them the title's too)",
+            u8::from(crate::land::unwatch_on()),
+            skipped,
+            differed,
+            echo_held + echo_title,
+            echo_title,
+        );
+    }
     tracing::info!(
         "bytes of host copies over the bus per frame: {:.1} MB up ({:.1} of copies nothing was fetched from), {:.1} MB fetched \
          ({:.1} of copies nothing was sent up to), {} copies; the most:",

@@ -62,6 +62,15 @@ impl Mode {
         }
     }
 
+    /// [`Mode::parse`], and with `VICTORY_BVH_LEAN=1` (`lean`) `predict` where nothing names another:
+    /// it costs no card time, and without it most dynamic structures overlap (8 of 65).
+    pub(crate) fn parse_lean(sizes: Option<&str>, wait: bool, lean: bool) -> Self {
+        match Self::parse(sizes, wait) {
+            Self::Off if lean && sizes.map(str::trim) != Some("off") && !wait => Self::Predict,
+            mode => mode,
+        }
+    }
+
     fn predicts(self) -> bool {
         matches!(self, Self::Predict | Self::Both)
     }
@@ -267,9 +276,10 @@ mod real {
     pub(crate) fn mode() -> Mode {
         static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| {
-            let mode = Mode::parse(
+            let mode = Mode::parse_lean(
                 std::env::var("VICTORY_BVH_SIZES").ok().as_deref(),
                 std::env::var_os("VICTORY_BVH_SIZES_WAIT").is_some_and(|v| v == "1"),
+                crate::bvhres::lean(),
             );
             if mode.on() {
                 tracing::info!(?mode, "the compacted sizes the title reads from the structure builder are handled (VICTORY_BVH_SIZES)");
@@ -349,6 +359,15 @@ mod tests {
         fn write(&mut self, at: u64, value: u64) {
             self.memory.insert(at, value);
         }
+    }
+
+    #[test]
+    fn the_lean_builder_predicts_unless_a_mode_is_named() {
+        assert_eq!(Mode::parse_lean(None, false, false), Mode::Off);
+        assert_eq!(Mode::parse_lean(None, false, true), Mode::Predict);
+        assert_eq!(Mode::parse_lean(Some("off"), false, true), Mode::Off);
+        assert_eq!(Mode::parse_lean(Some("both"), false, true), Mode::Both);
+        assert_eq!(Mode::parse_lean(None, true, true), Mode::Wait);
     }
 
     #[test]
@@ -595,6 +614,26 @@ mod tests {
         );
         assert!(stats.predicted > stats.unknown * 3, "{stats:?}");
         assert_eq!(stats.under, 0, "{stats:?}");
+    }
+
+    /// The compaction sequence of the lean builder (`predict` is its default): a title that takes its
+    /// memory and copies a frame or more after the card has landed the size (the compaction on a later
+    /// frame) reads the exact number whether or not the structure was known, so every structure is
+    /// whole with no wait; one that reads before the landing is answered from history, and only the
+    /// first ask of a structure can be wrong.
+    #[test]
+    fn a_compaction_on_a_frame_after_the_landing_needs_no_wait_and_one_before_it_only_loses_the_first_ask() {
+        for lag in 0..4u64 {
+            for read in lag..lag + 3 {
+                let (whole, all, stats) = run(Policy::Mode(Mode::Predict), lag, read, 4);
+                assert_eq!(whole, all, "lag {lag}, read {read}: {stats:?}");
+                assert_eq!(stats.under, 0, "lag {lag}, read {read}: {stats:?}");
+            }
+            for read in 0..lag {
+                let (whole, all, stats) = run(Policy::Mode(Mode::Predict), lag, read, 4);
+                assert!(all - whole <= (lag as usize + 1) * 8, "lag {lag}, read {read}: {whole} of {all}: {stats:?}");
+            }
+        }
     }
 
     #[test]

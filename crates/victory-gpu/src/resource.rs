@@ -1665,9 +1665,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // texture shows a lower mip, where a whole one took all of its
             // chain or was refused (a black texture).
             let squeezed = level_cap_lately() != u64::MAX;
+            // A floor `crate::lodfeed` asked for: level by level whatever the size and the memory.
+            let floor = floor_wanted(start);
             let partly = readable
-                && bytes >= if squeezed { crate::tiles::SQUEEZED_FLOOR } else { crate::tiles::floor() }
+                && (floor.is_some()
+                    || bytes >= if squeezed { crate::tiles::SQUEEZED_FLOOR } else { crate::tiles::floor() })
                 && (squeezed
+                    || floor.is_some()
                     || !crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
@@ -1681,6 +1685,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             if cut.is_some() {
                 tiled = cut;
                 texture = reserved;
+                if let (Some(t), Some(floor)) = (tiled.as_ref(), floor) {
+                    let _ = t.set_floor(floor);
+                }
             }
         }
         // The levels views show ([`held_only`]), those of the slots shaders
@@ -1784,6 +1791,14 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     headroom(memory) > 0
+}
+
+/// The bytes the card's memory could take before the textures lose their tail floor (the headroom of [`room`] less the
+/// floor [`tail_floor`] gives; negative: they have lost it), `i64::MAX` while nothing limits them. What the heat
+/// thread's promotions of title memory to the card must leave the textures, with a margin (`crate::heat`).
+#[cfg(windows)]
+pub(crate) fn headroom_over_tail(memory: Option<[u64; 4]>) -> i64 {
+    headroom(memory).saturating_sub(tail_floor(memory))
 }
 
 /// What the texture queue counts as the card's memory in use: the system's
@@ -2533,6 +2548,311 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// The placed textures at title address `start`: their address as resources of the title and their description.
+#[cfg(windows)]
+fn placed_here(start: u64) -> Vec<(usize, [u32; 14])> {
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.range((start, [0u32; 14])..=(start, [u32::MAX; 14])).map(|(&(_, desc), &this)| (this, desc)).collect()
+}
+
+/// The placed textures at title address `start` are to be filled again from title memory with everything it holds
+/// (their staging state goes; the caller forgets what the host copy holds, [`HostTexture::holds`]), and the slots
+/// that view them are due: `crate::lodfeed` gives levels back that it took away. Returns how many textures.
+#[cfg(windows)]
+pub(crate) fn restage_at(start: u64) -> usize {
+    let found = placed_here(start);
+    let mut bytes = 0u64;
+    for &(this, desc) in &found {
+        crate::texture::unstage(this as This);
+        bytes = bytes.max(placed_bytes(&desc).unwrap_or(0));
+    }
+    if !found.is_empty() {
+        crate::descriptor::host::remapped(start as usize, bytes as usize);
+    }
+    found.len()
+}
+
+/// Floors (`crate::lodfeed`, VRAM4) asked for the placed textures at these title addresses: the first level the
+/// next host copy is given tiles for. A copy made for one of them is made level by level (`crate::tiles`) whatever
+/// its size and however much of its memory is mapped, and starts at its floor; it keeps it through the copies made
+/// after it (a texture let go as idle, a block emptied by the compaction).
+#[cfg(windows)]
+static FLOORS: std::sync::Mutex<std::collections::BTreeMap<u64, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The floor asked for the placed texture at `start`, if one is.
+#[cfg(windows)]
+pub(crate) fn floor_wanted(start: u64) -> Option<u32> {
+    FLOORS.lock().unwrap_or_else(|e| e.into_inner()).get(&start).copied()
+}
+
+/// The floor of the texture at `start` is `floor` now (0: none): the copies made after this one keep it.
+#[cfg(windows)]
+pub(crate) fn note_floor(start: u64, floor: u32) {
+    let mut floors = FLOORS.lock().unwrap_or_else(|e| e.into_inner());
+    if floor == 0 {
+        floors.remove(&start);
+    } else {
+        floors.insert(start, floor);
+    }
+}
+
+/// Whether a host copy of a texture of description `desc` can be made level by level with a floor: the shape
+/// `hosted` makes so (a two-dimensional texture of one layer and several levels, filled by the title, one the
+/// upload can read).
+#[cfg(windows)]
+fn floorable(desc: &ResourceDesc) -> bool {
+    const TEXTURE_2D: u32 = 3;
+    fills(desc)
+        && desc.dimension == TEXTURE_2D
+        && desc.depth_or_array_size == 1
+        && desc.mip_levels > 1
+        && desc.sample_count <= 1
+        && texture_layout(desc).is_some_and(|t| detilable(&t.planes[0].layout))
+}
+
+/// The bytes of title memory the levels below `level` of the placed texture at `start` take, if it can have a
+/// floor ([`floorable`]): what a floor of `level` gives back of a copy that is whole.
+#[cfg(windows)]
+pub(crate) fn bytes_below_level(start: u64, level: u32) -> Option<u64> {
+    let (this, _) = *placed_here(start).first()?;
+    let r = resource(this as This);
+    if !floorable(&r.desc) {
+        return None;
+    }
+    let layout = texture_layout(&r.desc)?;
+    let l = &layout.planes[0].layout;
+    Some(l.size.saturating_sub(l.bytes_from(level)))
+}
+
+/// Whether the host copy of the placed texture at `start` is made level by level (`Some(true)`), whole
+/// (`Some(false)`), or not made (`None`), without counting as a use of it.
+#[cfg(windows)]
+pub(crate) fn copy_is_tiled(start: u64) -> Option<bool> {
+    placed_here(start).into_iter().find_map(|(this, _)| {
+        let made = resource(this as This).host.made.lock().unwrap_or_else(|e| e.into_inner());
+        made.as_ref().map(|(host, _)| host.tiled.is_some())
+    })
+}
+
+/// The host copy of the placed texture at `start` is whole, and the shaders were seen not to sample it above level
+/// `floor` (`crate::lodfeed`): it is taken out, as the compaction does ([`remake_for_compaction`]: the slots go on
+/// showing it until the next is filled), and the next copy is made level by level and starts at the floor
+/// ([`FLOORS`]). Returns the bytes of the copies taken; 0 if none was (not floorable, not whole, written by the
+/// host), and then nothing is asked of the next copy.
+#[cfg(windows)]
+pub(crate) fn remake_with_floor(start: u64, floor: u32) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut bytes = 0u64;
+    let mut taken = Vec::new();
+    for (this, _) in placed_here(start) {
+        let r = resource(this as This);
+        if !floorable(&r.desc) {
+            continue;
+        }
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = made.as_ref().is_some_and(|(host, _)| host.tiled.is_none() && host.filled);
+        if !whole || crate::texture::host_wrote(this) || alias_of(this as This).is_some() {
+            continue;
+        }
+        // Under the lock, as in `let_go_idle` and `remake_for_compaction`.
+        crate::texture::unstage(this as This);
+        let Some(old) = made.take() else { continue };
+        r.host.wanted.store(u32::MAX, Relaxed);
+        r.host.grown.store(true, Relaxed);
+        bytes += old.0.bytes;
+        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        taken.push((r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size) as usize));
+    }
+    if bytes > 0 {
+        note_floor(start, floor);
+        for (at, len) in taken {
+            // The slots at its memory are due from the next frame, as when the runtime maps memory under them.
+            crate::descriptor::host::remapped(at, len);
+        }
+    }
+    bytes
+}
+
+/// `VICTORY_TEXTURE_DEAD_SWEEP=1` (off by default; `VICTORY_VRAM_LEAN=1` turns it on): the sweep of
+/// [`sweep_dead`] runs.
+#[cfg(windows)]
+pub(crate) fn dead_sweep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        match std::env::var("VICTORY_TEXTURE_DEAD_SWEEP").ok().as_deref().map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => std::env::var("VICTORY_VRAM_LEAN").is_ok_and(|v| v.trim() == "1"),
+        }
+    })
+}
+
+/// What [`sweep_dead`] needs to know of a texture to say that its host copy is dead weight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeadFacts {
+    /// The title places it in memory and fills it ([`fills`]), and the host never copied into it.
+    pub(crate) refilled: bool,
+    /// The first page of its title memory is committed.
+    pub(crate) mapped: bool,
+    /// The host copy's reference counts: the `Arc` of the texture and the COM count of the card's texture. One each
+    /// when only the title texture holds it: no list recorded and not yet reset names it, no descriptor slot shows
+    /// it.
+    pub(crate) holders: (usize, u32),
+    /// Not asked for lately (a thread that asked and has not yet recorded its use is protected by that alone).
+    pub(crate) idle: bool,
+}
+
+/// What the dead sweep does with a texture it looks at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dead {
+    /// Not dead (or held): leaves it, and forgets that it was found unmapped.
+    Alive,
+    /// Unmapped and free to go, for the first time (or not for [`DEAD_GRACE_MS`] yet): notes the moment.
+    Noted,
+    /// Unmapped for [`DEAD_GRACE_MS`] and held by nothing: its host copy goes.
+    Free,
+}
+
+/// How long a texture's title memory stays unmapped before its host copy is let go: a title that moves a texture
+/// in its streaming memory unmaps it before it maps it again ([`crate::tiles`] has the same grace for tiles).
+pub(crate) const DEAD_GRACE_MS: u64 = 5000;
+
+/// The textures looked at in one call of [`sweep_dead`]: the walk over all of a play's textures (16,000 with a host
+/// copy and more without) is spread over calls, once a second each.
+pub(crate) const DEAD_SLICE: usize = 1024;
+
+/// The rule of the dead sweep, pure. `first`: the moment (ms) the texture was first found unmapped and free, if it
+/// was. A host copy that anything still holds is never let go (a list that names it would draw from a freed
+/// texture): the answer is [`Dead::Alive`] whatever the memory says, and the moment is forgotten.
+pub(crate) fn dead_step(f: &DeadFacts, first: Option<u64>, now: u64) -> Dead {
+    if !f.refilled || f.mapped || f.holders != (1, 1) || !f.idle {
+        return Dead::Alive;
+    }
+    match first {
+        Some(at) if now.saturating_sub(at) >= DEAD_GRACE_MS => Dead::Free,
+        _ => Dead::Noted,
+    }
+}
+
+/// Since the start: host copies of placed textures the dead sweep let go, their bytes (levels' tiles included), and
+/// the textures found unmapped and held by a slot or a list.
+#[cfg(windows)]
+pub(crate) static DEAD_SWEPT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Once a second after [`let_go_idle`] (`VICTORY_TEXTURE_DEAD_SWEEP=1`): lets go the host copies of placed textures
+/// whose title memory is not mapped any more (the title streamed them out or released the memory; 182 MB of 16,000
+/// copies in the fluid mode's run, VRAM3 cut 4b). [`let_go_idle`] keeps a copy for ten minutes while the card is
+/// under 88 % of its budget, and then lets go the longest idle first; these are the ones that cannot be shown
+/// again before the title maps their memory (the next use makes a copy anew and uploads it from title memory,
+/// the page check of the upload and the `remapped` notice of the runtime see to it).
+///
+/// A copy goes when [`dead_step`] says so: the first page of its memory unmapped at two looks [`DEAD_GRACE_MS`]
+/// apart, the copy filled from title memory (the host never copied into it), idle, and held by the title texture
+/// alone (no list, no slot). Incremental: [`DEAD_SLICE`] textures each time, in address order, the next ones at the
+/// next call; a page query costs a few microseconds, so a call takes some milliseconds at most.
+#[cfg(windows)]
+pub(crate) fn sweep_dead() {
+    if dead_sweep_on() {
+        dead_round(crate::host::now_ms(), &|_, used| crate::host::long_ago(used, 2000, 4));
+    }
+}
+
+/// One call of [`sweep_dead`] at the moment `now` (ms): `idle(texture, used)` says whether the texture, its host
+/// copy last asked for at `used` (`crate::host::moment`), has been left alone long enough.
+#[cfg(windows)]
+fn dead_round(now: u64, idle: &dyn Fn(usize, u64) -> bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // Textures found unmapped, and when first.
+    static FOUND: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let began = std::time::Instant::now();
+    let (mut went, mut bytes, mut held, mut looked) = (0u64, 0u64, 0u64, 0usize);
+    // The table is held for the walk, as in `let_go_idle`: a texture leaves it before it is freed.
+    let all = textures();
+    let from = FROM.load(Relaxed);
+    let mut last = None;
+    for &at in all.range(from..).take(DEAD_SLICE) {
+        looked += 1;
+        last = Some(at);
+        // SAFETY: as in `let_go_idle`.
+        let r = unsafe { &*(at as *const Resource) };
+        if !r.host.placed.load(Relaxed) || !fills(&r.desc) || r.host.used.load(Relaxed) == 0 {
+            continue;
+        }
+        let first = FOUND.lock().unwrap_or_else(|e| e.into_inner()).get(&at).copied();
+        if crate::texture::committed(r.data().cast_const(), 1) {
+            if first.is_some() {
+                FOUND.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+            }
+            continue;
+        }
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if made.is_none() {
+            drop(made);
+            FOUND.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+            continue;
+        }
+        let facts = {
+            let Some((host, _)) = made.as_ref() else { continue };
+            DeadFacts {
+                refilled: host.filled && !crate::texture::host_wrote(at),
+                mapped: false,
+                holders: (std::sync::Arc::strong_count(host), crate::host::references(&host.texture)),
+                idle: idle(at, r.host.used.load(Relaxed)),
+            }
+        };
+        let verdict = dead_step(&facts, first, now);
+        let gone = if verdict == Dead::Free {
+            // Under the lock: the next use must not find the staging state of the texture let go.
+            crate::texture::unstage(at as This);
+            r.host.wanted.store(u32::MAX, Relaxed);
+            made.take()
+        } else {
+            None
+        };
+        drop(made);
+        match (verdict, gone) {
+            (Dead::Free, Some((host, _))) => {
+                FOUND.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                went += 1;
+                bytes += host.bytes + host.tiled.as_ref().map_or(0, |t| t.given_bytes());
+                crate::host::retire(host);
+            }
+            (Dead::Noted, _) => {
+                FOUND.lock().unwrap_or_else(|e| e.into_inner()).entry(at).or_insert(now);
+            }
+            _ => {
+                // Unmapped but held, in use or not ours to remake: looked at again later.
+                FOUND.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+                held += u64::from(!facts.refilled || facts.holders != (1, 1));
+            }
+        }
+    }
+    FROM.store(if looked < DEAD_SLICE { 0 } else { last.map_or(0, |at| at + 1) }, Relaxed);
+    if looked < DEAD_SLICE {
+        // End of a round: textures gone from the table leave the notes too.
+        FOUND.lock().unwrap_or_else(|e| e.into_inner()).retain(|at, _| all.contains(at));
+    }
+    drop(all);
+    DEAD_SWEPT[2].fetch_add(held, Relaxed);
+    if went > 0 {
+        DEAD_SWEPT[0].fetch_add(went, Relaxed);
+        DEAD_SWEPT[1].fetch_add(bytes, Relaxed);
+        crate::host::trail(|| {
+            format!(
+                "dead sweep: {went} host copies of placed textures whose title memory is not mapped let go ({} KiB), in {} us",
+                bytes >> 10,
+                began.elapsed().as_micros()
+            )
+        });
+    }
+}
+
 /// Once a second, after [`let_go_idle`] (`VICTORY_POOL_COMPACT=1`): makes
 /// again the host copies that lie in the blocks of textures being emptied
 /// ([`crate::pool::compact_step`]), up to [`crate::pool::compact_bytes`] a
@@ -2781,6 +3101,93 @@ static ALIVE_KINDS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atom
 pub(crate) fn alive_kinds() -> [(u64, u64); 4] {
     use std::sync::atomic::Ordering::Relaxed;
     std::array::from_fn(|i| (ALIVE_KINDS[2 * i].load(Relaxed), ALIVE_KINDS[2 * i + 1].load(Relaxed)))
+}
+
+/// What [`target_overlay_census`] found (VRAM3).
+#[cfg(windows)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TargetOverlay {
+    /// Host copies of render targets, depth and unordered access textures that have memory of their own, and their bytes.
+    pub(crate) count: u64,
+    pub(crate) bytes: u64,
+    /// Of them, those whose title memory overlaps another one's, and their bytes.
+    pub(crate) overlapping: u64,
+    pub(crate) overlap_bytes: u64,
+    /// What one allocation for each cluster of overlapping ones (the biggest of it) would give back.
+    pub(crate) shareable_bytes: u64,
+    /// Not asked for by anything for 10, 30 and 60 seconds: how many and their bytes.
+    pub(crate) idle: [(u64, u64); 3],
+}
+
+/// Groups the extents `(start, end, bytes)` into clusters of overlapping ones (an overlap under `slack` bytes does not
+/// count: host sizes are rounded up) and gives the count and bytes of those in a cluster of two or more, and what
+/// the clusters would give back if each shared the allocation of its biggest member.
+#[cfg(any(windows, test))]
+fn overlap_clusters(rows: &mut [(u64, u64, u64)], slack: u64) -> (u64, u64, u64) {
+    rows.sort_unstable();
+    let mut out = (0u64, 0u64, 0u64);
+    let mut add = |count: u64, sum: u64, biggest: u64| {
+        if count >= 2 {
+            out.0 += count;
+            out.1 += sum;
+            out.2 += sum - biggest;
+        }
+    };
+    let (mut count, mut sum, mut biggest, mut end) = (0u64, 0u64, 0u64, 0u64);
+    for &(start, to, size) in rows.iter() {
+        if count > 0 && start + slack < end {
+            count += 1;
+            sum += size;
+            biggest = biggest.max(size);
+            end = end.max(to);
+        } else {
+            add(count, sum, biggest);
+            (count, sum, biggest, end) = (1, size, size, to);
+        }
+    }
+    add(count, sum, biggest);
+    out
+}
+
+/// Diagnostics for the census (`VICTORY_VRAM_TARGETS=1`; walks every title texture, a few milliseconds): the host copies
+/// of targets, depth and unordered access textures, how many of them lie where another one's title memory does (the
+/// title overlays such textures on the console, in time; we give each its own committed memory) and how long they have
+/// gone unused (a target of a scene left behind keeps its memory: only the textures the title fills are let go idle).
+#[cfg(windows)]
+pub(crate) fn target_overlay_census() -> TargetOverlay {
+    use std::sync::atomic::Ordering::Relaxed;
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    let mut out = TargetOverlay::default();
+    let mut rows: Vec<(u64, u64, u64)> = Vec::new();
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: a texture leaves the table before it is freed, under the lock held here (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        if r.desc.dimension == BUFFER || r.desc.flags & TARGET_DEPTH_UNORDERED == 0 {
+            continue;
+        }
+        let bytes = match r.host.made.try_lock() {
+            Ok(made) => made.as_ref().map_or(0, |(host, _)| host.bytes),
+            Err(_) => 0,
+        };
+        if bytes == 0 {
+            continue;
+        }
+        out.count += 1;
+        out.bytes += bytes;
+        let start = r.data() as u64;
+        rows.push((start, start + bytes, bytes));
+        let used = r.host.used.load(Relaxed);
+        for (i, ms) in [10_000u64, 30_000, 60_000].into_iter().enumerate() {
+            if used != 0 && crate::host::long_ago(used, ms, 0) {
+                out.idle[i].0 += 1;
+                out.idle[i].1 += bytes;
+            }
+        }
+    }
+    drop(all);
+    (out.overlapping, out.overlap_bytes, out.shareable_bytes) = overlap_clusters(&mut rows, 64 << 10);
+    out
 }
 
 /// Which of [`ALIVE_KINDS`] a texture with these host flags is.
@@ -3616,8 +4023,8 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
-/// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// frame listing and the readiness notes, which must not count as a use).
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
@@ -3638,6 +4045,7 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let _time = crate::opcost::time(crate::opcost::Op::PlacedAt);
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
@@ -3989,6 +4397,28 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Targets whose title memory overlaps are clustered; one allocation for a cluster is the biggest member's.
+    #[test]
+    fn overlapping_targets_form_clusters_whose_sharing_gives_back_all_but_the_biggest() {
+        const MB: u64 = 1 << 20;
+        // Three overlay one range (8 MB, 4 MB at its start, 2 MB inside), one lies alone, two touch only by a rounded size.
+        let mut rows = vec![
+            (100 * MB, 108 * MB, 8 * MB),
+            (100 * MB, 104 * MB, 4 * MB),
+            (105 * MB, 107 * MB, 2 * MB),
+            (200 * MB, 203 * MB, 3 * MB),
+            (300 * MB, 304 * MB + 4096, 4 * MB),
+            (304 * MB, 308 * MB, 4 * MB),
+        ];
+        let (members, bytes, shareable) = overlap_clusters(&mut rows, 64 << 10);
+        assert_eq!((members, bytes, shareable), (3, 14 * MB, 6 * MB));
+        // Without the slack the two that touch by rounding count as one cluster too.
+        let (members, bytes, shareable) = overlap_clusters(&mut rows, 0);
+        assert_eq!((members, bytes, shareable), (5, 22 * MB, 10 * MB));
+        assert_eq!(overlap_clusters(&mut [], 0), (0, 0, 0));
+        assert_eq!(overlap_clusters(&mut [(1, 5, 4)], 0), (0, 0, 0));
+    }
 
     /// Host textures are told apart for the census by their flags: depth before target before unordered access.
     #[test]
@@ -5452,5 +5882,124 @@ float4 lit() : SV_Target { return 1.0; }
         for level in [0u32, 2, 8] {
             assert!(base_level(&r.desc, level_after_compaction(level)) <= level);
         }
+    }
+    fn dead_facts() -> DeadFacts {
+        DeadFacts { refilled: true, mapped: false, holders: (1, 1), idle: true }
+    }
+
+    #[test]
+    fn the_dead_sweep_waits_for_the_grace_and_never_takes_what_anything_holds() {
+        let f = dead_facts();
+        // First look: noted. A second one before the grace: still noted. After it: let go.
+        assert_eq!(dead_step(&f, None, 10_000), Dead::Noted);
+        assert_eq!(dead_step(&f, Some(10_000), 10_000 + DEAD_GRACE_MS - 1), Dead::Noted);
+        assert_eq!(dead_step(&f, Some(10_000), 10_000 + DEAD_GRACE_MS), Dead::Free);
+        // A list that names the copy (a second `Arc`), a slot that shows it (a second reference of the card's
+        // texture) or a thread that asked for it a moment ago: never, however long it was unmapped.
+        for held in [(2, 1), (1, 2), (3, 4), (0, 1), (1, 0)] {
+            let g = DeadFacts { holders: held, ..f };
+            assert_eq!(dead_step(&g, Some(0), u64::MAX), Dead::Alive, "holders {held:?}");
+        }
+        assert_eq!(dead_step(&DeadFacts { idle: false, ..f }, Some(0), u64::MAX), Dead::Alive);
+        // Memory mapped again: alive, the note is forgotten by the caller.
+        assert_eq!(dead_step(&DeadFacts { mapped: true, ..f }, Some(0), u64::MAX), Dead::Alive);
+        // A copy the host wrote into, or one the title does not fill: its contents are on the card alone.
+        assert_eq!(dead_step(&DeadFacts { refilled: false, ..f }, Some(0), u64::MAX), Dead::Alive);
+        // A clock that went back never lets go early.
+        assert_eq!(dead_step(&f, Some(20_000), 10_000), Dead::Noted);
+    }
+
+    /// A placed texture whose title memory is decommitted loses its host copy after the grace, if only its title
+    /// texture holds the copy; one that a list (a second `Arc`) still names keeps it, and gets it back to be let
+    /// go once the list has let go.
+    #[cfg(windows)]
+    #[test]
+    fn the_dead_sweep_lets_go_a_copy_of_unmapped_memory_but_not_one_a_list_holds() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        if crate::host::host().is_none() {
+            return;
+        }
+        // The moment of a use is 0 in the first tenth of a second of a process ("never used").
+        let _ = crate::host::now_ms();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        // 256x256 BC7, nine levels, as the compaction test's.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let texture = texture_at(at as u64, &desc).unwrap();
+        let mine = texture as usize;
+        let only_mine = move |t: usize, _| t == mine;
+        let copy = host_copy(texture).unwrap();
+        let list = copy.clone();
+        assert!(made_copy(texture).is_some());
+        // Mapped: nothing happens, whenever.
+        dead_round(0, &only_mine);
+        dead_round(1_000_000, &only_mine);
+        assert!(made_copy(texture).is_some(), "mapped memory keeps its copy");
+        // Unmapped: noted, then (after the grace) not let go while a list holds the copy.
+        // SAFETY: the pages are ours.
+        assert_ne!(unsafe { VirtualFree(at, whole, MEM_DECOMMIT) }, 0);
+        dead_round(2_000_000, &only_mine);
+        dead_round(2_000_000 + DEAD_GRACE_MS + 1, &only_mine);
+        assert!(made_copy(texture).is_some(), "a list that names the copy keeps it");
+        drop(copy);
+        dead_round(2_000_000 + 2 * DEAD_GRACE_MS, &only_mine);
+        assert!(made_copy(texture).is_some(), "still held by the list's reference");
+        drop(list);
+        // Nothing holds it: noted anew (the held look forgot the first), then let go after the grace.
+        dead_round(3_000_000, &only_mine);
+        assert!(made_copy(texture).is_some(), "the grace has not passed since it was found free");
+        dead_round(3_000_000 + DEAD_GRACE_MS, &only_mine);
+        assert!(made_copy(texture).is_none(), "unmapped, idle and held by nothing: let go");
+        assert!(!crate::texture::is_staged(texture), "its staging state goes with it");
+        // The texture is made again by its next use.
+        assert!(host_copy(texture).is_some());
+        dead_round(4_000_000, &only_mine);
+        dead_round(4_000_000 + DEAD_GRACE_MS, &only_mine);
+        assert!(made_copy(texture).is_none());
+    }
+    /// A whole host copy is taken out when `crate::lodfeed` asks for a floor, and the next is made level by level
+    /// and starts at it; a copy made so is not taken again for another.
+    #[cfg(windows)]
+    #[test]
+    fn a_whole_copy_is_made_again_level_by_level_from_its_floor() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !crate::tiles::wanted() {
+            return;
+        }
+        // 2048x2048 BC7, twelve levels.
+        let desc = [3u32, 0, 0, 0, 2048, 0, 2048, 0xC_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let start = at as u64;
+        let texture = texture_at(start, &desc).unwrap();
+        let first = host_copy(texture).unwrap();
+        if first.tiled.is_some() {
+            // (Made level by level from the start: the card is short of room in this process.)
+            return;
+        }
+        assert_eq!(copy_is_tiled(start), Some(false));
+        let gain = bytes_below_level(start, 2).unwrap();
+        assert!(gain > (4 << 20), "levels 0 and 1 of 2048x2048 take 5 MB of BC7: {gain}");
+        assert_eq!(bytes_below_level(start, 0), Some(0));
+        assert_eq!(remake_with_floor(start, 2), first.bytes);
+        assert!(made_copy(texture).is_none(), "the copy is taken at once");
+        assert_eq!(floor_wanted(start), Some(2));
+        let second = host_copy(texture).unwrap();
+        let tiled = second.tiled.as_ref().expect("the next copy is made level by level");
+        assert_eq!(tiled.floor(), 2);
+        assert_eq!(copy_is_tiled(start), Some(true));
+        assert!(second.serial != first.serial);
+        assert!(second.grown.load(std::sync::atomic::Ordering::Relaxed), "the slots wait for it");
+        // One that is level by level already is left alone.
+        assert_eq!(remake_with_floor(start, 3), 0);
+        note_floor(start, 0);
+        assert_eq!(floor_wanted(start), None);
     }
 }

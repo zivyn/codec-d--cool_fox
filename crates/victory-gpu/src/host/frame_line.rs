@@ -1,4 +1,4 @@
-//! The lines logged per frame next to the frame-rate line (the card's clock, the blame, the line of flights, the split of the preparing, the lines made aside). `Meter` stays in host.rs: its frame-rate line is parsed by target (`victory_gpu::host`).
+//! The lines logged per frame next to the frame-rate line (the card's clock, the blame, the line of flights, the split of the preparing, the lines made aside). `Meter` is in host/meter.rs and says its lines with the target `victory_gpu::host` (the frame-rate line is parsed by target).
 
 use super::*;
 
@@ -57,6 +57,8 @@ pub(super) fn late_line(frames: f64) {
     prefetch::line(frames);
     front::frame_line(frames);
     front2::frame_line(frames);
+    sendq::frame_line(frames);
+    whole::frame_line(frames);
     plan::frame_line(frames);
     askaside::line(frames);
     askaside::front_line(frames);
@@ -157,13 +159,28 @@ pub(super) fn late_line(frames: f64) {
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         let constants = place::CONSTANTS.swap(0, Ordering::Relaxed) as f64 / frames;
+        let c: Vec<f64> = place::COVERS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
-            "title buffer copies at their place in the lists, per frame (VICTORY_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out              of what shaders wrote; {:.2} copies into textures out of what shaders wrote; {:.1} constants read in place (VICTORY_PLACED_CONSTANTS)",
+            "title buffer copies at their place in the lists, per frame (VICTORY_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out              of what shaders wrote; {:.2} copies into textures out of what shaders wrote; {:.1} constants read in place (VICTORY_PLACED_CONSTANTS), {:.1} whole and {:.1} in part (VICTORY_PLACED_PARTIAL), {:.1} touched by copies through more than one host copy and left to fills; with the switch off, fills made for constants that placed copies touch (they refuse a submission behind flights): {:.1} covered whole, {:.1} in part, {:.1} split",
             t[0],
             t[1] / 1024.0,
             t[2],
             t[3],
             constants,
+            c[0],
+            c[1],
+            c[2],
+            c[3],
+            c[4],
+            c[5],
+        );
+    }
+    let [calls, waited] = super::present_aside::PRESENT.take_stats();
+    if calls > 0 {
+        tracing::info!(
+            "the swap chain's Present made by a thread of its own, per frame (VICTORY_PRESENT_ASIDE): {:.2} calls; the lane stood {:.2} ms at the next present waiting for the one before it",
+            calls as f64 / frames,
+            waited as f64 / 1000.0 / frames,
         );
     }
     card_steps::log(frames);

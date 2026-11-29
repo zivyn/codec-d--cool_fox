@@ -254,6 +254,8 @@ pub(crate) struct Recording {
     /// The kind of the title's queue it was submitted to (`u32::MAX`: not yet), for the timing report: noted on
     /// the list of ours it goes to, which is what the card runs and the report reads.
     queue: AtomicU32,
+    /// The frame the title was in when it was made and the moment (`VICTORY_CRIT`; 0: not kept).
+    born: (u64, u64),
 }
 
 #[derive(Default)]
@@ -278,6 +280,7 @@ impl Recording {
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
             queue: AtomicU32::new(u32::MAX),
+            born: crate::crit::recording_born(),
         }
     }
 
@@ -332,7 +335,9 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
+            let began_stamp = crate::crit::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            crate::crit::translated(self.born.0, began_stamp);
             if closed {
                 // (Before it is said to be done: from then on the submitting thread may take its host side.)
                 super::summarize(back);
@@ -345,6 +350,7 @@ impl Recording {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
                 self.done.store(true, Release);
+                crate::crit::recording_done(self.born.0, self.born.1);
                 self.moved.notify_all();
                 drop(inner);
                 give_back(kept);
@@ -510,6 +516,7 @@ pub(crate) fn line(frames: f64) {
     super::replay::line(frames);
     crate::draw::state_filter_line(frames);
     crate::draw::ready::line(frames);
+    crate::host::gens::line(frames);
     crate::shadow::world_line(frames);
 }
 
@@ -1046,6 +1053,7 @@ pub(crate) fn runs_line(frames: f64) {
         crate::draw::fold::line(frames);
         crate::draw::fuse::line(frames);
         crate::draw::overlay::line(frames);
+        crate::draw::sparse::line(frames);
     }
     let r: Vec<u64> = RUNS.iter().map(|r| r.swap(0, Relaxed)).collect();
     let between = held(&BETWEEN).take();

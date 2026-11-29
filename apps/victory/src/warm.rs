@@ -201,6 +201,10 @@ pub fn run(ask: Ask) -> Result<()> {
         .collect();
     let weights = known::weights(&dir);
     let weight = |n: usize| weights.get(n);
+    // (Also the ones this process's switches leave out of a run: no structure builder and no
+    // `VICTORY_RT_RESOLVE=1`, the default; there is nothing to make for them.)
+    let left_out = known::resolves_left_out();
+    let skip_resolves = skip_resolves || left_out;
     let resolves = if skip_resolves {
         let before = all.len();
         all.retain(|&n| !weight(n).is_some_and(|w| w.resolve));
@@ -226,7 +230,11 @@ pub fn run(ask: Ask) -> Result<()> {
         all.len()
     );
     if skip_resolves {
-        println!("{resolves} ray-tracing resolves left to the title (VICTORY_RESOLVE_ASYNC makes them in the background)");
+        if left_out {
+            println!("{resolves} ray-tracing resolves left out (no structure builder, VICTORY_RT_RESOLVE is not 1: a run makes none)");
+        } else {
+            println!("{resolves} ray-tracing resolves left to the title (VICTORY_RESOLVE_ASYNC makes them in the background)");
+        }
     }
     if status || all.is_empty() {
         return Ok(());

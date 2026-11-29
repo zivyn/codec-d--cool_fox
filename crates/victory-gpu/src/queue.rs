@@ -496,6 +496,13 @@ pub(crate) fn lookahead() -> bool {
     behind::lookahead()
 }
 
+/// Whether the one named, when the oldest submission is held, is the submission the lane does next, pinned
+/// (`VICTORY_STAGE_A_PICK=1`, with the look ahead).
+#[cfg(windows)]
+pub(crate) fn pick() -> bool {
+    behind::pick()
+}
+
 /// The submission that is done after the one being done now: its number, its host lists in the order they
 /// run and where its parts begin, after it took along what it can ([`behind`]). The first of the line, if it is of the queue
 /// being done; with `VICTORY_STAGE_A_LOOKAHEAD` the oldest submission of the line, past what stands before it that
@@ -514,7 +521,7 @@ pub(crate) fn no_next_taken() -> Vec<(&'static str, u64)> {
 /// Since the last call: the submissions [`prefold_next`] named, those not the first of the line, those of another queue than
 /// the one being done, and those with signals or met waits of their own queue before them (`VICTORY_STAGE_A_LOOKAHEAD`).
 #[cfg(windows)]
-pub(crate) fn named_taken() -> [u64; 4] {
+pub(crate) fn named_taken() -> [u64; 7] {
     behind::named_taken()
 }
 
@@ -531,6 +538,14 @@ pub(crate) fn deeper_next() -> Option<Vec<usize>> {
 #[cfg(windows)]
 pub(crate) fn deeper_next_entry() -> Option<(u64, Vec<usize>)> {
     behind::deeper_entry()
+}
+
+/// While our thread does an entry and [`prefold_next`] named a submission with the look ahead: the submission the lane does right
+/// after it (its number, its host lists and where its parts begin), taken along into and marked prepared, so that its lists are
+/// the ones it runs (`VICTORY_STAGE_A_WHOLE`).
+#[cfg(windows)]
+pub(crate) fn prefold_after_next() -> Option<(u64, Vec<usize>, Vec<usize>)> {
+    behind::prefold_after()
 }
 
 /// The host lists (addresses) of the submission that comes next after the one
@@ -558,6 +573,7 @@ pub(crate) fn behind_line(frames: f64) {
     if behind::on() {
         crate::list::thin::line(frames);
         behind::line(frames);
+        crate::crit::line_aside();
     }
 }
 
@@ -992,6 +1008,9 @@ extern "system" fn present(
     let _ = this;
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
+    // The title's frame as the thread that presents it sees it (`VICTORY_TITLE_STATS`).
+    #[cfg(windows)]
+    let _title_frame = crate::titlestat::present();
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
@@ -1101,12 +1120,15 @@ extern "system" fn present(
             .filter(|&over_res| base_res != Some(over_res))
             .and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
+        // (`VICTORY_FG_MARKERS`: the frame's simulation ends here, and the next one begins when the present returns.)
+        crate::streamline::title_sim_end(frame);
         behind::present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
             Shown { frame, resource },
         );
+        crate::streamline::title_sim_start(frame + 1);
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();

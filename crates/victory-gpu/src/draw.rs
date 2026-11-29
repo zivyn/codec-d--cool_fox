@@ -14,6 +14,7 @@ use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
 use crate::descriptor::View;
+use crate::descriptor::usage::Stage;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -49,6 +50,9 @@ struct TableGroup {
     skip: Vec<u32>,
     // The program reads this table as an overlay (`victory_shader::emit::USER_TABLE_OVERLAY`, `draw/overlay.rs`).
     overlay: bool,
+    // The program reads this table only at the entries it names (`HostShader::sparse`): a table made afresh for a
+    // call needs only those made (`VICTORY_SPARSE_TABLES`, `draw/sparse.rs`).
+    sparse: bool,
 }
 
 impl TablePlan {
@@ -76,6 +80,7 @@ impl TablePlan {
                 by_descriptor: Vec::new(),
                 dense: Vec::new(),
                 skip: Vec::new(),
+                sparse: false,
                 overlay: user_data
                     .iter()
                     .any(|w| w.slot == slot && w.root == RootType::Other(victory_shader::emit::USER_TABLE_OVERLAY)),
@@ -121,6 +126,15 @@ impl TablePlan {
         }
         Self { groups, direct }
     }
+
+    /// The groups of the root slots `slots` (`HostShader::sparse`) read only at the entries they name. Not a group
+    /// whose views are picked by an index from root state (`indexed`: the entries a call picks are not in the list).
+    pub(crate) fn with_sparse(mut self, slots: &[u8]) -> Self {
+        for group in &mut self.groups {
+            group.sparse = slots.contains(&group.slot) && group.indexed.is_empty();
+        }
+        self
+    }
 }
 
 /// No entry at a descriptor of [`TableGroup::dense`].
@@ -142,6 +156,17 @@ fn dense_of(by_descriptor: &[(u32, usize)]) -> Vec<u32> {
         dense[descriptor as usize] = entry as u32;
     }
     dense
+}
+
+/// How a table made afresh is made (`VICTORY_REMAKE_NAMED`): 0 every slot of its span (as the title's table has them), 1
+/// the tables that reach past the host's slots only the descriptors the program names, 2 every table so. Only for a
+/// program that reads the table by those descriptors alone (no index it computes, no overlay).
+fn remake_named() -> u8 {
+    crate::ab::live_value!("VICTORY_REMAKE_NAMED", u8, |text| match text {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
 }
 
 /// Whether a group answers `entry` from its dense table (`VICTORY_PLAN_DENSE`, on unless `=0`; the A/B flips it at any
@@ -171,6 +196,21 @@ impl TableGroup {
             };
         }
         self.entry(descriptor)
+    }
+
+    /// How many of the descriptors below `n` the group names.
+    fn named_below(&self, n: u32) -> u32 {
+        self.by_descriptor.iter().take_while(|d| d.0 < n).count() as u32
+    }
+
+    /// A hash of which descriptors below `n` the group names: a table made for the program that names these only
+    /// (`VICTORY_REMAKE_NAMED`) is found again by the key only for a program that names the same.
+    fn named_hash(&self, n: u32) -> u64 {
+        let mut h = RecordHash::default();
+        for &(d, _) in self.by_descriptor.iter().take_while(|d| d.0 < n) {
+            h.add([d, 0x5b1d_0002, 0]);
+        }
+        h.0
     }
 
     /// The highest slot of the title's heap this group's entries reach.
@@ -561,6 +601,9 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// The run of dynamic slots the list hands its tables out of (`VICTORY_DYNAMIC_CHUNK`); the run itself is in
+    /// `dynamic`.
+    chunk: chunk::Chunk,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -781,6 +824,7 @@ impl State {
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        self.chunk.clear();
         self.fresh_tables.clear();
         self.ready.clear();
         self.overlays.clear();
@@ -1318,6 +1362,8 @@ pub(crate) mod fold;
 pub(crate) mod fuse;
 pub(crate) mod ready;
 pub(crate) mod overlay;
+pub(crate) mod sparse;
+mod chunk;
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
@@ -1856,6 +1902,10 @@ impl State {
         }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == victory_shader::emit::USER_LOD_WINDOW {
+            // 1 in the frames the shaders that note the levels they sample at do (`crate::lodfeed`).
+            return crate::lodfeed::window_word();
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
@@ -2514,6 +2564,23 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_LOD_FEEDBACK {
+                    // Ours: where shaders note the levels of detail they sample at (`crate::lodfeed`). Until the
+                    // buffer is made no window is open and no shader writes it.
+                    if let Some(gpu) = crate::lodfeed::buffer_address()
+                        && self.root_changed(compute, param, 2, gpu)
+                    {
+                        // SAFETY: an open list; the buffer lives as long as the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty. A shader that leaves
                     // only the notes of a diagnostic (a loop cut, a meeting given up, values it
@@ -3400,6 +3467,8 @@ impl State {
         // Tiles taken back from levels the title let go and from cold
         // textures, for the hot ones that wait (`crate::priority`).
         crate::tiles::pass(crate::resource::headroom_lately());
+        // The window of the levels the shaders sample at moves along (`crate::lodfeed`).
+        crate::lodfeed::tick();
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -3498,6 +3567,12 @@ impl State {
         let (span, bytes_at_most) = match PASS_BUDGET.get() {
             Some((ms, bytes, _)) => {
                 (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
+            }
+            // The ordinary pass, and the backlog's, follow the frame time when `VICTORY_TEXTURE_PACE_MS` says so
+            // (`crate::pace`): a share of what they would have, by how slow the frames are.
+            None if !required => {
+                let (bytes, span) = crate::texpace::scaled(per_frame, span, crate::texpace::share(frame, crate::host::now_ms()));
+                (span, bytes)
             }
             None => (span, per_frame),
         };
@@ -3977,6 +4052,31 @@ impl State {
         }
     }
 
+    /// `VICTORY_EXPOSURE_BIAS` (`crate::exposure`): before the title's exposure pass draws, both limits of its exposure
+    /// value are moved by the bias, in the constants its pixel stage reads.
+    fn force_exposure(&self, p: &HostPipeline, bias: f32) {
+        let Some(stage) = p.stages.iter().find(|s| s.shader.stage == "pixel") else {
+            return;
+        };
+        for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table) {
+            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
+                continue;
+            };
+            let needs = crate::exposure::NEEDS;
+            if size >= needs && crate::texture::committed(address as *const u8, needs as usize) {
+                // SAFETY: the constants are committed title memory of at least NEEDS bytes.
+                if unsafe { crate::exposure::apply(address, bias) } {
+                    once!(bias, "VICTORY_EXPOSURE_BIAS: the limits of the title's exposure value are moved by the bias");
+                    return;
+                }
+            }
+        }
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
@@ -3993,7 +4093,7 @@ impl State {
         if crate::pipeline::is_bvh_skinning_skipped(self.pipeline as This) {
             return;
         }
-        // The hit shading while no structures are built (`VICTORY_RT_RESOLVE=0`): no hit to shade.
+        // The hit shading while no structures are built (the default; `VICTORY_RT_RESOLVE=1` runs it): no hit to shade.
         if crate::pipeline::is_resolve_idle(self.pipeline as This) {
             return;
         }
@@ -4570,16 +4670,18 @@ impl State {
         let memo = memo && u.kind == ResourceType::Srv;
         if memo
             && let Some(key) = host.mirror_known(index, handle)
-            && let Some(depth) = self.ready.hit(handle, key, &ready::Now::of(list), true)
+            && let Some(hit) = self.ready.hit(handle, key, &ready::Now::of(list), true)
         {
-            State::ready_depth(depth);
+            State::ready_depth(hit.depth);
             return;
         }
         // (Before the asks it stamps.)
         let world = crate::shadow::world();
         if let Some(view) = host.mirror(index, handle, true) {
             match memo.then(|| host.mirror_known(index, handle)).flatten() {
-                Some(key) => self.readable_noted(list, u, &view, (handle, key, world), true),
+                Some(key) => {
+                    self.readable_noted(list, u, &view, (handle, key, world), true);
+                }
                 None => readable(list, u.kind, &view, Some(u)),
             }
             // Up to date by this draw: not the texture pass's to make.
@@ -4643,11 +4745,21 @@ impl State {
             }
         }
         let memo = ready::on();
+        // The rule the list's notes hold by, and whether the textures a table's entries depend on are worked out
+        // (`VICTORY_EPOCH_TARGETED`; also for the census).
+        let targeted = crate::host::gens::targeted();
+        let want = ready::want_deps();
+        let timed = crate::descriptor::usage::profile().then(std::time::Instant::now);
+        let mut direct = 0u64;
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
+                direct += 1;
                 self.table_entry(list, &group.entries[e], compute, memo);
             }
+        }
+        if let Some(begun) = timed {
+            crate::descriptor::usage::in_place(begun.elapsed().as_nanos() as u64, direct);
         }
         let mut made = Few::default();
         for group in &plan.groups {
@@ -4668,7 +4780,7 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let _remade = selected_slot(&past, slot).then(|| host.usage().remake());
+            let mut remade = selected_slot(&past, slot).then(|| host.usage().remake());
             let mut selected: Vec<u32> = group
                 .indexed
                 .iter()
@@ -4716,16 +4828,43 @@ impl State {
                     overlay::Served::No => {}
                 }
             }
+            // A group the program reads only at the entries it names: a table made afresh holds only those
+            // (`VICTORY_SPARSE_TABLES`), and the entries it is known by are those.
+            let named_only = group.sparse && selected.is_empty() && sparse::on();
+            // Only the descriptors the program names are made when it reads the table by them alone (`VICTORY_REMAKE_NAMED`):
+            // a table made so is not the one a program that names others is given. A group the translator's note made
+            // sparse (`VICTORY_SPARSE_TABLES`) is made by that rule instead; the two compose by group.
+            let remake_only = !named_only
+                && !group.overlay
+                && selected.is_empty()
+                && group.indexed.is_empty()
+                && !overlaid
+                && match remake_named() {
+                    0 => false,
+                    1 => remade.is_some(),
+                    _ => true,
+                };
             // The table and what its entries hold (record words).
             let key = {
-                // SAFETY: the `n` descriptor slots of the table, in title memory.
-                let records = unsafe { RecordHash::of_table(table, n, lanes) };
+                let records = if named_only {
+                    // SAFETY: the named descriptors are among the `n` slots of the table, in title memory.
+                    unsafe { RecordHash::of_named(table, &group.by_descriptor) }
+                } else {
+                    // SAFETY: the `n` descriptor slots of the table, in title memory.
+                    unsafe { RecordHash::of_table(table, n, lanes) }
+                };
                 let mut skipped = RecordHash::default();
                 for &d in skip {
                     skipped.add([d, 0x5b1d_0001, 0]);
                 }
-                (table, n, records ^ skipped.0)
+                // (A table made sparse is not one a program that reads all of it may find.)
+                let named = if remake_only { group.named_hash(n) } else { 0 };
+                (table, if named_only { n | sparse::KEY } else { n }, records ^ skipped.0 ^ named)
             };
+            if let Some(r) = remade.as_mut() {
+                r.mark(Stage::Key);
+                r.made(n, group.named_below(n));
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
@@ -4733,17 +4872,24 @@ impl State {
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
-                if once
-                    && known.epoch == list.epoch()
-                    && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
-                {
-                    if *depth {
-                        TESTED_DEPTH.set((reader.3, true));
+                if once && let Some(&(_, depth)) = known.ready.iter().find(|(r, _)| *r == reader) {
+                    if list.gens().table_holds(&known.stamp, targeted) {
+                        if targeted {
+                            list.gens().table_kept(&known.stamp);
+                        }
+                        if depth {
+                            TESTED_DEPTH.set((reader.3, true));
+                        }
+                        self.ready.count(7, 1);
+                        made.push((slot, first * 32));
+                        if let Some(r) = remade.as_mut() {
+                            r.mark(Stage::Hit);
+                        }
+                        continue;
                     }
-                    self.ready.count(7, 1);
-                    made.push((slot, first * 32));
-                    continue;
+                    list.gens().table_lost(&known.stamp, targeted);
                 }
+                let mut deps = crate::host::gens::TableDeps::default();
                 self.ready.count(6, 1);
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
@@ -4756,18 +4902,22 @@ impl State {
                         && let Some(words) = crate::descriptor::record_at(handle)
                     {
                         let key = State::record_key(words);
-                        if let Some(depth) = self.ready.hit(handle, key, &ready::Now::of(list), false) {
-                            State::ready_depth(depth);
+                        if let Some(hit) = self.ready.hit(handle, key, &ready::Now::of(list), false) {
+                            State::ready_depth(hit.depth);
+                            deps.add(hit.deps);
                             continue;
                         }
                         let world = crate::shadow::world();
                         if let Some(view) = crate::descriptor::view(handle) {
-                            self.readable_noted(list, u, &view, (handle, key, world), false);
+                            deps.add(self.readable_noted(list, u, &view, (handle, key, world), false));
                         }
                         continue;
                     }
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view, Some(u));
+                        if want {
+                            deps.add(ready::view_deps(&view));
+                        }
                     }
                 }
                 for k in selected {
@@ -4784,37 +4934,54 @@ impl State {
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
-                    // (The epoch as it is now: what this changed itself it
-                    // need not do again.)
-                    let epoch = list.epoch();
-                    if known.epoch != epoch {
-                        known.epoch = epoch;
+                    // (The clocks as they are now: what this changed itself it need not do again. A note that
+                    // holds still also covers what this reader read.)
+                    let gens = list.gens();
+                    if !gens.table_holds(&known.stamp, targeted) {
+                        known.stamp = gens.table_stamp(want.then_some(&deps), targeted);
                         known.ready.clear();
+                    } else if want {
+                        gens.table_extend(&mut known.stamp, &deps);
                     }
                     if known.ready.len() < 16 {
                         known.ready.push((reader, depth));
                     }
                 }
                 made.push((slot, first * 32));
+                if let Some(r) = remade.as_mut() {
+                    r.mark(Stage::Hit);
+                }
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
+            let heap_id = std::ptr::from_ref(heap) as usize;
+            // A run for several tables while the heap has room to spare (`VICTORY_DYNAMIC_CHUNK`).
+            let run = if host.dynamic_roomy() { chunk::size() } else { 0 };
+            let Some((first, run_taken)) = self.chunk.take(heap_id, n, run, |k, settle| {
+                if !settle {
+                    return host.dynamic_run(k);
+                }
+                host.dynamic(k).or_else(|| {
+                    crate::host::settle_for_fence();
+                    host.dynamic(k)
+                })
             }) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
+            if let Some(r) = remade.as_mut() {
+                r.mark(Stage::Alloc);
+            }
             if crate::list::replay::on() {
                 crate::list::replay::table(key.0 ^ u64::from(key.1).rotate_left(48) ^ key.2.rotate_left(17));
             }
             self.ready.count(4, 1);
             self.ready.count(5, u64::from(n));
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            self.fresh_tables.insert(key, FreshTable { first, stamp: crate::host::gens::TableStamp::NEVER, ready: Vec::new() });
+            if let Some((run_first, slots)) = run_taken {
+                self.dynamic.push((heap_id, run_first, slots));
+            }
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -4850,13 +5017,35 @@ impl State {
                 selected: &selected,
                 dense,
             };
-            for k in 0..n {
-                overlay::fill_entry(&fill, k, first + k);
+            sparse::fresh(compute, n, group.by_descriptor.len(), group.sparse && selected.is_empty());
+            #[cfg(feature = "diagnostics")]
+            sparse::why(
+                group.has_cbv,
+                group.last_slot(heap, table).is_some_and(|i| i >= host.count()),
+                n,
+                group.by_descriptor.len(),
+                group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).count(),
+            );
+            if named_only {
+                for &(k, _) in &group.by_descriptor {
+                    overlay::fill_entry(&fill, k, first + k);
+                }
+                sparse::made(group.by_descriptor.len() as u64, u64::from(n));
+            } else {
+                for k in 0..n {
+                    if remake_only && group.entry_by(k, dense).is_none() {
+                        continue;
+                    }
+                    overlay::fill_entry(&fill, k, first + k);
+                }
             }
             crate::descriptor::host::copies_flush();
             crate::descriptor::host::copies_hold(false);
             if overlaid {
                 self.overlay_register(group, heap, table, first, n, skip.len());
+            }
+            if let Some(r) = remade.as_mut() {
+                r.mark(Stage::Fill);
             }
             made.push((slot, first * 32));
         }
@@ -4948,6 +5137,12 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if let Some(bias) = crate::exposure::bias()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.stages.iter().any(|s| s.shader.exposure)
+        {
+            self.force_exposure(p, bias);
+        }
         if crate::streamline::hudless_wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
@@ -5354,7 +5549,7 @@ impl State {
         if crate::pipeline::is_bvh_skinning_skipped(self.pipeline as This) {
             return true;
         }
-        // The hit shading while no structures are built (`VICTORY_RT_RESOLVE=0`): counted as run.
+        // The hit shading while no structures are built (the default; `VICTORY_RT_RESOLVE=1` runs it): counted as run.
         if crate::pipeline::is_resolve_idle(self.pipeline as This) {
             return true;
         }
@@ -5765,11 +5960,10 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
-    /// The list's epoch ([`HostList::epoch`]) at which all its entries that
+    /// The list's clocks ([`crate::host::gens`]) when all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
-    /// tested depth target) read were brought up to date, and whether that read the
-    /// tested depth target.
-    epoch: u64,
+    /// tested depth target) read were brought up to date, with the textures they depend on.
+    stamp: crate::host::gens::TableStamp,
     ready: Vec<((usize, usize, bool, usize), bool)>,
 }
 
@@ -5819,6 +6013,31 @@ impl RecordHash {
         // SAFETY: as the caller says.
         let record = |k: u32| unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
         RecordHash::lanes(n, record)
+    }
+
+    /// A hash of the records of the entries `named` (descriptor numbers, ascending) of the table at `table`: each
+    /// record apart, with its entry number mixed in, added up, so that two tables of the same address and size are
+    /// told apart by the named entries alone, and a program that names others does not find this one's hash.
+    ///
+    /// # Safety
+    /// The records of the named entries are readable.
+    unsafe fn of_named(table: u64, named: &[(u32, usize)]) -> u64 {
+        const POSITION: u64 = 0x9e37_79b9_7f4a_7c15;
+        let fold = |x: u64, y: u64| {
+            let p = u128::from(x) * u128::from(y);
+            p as u64 ^ (p >> 64) as u64
+        };
+        let mut total = 0u64;
+        for &(k, _) in named {
+            // SAFETY: as the caller says.
+            let [a, b, c] = unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
+            let words = u64::from(a) << 32 | u64::from(b);
+            total = total.wrapping_add(fold(
+                words ^ u64::from(k).wrapping_mul(POSITION) ^ 0x2d35_8dcc_aa6c_78a5,
+                0x8bb8_4b93_962e_acc9 ^ u64::from(c),
+            ));
+        }
+        fold(total ^ (named.len() as u64).wrapping_mul(POSITION) ^ 0x6a09_e667_f3bc_c909, 0x4d5a_2da5_1de1_aa47)
     }
 
     /// The lane hash of `n` records, `record(k)` the one at `k`.
@@ -6384,6 +6603,71 @@ mod tests {
         assert!(plan.groups[0].skip.is_empty());
     }
 
+    /// `HostShader::sparse` names root slots: the groups of those slots are sparse, but not one whose views a call
+    /// picks by an index from root state.
+    #[test]
+    fn the_translators_sparse_slots_make_groups_sparse() {
+        use victory_shader::native::{ResourceType, RootType, UsedResource};
+        use victory_shader::resource::RootIndexedView;
+        let used = |kind, table_offset_dwords, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot,
+        };
+        let declared = [used(ResourceType::Srv, 0, 1), used(ResourceType::Cbv, 8, 1), used(ResourceType::Srv, 0, 2), used(ResourceType::Srv, 0, 4)];
+        let plan = super::TablePlan::new(&declared, &[], &[], &[]);
+        assert!(plan.groups.iter().all(|g| !g.sparse), "none without the translator's note");
+        let plan = super::TablePlan::new(&declared, &[], &[], &[]).with_sparse(&[1, 4, 9]);
+        let sparse: Vec<(u8, bool)> = plan.groups.iter().map(|g| (g.slot, g.sparse)).collect();
+        assert_eq!(sparse, [(1, true), (2, false), (4, true)]);
+        // A group whose entries a call picks by an index is not made sparse, whatever the translator says.
+        let indexed = [RootIndexedView { table_slot: 4, constant_slot: 0, constant_dword: 0, byte_offset: 0, shift: 5 }];
+        let plan = super::TablePlan::new(&declared, &indexed, &[], &[]).with_sparse(&[1, 4]);
+        let sparse: Vec<(u8, bool)> = plan.groups.iter().map(|g| (g.slot, g.sparse)).collect();
+        assert_eq!(sparse, [(1, true), (2, false), (4, false)]);
+    }
+
+    /// `VICTORY_REMAKE_NAMED`: the descriptors a group names below the table's span are counted and hashed by which they
+    /// are, so a table made for one program's names is not found again for a program with other names, whatever order
+    /// it declares them in or whatever the table holds.
+    #[test]
+    fn a_table_made_for_named_descriptors_is_told_from_one_made_for_others() {
+        use victory_shader::native::{ResourceType, RootType, UsedResource};
+        let used = |table_offset_dwords| UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 3,
+        };
+        let plan_of = |descriptors: &[u32]| {
+            let declared: Vec<UsedResource> = descriptors.iter().map(|d| used(d * 8)).collect();
+            super::TablePlan::new(&declared, &[], &[], &[])
+        };
+        let a = plan_of(&[0, 2, 5]);
+        let a_again = plan_of(&[5, 0, 2]);
+        let b = plan_of(&[0, 3, 5]);
+        let wide = plan_of(&[0, 2, 5, 9]);
+        let (a, a_again, b, wide) = (&a.groups[0], &a_again.groups[0], &b.groups[0], &wide.groups[0]);
+        assert_eq!(a.named_hash(6), a_again.named_hash(6), "the order they are declared in does not matter");
+        assert_ne!(a.named_hash(6), b.named_hash(6), "descriptor 2 against 3");
+        assert_ne!(a.named_hash(6), wide.named_hash(10), "one more named");
+        assert_eq!(a.named_hash(6), wide.named_hash(6), "descriptor 9 lies past a table of 6");
+        assert_eq!((a.named_below(6), wide.named_below(6), wide.named_below(10), wide.named_below(1)), (3, 3, 4, 1));
+        // The entries a table made so has are exactly the named ones.
+        let made: Vec<u32> = (0..6).filter(|&k| b.entry_by(k, true).is_some()).collect();
+        assert_eq!(made, [0, 3, 5]);
+        assert_eq!(made, (0..6).filter(|&k| b.entry_by(k, false).is_some()).collect::<Vec<_>>());
+    }
+
     /// `VICTORY_PLAN_DENSE`: the dense table gives the entry the search gives, for every descriptor a group has and
     /// every one it has not, and a group with descriptors far out keeps the search.
     #[test]
@@ -6530,6 +6814,48 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+
+    /// `VICTORY_SPARSE_TABLES`: a sparse table is known by the records of the entries its program names, with their
+    /// entry numbers: a record changed in an entry nobody reads is the same table, one changed in a named entry (or
+    /// the same records at other entries) is another.
+    #[test]
+    fn the_named_hash_ignores_the_entries_nobody_reads() {
+        // A table of 12 entries (32 bytes each, 12 bytes of them the record).
+        let mut table = vec![[0u32; 8]; 12];
+        for (k, e) in table.iter_mut().enumerate() {
+            *e = [k as u32 * 3 + 1, k as u32 ^ 0x55, k as u32 * 0x9e37, 7, 7, 7, 7, 7];
+        }
+        let named = |ks: &[u32]| ks.iter().map(|&k| (k, 0usize)).collect::<Vec<_>>();
+        let of = |table: &Vec<[u32; 8]>, ks: &[(u32, usize)]| {
+            // SAFETY: the named entries are in `table`.
+            unsafe { RecordHash::of_named(table.as_ptr() as u64, ks) }
+        };
+        let ks = named(&[1, 4, 9]);
+        let base = of(&table, &ks);
+        // An entry nobody reads, in its record or beyond it: the same table.
+        for k in [0usize, 2, 3, 5, 8, 10, 11] {
+            let mut other = table.clone();
+            other[k][0] ^= 0xdead;
+            other[k][2] ^= 1;
+            assert_eq!(of(&other, &ks), base, "entry {k}");
+        }
+        // A named entry, in any of the three words of its record: another.
+        let mut seen = std::collections::HashSet::new();
+        assert!(seen.insert(base));
+        for k in [1usize, 4, 9] {
+            for word in 0..3 {
+                let mut other = table.clone();
+                other[k][word] ^= 0x4000_0001;
+                assert!(seen.insert(of(&other, &ks)), "entry {k}, word {word}");
+            }
+        }
+        // The same records at other entries (the entry number counts), and another set of entries.
+        let mut moved = table.clone();
+        moved.swap(1, 4);
+        assert_ne!(of(&moved, &ks), base);
+        assert_ne!(of(&table, &named(&[1, 4, 10])), base);
+        assert_ne!(of(&table, &named(&[1, 4])), base);
     }
 
     /// `VICTORY_KEY_LANES`: the table's hash by lanes tells tables apart as the chain does (the numbers differ, what

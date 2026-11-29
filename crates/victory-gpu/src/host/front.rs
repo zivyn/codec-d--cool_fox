@@ -102,8 +102,18 @@
 //!     value) or a present before it on its queue still names nothing: the lane would stand at it for as long as the card
 //!     or the CPU takes, and a younger submission of another queue would go first; and a wait that a signal ahead is to
 //!     meet is not met by it when the signal goes (the fence is set behind the flights in the air, `late_signal`), so the
-//!     order cannot be told either. What stands before it in the line on other queues is waits, signals and presents
-//!     only (it is the oldest submission): nothing there writes the memory its lists read, so it is no hazard to the work.
+//!     order cannot be told either. What stands before it in the line on other queues is waits and signals only (it is
+//!     the oldest submission): nothing there writes the memory its lists read, so it is no hazard to the work. **A present of
+//!     any queue before it names nothing** (STAGE7): the present's own submission to the host (`Host::present_planes`, the copy
+//!     to the back buffer, [`Host::execute_own`]) goes through [`Host::submit`], takes the next number and calls [`take`] with
+//!     its own list, so a submission numbered before it would be given the numbers out of the lane's order (`bury` and
+//!     `FINISHED` free what is retired by number) and the present would stop the process at [`take`]; that submission
+//!     offers the one after it when it is done, from its own `card_before` (counted: "named while the lane did a present").
+//!     **`VICTORY_STAGE_A_PICK`** names the submission the lane does next when the oldest is held by a wait that is not met:
+//!     see [`crate::queue::pick`].
+//! 14. **The sweep (`VICTORY_STAGE_A_SWEEP_DUE`).** The lane settles every flight in the air once in 1.5 s (`prepare::sweep_due`);
+//!     a submission it settles for is not prepared beside the send ([`sweep_only_when_due`]). Before, every submission was
+//!     declined for it whenever it came (`late_free_present()` alone), so stage A was never done in the game.
 //!
 //! What is not done on the thread: the snapshots, the declarations of picked ranges, the
 //! take (they are stage B), and the submissions that wait for flights unless a bit says wait or the plan is made.
@@ -133,6 +143,37 @@ fn why_off() -> Option<&'static str> {
         Some("VICTORY_PENDING_FLIGHT is not 1")
     } else if !crate::watch::once() {
         Some("VICTORY_ASK_ONCE=0")
+    } else {
+        None
+    }
+}
+
+/// Whether stage A declines a submission for the lane's own sweep ([`prepare::sweep_due`]) only when the sweep is due, and the
+/// lane leaves a due sweep to the next submission when stage A prepared this one (`VICTORY_STAGE_A_SWEEP_DUE`, on unless
+/// it is `0`; live in the in-process A/B as `VICTORY_AB=10,VICTORY_STAGE_A_SWEEP_DUE=0`, whose arm B is the old rule: arm A, the variable unset, is on).
+///
+/// The old rule declined every submission while the present is sent ahead (the default with the relay): the sweep it stands
+/// for comes once in 1.5 s. Stage A asked for ~0.1 submissions a frame and every one of them was given back for it
+/// (`ALL-ARCH2R-a`, `L6-SCR-b`: "0.17 the present's own sweep"), so no stage A had ever been done in the game.
+pub(super) fn sweep_only_when_due() -> bool {
+    crate::ab::live_value!("VICTORY_STAGE_A_SWEEP_DUE", bool, crate::ab::unless_zero)
+}
+
+/// What decides, without the entry or the thread, that the thread would give any submission back now (checked by [`offer`]; the
+/// thread decides the same again, as the line may have moved).
+fn cheap_decline() -> Option<&'static str> {
+    if late_free_present() && (!sweep_only_when_due() || prepare::sweep_due()) {
+        Some("the present's own sweep")
+    } else if !late() || !relay_exact() {
+        Some("the relay is not on as this needs")
+    } else if !refresh_front() {
+        Some("refreshes are not made ahead of the steps")
+    } else if split_blocked() != 0 {
+        Some("submissions are cut where they wait")
+    } else if upcheck::on() {
+        Some("the check of copies runs between submissions")
+    } else if !flying() {
+        Some("nothing in the air: the thread of submissions sweeps")
     } else {
         None
     }
@@ -172,6 +213,9 @@ struct Asked {
     parts: Vec<usize>,
     /// The entry after it (its number and lists), named when `VICTORY_STAGE_A_DEEP` or `VICTORY_STAGE_A_FRONT2` is on.
     deeper: Option<(u64, Vec<usize>)>,
+    /// Where the parts of that entry begin, when it was named marked prepared (`VICTORY_STAGE_A_WHOLE`): the second thread
+    /// may do all of its stage A.
+    deeper_parts: Option<Vec<usize>>,
     /// What the second thread did for this entry while the one before was prepared (`VICTORY_STAGE_A_FRONT2`).
     cert: Option<front2::Cert>,
 }
@@ -302,6 +346,13 @@ pub(super) struct Declined {
     kinds: Vec<&'static str>,
 }
 
+impl Declined {
+    /// Why, for the counts of the thread that asked.
+    pub(super) fn why(&self) -> &str {
+        &self.why
+    }
+}
+
 impl From<&'static str> for Declined {
     fn from(why: &'static str) -> Declined {
         Declined { why: why.to_string(), need: 0, kinds: Vec::new() }
@@ -357,6 +408,13 @@ pub(super) fn offer() -> bool {
         not_offered("the first half of a cut submission is being sent");
         return false;
     }
+    // What the thread would only find out after it woke, the refreshes of the entry would be made by it (the lane waits for them
+    // at its join), and the entry given back: decided here, before anything is named or asked, so that the offer costs nothing
+    // and the refreshes begin as they do without stage A (the caller offers them to the thread of the refreshes).
+    if let Some(why) = cheap_decline() {
+        not_offered(why);
+        return false;
+    }
     let Some((entry, lists, parts)) = crate::queue::prefold_next() else {
         // (Why is counted by the line: `crate::queue::no_next_taken`.)
         not_offered("no submission is next in the line");
@@ -366,8 +424,39 @@ pub(super) fn offer() -> bool {
         not_offered("the next submission holds no lists");
         return false;
     }
-    // (The entry after the next, named now: when the thread runs, the line may have moved on.)
-    let deeper = if relax::deep() || front2::on() { crate::queue::deeper_next_entry() } else { None };
+    // A step that no bit lets through (tiles given to a texture, a closure): the thread would give the entry back for it.
+    {
+        // SAFETY: as in `Host::front_with`: the entry is named and prepared, and the lists do not move until the lane takes it.
+        let mut seen = relax::Seen::default();
+        for &at in &lists {
+            seen.steps(unsafe { &*(at as *const HostList) }.deferred().copies.iter());
+        }
+        if let Some(why) = seen.hard {
+            not_offered(why);
+            return false;
+        }
+    }
+    // Done whole already, by the second thread, beside the submission before it (`VICTORY_STAGE_A_WHOLE`): nothing is asked of
+    // this thread; the lane takes what was done when its turn comes ([`take`]).
+    if whole::named(entry, &lists, &parts) {
+        OFFERED_EVER.store(true, Ordering::Release);
+        LANE.with(|l| l.set(true));
+        HOLD.set(true);
+        STATS[OFFERS].fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    // (The entry after the next, named now: when the thread runs, the line may have moved on. With `VICTORY_STAGE_A_WHOLE` it
+    // is named marked prepared, so that its lists are the ones it runs.)
+    let (deeper, deeper_parts) = if whole::on() {
+        match crate::queue::prefold_after_next() {
+            Some((number, lists, parts)) => (Some((number, lists)), Some(parts)),
+            None => (crate::queue::deeper_next_entry(), None),
+        }
+    } else if relax::deep() || front2::on() {
+        (crate::queue::deeper_next_entry(), None)
+    } else {
+        (None, None)
+    };
     if relax::deep() {
         STATS[if deeper.is_some() { DEEP_ASKED } else { DEEP_NONE }].fetch_add(1, Ordering::Relaxed);
     }
@@ -377,7 +466,7 @@ pub(super) fn offer() -> bool {
     OFFERED_EVER.store(true, Ordering::Release);
     LANE.with(|l| l.set(true));
     HOLD.set(true);
-    match GATE.offer(Asked { entry, lists, parts, deeper, cert }) {
+    match GATE.offer(Asked { entry, lists, parts, deeper, deeper_parts, cert }) {
         Ok(()) => {
             STATS[OFFERS].fetch_add(1, Ordering::Relaxed);
             true
@@ -409,10 +498,13 @@ pub(super) fn take(runs: &[&HostList], parts: &[usize]) -> Option<Front> {
     if !OFFERED_EVER.load(Ordering::Acquire) {
         return None;
     }
-    let front = DONE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    HOLD.set(false);
-    let front = front?;
     let at: Vec<usize> = runs.iter().map(|&run| std::ptr::from_ref::<HostList>(run) as usize).collect();
+    let front = DONE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // (Nothing of `victory-front`'s: this may be the entry the second thread did whole.)
+    let front = front.or_else(|| whole::take(&at, parts));
+    // (Threads that make a number of their own stay held back while an entry that has its number is not taken.)
+    HOLD.set(whole::pending());
+    let front = front?;
     if !same(&front, &at, parts) {
         fail(format_args!(
             "stage A prepared {} lists in {} parts and the submission to run has {} in {} (their steps are done and cannot be undone)",
@@ -429,6 +521,15 @@ pub(super) fn take(runs: &[&HostList], parts: &[usize]) -> Option<Front> {
 impl Front {
     pub(super) fn number(&self) -> u64 {
         self.number
+    }
+
+    /// The lists it was done for (addresses, in order) and where their parts begin.
+    pub(super) fn lists(&self) -> &[usize] {
+        &self.lists
+    }
+
+    pub(super) fn parts(&self) -> &[usize] {
+        &self.parts
     }
 
     pub(super) fn into_placed(self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)> {
@@ -519,6 +620,14 @@ impl Host {
     /// [`Host::submit`] makes of a submission that waits for nothing ([`self`]'s third and fourth points), or a
     /// reason why it is not done, given before any step is.
     fn front(&self, asked: &Asked) -> Result<Front, Declined> {
+        self.front_with(asked, None)
+    }
+
+    /// [`Host::front`], for the entry after the next with the whole of its stage A done beside the submission before
+    /// (`beside`, `VICTORY_STAGE_A_WHOLE`): the same steps in the same order, but where the submission before would make this
+    /// one wait, plan for the card or wait for flights, it is given back (before any step), and the number is taken only if
+    /// nothing was numbered since the submission before took its own.
+    fn front_with(&self, asked: &Asked, beside: Option<&whole::Ctx>) -> Result<Front, Declined> {
         // SAFETY: the entry is the first of the line and nothing takes it, or changes what it holds, before the
         // thread of submissions has called [`join`] (`Host::execute_parts` begins with it): the host lists do not move.
         let runs: Vec<&HostList> = asked.lists.iter().map(|&at| unsafe { &*(at as *const HostList) }).collect();
@@ -530,6 +639,17 @@ impl Host {
         }
         if let Some(why) = seen.hard {
             return Err(Declined { why: format!("a step that no bit lets through: {why}"), need: 0, kinds: Vec::new() });
+        }
+        // Beside the submission before it, the whole of the stage: what that one does and what this one does must leave each
+        // other alone (a footprint of each, by grain: `whole::Foot::conflicts`), and the asking must be one that stands beside
+        // another's.
+        if let Some(beside) = beside {
+            if !crate::watch::once() || !ask_tokens() {
+                return Err("the asking is not one that stands beside another (VICTORY_ASK_TOKENS)".into());
+            }
+            if let Some(why) = beside.refuse(&whole::Foot::of(&runs)) {
+                return Err(why.into());
+            }
         }
         if !late() || !relay_exact() || !pending_flights() {
             return Err("the relay is not on as this needs".into());
@@ -547,7 +667,9 @@ impl Host {
         if !flying() {
             return Err("nothing in the air: the thread of submissions sweeps".into());
         }
-        if late_free_present() {
+        // (The lane's sweep settles every flight in the air, once in 1.5 s: a submission it settles for is not prepared
+        // beside the send. It declined every submission, whenever it was, before `VICTORY_STAGE_A_SWEEP_DUE`.)
+        if late_free_present() && (!sweep_only_when_due() || prepare::sweep_due()) {
             return Err("the present's own sweep".into());
         }
         if card_steps::cut_for(&runs).is_some() {
@@ -573,6 +695,11 @@ impl Host {
                 let blocked = blocked_by(&written, &runs, false).is_some();
                 let copied = card_steps::copied_read(&copies, &runs);
                 let mut waiting = blocked || copied;
+                if waiting && beside.is_some() {
+                    // (What the thread of the next would plan for the card or wait for: with the submission before still to be
+                    // prepared, neither can be told yet.)
+                    return Err("it reads what flights write".into());
+                }
                 if blocked && !copied && seen.need & !bits == 0 && plan::on() {
                     if aside_wanted {
                         let ranges = ask_spans(&runs, lean_steps());
@@ -690,6 +817,10 @@ impl Host {
         // submissions settles, or with bit 16 the thread waits for the flights that declared them, as `settle_stale`
         // does (three times at most: what is left after that waits as before).
         let mut stale = stale_under_flights(lists);
+        if !stale.is_empty() && beside.is_some() {
+            end(&mut asking);
+            return Err("title bytes under flights' writes wait for them".into());
+        }
         if !stale.is_empty() {
             need |= relax::WAIT_STALE;
             if bits & relax::WAIT_STALE == 0 || card_steps::stage() == 0 {
@@ -747,9 +878,25 @@ impl Host {
             planned.chosen.commit();
         }
         // Nothing is declined from here on: the submission has its number, and its steps are done.
-        let previous = STARTED.fetch_add(1, Ordering::AcqRel);
+        let previous = match beside {
+            // (Numbered right after the submission before it, or not at all: nothing is done yet that cannot be given back.)
+            Some(beside) => match STARTED.compare_exchange(beside.after, beside.after + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(previous) => previous,
+                Err(_) => {
+                    end(&mut asking);
+                    return Err("a number was taken after the submission before its own".into());
+                }
+            },
+            None => STARTED.fetch_add(1, Ordering::AcqRel),
+        };
         let number = previous + 1;
         crate::shadow::preparing(number);
+        if beside.is_some() {
+            // (The second thread has its number: the lane need not wait for it at the submission before, and the threads that
+            // make a number of their own wait until the lane has taken this entry, as for the one before it.)
+            whole::committed(asked.entry, &asked.lists, &asked.parts);
+            HOLD.set(true);
+        }
         // The certificate was made for the number before this one: if another submission took one in between (a thread
         // that waited for its number gave up waiting), nothing is taken as done, and the refreshes are made after all (the
         // asking left out ranges only; what the refresh needs it asks itself).
@@ -766,7 +913,9 @@ impl Host {
         if let Some((entry, next)) = &asked.deeper {
             if front2::on() {
                 let plan_held = ahead.as_ref().map(|planned| front2::Held::of(&[planned.chosen.list()])).unwrap_or_default();
-                front2::offer(&asked.lists, plan_held, (*entry, next.as_slice()), number);
+                // (With the whole of its stage A for the second thread when the submission being prepared plans nothing for the card.)
+                let parts = asked.deeper_parts.as_deref().filter(|_| ahead.is_none());
+                front2::offer(&asked.lists, plan_held, (*entry, next.as_slice()), number, parts);
             } else if relax::deep() {
                 prefetch::offer_deep(lists, next);
             }
@@ -795,6 +944,16 @@ impl Host {
     }
 }
 
+/// The whole stage A of the entry (its number, lists and parts) after the one being prepared, on the second thread
+/// (`VICTORY_STAGE_A_WHOLE`, [`whole`]): what [`Host::front`] makes of it beside that one, or why it is not done (before any step).
+pub(super) fn whole_stage(entry: u64, lists: Vec<usize>, parts: Vec<usize>, beside: &whole::Ctx) -> Result<Front, Declined> {
+    let asked = Asked { entry, lists, parts, deeper: None, deeper_parts: None, cert: None };
+    match host() {
+        Some(host) => host.front_with(&asked, Some(beside)),
+        None => Err("no host".into()),
+    }
+}
+
 /// For the frame-rate line.
 pub(super) fn frame_line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64).collect();
@@ -817,12 +976,16 @@ pub(super) fn frame_line(frames: f64) {
         by_count(no_next)
     );
     tracing::info!(
-        "stage A of the next submission, who was named (VICTORY_STAGE_A_LOOKAHEAD={}), per frame: {:.2} named, of them {:.2} not the first of the line, {:.2} of another queue than the one being done, {:.2} past signals or met waits of their own queue",
+        "stage A of the next submission, who was named (VICTORY_STAGE_A_LOOKAHEAD={}), per frame: {:.2} named, of them {:.2} not the first of the line, {:.2} of another queue than the one being done, {:.2} past signals or met waits of their own queue, {:.2} named while the lane did a present (from the present's own submission to the host), {:.2} named past an older submission that is held (VICTORY_STAGE_A_PICK={}), {:.2} times the pick would have named one with it off",
         u8::from(crate::queue::lookahead()),
         named[0] as f64 / frames,
         named[1] as f64 / frames,
         named[2] as f64 / frames,
-        named[3] as f64 / frames
+        named[3] as f64 / frames,
+        named[4] as f64 / frames,
+        named[5] as f64 / frames,
+        u8::from(crate::queue::pick()),
+        named[6] as f64 / frames
     );
     let mut why = why;
     why.sort_by_key(|w| std::cmp::Reverse(w.1));

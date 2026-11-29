@@ -294,6 +294,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
+    word(&mut out, s.sparse.len() as u32);
+    out.extend(&s.sparse);
     out
 }
 
@@ -367,6 +369,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         bindless.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let sparse = r.list()?;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -378,6 +381,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         bindless,
+        sparse,
     })
 }
 
@@ -413,6 +417,7 @@ mod tests {
                 shift: 5,
             }],
             bindless: vec![(1, 8), (1, 16)],
+            sparse: vec![0, 1],
         }
     }
 

@@ -1,0 +1,421 @@
+//! The cold start: what the pipeline workers do differently while a start compiles more than it loads
+//! (an empty cache, a new driver: the library is keyed by driver), and what the user is told meanwhile
+//! (`VICTORY_COLD_START`, on; `=0` turns all of this off).
+//!
+//! A start on a library that has the pipelines loads them in milliseconds, and the queue never has
+//! more than a few dozen waiting: none of this applies to it. A start that must compile has ~700
+//! compute programs and ~1,700 graphics and mesh pipelines to make (the ray-tracing resolves are left
+//! out while there is no structure builder, `make::resolve_choice`), each 0.5 s to a few seconds of the
+//! driver. What it costs is the work divided by the workers, and everything that keeps a worker idle
+//! is lost time: the title's recording thread asks for a pipeline only when it reaches the draw and
+//! waits for it before it reads the next call (a chain of one worker), and the processors the title
+//! leaves idle while it stands still. So, while the process is compiling more than loading:
+//!
+//! - a bind asks for its pipeline at once (`VICTORY_PIPELINE_AHEAD`, automatic here: `=1` always,
+//!   `=0` never), so all a list binds are in the queue before the first of them is waited for;
+//! - the extra workers (`VICTORY_PIPELINE_WIDE`, automatic here: `=0` none) make pipelines whenever
+//!   more are queued than the general workers can take, not only while a thread waits for a compute
+//!   pipeline: a title that is stopped on its compiles has no frame to keep a core for;
+//! - the user is told that it is working: a line in the log every 15 s (done of known, a rate, the
+//!   time left), the same in the window's caption and, with the panel, a line there.
+//!
+//! The frame's wait budget (`budget`) is untouched: a frame never waits more than its window for
+//! pipelines, and a draw or dispatch whose pipeline is not made when the window is over is dropped
+//! while the pipeline stays queued (it is asked for before it is dropped, so every pipeline a frame
+//! meets is queued by the end of that frame whatever it waited).
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use super::library::{LOADED, MADE};
+
+/// Whether the cold-start behaviour is on (`VICTORY_COLD_START=0` turns it off).
+pub(super) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COLD_START").is_none_or(|v| v != "0"))
+}
+
+/// What a switch of three states says: `Some(true)` when it is named and not off, `Some(false)` for `0` or
+/// `false`, `None` when it is unset or empty (the automatic behaviour).
+pub(super) fn forced(text: Option<&str>) -> Option<bool> {
+    let text = text?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(!(text == "0" || text.eq_ignore_ascii_case("false")))
+}
+
+/// A switch of three states, read once from the environment.
+pub(super) fn forced_by(name: &str) -> Option<bool> {
+    forced(std::env::var(name).ok().as_deref())
+}
+
+/// Whether a process that made (compiled) `made` pipelines and loaded `loaded` from the library is
+/// compiling more than it loads: a start on a library that has what the title asks for loads eight or
+/// more for each one it compiles. Nothing has been made or loaded at the start: it counts as cold
+/// until eight loads say otherwise.
+pub(super) fn compiling_more_than_loading(made: u64, loaded: u64) -> bool {
+    made.saturating_mul(8).saturating_add(8) > loaded
+}
+
+/// [`compiling_more_than_loading`] for this process, with the switch on.
+pub(super) fn cold() -> bool {
+    enabled()
+        && compiling_more_than_loading(MADE.load(Ordering::Relaxed), LOADED.load(Ordering::Relaxed))
+}
+
+/// Whether a bind asks for its pipeline: when the switch says so, else while the start is cold.
+pub(super) fn asks_at_the_bind(forced: Option<bool>, cold: bool) -> bool {
+    forced.unwrap_or(cold)
+}
+
+/// Whether the extra workers exist at all: unless `VICTORY_PIPELINE_WIDE=0` (or the cold-start behaviour is off,
+/// where `=1` still asks for them as before).
+pub(super) fn extra_workers_wanted(forced: Option<bool>) -> bool {
+    forced.unwrap_or_else(enabled)
+}
+
+/// Whether an extra worker takes the next pipeline: a thread waits for a compute pipeline (as before), or the
+/// start is cold and more pipelines are queued than the `general` workers can take.
+pub(super) fn extra_may_take(waiters: u64, cold: bool, queued: u64, general: u64) -> bool {
+    waiters > 0 || (cold && queued > general)
+}
+
+/// Fewer pipelines queued than this are not a batch worth saying anything about.
+const BATCH: u64 = 8;
+/// How long a batch has run before the first line, and between lines.
+const FIRST_SAY: Duration = Duration::from_secs(10);
+const EVERY: Duration = Duration::from_secs(15);
+/// The span the rate is taken over.
+const RATE_SPAN: Duration = Duration::from_secs(60);
+
+/// How the work of a batch stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Progress {
+    /// Pipelines ready (made here or loaded from the library) since the start.
+    pub(super) done: u64,
+    /// Pipelines queued and not made.
+    pub(super) queued: u64,
+    /// Pipelines made a minute lately (`None` before there is a span to tell it from).
+    pub(super) per_minute: Option<u64>,
+}
+
+impl Progress {
+    /// What is known of the work: what is ready and what is queued (the title keeps asking, so the total grows).
+    pub(super) fn known(&self) -> u64 {
+        self.done + self.queued
+    }
+
+    /// How long the queued pipelines take at the rate there is.
+    pub(super) fn left(&self) -> Option<Duration> {
+        let rate = self.per_minute.filter(|&r| r > 0)?;
+        Some(Duration::from_secs_f64(
+            self.queued as f64 * 60.0 / rate as f64,
+        ))
+    }
+}
+
+/// A time left as the user reads it.
+pub(super) fn minutes_text(left: Duration) -> String {
+    let secs = left.as_secs();
+    match secs {
+        0..=44 => "under a minute".to_owned(),
+        45..=5399 => {
+            let m = secs.div_ceil(60);
+            format!("about {m} min")
+        }
+        _ => format!("about {:.1} h", secs as f64 / 3600.0),
+    }
+}
+
+/// The log line.
+pub(super) fn log_text(p: &Progress) -> String {
+    let rate = p
+        .per_minute
+        .map_or(String::new(), |r| format!(", {r} a minute"));
+    let left = p.left().map_or(String::new(), |l| {
+        format!(", {} left for what is queued so far", minutes_text(l))
+    });
+    format!(
+        "compiling the game's shaders: {} of {} pipelines ready{rate}{left} (the first start with a new driver or an empty cache takes minutes; the game runs on meanwhile and the picture fills in)",
+        p.done,
+        p.known()
+    )
+}
+
+/// The panel's line and, after "COMPILING", the window's caption: what the user needs, short, in the panel's
+/// alphabet (capitals, digits, space, `.` `/` `-`).
+pub(super) fn short_text(p: &Progress) -> String {
+    let left = p.left().map_or(String::new(), |l| match l.as_secs() {
+        0..=44 => " - UNDER 1 MIN".to_owned(),
+        s => format!(" - ABOUT {} MIN", s.div_ceil(60)),
+    });
+    format!("SHADERS {}/{}{left}", p.done, p.known())
+}
+
+/// The meter of a batch: marks of (ms, ready) over [`RATE_SPAN`], and when it began and last spoke.
+pub(super) struct Meter {
+    marks: VecDeque<(u64, u64)>,
+    began_ms: Option<u64>,
+    said_ms: Option<u64>,
+}
+
+impl Meter {
+    pub(super) const fn new() -> Meter {
+        Meter {
+            marks: VecDeque::new(),
+            began_ms: None,
+            said_ms: None,
+        }
+    }
+
+    /// At `now_ms`, `done` pipelines are ready and `queued` wait. Returns the progress, and whether to say it.
+    pub(super) fn tick(&mut self, now_ms: u64, done: u64, queued: u64) -> (Option<Progress>, bool) {
+        if queued == 0 {
+            *self = Meter::new();
+            return (None, false);
+        }
+        let began = *self.began_ms.get_or_insert(now_ms);
+        self.marks.push_back((now_ms, done));
+        let span = RATE_SPAN.as_millis() as u64;
+        while self
+            .marks
+            .front()
+            .is_some_and(|&(at, _)| now_ms.saturating_sub(at) > span)
+        {
+            self.marks.pop_front();
+        }
+        let per_minute = self.marks.front().and_then(|&(at, ready)| {
+            let ms = now_ms.saturating_sub(at);
+            // At least 5 s apart, and something made in them.
+            (ms >= 5_000 && done > ready).then(|| (done - ready) * 60_000 / ms)
+        });
+        let progress = Progress {
+            done,
+            queued,
+            per_minute,
+        };
+        if queued < BATCH {
+            return (Some(progress), false);
+        }
+        let ran = now_ms.saturating_sub(began);
+        let due = ran >= FIRST_SAY.as_millis() as u64
+            && self
+                .said_ms
+                .is_none_or(|at| now_ms.saturating_sub(at) >= EVERY.as_millis() as u64);
+        if due {
+            self.said_ms = Some(now_ms);
+        }
+        (Some(progress), due)
+    }
+}
+
+static METER: Mutex<Meter> = Mutex::new(Meter::new());
+/// What the last tick found, for the caption and the panel: `[done, queued, per minute + 1 (0: none)]`.
+static LATEST: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// When the meter last ticked (ms since the pipelines' epoch, plus one).
+static TICKED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// A worker finished a pipeline: ticks the meter at most once a second and says its line when it is due.
+pub(super) fn note_progress(now_ms: u64, queued: u64) {
+    let last = TICKED_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < 1000
+        || TICKED_MS
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let done = MADE.load(Ordering::Relaxed) + LOADED.load(Ordering::Relaxed);
+    let (progress, say) = METER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .tick(now_ms, done, queued);
+    match progress {
+        Some(p) => {
+            LATEST[0].store(p.done, Ordering::Relaxed);
+            LATEST[1].store(p.queued, Ordering::Relaxed);
+            LATEST[2].store(p.per_minute.map_or(0, |r| r + 1), Ordering::Relaxed);
+            if say {
+                tracing::info!("{}", log_text(&p));
+            }
+        }
+        None => LATEST[1].store(0, Ordering::Relaxed),
+    }
+}
+
+/// What the user is shown while a batch is being made (`None` when little is queued).
+pub(crate) fn shown(queued: u64) -> Option<String> {
+    if queued < BATCH {
+        return None;
+    }
+    let done = MADE.load(Ordering::Relaxed) + LOADED.load(Ordering::Relaxed);
+    let per_minute = LATEST[2].load(Ordering::Relaxed).checked_sub(1);
+    Some(short_text(&Progress {
+        done,
+        queued,
+        per_minute,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_switch_of_three_states_is_automatic_when_not_named() {
+        assert_eq!(forced(None), None);
+        assert_eq!(forced(Some("")), None);
+        assert_eq!(forced(Some(" ")), None);
+        assert_eq!(forced(Some("1")), Some(true));
+        assert_eq!(forced(Some("on")), Some(true));
+        assert_eq!(forced(Some("0")), Some(false));
+        assert_eq!(forced(Some("False")), Some(false));
+    }
+
+    #[test]
+    fn a_start_is_cold_until_the_library_serves_it() {
+        // Nothing yet: cold, until eight loads without a compile say otherwise.
+        assert!(compiling_more_than_loading(0, 0));
+        assert!(compiling_more_than_loading(0, 7));
+        assert!(!compiling_more_than_loading(0, 8));
+        // A warm start that compiles a few: 84 made, 2,018 loaded.
+        assert!(!compiling_more_than_loading(84, 2018));
+        assert!(!compiling_more_than_loading(10, 2018));
+        // A cold one: 1,000 made, nothing loaded; half and half.
+        assert!(compiling_more_than_loading(1000, 0));
+        assert!(compiling_more_than_loading(500, 500));
+        assert!(compiling_more_than_loading(u64::MAX, 0));
+    }
+
+    #[test]
+    fn the_binds_ask_when_cold_unless_the_switch_says_otherwise() {
+        assert!(asks_at_the_bind(None, true));
+        assert!(!asks_at_the_bind(None, false));
+        assert!(asks_at_the_bind(Some(true), false));
+        assert!(!asks_at_the_bind(Some(false), true));
+    }
+
+    #[test]
+    fn the_extra_workers_exist_unless_refused_and_work_when_the_queue_is_deeper_than_the_general_ones()
+     {
+        assert!(extra_workers_wanted(Some(true)));
+        assert!(!extra_workers_wanted(Some(false)));
+        // A thread waits for a compute pipeline: as before.
+        assert!(extra_may_take(1, false, 0, 8));
+        // Cold, 9 queued for 8 general workers: one is left for an extra one; 8 are not.
+        assert!(extra_may_take(0, true, 9, 8));
+        assert!(!extra_may_take(0, true, 8, 8));
+        // Not cold, nobody waits: they sleep.
+        assert!(!extra_may_take(0, false, 1000, 8));
+    }
+
+    #[test]
+    fn the_time_left_is_said_the_way_a_person_reads_it() {
+        assert_eq!(minutes_text(Duration::from_secs(10)), "under a minute");
+        assert_eq!(minutes_text(Duration::from_secs(60)), "about 1 min");
+        assert_eq!(minutes_text(Duration::from_secs(61)), "about 2 min");
+        assert_eq!(minutes_text(Duration::from_secs(600)), "about 10 min");
+        assert_eq!(minutes_text(Duration::from_secs(7200)), "about 2.0 h");
+    }
+
+    #[test]
+    fn the_progress_has_n_of_m_and_a_time_left_from_the_rate() {
+        let p = Progress {
+            done: 412,
+            queued: 718,
+            per_minute: Some(180),
+        };
+        assert_eq!(p.known(), 1130);
+        // 718 queued at 180 a minute: four minutes.
+        assert_eq!(p.left().map(|l| l.as_secs()), Some(239));
+        let text = log_text(&p);
+        assert!(text.contains("412 of 1130 pipelines ready"), "{text}");
+        assert!(text.contains("180 a minute"), "{text}");
+        assert!(text.contains("about 4 min left"), "{text}");
+        // The caption and the panel's line use the panel's alphabet.
+        let short = short_text(&p);
+        assert_eq!(short, "SHADERS 412/1130 - ABOUT 4 MIN");
+        assert!(
+            short
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b" ./-".contains(&b))
+        );
+        assert!(short.len() <= 40, "the panel has 40 columns");
+        let big = Progress {
+            done: 12345,
+            queued: 12345,
+            per_minute: Some(1),
+        };
+        assert!(short_text(&big).len() <= 40, "{}", short_text(&big));
+        // Without a rate there is no time to say.
+        let none = Progress {
+            done: 0,
+            queued: 20,
+            per_minute: None,
+        };
+        assert_eq!(none.left(), None);
+        assert_eq!(short_text(&none), "SHADERS 0/20");
+        assert_eq!(
+            Progress {
+                done: 5,
+                queued: 5,
+                per_minute: Some(0)
+            }
+            .left(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_meter_says_nothing_for_a_small_batch_and_speaks_every_fifteen_seconds_after_ten() {
+        let mut m = Meter::new();
+        // Seven queued: shown, never said.
+        let (p, say) = m.tick(1_000, 0, 7);
+        assert!(p.is_some() && !say);
+        let (_, say) = m.tick(60_000, 100, 7);
+        assert!(!say);
+        // A real batch: the first line after ten seconds, then every fifteen.
+        let mut m = Meter::new();
+        let mut said = Vec::new();
+        for s in 0..=60u64 {
+            let (_, say) = m.tick(s * 1000, s * 3, 500 - s * 3);
+            if say {
+                said.push(s);
+            }
+        }
+        assert_eq!(said, vec![10, 25, 40, 55]);
+        // The queue ran dry: the next batch begins again.
+        let (p, say) = m.tick(61_000, 190, 0);
+        assert!(p.is_none() && !say);
+        let (_, say) = m.tick(62_000, 190, 50);
+        assert!(!say, "ten seconds have not passed in the new batch");
+    }
+
+    #[test]
+    fn the_rate_is_what_was_made_over_the_last_minute() {
+        let mut m = Meter::new();
+        // 2 a second for 30 s.
+        let mut last = None;
+        for s in 0..=30u64 {
+            last = m.tick(s * 1000, s * 2, 1000).0;
+        }
+        assert_eq!(last.unwrap().per_minute, Some(120));
+        // Too short a span says no rate: one second in.
+        let mut m = Meter::new();
+        assert_eq!(m.tick(0, 0, 100).0.unwrap().per_minute, None);
+        assert_eq!(m.tick(1000, 3, 100).0.unwrap().per_minute, None);
+        // Nothing made in the span: no rate, so no time left (a compile that takes minutes).
+        let mut m = Meter::new();
+        m.tick(0, 5, 100);
+        assert_eq!(m.tick(20_000, 5, 100).0.unwrap().per_minute, None);
+        // The window forgets: 100 made in the first seconds and nothing for two minutes is no rate.
+        let mut m = Meter::new();
+        m.tick(0, 0, 500);
+        m.tick(5_000, 100, 400);
+        let late = m.tick(130_000, 100, 400).0.unwrap();
+        assert_eq!(late.per_minute, None);
+    }
+}

@@ -123,6 +123,12 @@ impl Title {
     pub fn saves(&self) -> PathBuf {
         self.storage.with_file_name("saves")
     }
+
+    /// Where screenshots go: next to persistent local storage, under the
+    /// data directory, never the system drive.
+    pub fn screenshots(&self) -> PathBuf {
+        self.storage.with_file_name("screenshots")
+    }
 }
 
 /// The trimmed text of one element: comments inside it are skipped, not
@@ -217,6 +223,9 @@ fn tag_end(text: &str) -> Option<usize> {
 static TITLE: Mutex<Option<Title>> = Mutex::new(None);
 
 pub fn set_title(title: Title) {
+    if !title.storage.as_os_str().is_empty() {
+        victory_gpu::screenshot::set_folder(title.screenshots());
+    }
     *TITLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(title);
 }
 

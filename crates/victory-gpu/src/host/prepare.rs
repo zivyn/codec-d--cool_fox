@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// How many milliseconds after the last sweep a submission behind flights stops everything to make another
+/// (`VICTORY_SWEEP_FORCE_MS`, 1500 if not set; live in the A/B). With the present sent ahead there is always something in the
+/// air, so the sweep of memory nothing names any more is made by settling every flight first: the lane stands for the card
+/// to finish what it was given (a wait of 30 to 100 ms), then does the sweep (40 to 80 ms in the world, run G35-1) with
+/// nothing queued, and the card stands idle through it. Once a second and a half that is ~3 ms of every frame; a longer
+/// time makes it rarer, and a sweep made when nothing is in the air anyway (the `!behind` branch, at most once a second) is
+/// not delayed by it. Memory is let go of later by as much (`VICTORY_SWEEP=0` still keeps everything).
+fn sweep_force_ms() -> u64 {
+    crate::ab::live_value!("VICTORY_SWEEP_FORCE_MS", u64, force_of)
+}
+
+/// [`sweep_force_ms`] as the text of the variable says (none: 1500; at least 100).
+fn force_of(text: Option<&str>) -> u64 {
+    text.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1500).max(100)
+}
+
+/// When (`now_ms`) the sweep that lets idle host objects go last ran.
+static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the sweep is due: a submission behind flights, with the present sent ahead ([`late_free_present`]), settles them
+/// for it once in [`sweep_force_ms`] (nothing else brings a moment with nothing in the air).
+pub(super) fn sweep_due() -> bool {
+    now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_force_ms()
+}
+
 impl Host {
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
@@ -20,11 +45,12 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        let _phase = crate::crit::phase(crate::crit::p::EXEC);
         late_threads();
         // The thread of stage A is done with the submission before any decision is made about it (and the one that
         // asks and refreshes the entry after it: every copy is the lane's again).
         front::join();
-        front2::join();
+        front2::join_for(&order.iter().map(|&i| std::ptr::from_ref::<HostList>(lists[i].host()) as usize).collect::<Vec<usize>>());
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             card_steps::cut_for(&runs)
@@ -74,6 +100,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        let mut phase = crate::crit::phase(crate::crit::p::NOTE);
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
@@ -120,6 +147,7 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
+        phase.next(crate::crit::p::LAND);
         if land_aside() && HELPER_UP.load(Ordering::Acquire) {
             // The thread that settles flights gives the landed lists back, as it does when it is asked to look
             // at what is in the air: it resets nearly all of them already (1,025 of 1,263 in a timeline).
@@ -142,6 +170,7 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        let _phase = crate::crit::phase(crate::crit::p::NOTE);
         {
             let mut line = line();
             let pending = sent.pending.take();
@@ -203,6 +232,7 @@ impl Host {
             relay_wait(why, |line| line.line.is_empty() && !line.settling);
             return;
         }
+        let _phase = crate::crit::phase(crate::crit::p::SETTLE);
         let was_working = working(true);
         let _settling = crate::timeline::span("settling flights");
         let mut counted = false;
@@ -391,6 +421,7 @@ impl Host {
         // (A submission that is waited for takes its number after the one stage A prepared has taken its own: it gets
         // the lock when stage A is not asked for.)
         let mut stage = crate::timeline::span("submit: the submission lock");
+        let mut phase = crate::crit::phase(crate::crit::p::LOCK);
         let lock = || {
             waits::acquire(
                 waits::Wait::SubmitLock,
@@ -420,7 +451,7 @@ impl Host {
             // (The thread of stage A first: what it offered to the thread of the refreshes, beside its steps
             // [`relax::deep`], is offered while it works, and is there to be waited for after it is done.)
             front::join();
-            front2::join();
+            front2::join_for(&runs.iter().map(|&run| std::ptr::from_ref::<HostList>(run) as usize).collect::<Vec<usize>>());
             prefetch::join();
             front::take(runs, parts)
         } else {
@@ -460,6 +491,7 @@ impl Host {
             }
         }
         stage.next("submit: steps given to the card");
+        phase.next(crate::crit::p::PLAN);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -467,6 +499,10 @@ impl Host {
         // Which queue the submission goes to (`VICTORY_ASYNC_COMPUTE=2`): lists of the compute type to the compute queue,
         // the others to the host's; with it on everything is joined to the host's fence by the sequencer ([`lanes`]).
         let mut route = lanes::Route::begin(self, runs, *submitted + 1);
+        if route.is_some() {
+            // (The route's own calls on the host queue go behind the sends the ordered thread has been given.)
+            sendq::barrier();
+        }
         let on_compute = route.as_ref().is_some_and(|r| r.compute());
         // The steps given to the card: the thread of stage A planned them with the rest of the stage and the plan stands
         // (`VICTORY_STAGE_A_PLAN`: checked against the line, which must not have had a submission registered since), or they
@@ -495,6 +531,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
+        phase.next(crate::crit::p::FLIGHTS);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
@@ -534,21 +571,25 @@ impl Host {
         };
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
         stage.next("submit: the sweep");
+        phase.next(crate::crit::p::SWEEP);
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+        } else if late_free_present() && sweep_due() && !(staged_number.is_some() && front::sweep_only_when_due()) {
             // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
+            // with nothing in the air: one is made for the sweep. (Not for a submission stage A prepared: its asking,
+            // refreshes and steps read title memory under the flights in the air, and settling them now would land
+            // theirs under what it did. Stage A declined every submission for the sweep before it was due
+            // ([`front::Host::front_with`]); one that came due while it worked is left for the next submission, which
+            // stage A declines.)
             flights_waited = true;
             self.settle(&mut submitted, WHY_SYNC);
             if upcheck::on() {
@@ -559,6 +600,7 @@ impl Host {
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
+        phase.next(crate::crit::p::GATHER);
         let this_submission = match staged_number {
             Some(number) => number,
             None => STARTED.fetch_add(1, Ordering::AcqRel) + 1,
@@ -576,6 +618,9 @@ impl Host {
         // What each of `lists` is (`VICTORY_CARD_SPANS=2`, [`spans::lap`]).
         #[cfg(feature = "diagnostics")]
         let mut kinds: Vec<u8> = Vec::with_capacity(2 * runs.len() + 3);
+        // The same, which list it is among those seen ([`spans::label_of`]; 0 for ours).
+        #[cfg(feature = "diagnostics")]
+        let mut labels: Vec<u32> = Vec::with_capacity(2 * runs.len() + 3);
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut batch = Batch::new(lean_steps());
@@ -637,6 +682,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            phase.next(crate::crit::p::ASK);
             match aside.take() {
                 Some(offered) => {
                     // The asking made beside the planning is over (a drop of the holder waits for it).
@@ -656,6 +702,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
+            phase.next(crate::crit::p::STALE);
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
@@ -682,6 +729,7 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
+        phase.next(crate::crit::p::AHEAD);
         // (The records of the pass go with what is ahead by number of copy: they are used together or not at all.)
         // (Not with stage A: its thread does the front refreshes.)
         let front_pass = staged_number.is_none() && pass.is_some() && refresh_front() && !refresh_sizing() && !refresh_check();
@@ -696,6 +744,7 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        phase.next(crate::crit::p::STEPS);
         // With the summaries of the lists' steps [`onepass`]: the steps the card's plan takes, for each list in order (a
         // cursor over them, not a look in a table for each fill and copy).
         let takes: Option<Vec<Vec<usize>>> = (front_pass && own.is_some()).then(|| own.as_ref().map(|own| own.by_list(runs)).unwrap_or_default());
@@ -715,7 +764,10 @@ impl Host {
             if let Some(prelude) = list.prelude(&mut hand) {
                 lists.push(Some(prelude));
                 #[cfg(feature = "diagnostics")]
-                kinds.push(spans::lap::PRELUDE);
+                {
+                    kinds.push(spans::lap::PRELUDE);
+                    labels.push(0);
+                }
             }
             lists.push(list.list.cast().ok());
             #[cfg(feature = "diagnostics")]
@@ -726,6 +778,8 @@ impl Host {
             } else {
                 spans::lap::TITLE
             });
+            #[cfg(feature = "diagnostics")]
+            labels.push(if spans::laps_wanted() { list.with_pipeline_names(spans::label_of) } else { 0 });
         }
         if let Some(route) = route.as_mut() {
             route.hand(hand);
@@ -734,6 +788,7 @@ impl Host {
         // (The holds the pass took on the copies are let go; what is ahead stays with the batch to its end.)
         drop(pass.take());
         stage.next("submit: the last refreshes");
+        phase.next(crate::crit::p::FLUSH);
         batch.flush();
         match asking.take() {
             Some(standing) => crate::watch::end_standing(standing),
@@ -742,6 +797,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
+        phase.next(crate::crit::p::SNAP);
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -759,8 +815,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(3);
         stage.next("submit: waiting for the refreshes begun before the steps");
+        phase.next(crate::crit::p::EARLY);
         prefetch::join_early();
         stage.next("submit: copies in the card's memory");
+        phase.next(crate::crit::p::CARD);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -849,11 +907,15 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
             #[cfg(feature = "diagnostics")]
-            kinds.push(spans::lap::CHECK);
+            {
+                kinds.push(spans::lap::CHECK);
+                labels.push(0);
+            }
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
+        phase.next(crate::crit::p::HEAPS);
         waits::timed(waits::Wait::Heaps, || drop(heaps_synced));
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -862,6 +924,7 @@ impl Host {
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
+        phase.next(crate::crit::p::SEND);
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
@@ -871,6 +934,8 @@ impl Host {
             lists.push(Some(behind));
             kinds.insert(0, spans::lap::OTHER);
             kinds.push(spans::lap::OTHER);
+            labels.insert(0, 0);
+            labels.push(0);
             firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
@@ -893,13 +958,15 @@ impl Host {
                 lists.push(Some(behind));
                 kinds.insert(0, spans::lap::FRONT);
                 kinds.push(spans::lap::BEHIND);
+                labels.insert(0, 0);
+                labels.push(0);
                 firsts.iter_mut().for_each(|first| *first += 1);
                 stamped = !on_compute;
             }
             // A stamp behind each list (`VICTORY_CARD_SPANS=2`).
             #[cfg(feature = "diagnostics")]
             if !on_compute {
-                self.lap_lists(&mut lists, &mut firsts, &kinds, &parts);
+                self.lap_lists(&mut lists, &mut firsts, &kinds, &labels, &parts);
             }
             // (`VICTORY_ONE_CALL=1`: one call of `ExecuteCommandLists` for the whole submission, not one for each of the parts it
             // joins: the card cannot idle between two calls of one submission, and the queue is given less calls.)
@@ -911,36 +978,84 @@ impl Host {
             // (`VICTORY_CARD_GAPS=1`: when the CPU was in the calls that gave the card this work.)
             #[cfg(feature = "diagnostics")]
             let entered = if stamped && spans::gaps_on() { crate::timeline::ticks() } else { 0 };
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                if let Some(route) = route.as_mut() {
-                    route.waits(self);
+            // The calls that give the card this submission (the lists in parts, the signal of its number, the card's clock, the
+            // note that the card is kept awake) are made by the ordered thread of `sendq` when it is on, and the lane goes on
+            // to register the flight with the number it took; a submission over lanes keeps its route and is made here.
+            if route.is_none() && sendq::on() {
+                let queue = self.queue.clone();
+                let fence = self.fence.clone();
+                let value = *submitted;
+                let clock = !on_compute;
+                #[cfg(feature = "diagnostics")]
+                let sync = if entered != 0 {
+                    card.as_ref().and_then(|c| c.stamps.map(|slot| (c.sync_call.0, c.sync_call.1, slot, c.sync_call.2)))
+                } else {
+                    None
+                };
+                sendq::send(Box::new(move || {
+                    // SAFETY: closed lists; the fence is ours. (sendq: the sender's own calls, in the order given)
+                    let signalled = unsafe {
+                        let mut from = 0;
+                        for to in cuts.into_iter().chain([lists.len()]) {
+                            queue.ExecuteCommandLists(&lists[from..to]);
+                            from = to;
+                        }
+                        queue.Signal(&fence, value)
+                    };
+                    let Some(host) = host() else {
+                        fail(format_args!("the host went away with a submission to send"));
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    if entered != 0 {
+                        host.span_called(entered, crate::timeline::ticks(), sync);
+                    }
+                    awake::sent(&host.device);
+                    #[cfg(feature = "diagnostics")]
+                    crate::timeline::sent(sending, value, stamp);
+                    if clock {
+                        host.card_sent();
+                    }
+                    if let Err(e) = signalled {
+                        fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+                    }
+                }));
+                stage.next("submit: noting what is in the air");
+                phase.next(crate::crit::p::NOTE);
+            } else {
+                // Behind every send given to the thread before (a flip of the switch, or a submission over lanes).
+                sendq::barrier();
+                // SAFETY: closed lists; the fence is ours.
+                let signalled = unsafe {
+                    if let Some(route) = route.as_mut() {
+                        route.waits(self);
+                    }
+                    let queue = route.as_ref().map_or(&self.queue, |r| r.queue(self));
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
+                    match route.as_mut() {
+                        Some(route) => route.signal(self, *submitted),
+                        None => self.queue.Signal(&self.fence, *submitted),
+                    }
+                };
+                #[cfg(feature = "diagnostics")]
+                if entered != 0 {
+                    let sync = card.as_ref().and_then(|c| c.stamps.map(|slot| (c.sync_call.0, c.sync_call.1, slot, c.sync_call.2)));
+                    self.span_called(entered, crate::timeline::ticks(), sync);
                 }
-                let queue = route.as_ref().map_or(&self.queue, |r| r.queue(self));
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                awake::sent(&self.device);
+                #[cfg(feature = "diagnostics")]
+                crate::timeline::sent(sending, *submitted, stamp);
+                if !on_compute {
+                    self.card_sent();
                 }
-                match route.as_mut() {
-                    Some(route) => route.signal(self, *submitted),
-                    None => self.queue.Signal(&self.fence, *submitted),
+                stage.next("submit: noting what is in the air");
+                phase.next(crate::crit::p::NOTE);
+                if let Err(e) = signalled {
+                    fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
                 }
-            };
-            #[cfg(feature = "diagnostics")]
-            if entered != 0 {
-                let sync = card.as_ref().and_then(|c| c.stamps.map(|slot| (c.sync_call.0, c.sync_call.1, slot, c.sync_call.2)));
-                self.span_called(entered, crate::timeline::ticks(), sync);
-            }
-            awake::sent(&self.device);
-            #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp);
-            if !on_compute {
-                self.card_sent();
-            }
-            stage.next("submit: noting what is in the air");
-            if let Err(e) = signalled {
-                fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             #[cfg(feature = "diagnostics")]
             split.part(5);
@@ -980,6 +1095,8 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        // (A submission that is waited for: behind the sends the ordered thread has been given.)
+        sendq::barrier();
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -1020,7 +1137,10 @@ impl Host {
             if timing() {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
+                let slow = runs[i].slowest(frequency, usize::MAX);
+                // (The list's commands added up, by the pipelines it binds: to put beside the laps of an untimed run.)
+                spans::timed_list(runs[i].with_pipeline_names(spans::label_of), slow.iter().map(|(ms, _)| *ms).sum());
+                for (ms, op) in slow {
                     crate::copystat::command_took(&op, ms, runs[i].queue_kind());
                 }
             }
@@ -1272,5 +1392,18 @@ impl Host {
             }
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    #[test]
+    fn the_forced_sweep_waits_1500_ms_unless_told_otherwise_and_never_less_than_100() {
+        assert_eq!(super::force_of(None), 1500);
+        assert_eq!(super::force_of(Some("6000")), 6000);
+        assert_eq!(super::force_of(Some(" 250 ")), 250);
+        assert_eq!(super::force_of(Some("5")), 100);
+        assert_eq!(super::force_of(Some("soon")), 1500);
+        assert_eq!(super::force_of(Some("")), 1500);
     }
 }

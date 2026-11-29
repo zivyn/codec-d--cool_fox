@@ -7,6 +7,7 @@
 
 use std::ffi::{c_char, c_void};
 
+use super::census;
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL, E_INVALIDARG};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
@@ -66,6 +67,7 @@ static LICENSE_CALL: u8 = 0;
 static GAME_LICENSE: u8 = 0;
 
 fn offline(block: *mut AsyncBlock, what: &str) -> HRESULT {
+    census::note("store", what);
     tracing::info!(what, "store call: offline");
     xasync::finished(block, (&raw const FAILED).cast(), NETWORK_ERROR)
 }
@@ -97,6 +99,7 @@ extern "system" fn entitled_products_async(
     _per_page: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    census::note("store", "entitled products");
     xasync::finished_with(
         block,
         (&raw const QUERY_CALL).cast(),
@@ -139,6 +142,14 @@ extern "system" fn license_for_package_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
+    census::note(
+        "store",
+        if ours {
+            "licence of our package"
+        } else {
+            "licence of another package"
+        },
+    );
     license_for(ours, block)
 }
 /// The user owns no durables: their licences are not valid.
@@ -148,6 +159,7 @@ extern "system" fn license_for_durables_async(
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    census::note("store", "durable licence");
     tracing::debug!(
         store_id = text(store_id).unwrap_or_default(),
         "durable not owned"
@@ -195,6 +207,7 @@ fn game_license() -> GameLicense {
 }
 
 extern "system" fn game_license_async(_: This, _: Handle, block: *mut AsyncBlock) -> HRESULT {
+    census::note("store", "game licence");
     let license = xasync::bytes(game_license());
     xasync::finished_with(block, (&raw const GAME_LICENSE).cast(), Ok(license))
 }
@@ -254,6 +267,81 @@ extern "system" fn array_status(
     _: u32,
     _: *mut c_void,
 ) -> HRESULT {
+    xasync::XAsyncGetStatus(block, false)
+}
+
+/// Marks the add-on licence calls on a block.
+static ADDONS: u8 = 0;
+
+/// The user owns no add-ons: the licence list is empty (the game's own
+/// licence is not an add-on).
+extern "system" fn add_on_licenses_async(_: This, _: Handle, block: *mut AsyncBlock) -> HRESULT {
+    census::note("store", "add-on licences");
+    xasync::finished_with(block, (&raw const ADDONS).cast(), Ok(Vec::new()))
+}
+extern "system" fn add_on_licenses_count(
+    _: This,
+    block: *mut AsyncBlock,
+    out: *mut u32,
+) -> HRESULT {
+    let hr = xasync::XAsyncGetStatus(block, false);
+    if hr < 0 {
+        return hr;
+    }
+    put(out, 0)
+}
+extern "system" fn add_on_licenses_result(
+    _: This,
+    block: *mut AsyncBlock,
+    _count: u32,
+    _out: *mut c_void,
+) -> HRESULT {
+    xasync::XAsyncGetStatus(block, false)
+}
+
+/// Whether a licence could be had needs the store service.
+extern "system" fn can_acquire_async(
+    _: This,
+    _: Handle,
+    _id: *const c_char,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    offline(block, "can acquire a licence")
+}
+extern "system" fn can_acquire_result(
+    _: This,
+    block: *mut AsyncBlock,
+    _out: *mut c_void,
+) -> HRESULT {
+    xasync::XAsyncGetStatus(block, false)
+}
+/// The game's own product page data comes from the catalog.
+extern "system" fn product_for_game_async(_: This, _: Handle, block: *mut AsyncBlock) -> HRESULT {
+    offline(block, "product of the game")
+}
+extern "system" fn product_for_package_async(
+    _: This,
+    _: Handle,
+    _kinds: u32,
+    _package: *const c_char,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    offline(block, "product of a package")
+}
+extern "system" fn rate_and_review_async(_: This, _: Handle, block: *mut AsyncBlock) -> HRESULT {
+    offline(block, "rate and review")
+}
+extern "system" fn download_updates_async(
+    _: This,
+    _: Handle,
+    _ids: *const *const c_char,
+    _count: usize,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    offline(block, "download updates")
+}
+/// The result of any of those calls: they all fail.
+extern "system" fn failed_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncGetStatus(block, false)
 }
 
@@ -345,10 +433,10 @@ static VTABLE: Methods<77> = Methods([
     missing::<8> as *const (),               // 0x40
     entitled_products_async as *const (),    // 0x48
     query_result as *const (),               // 0x50
-    missing::<11> as *const (),              // 0x58 product for the game
-    missing::<12> as *const (),              // 0x60
-    missing::<13> as *const (),              // 0x68 product for a package
-    missing::<14> as *const (),              // 0x70
+    product_for_game_async as *const (),     // 0x58
+    query_result as *const (),               // 0x60
+    product_for_package_async as *const (),  // 0x68
+    query_result as *const (),               // 0x70
     enumerate_products as *const (),         // 0x78
     has_more_pages as *const (),             // 0x80
     next_page_async as *const (),            // 0x88
@@ -358,15 +446,15 @@ static VTABLE: Methods<77> = Methods([
     license_result as *const (),             // 0xa8
     is_license_valid as *const (),           // 0xb0
     close as *const (),                      // 0xb8 a licence
-    missing::<24> as *const (),              // 0xc0 can acquire for store id
-    missing::<25> as *const (),              // 0xc8
-    missing::<26> as *const (),              // 0xd0 can acquire for package
-    missing::<27> as *const (),              // 0xd8
+    can_acquire_async as *const (),          // 0xc0 for a store id
+    can_acquire_result as *const (),         // 0xc8
+    can_acquire_async as *const (),          // 0xd0 for a package
+    can_acquire_result as *const (),         // 0xd8
     game_license_async as *const (),         // 0xe0
     game_license_result as *const (),        // 0xe8
-    missing::<30> as *const (),              // 0xf0 add-on licences
-    missing::<31> as *const (),              // 0xf8
-    missing::<32> as *const (),              // 0x100
+    add_on_licenses_async as *const (),      // 0xf0
+    add_on_licenses_count as *const (),      // 0xf8
+    add_on_licenses_result as *const (),     // 0x100
     consumable_balance_async as *const (),   // 0x108
     count_status as *const (),               // 0x110
     report_fulfillment_async as *const (),   // 0x118
@@ -385,15 +473,15 @@ static VTABLE: Methods<77> = Methods([
     missing::<48> as *const (),              // 0x180
     purchase_ui_async as *const (),          // 0x188
     status as *const (),                     // 0x190
-    missing::<51> as *const (),              // 0x198 rate and review
-    missing::<52> as *const (),              // 0x1a0
+    rate_and_review_async as *const (),      // 0x198
+    can_acquire_result as *const (),         // 0x1a0
     redeem_ui_async as *const (),            // 0x1a8
     status as *const (),                     // 0x1b0
     updates_async as *const (),              // 0x1b8
     count_status as *const (),               // 0x1c0
     array_status as *const (),               // 0x1c8
-    missing::<58> as *const (),              // 0x1d0 download updates
-    missing::<59> as *const (),              // 0x1d8
+    download_updates_async as *const (),     // 0x1d0
+    failed_result as *const (),              // 0x1d8
     install_async as *const (),              // 0x1e0 updates
     status as *const (),                     // 0x1e8
     install_async as *const (),              // 0x1f0 packages by store id
@@ -615,5 +703,97 @@ mod tests {
             query(&OBJECT, c"9NOTINSTALLED".as_ptr(), 33, id.as_mut_ptr()),
             E_INVALIDARG
         );
+    }
+
+    /// The user owns no add-ons: the list is empty and the calls succeed,
+    /// so a title that checks for downloadable content finds none and goes on.
+    #[test]
+    fn add_on_licences_are_an_empty_success() {
+        let this: This = &OBJECT;
+        type Begin = extern "system" fn(This, Handle, *mut AsyncBlock) -> HRESULT;
+        type Count = extern "system" fn(This, *mut AsyncBlock, *mut u32) -> HRESULT;
+        type List = extern "system" fn(This, *mut AsyncBlock, u32, *mut c_void) -> HRESULT;
+        let mut b = block();
+        assert_eq!(
+            method::<Begin>(&OBJECT, 0xf0)(this, handle(&CONTEXT), &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+        let mut count = 7u32;
+        assert_eq!(
+            method::<Count>(&OBJECT, 0xf8)(this, &mut b, &mut count),
+            S_OK
+        );
+        assert_eq!(count, 0);
+        assert_eq!(
+            method::<List>(&OBJECT, 0x100)(this, &mut b, 0, std::ptr::null_mut()),
+            S_OK
+        );
+        // The game's own licence is still active and not an add-on.
+        assert!(game_license().is_active);
+    }
+
+    /// What needs the store service completes with the network error from
+    /// the call itself, never by returning "not implemented" and leaving
+    /// the title waiting for a completion that does not come.
+    #[test]
+    fn catalog_and_acquire_calls_fail_offline_through_their_blocks() {
+        let this: This = &OBJECT;
+        type OneId = extern "system" fn(This, Handle, *const c_char, *mut AsyncBlock) -> HRESULT;
+        type Context = extern "system" fn(This, Handle, *mut AsyncBlock) -> HRESULT;
+        type Package =
+            extern "system" fn(This, Handle, u32, *const c_char, *mut AsyncBlock) -> HRESULT;
+        type Ids = extern "system" fn(
+            This,
+            Handle,
+            *const *const c_char,
+            usize,
+            *mut AsyncBlock,
+        ) -> HRESULT;
+        type ResultFn = extern "system" fn(This, *mut AsyncBlock, *mut c_void) -> HRESULT;
+        let done = |hr: HRESULT, b: &mut AsyncBlock, result_slot: usize| {
+            assert_eq!(hr, S_OK);
+            assert_eq!(xasync::XAsyncGetStatus(b, true), NETWORK_ERROR);
+            let out = std::ptr::null_mut();
+            assert_eq!(
+                method::<ResultFn>(&OBJECT, result_slot)(this, b, out),
+                NETWORK_ERROR,
+                "slot {result_slot:#x}"
+            );
+        };
+        let (mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) =
+            (block(), block(), block(), block(), block(), block());
+        let ctx = handle(&CONTEXT);
+        done(
+            method::<Context>(&OBJECT, 0x58)(this, ctx, &mut b1),
+            &mut b1,
+            0x60,
+        );
+        done(
+            method::<Package>(&OBJECT, 0x68)(this, ctx, 1, c"pkg".as_ptr(), &mut b2),
+            &mut b2,
+            0x70,
+        );
+        done(
+            method::<OneId>(&OBJECT, 0xc0)(this, ctx, c"9DUMMY".as_ptr(), &mut b3),
+            &mut b3,
+            0xc8,
+        );
+        done(
+            method::<OneId>(&OBJECT, 0xd0)(this, ctx, c"pkg".as_ptr(), &mut b4),
+            &mut b4,
+            0xd8,
+        );
+        done(
+            method::<Context>(&OBJECT, 0x198)(this, ctx, &mut b5),
+            &mut b5,
+            0x1a0,
+        );
+        done(
+            method::<Ids>(&OBJECT, 0x1d0)(this, ctx, std::ptr::null(), 0, &mut b6),
+            &mut b6,
+            0x1d8,
+        );
+        assert!(census::count("store", "can acquire a licence") >= 2);
     }
 }

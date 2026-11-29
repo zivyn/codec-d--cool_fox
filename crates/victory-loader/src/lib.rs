@@ -53,7 +53,8 @@ mod windows;
 
 #[cfg(windows)]
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    abort_process, end_process, finish_unhandled, keep_wer_out, locate, log_crash,
+    log_crashes_to, note_title_output, report_crashes, report_unhandled, wer_runs,
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;

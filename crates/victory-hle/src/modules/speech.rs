@@ -13,6 +13,7 @@ use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+use super::census;
 use super::xasync::{E_INVALIDARG, E_NOT_SUFFICIENT_BUFFER};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text,
@@ -115,6 +116,7 @@ extern "system" fn enumerate_voices(
     _context: *mut c_void,
     _callback: *const c_void,
 ) -> HRESULT {
+    census::note("speech", "enumerate voices");
     S_OK
 }
 extern "system" fn create(_: This, out: *mut *const u8) -> HRESULT {
@@ -138,6 +140,7 @@ extern "system" fn create_stream(
     if out.is_null() {
         return E_INVALIDARG;
     }
+    census::note("speech", "synthesize");
     let words = text(words).unwrap_or_default();
     let samples = silence_samples(&words);
     tracing::debug!(text = words, samples, "speech (silent)");

@@ -73,7 +73,7 @@ extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
                     DebugBreak();
                 }
             }
-            std::process::abort();
+            crate::abort_process();
         }
     }
 }

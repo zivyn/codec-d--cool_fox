@@ -38,6 +38,8 @@ pub(crate) mod zero;
 #[cfg(test)]
 mod refresh1_tests;
 #[cfg(test)]
+mod stale43_tests;
+#[cfg(test)]
 mod upload1_tests;
 pub(crate) use overlap::{OverlapIndex, overlap_index, overlap_index_if};
 pub(crate) use promote::heat_pass;
@@ -4815,6 +4817,31 @@ type Landing = (u64, (u64, u64, bool, bool, u64));
 /// stale block ([`Shadow::stale_detail`], STALE41).
 static LAST_LANDED: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, Landing>>> = std::sync::LazyLock::new(Default::default);
 
+/// The count behind [`Shadow::refresh_check`] for the block at `at`: how many looks in a row, each under another asking, found
+/// the copy different from title memory with no write of the title's numbered above the asking (`after`, asked only of a
+/// block that differs). True at the third. An equal block, or one that differs because of a write after the asking (a
+/// copy is title memory as of the asking; the write is the next asking's), ends the streak: a block the title rewrites
+/// every few ms differs at every look and is not stale.
+fn differing_streak(
+    map: &mut std::collections::HashMap<usize, (u32, u64)>,
+    at: usize,
+    same: bool,
+    after: impl FnOnce() -> bool,
+    now: u64,
+) -> bool {
+    if same || after() {
+        map.remove(&at);
+        return false;
+    }
+    let (times, last) = map.entry(at).or_insert((0, 0));
+    if *last != now {
+        *times += 1;
+        *last = now;
+    }
+    // (Said once for a streak: the look after the third counts on from 4.)
+    *times == 3
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -6554,9 +6581,14 @@ impl Shadow {
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize, now: u64) {
-        if !refresh_check_on() {
-            return;
+        if refresh_check_on() {
+            self.look_for_stale(from, to, now);
         }
+    }
+
+    /// The look of [`Shadow::refresh_check`] (the switch is the caller's); the blocks it found stale for the third time.
+    fn look_for_stale(&self, from: usize, to: usize, now: u64) -> usize {
+        let mut found = 0;
         const SAMPLE: usize = 256;
         // Blocks found differing: how many refreshes in a row.
         static DIFFERING: Mutex<Option<std::collections::HashMap<usize, (u32, u64)>>> = Mutex::new(None);
@@ -6572,42 +6604,51 @@ impl Shadow {
                 let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
                 let mut map = DIFFERING.lock().unwrap_or_else(|e| e.into_inner());
                 let map = map.get_or_insert_with(Default::default);
-                if copy == &title[..n] {
-                    map.remove(&at);
-                } else {
-                    // Refreshes of one submission share its standing asking (`now`): a write of the title's that comes
-                    // after the asking is in none of them, by design (what a copy holds is title memory as of the asking),
-                    // so only a refresh made under another asking than the one before counts (the same blocks were
-                    // reported at 1 in 3 of the runs of one buffer, by three refreshes of one submission).
-                    let (times, last) = map.entry(at).or_insert((0, 0));
-                    if *last != now {
-                        *times += 1;
-                        *last = now;
-                    }
-                    if *times == 3 {
-                        let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-                        if said <= 64 || said.is_power_of_two() {
-                            tracing::warn!(
-                                said,
-                                copy = self.id,
-                                copy_start = format_args!("{start:#x}"),
-                                copy_bytes = self.len,
-                                address = format_args!("{at:#x}"),
-                                refreshed = format_args!("{from:#x}..{to:#x}"),
-                                on_the_card = self.card.is_some(),
-                                window = self.window,
-                                title_head = format_args!("{:02x?}", &title[..n.min(16)]),
-                                copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
-                                detail = %self.stale_detail(at),
-                                "a host copy of title memory is stale after its refresh, three times in a row (under three askings):                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
-                            );
-                        }
+                if differing_streak(map, at, copy == &title[..n], || Self::written_after(at, now), now) {
+                    found += 1;
+                    let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                    if said <= 64 || said.is_power_of_two() {
+                        tracing::warn!(
+                            said,
+                            copy = self.id,
+                            copy_start = format_args!("{start:#x}"),
+                            copy_bytes = self.len,
+                            address = format_args!("{at:#x}"),
+                            refreshed = format_args!("{from:#x}..{to:#x}"),
+                            asking = now,
+                            on_the_card = self.card.is_some(),
+                            window = self.window,
+                            title_head = format_args!("{:02x?}", &title[..n.min(16)]),
+                            copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
+                            detail = %self.stale_detail(at),
+                            "a host copy of title memory is stale after its refresh, three times in a row (under three askings), with no write of the title's noted after the asking:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
+                        );
                     }
                 }
             }
             // The first bytes of the next 64 KiB block.
             at = (at / PAGE + 1) * PAGE;
         }
+        found
+    }
+
+    /// Whether the title wrote the 64 KiB block at `at` (or a page that shows the same memory) after the asking `now` that a
+    /// refresh was made under: what that refresh leaves to the next one ([`Shadow::refresh_check`]). Two signs, both read
+    /// AFTER the title's bytes were (a store through a guarded view opens the guard of all the views of its page BEFORE it
+    /// executes, so a store the bytes show has left one of them):
+    /// - the guard of the view block (the copy's own address; a store through any other view of its page unpublishes it
+    ///   too) is open or has something put in beside it: nothing has asked about it since (an asking notes and guards
+    ///   again; the number of a store is the number of the asking that finds it);
+    /// - the journal has a number above `now` for it: an asking found it since.
+    ///
+    /// A block that is neither (guard up, journal at or below `now`) was not written through any view the runtime knows.
+    fn written_after(at: usize, now: u64) -> bool {
+        use crate::watch::{block_published, journal_written};
+        let page = at / PAGE;
+        let views = crate::inplace::pages_of(page * PAGE);
+        (!views.is_empty() && !block_published(page))
+            || journal_written(page) > now
+            || views.iter().any(|&view| journal_written(view / PAGE) > now)
     }
 
     /// For the log of a stale block ([`Shadow::refresh_check`]; STALE41): what each record says of the 64 KiB block at

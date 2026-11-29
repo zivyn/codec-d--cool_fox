@@ -96,6 +96,12 @@ pub(super) trait Work: Send {
     {
         vec![self]
     }
+    /// What the lane is idle for while this stands first in the line and is not free to go (the lane's waits, the idle kinds).
+    fn idle_wait(&self) -> crate::host::waits::Wait {
+        crate::host::waits::Wait::IdleGate
+    }
+    /// The lane is idle at this, not free to go: whatever it waits for may be done first (`VICTORY_LIST_URGENT`).
+    fn hurry(&self) {}
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
     /// Takes `next`, what its queue was given behind it, along to be done with
@@ -440,13 +446,23 @@ impl<W: Work> Lane<W> {
                 let mut state = self.lock();
                 while state.asked == state.served {
                     if state.items.is_empty() {
+                        let began = Instant::now();
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        crate::host::waits::idle(crate::host::waits::Wait::IdleTitle, began.elapsed().as_nanos() as u64);
                     } else {
                         // It stands at something the CPU may write without
-                        // a call of ours.
+                        // a call of ours (what it stands at is counted: the lists not translated, a fence, a value).
+                        let stands = state.items.front().map_or(crate::host::waits::Wait::IdleGate, |e| e.what.idle_wait());
+                        if stands == crate::host::waits::Wait::IdleTranslate && urgent() {
+                            if let Some(first) = state.items.front() {
+                                first.what.hurry();
+                            }
+                        }
+                        let began = Instant::now();
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        crate::host::waits::idle(stands, began.elapsed().as_nanos() as u64);
                         if out.timed_out() {
                             break;
                         }
@@ -856,6 +872,19 @@ impl Work for Job {
         jobs
     }
 
+    fn idle_wait(&self) -> crate::host::waits::Wait {
+        match self {
+            Job::Lists(..) => crate::host::waits::Wait::IdleTranslate,
+            _ => crate::host::waits::Wait::IdleGate,
+        }
+    }
+
+    fn hurry(&self) {
+        if let Job::Lists(_, recordings) = self {
+            crate::list::thin::hurry(recordings);
+        }
+    }
+
     fn settle(ask: &Ask) {
         if let Ask::Lists(recordings) = ask {
             recordings.iter().for_each(|r| r.wait());
@@ -1107,8 +1136,12 @@ impl Work for Job {
                         let st = if *ov_state == u32::MAX { ov.state.load(Relaxed) } else { *ov_state };
                         (&ov.texture, st)
                     });
-                    super::show_planes(&texture.texture, state, over, shown);
+                    crate::host::waits::timed(crate::host::waits::Wait::Present, || {
+                        super::show_planes(&texture.texture, state, over, shown)
+                    });
                 }
+                // (A frame of the lane is over: what it waited for in it goes to the percentiles.)
+                crate::host::waits::frame_done();
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
@@ -1335,6 +1368,12 @@ fn started() -> bool {
     })
 }
 
+/// Whether the lane, idle at lists not translated yet, has the translation of those that no thread has taken yet go first
+/// (`VICTORY_LIST_URGENT`).
+fn urgent() -> bool {
+    crate::ab::live_flag!("VICTORY_LIST_URGENT")
+}
+
 /// Submissions in the line that the host has not begun
 /// (`crate::host::retire` waits for them too).
 pub(super) fn queued() -> u64 {
@@ -1505,6 +1544,7 @@ pub(super) fn line(frames: f64) {
         s[JOINED] / frames,
         s[RAMPED] / frames
     );
+    crate::host::waits::report(frames, ms(BUSY));
     let t: Vec<f64> = STOPS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
         "what ended the joining of parts, per frame (VICTORY_JOIN_PARTS, VICTORY_JOIN_WIDE_MB): a wait for a value not met {:.1}, a wait for a fence          nothing along signals {:.1}, the most parts {:.1}, the most lists {:.1}, a copy or a step of ours in the next part {:.1}, the next part reads          what the parts along write {:.1} (of them {:.1} only because of a range of 4 MiB or more declared writable), a present {:.1}, a call not          translated yet or parts along {:.1}, nothing more in the line {:.1}",

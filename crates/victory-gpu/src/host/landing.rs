@@ -219,6 +219,33 @@ pub(super) fn late_threads() {
     });
 }
 
+/// What the lane's wait in [`relay_wait`] for `why` is counted as ([`waits`]).
+fn flights_kind(why: usize) -> waits::Wait {
+    match why {
+        WHY_VALUE => waits::Wait::FlightsValue,
+        WHY_STALE => waits::Wait::FlightsStale,
+        WHY_READ => waits::Wait::FlightsRead,
+        WHY_MOST => waits::Wait::FlightsMost,
+        WHY_FENCE => waits::Wait::FlightsFence,
+        _ => waits::Wait::Flights,
+    }
+}
+
+/// Whether the card has not run the oldest flight in the line yet (nothing lands before it does: the wait is for the
+/// card), and its number (0: none in the line, the relay is landing what it took out).
+fn card_bound(line: &Line) -> (bool, u64) {
+    let Some(host) = host() else {
+        return (false, 0);
+    };
+    let oldest = line.line.iter().find_map(|l| match l {
+        Late::Run(flight) => Some((flight.fence, flight.number)),
+        _ => None,
+    });
+    // (The relay has flights in hand: it is landing them, whatever the card has run of the ones behind.)
+    // SAFETY: a plain query.
+    oldest.map_or((false, 0), |(fence, number)| (!line.settling && unsafe { host.fence.GetCompletedValue() } < fence, number))
+}
+
 /// With [`relay`]: waits until `done` says so of the line, looked at each
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
@@ -241,13 +268,30 @@ pub(super) fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         WHY_FENCE => "waiting for landings: a blocking fence wait",
         _ => "waiting for landings: another reason",
     });
+    // What the lane waits for, by the reason and by whom: the card while the oldest flight is not run, the relay's landing
+    // after (looked at at each wake: the line's changes are what wake it).
+    // (The relay thread is raised to the highest priority for as long as the lane waits for it: `VICTORY_WAIT_BOOST`.)
+    let _boost = crate::sched::boost(crate::sched::Helper::Relay);
+    let (counted, kind) = (waits::lane(), flights_kind(why));
+    let (mut on_card, oldest) = if counted { card_bound(&line) } else { (false, 0) };
+    waits::flight(kind, oldest);
+    let (mut mark, mut first) = (waiting, 1u64);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        if counted {
+            let now = std::time::Instant::now();
+            waits::note_part(
+                kind,
+                if on_card { waits::Who::Card } else { waits::Who::Relay },
+                now.duration_since(mark).as_nanos() as u64,
+                first,
+            );
+            (mark, first, on_card) = (now, 0, card_bound(&line).0);
+        }
     }
     drop(line);
     stood(waiting);
     working(was_working);
-    waits::note(waits::Wait::Flights, waiting.elapsed().as_nanos() as u64);
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
@@ -287,6 +331,7 @@ pub(super) fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
     crate::threadcpu::register("relay");
     crate::cores::prioritize("victory-relay", crate::cores::Role::Helper);
+    crate::sched::this_is_a_helper(crate::sched::Helper::Relay);
     let Some(host) = host() else {
         return;
     };
@@ -1354,6 +1399,7 @@ impl Host {
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
                     stood(waiting);
+                    waits::note(waits::Wait::CardFence, waiting.elapsed().as_nanos() as u64);
                     working(was_working);
                     Ok(())
                 })()

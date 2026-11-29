@@ -370,6 +370,7 @@ fn sync_thread() -> bool {
             use std::sync::atomic::Ordering::Relaxed;
             crate::cores::keep_on_fast_cores("victory-heap-sync");
             crate::cores::prioritize("victory-heap-sync", crate::cores::Role::Helper);
+            crate::sched::this_is_a_helper(crate::sched::Helper::HeapSync);
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
             /// A round is over, however it ends: the asks it began with are met.
             struct Over(u64);
@@ -483,6 +484,8 @@ impl Drop for SyncedHeaps {
         };
         let began = std::time::Instant::now();
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        // (Raised to the highest priority while the lane waits for it: `VICTORY_WAIT_BOOST`.)
+        let _boost = (!rounds.covers(mine)).then(|| crate::sched::boost(crate::sched::Helper::HeapSync));
         while !rounds.covers(mine) {
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
         }

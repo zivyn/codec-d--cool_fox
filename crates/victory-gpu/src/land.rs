@@ -381,8 +381,17 @@ struct Pool {
 }
 
 struct State {
+    /// The batches being done, oldest first.
+    batches: Vec<Batch>,
+    /// How many batches were made.
+    made: u64,
+}
+
+/// What a call of [`Pool::each`] has the threads at.
+struct Batch {
+    id: u64,
     /// What to do with each number below `count`.
-    work: Option<Work>,
+    work: Work,
     next: usize,
     count: usize,
     /// Helpers inside a call.
@@ -397,6 +406,14 @@ struct Work(*const (dyn Fn(usize) + Sync));
 // `Pool::each` keeps it alive until no helper is inside a call.
 unsafe impl Send for Work {}
 
+/// Whether callers of a pool may have batches at it at the same time (`VICTORY_POOL_CONCURRENT=1`). Off: one batch at a
+/// time, a caller whose turn it is not waits for the batch of the one before (the lane behind the relay's landing).
+/// On: each caller's batch is done by its own thread and by whichever helpers are free, the oldest batch's numbers
+/// first; the work each does is the same, only which thread does which number and when changes.
+fn concurrent() -> bool {
+    crate::ab::live_flag!("VICTORY_POOL_CONCURRENT")
+}
+
 impl Pool {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -404,7 +421,7 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
+            state: Mutex::new(State { batches: Vec::new(), made: 0 }),
             more: Condvar::new(),
             idle: Condvar::new(),
             turn: Mutex::new(()),
@@ -434,20 +451,21 @@ impl Pool {
     fn help(&self) {
         let mut state = self.state();
         loop {
-            let Some((work, i)) = take(&mut state) else {
+            let Some((id, work, i)) = take(&mut state) else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
-            state.running += 1;
+            batch_of(&mut state, id).running += 1;
             drop(state);
             let working = crate::timeline::span("a landing's job");
             // SAFETY: counted in `running`, so `each` has not returned.
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
             working.end();
             state = self.state();
-            state.running -= 1;
-            state.panicked |= ran.is_err();
-            if state.running == 0 {
+            let batch = batch_of(&mut state, id);
+            batch.running -= 1;
+            batch.panicked |= ran.is_err();
+            if batch.running == 0 {
                 self.idle.notify_all();
             }
         }
@@ -456,18 +474,35 @@ impl Pool {
     /// Calls `f` with every number below `count`, on the pool's threads and
     /// this one, and returns when every call has.
     fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.each_with(concurrent(), count, f);
+    }
+
+    /// [`Pool::each`], with batches of several callers at the pool at once or one at a time.
+    fn each_with(&self, at_once: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
         if count < 2 || self.threads < 2 {
             (0..count).for_each(f);
             return;
         }
         let _spread = crate::timeline::span("landing: spread over threads");
-        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        // (The lane's wait for its turn is counted: another batch is at the pool, the relay's landing mostly.)
+        let _turn = (!at_once).then(|| {
+            crate::host::waits::acquire(
+                crate::host::waits::Wait::PoolTurn,
+                crate::host::waits::Who::Kept,
+                || self.turn.try_lock().ok(),
+                || self.turn.lock().unwrap_or_else(|e| e.into_inner()),
+            )
+        });
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
-        let mut state = self.state();
-        (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
-        drop(state);
+        let id = {
+            let mut state = self.state();
+            state.made += 1;
+            let id = state.made;
+            state.batches.push(Batch { id, work, next: 0, count, running: 0, panicked: false });
+            id
+        };
         if count > self.threads {
             self.more.notify_all();
         } else {
@@ -475,21 +510,25 @@ impl Pool {
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
-                let Some((_, i)) = take(&mut self.state()) else { break };
+                let Some(i) = take_of(&mut self.state(), id) else { break };
                 f(i);
             }
         }));
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
-        state.work = None;
-        if state.running > 0 {
+        {
+            let batch = batch_of(&mut state, id);
+            batch.next = batch.count;
+        }
+        if batch_of(&mut state, id).running > 0 {
             let waiting = std::time::Instant::now();
-            while state.running > 0 {
+            while batch_of(&mut state, id).running > 0 {
                 state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             crate::host::waits::joined(waiting.elapsed().as_nanos() as u64);
         }
-        let panicked = state.panicked;
+        let at = state.batches.iter().position(|b| b.id == id).expect("the batch is kept until its caller is done");
+        let panicked = state.batches.remove(at).panicked;
         drop(state);
         if let Err(panic) = ran {
             std::panic::resume_unwind(panic);
@@ -498,14 +537,26 @@ impl Pool {
     }
 }
 
-/// The next number of the batch, if there is one.
-fn take(state: &mut State) -> Option<(Work, usize)> {
-    let work = state.work?;
-    if state.next >= state.count {
+/// The batch `id`, which is kept while a helper is inside it or its caller is.
+fn batch_of(state: &mut State, id: u64) -> &mut Batch {
+    state.batches.iter_mut().find(|b| b.id == id).expect("a batch is kept while a helper is inside it")
+}
+
+/// The next number of the oldest batch that has one, if there is one: the batch, what to call, and the number.
+fn take(state: &mut State) -> Option<(u64, Work, usize)> {
+    let batch = state.batches.iter_mut().find(|b| b.next < b.count)?;
+    batch.next += 1;
+    Some((batch.id, batch.work, batch.next - 1))
+}
+
+/// The next number of batch `id`, if it has one.
+fn take_of(state: &mut State, id: u64) -> Option<usize> {
+    let batch = batch_of(state, id);
+    if batch.next >= batch.count {
         return None;
     }
-    state.next += 1;
-    Some((work, state.next - 1))
+    batch.next += 1;
+    Some(batch.next - 1)
 }
 
 /// [`Pool::each`] on the threads kept for landing, or for the landing the

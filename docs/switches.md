@@ -280,7 +280,7 @@ switch is read.
 | `VICTORY_PLACED_PARTIAL` (needs `VICTORY_PLACED_CONSTANTS`) | off | yes | A constant that placed copies touch without the most recent covering all of it is also read in place: the card snapshots it from the destination's host copy at its place in the list, after a refresh of the range (perf/lane6). |
 | `VICTORY_PLAN_DENSE` | on (=0 turns off) | yes | A table plan answers which declared resource sits at a descriptor from an array by descriptor number, not by a binary search; same entry. |
 | `VICTORY_PRECISE_BARRIERS` | off | yes | Hold the title UAV waits as precise barriers. |
-| `VICTORY_PRECISE_LOOK` | off | yes | Make and keep precise write ranges beside the declarations. |
+| `VICTORY_PRECISE_LOOK` | off | yes | Make and keep precise write ranges beside the declarations; also the "compare across submissions" count (echo). |
 | `VICTORY_PRECISE_VIEWS` | off | yes | A buffer view no store of the shader goes through is not declared written (perf/card2); every other view is declared whole, as before: the declaration of `VICTORY_PRECISE_WRITES` without the byte ranges. |
 | `VICTORY_PRECISE_VIEWS_CHECK` (with `VICTORY_PRECISE_VIEWS`) | off | no | The views `VICTORY_PRECISE_VIEWS` leaves undeclared are compared all the same (not landed): a piece found changed in one is a warning and a count in the frame line; 0 is what makes the switch sound. Costs the compare the switch saves: not for a timed run (perf/card2). |
 | `VICTORY_PRECISE_WRITES` | off | yes | Declare buffer views as the precise ranges a shader writes. |
@@ -855,7 +855,7 @@ translation of shaders.
 | `VICTORY_POP_WATCH` | off | list |  |  | diag | Time ranges in seconds, from-to, in which presented frames are checked for popping textures. |
 | `VICTORY_POOL_CONCURRENT` | off | flag |  | live |  | Batches of several callers (the lane and the relay) are at a pool of kept threads at once, not one at a time (perf/lanewait1). |
 | `VICTORY_PRECISE_BARRIERS` | off | flag |  | live |  | Hold the title UAV waits as precise barriers. |
-| `VICTORY_PRECISE_LOOK` | off | flag |  | live |  | Make and keep precise write ranges beside the declarations. |
+| `VICTORY_PRECISE_LOOK` | off | flag |  | live |  | Make and keep precise write ranges beside the declarations; also the "compare across submissions" count (echo). |
 | `VICTORY_PRECISE_VIEWS` | off | flag |  | live |  | A buffer view no store of the shader goes through is not declared written (perf/card2); every other view is declared whole, as before. |
 | `VICTORY_PRECISE_VIEWS_CHECK` | off | flag |  |  |  | The views `VICTORY_PRECISE_VIEWS` leaves undeclared are compared all the same, and a change found there is a warning (perf/card2). |
 | `VICTORY_PRECISE_WAITS` | n/a | flag |  |  |  | Names a stage of the precise barrier model. |

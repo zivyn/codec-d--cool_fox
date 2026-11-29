@@ -82,7 +82,8 @@ pub(crate) fn record(found: &Found, us: u64) {
 /// Whether [`before_the_change`] has anything to do: the switch is on and something is owed (what the caller asks before
 /// it builds the ranges).
 pub(crate) fn wanted() -> bool {
-    owed::owed_now() != 0 && on()
+    // The switch first: with it off, nothing else is read.
+    on() && owed::owed_now() != 0
 }
 
 /// Lands what is owed over `ranges` (address, length), on this thread, now: the caller is about to take the readers'

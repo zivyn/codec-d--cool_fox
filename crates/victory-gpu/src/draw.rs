@@ -3680,7 +3680,7 @@ impl State {
                     }
                     // MOSAIC1 (`VICTORY_MOSAIC=2`): a source that was as noisy as random bytes at its last upload is
                     // looked at again next frame, until it changes (the title has filled it) or the time is up.
-                    if crate::mosaic::look_again(at, crate::host::now_ms()) {
+                    if crate::mosaic::level() >= 2 && crate::mosaic::look_again(at, crate::host::now_ms()) {
                         host.texture_slot_recheck(index, write, frame + 1, (at, len), print, looks, uploaded);
                         continue;
                     }

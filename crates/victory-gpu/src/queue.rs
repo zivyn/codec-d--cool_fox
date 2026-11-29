@@ -533,6 +533,14 @@ pub(crate) fn deeper_next_entry() -> Option<(u64, Vec<usize>)> {
     behind::deeper_entry()
 }
 
+/// While our thread does an entry and [`prefold_next`] named a submission with the look ahead: the submission the lane does right
+/// after it (its number, its host lists and where its parts begin), taken along into and marked prepared, so that its lists are
+/// the ones it runs (`VICTORY_STAGE_A_WHOLE`).
+#[cfg(windows)]
+pub(crate) fn prefold_after_next() -> Option<(u64, Vec<usize>, Vec<usize>)> {
+    behind::prefold_after()
+}
+
 /// The host lists (addresses) of the submission that comes next after the one
 /// our thread is preparing, asked once ([`behind`]).
 #[cfg(windows)]

@@ -467,6 +467,10 @@ impl Host {
         // Which queue the submission goes to (`VICTORY_ASYNC_COMPUTE=2`): lists of the compute type to the compute queue,
         // the others to the host's; with it on everything is joined to the host's fence by the sequencer ([`lanes`]).
         let mut route = lanes::Route::begin(self, runs, *submitted + 1);
+        if route.is_some() {
+            // (The route's own calls on the host queue go behind the sends the ordered thread has been given.)
+            sendq::barrier();
+        }
         let on_compute = route.as_ref().is_some_and(|r| r.compute());
         // The steps given to the card: the thread of stage A planned them with the rest of the stage and the plan stands
         // (`VICTORY_STAGE_A_PLAN`: checked against the line, which must not have had a submission registered since), or they
@@ -911,36 +915,82 @@ impl Host {
             // (`VICTORY_CARD_GAPS=1`: when the CPU was in the calls that gave the card this work.)
             #[cfg(feature = "diagnostics")]
             let entered = if stamped && spans::gaps_on() { crate::timeline::ticks() } else { 0 };
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                if let Some(route) = route.as_mut() {
-                    route.waits(self);
+            // The calls that give the card this submission (the lists in parts, the signal of its number, the card's clock, the
+            // note that the card is kept awake) are made by the ordered thread of `sendq` when it is on, and the lane goes on
+            // to register the flight with the number it took; a submission over lanes keeps its route and is made here.
+            if route.is_none() && sendq::on() {
+                let queue = self.queue.clone();
+                let fence = self.fence.clone();
+                let value = *submitted;
+                let clock = !on_compute;
+                #[cfg(feature = "diagnostics")]
+                let sync = if entered != 0 {
+                    card.as_ref().and_then(|c| c.stamps.map(|slot| (c.sync_call.0, c.sync_call.1, slot, c.sync_call.2)))
+                } else {
+                    None
+                };
+                sendq::send(Box::new(move || {
+                    // SAFETY: closed lists; the fence is ours. (sendq: the sender's own calls, in the order given)
+                    let signalled = unsafe {
+                        let mut from = 0;
+                        for to in cuts.into_iter().chain([lists.len()]) {
+                            queue.ExecuteCommandLists(&lists[from..to]);
+                            from = to;
+                        }
+                        queue.Signal(&fence, value)
+                    };
+                    let Some(host) = host() else {
+                        fail(format_args!("the host went away with a submission to send"));
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    if entered != 0 {
+                        host.span_called(entered, crate::timeline::ticks(), sync);
+                    }
+                    awake::sent(&host.device);
+                    #[cfg(feature = "diagnostics")]
+                    crate::timeline::sent(sending, value, stamp);
+                    if clock {
+                        host.card_sent();
+                    }
+                    if let Err(e) = signalled {
+                        fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+                    }
+                }));
+                stage.next("submit: noting what is in the air");
+            } else {
+                // Behind every send given to the thread before (a flip of the switch, or a submission over lanes).
+                sendq::barrier();
+                // SAFETY: closed lists; the fence is ours.
+                let signalled = unsafe {
+                    if let Some(route) = route.as_mut() {
+                        route.waits(self);
+                    }
+                    let queue = route.as_ref().map_or(&self.queue, |r| r.queue(self));
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
+                    match route.as_mut() {
+                        Some(route) => route.signal(self, *submitted),
+                        None => self.queue.Signal(&self.fence, *submitted),
+                    }
+                };
+                #[cfg(feature = "diagnostics")]
+                if entered != 0 {
+                    let sync = card.as_ref().and_then(|c| c.stamps.map(|slot| (c.sync_call.0, c.sync_call.1, slot, c.sync_call.2)));
+                    self.span_called(entered, crate::timeline::ticks(), sync);
                 }
-                let queue = route.as_ref().map_or(&self.queue, |r| r.queue(self));
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                awake::sent(&self.device);
+                #[cfg(feature = "diagnostics")]
+                crate::timeline::sent(sending, *submitted, stamp);
+                if !on_compute {
+                    self.card_sent();
                 }
-                match route.as_mut() {
-                    Some(route) => route.signal(self, *submitted),
-                    None => self.queue.Signal(&self.fence, *submitted),
+                stage.next("submit: noting what is in the air");
+                if let Err(e) = signalled {
+                    fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
                 }
-            };
-            #[cfg(feature = "diagnostics")]
-            if entered != 0 {
-                let sync = card.as_ref().and_then(|c| c.stamps.map(|slot| (c.sync_call.0, c.sync_call.1, slot, c.sync_call.2)));
-                self.span_called(entered, crate::timeline::ticks(), sync);
-            }
-            awake::sent(&self.device);
-            #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp);
-            if !on_compute {
-                self.card_sent();
-            }
-            stage.next("submit: noting what is in the air");
-            if let Err(e) = signalled {
-                fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             #[cfg(feature = "diagnostics")]
             split.part(5);
@@ -980,6 +1030,8 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        // (A submission that is waited for: behind the sends the ordered thread has been given.)
+        sendq::barrier();
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();

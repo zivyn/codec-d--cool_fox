@@ -268,6 +268,7 @@ switch is read.
 | `VICTORY_RETIRE_BATCH` | on (=0 turns off) | yes | The threads that translate lists put the resources their descriptor slots let go in the line of retired objects 32 at a time (and at the end of a recording), not one lock and one count each. |
 | `VICTORY_SAME_RECORDS` | on (=0 turns off) | no | Skips writing records into title memory that already hold the same bytes. |
 | `VICTORY_SEND_COPYQ` | off | yes | Sends submission bytes over the bus on a copy queue. |
+| `VICTORY_SEND_THREAD` | off | yes | (perf/stage6) A thread of its own makes the lane's calls that give the card a submission (`ExecuteCommandLists`, the signal of its number, the card's clock), in the order the lane gave them; everything else that uses the host queue waits for the ones given before it. |
 | `VICTORY_SHAPE_CACHE` | off | yes | A thread keeps the numbers of the shapes of placed views it asked for (128 places), so a view of placed memory is named without the table's lock and its tree (perf/hle1). Off: asked of the table each time. |
 | `VICTORY_SNAP_ASIDE` | on (=0 turns off) | yes | Gives snapshots to kept threads and waits for them before sending, saving about 3.5 ms. |
 | `VICTORY_SPANS_RUN` | off | yes | The heap pass joins runs of slots that show one host copy before it makes the copies' spans, one table lookup a run instead of one a slot; same spans (perf/bg1). |
@@ -276,6 +277,8 @@ switch is read.
 | `VICTORY_STAGE_A_LOOKAHEAD` (with `VICTORY_STAGE_A_STEPS`) | off | yes | (integ/validation-27) Stage A prepares the oldest submission of the line whatever its queue, past the signals and met waits that stand before it on its own queue (it used to look only at the first of the line). |
 | `VICTORY_STAGE_A_RELAX` | 0 (off) | yes | (integ/validation-23) Bits of what stage A's thread may also do: note-only host steps, reads, planes, bounded waits for flights. |
 | `VICTORY_STAGE_A_STEPS` | off | yes | Has a thread of ours prepare the next submission's whole front part while the previous one is sent. |
+| `VICTORY_STAGE_A_WHOLE` (with `VICTORY_STAGE_A_FRONT2`, `VICTORY_STAGE_A_LOOKAHEAD`, `VICTORY_ASK_TOKENS=1`) | off | yes | (perf/stage6) The second thread of stage A does the whole stage A of the entry after the next (ask, refreshes, steps, number) when its footprint leaves the next's alone, by grain; the thread of stage A is not asked for it. |
+| `VICTORY_STAGE_A_WHOLE_GPU` (with `VICTORY_STAGE_A_WHOLE`) | off | yes | (perf/stage6) Also for entries that declare what shaders write or place on a copy. |
 | `VICTORY_STAGING_HOLD_MS` | 0 (off) | yes | Milliseconds an empty texture-staging block is held before being let go. |
 | `VICTORY_STEPS_MERGE_READS` | off | yes | Records each list's reads in one go, whole or joined. |
 | `VICTORY_STORE_BESIDE` | off | no | Writes title stores to a second place beside the title memory. |
@@ -795,6 +798,7 @@ translation of shaders.
 | `VICTORY_SEND_COPYQ` | off | flag |  | live |  | Sends submission bytes over the bus on a copy queue. |
 | `VICTORY_SEND_COPYQ_MB` | 64 | number |  |  |  | Most video memory in MB the copy-queue stages take together. |
 | `VICTORY_SEND_COPYQ_MIN_KB` | 512 | number |  |  |  | Least a submission must send, in KiB, to use a copy-queue stage. |
+| `VICTORY_SEND_THREAD` | off | flag |  | live |  | (perf/stage6) A thread of its own makes the lane's calls that give the card a submission, in the order given; other users of the host queue wait for what was given before them. |
 | `VICTORY_SHAPE_CACHE` | off | flag |  | live |  | A thread keeps the numbers of placed views' shapes it asked for; no lock, no tree walk for a shape seen. |
 | `VICTORY_SEND_OWN` | on (=0 turns off) | flag |  |  |  | Takes the bytes a submission sends into memory of its own when it is prepared. |
 | `VICTORY_SEND_SPARE_MB` | 768 (256 with VICTORY_SEND_BAR=1); lean 128 | number |  |  |  | Megabytes of send memory kept while no submission holds it. |
@@ -824,6 +828,8 @@ translation of shaders.
 | `VICTORY_STAGE_A_LOOKAHEAD` | off | flag |  | live |  | (integ/validation-27) Stage A prepares the oldest submission of the line whatever its queue, past the signals and met waits that stand before it on its own queue. Needs `VICTORY_STAGE_A_STEPS`. |
 | `VICTORY_STAGE_A_RELAX` | 0 (off) | number |  | live |  | (integ/validation-23) Bits of what stage A's thread may also do: note-only host steps, reads, planes, bounded waits for flights. |
 | `VICTORY_STAGE_A_STEPS` | off | flag |  | live |  | Has a thread of ours prepare the next submission's whole front part while the previous one is sent. |
+| `VICTORY_STAGE_A_WHOLE` | off | flag |  | live |  | (perf/stage6) The second thread of stage A does the whole stage A of the entry after the next when its footprint leaves the next's alone. |
+| `VICTORY_STAGE_A_WHOLE_GPU` | off | flag |  | live |  | (perf/stage6) Also for entries that declare what shaders write. |
 | `VICTORY_STAGING_HOLD_MS` | 0 (off) | number |  | live |  | Milliseconds an empty texture-staging block is held before being let go. |
 | `VICTORY_STAGING_SPARE` | 8; lean 2 | number |  |  |  | Number of empty texture-staging blocks kept. |
 | `VICTORY_STALE_TEXTURES` | on (start-of-block rule; =0 off) | text |  |  |  | Rule for when a view the title writes makes older views of other memory stale. |

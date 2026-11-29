@@ -94,7 +94,7 @@ impl Host {
             crate::crit::card_sent(state.0);
         }
         CARD_IDLE.store(false, Ordering::Relaxed);
-        // SAFETY: our queue and the clock's fence.
+        // SAFETY: our queue and the clock's fence. (sendq: the sender's own call, or behind the caller's barrier)
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
         if let Some((since, worked_then)) = state.1.take() {
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -373,7 +373,8 @@ impl Host {
                     sync_lap(2, &mut lap);
                     // Behind the copy of the sends over the bus, if it is
                     // on the copy queue (`VICTORY_SEND_COPYQ`).
-                    // (Behind what the other queue must have done first.)
+                    // (Behind what the other queue must have done first, and behind the sends the ordered thread was given.)
+                    sendq::barrier();
                     if let Some(route) = route.as_mut() {
                         route.waits(self);
                     }

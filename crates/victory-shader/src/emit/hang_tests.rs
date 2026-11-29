@@ -194,6 +194,16 @@ fn region(body: Body) -> Vec<u32> {
 
 /// The program, in a group of `threads`.
 fn lane_branch(over: Over, body: Body, threads: u32, reverse: bool) -> NativeProgram {
+    lane_branch_with(over, body, threads, reverse, false)
+}
+
+/// What every thread stores after the group barrier that [`lane_branch_with`] puts after a skip.
+const AFTER_THE_BARRIER: u32 = 0x5A5A;
+
+/// [`lane_branch`], with `later` a group barrier after the join of a skip (every thread of the
+/// group comes to it: the lanes that were in the branch and the ones that skipped it) and a store
+/// of [`AFTER_THE_BARRIER`] to the thread's own dword after it.
+fn lane_branch_with(over: Over, body: Body, threads: u32, reverse: bool, later: bool) -> NativeProgram {
     let region = region(body);
     let mut words = vec![
         0xBE94_0380, // s_mov_b32 s20, 0
@@ -215,6 +225,15 @@ fn lane_branch(over: Over, body: Body, threads: u32, reverse: bool) -> NativePro
             0xE070_1100, // buffer_store_dword v8, v3, s[8:11], 0 offen offset:256
             0x8002_0803,
         ]);
+        if later {
+            words.extend_from_slice(&[
+                0xBF8A_0000, // s_barrier
+                0x7E10_02FF, // v_mov_b32 v8, 0x5a5a
+                AFTER_THE_BARRIER,
+                0xE070_1000, // buffer_store_dword v8, v3, s[8:11], 0 offen
+                0x8002_0803,
+            ]);
+        }
     }
     let mut native = native_of(&words, threads);
     if let StageIo::Cs(cs) = &mut native.io {
@@ -714,6 +733,120 @@ fn the_guard_keeps_the_stores_and_ends_a_wait_for_threads_that_are_gone() {
     assert!(tried >= 2, "only {tried} shapes were lowered in the kept skips' form with and without the guard");
 }
 
+/// The notes of the guard that say a wait ran out or a wave went over its budget.
+fn waits_that_ran_out(notes: &[u64]) -> Vec<u64> {
+    notes
+        .iter()
+        .copied()
+        .filter(|&n| n >= u64::from(hang::HANG_NOTE) && n < 0xE000_0000)
+        .filter(|&n| matches!(hang::say(n as u32).0, hang::kind::WAIT | hang::kind::BUDGET))
+        .collect()
+}
+
+/// A wave that LEFT the program is arrived at every barrier after it, as it is for the hardware's
+/// barrier (the title's own programs leave before barriers the others reach and run): the guard's
+/// wait for it does not run out. Every shape and form in which the model sees threads leave
+/// before a barrier the others reach (and nothing else wrong), with the guard on: no wait runs
+/// out, nothing hangs, the same stores. (Threads that are killed, and never run their way out,
+/// are a different thing: the test before this one.)
+#[test]
+fn the_guard_counts_a_wave_that_left_the_program_as_arrived() {
+    let guard = hang::Guard { spins: 64, budget: 1 << 16, loops: 1 << 12 };
+    let mut left = 0;
+    let mut seen = Vec::new();
+    for shape in shapes() {
+        let native = lane_branch(shape.0, shape.1, 64, shape.2);
+        for mode in [Mode::Off, Mode::Safe, Mode::Classes] {
+            let (plain, _, plain_module) = lowered(&native, mode, None);
+            let (guarded, _, guarded_module) = lowered(&native, mode, Some(guard));
+            let (Ok(_), Some(plain_module), Ok(_), Some(guarded_module)) = (plain, plain_module, guarded, guarded_module) else {
+                continue;
+            };
+            for s0 in THRESHOLDS {
+                let Ok(a) = sim::run(&plain_module, 64, &[s0, 0, 0, 0], 5) else { continue };
+                seen.extend(a.problems.iter().cloned());
+                if a.problems.is_empty() || !a.problems.iter().all(|p| p.contains("left the program before a barrier")) {
+                    continue;
+                }
+                left += 1;
+                let b = sim::run(&guarded_module, 64, &[s0, 0, 0, 0], 5).unwrap_or_else(|e| panic!("{shape:?} {mode:?} s0={s0} guarded: {e}"));
+                assert!(
+                    waits_that_ran_out(&b.notes).is_empty(),
+                    "{shape:?} {mode:?} s0={s0}: a wait ran out for waves that had left: {:x?}
+{}",
+                    b.notes,
+                    guarded_module.listing().chars().take(7000).collect::<String>()
+                );
+                assert!(!b.problems.iter().any(|p| p.contains("hang")), "{shape:?} {mode:?} s0={s0}: the group hung: {:?}", b.problems);
+                assert_eq!(a.stores, b.stores, "{shape:?} {mode:?} s0={s0}: the guard changed what is stored");
+            }
+        }
+    }
+    seen.sort();
+    seen.dedup();
+    assert!(left > 0, "no shape had threads leave before a barrier the others reach; what the model found: {seen:?}");
+}
+
+/// A group barrier after a skip over a loop (the walk of a list, alone and with a retry loop in each
+/// round), in the audited form: every thread of the group passes the same barriers and comes to the
+/// barrier after the skip, whatever the count and the lanes that have work, with the guard on and
+/// off, and every thread stores what it stores after it.
+#[test]
+fn a_group_barrier_after_a_skip_over_a_loop_is_reached_by_every_thread_in_the_audited_form() {
+    let guard = hang::Guard { spins: 64, budget: 1 << 16, loops: 1 << 12 };
+    for body in [Body::Serial, Body::SerialNested] {
+        for guard in [None, Some(guard)] {
+            let native = lane_branch_with(Over::Skip, body, 64, false, true);
+            let (result, form, module) = lowered(&native, Mode::Audited, guard);
+            assert!(result.is_ok(), "{body:?} guard={}: {:?}", guard.is_some(), result.err());
+            let module = module.expect("a module");
+            assert_eq!(form, Form::KeptSkipsWide, "{body:?} guard={}: {}", guard.is_some(), module.audit_barriers().describe());
+            for s0 in [0, 1, 16, 32, 33, 48, 64] {
+                for count in [0, 1, 3, 9] {
+                    for seed in 1..=2 {
+                        let r = sim::run(&module, 64, &[s0, count, 2, 0], seed)
+                            .unwrap_or_else(|e| panic!("{body:?} guard={} s0={s0} count={count}: {e}", guard.is_some()));
+                        assert!(
+                            r.problems.is_empty() && r.alike(),
+                            "{body:?} guard={} s0={s0} count={count} seed={seed}: {:?} alike={}",
+                            guard.is_some(),
+                            r.problems,
+                            r.alike()
+                        );
+                        let after = r.stores.values().filter(|&&v| v == u64::from(AFTER_THE_BARRIER)).count();
+                        assert_eq!(after, 64, "{body:?} guard={} s0={s0} count={count}: {after} threads came past the barrier", guard.is_some());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `VICTORY_KEPT_SKIPS_ONLY` restricts the programs the form is made for, in every mode: a program
+/// it does not name is not so much as tried, and comes out as it does with the switch off; the
+/// program it names takes the form.
+#[test]
+fn a_program_the_list_does_not_name_is_translated_as_without_the_switch() {
+    let native = lane_branch(Over::Skip, Body::Serial, 64, false);
+    for mode in [Mode::Audited, Mode::Classes, Mode::All] {
+        let (_, taken_form, taken) = lowered(&native, mode, None);
+        assert_eq!(taken_form, Form::KeptSkipsWide, "{mode:?}: the program takes the form unrestricted");
+        let digits = format!("{:07x}", lower::program_tag() & 0x0FFF_FFFF);
+        let other = if digits.starts_with('f') { "0" } else { "f" };
+        let (_, off_form, off) = lowered(&native, Mode::Off, None);
+        super::kept_wide::TEST_ONLY.set(Some(other.to_string()));
+        let (_, other_form, other_module) = lowered(&native, mode, None);
+        super::kept_wide::TEST_ONLY.set(Some(digits.clone()));
+        let (_, named_form, named) = lowered(&native, mode, None);
+        super::kept_wide::TEST_ONLY.set(None);
+        assert_ne!(other_form, Form::KeptSkipsWide, "{mode:?}: the list names {other}, not this program ({digits})");
+        assert_eq!(other_form, off_form, "{mode:?}");
+        assert_eq!(other_module.expect("a module").listing(), off.expect("a module").listing(), "{mode:?}: not as without the switch");
+        assert_eq!(named_form, Form::KeptSkipsWide, "{mode:?}: the list names {digits}");
+        assert_eq!(named.expect("a module").listing(), taken.expect("a module").listing(), "{mode:?}");
+    }
+}
+
 /// On the card (they lose it if the hardware hangs on what they test: run them one at a time, and
 /// not on a machine whose picture matters).
 #[cfg(windows)]
@@ -737,6 +870,117 @@ mod on_the_card {
             &Dispatch { roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(128)], samplers: &[], groups: [groups, 1, 1] },
         )?;
         Ok(Some(out[0][..128].to_vec()))
+    }
+
+    /// A run with the root constants `vals` (the first of them is the number of lanes in the branch,
+    /// the second a walk's count, the third its retries), `groups` groups; the first 128 dwords of
+    /// the view.
+    fn run_with(shader: &HostShader, host: &Host, vals: [u32; 4], groups: u32) -> Result<Option<Vec<u32>>, String> {
+        let Ok((root, pso)) = host.compute_pipeline(shader) else {
+            return Ok(None);
+        };
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if let (RootType::Constants, 0) = (u.root, u.slot) {
+                ud[u.index as usize] = vals.get(u.dword as usize).copied().unwrap_or(0);
+            }
+        }
+        let out = host.dispatch(
+            &root,
+            &pso,
+            &Dispatch { roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(128)], samplers: &[], groups: [groups, 1, 1] },
+        )?;
+        Ok(Some(out[0][..128].to_vec()))
+    }
+
+    /// Ends the test binary if the dispatches of a test do not come back (a group that waits for
+    /// threads that never come does not end by itself on every device): the test fails the run
+    /// instead of holding it for hours. Dropped, it lets go.
+    struct Watchdog(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Watchdog {
+        fn new(what: &'static str, seconds: u64) -> Watchdog {
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let watching = done.clone();
+            std::thread::spawn(move || {
+                for _ in 0..seconds {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    if watching.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                }
+                eprintln!("{what}: no answer in {seconds} s: a group that waits for threads that never come");
+                std::process::exit(101);
+            });
+            Watchdog(done)
+        }
+    }
+
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A skip over a loop (the walk of a list for a count from the data, alone and with a retry
+    /// loop in each round) with a group barrier after it, in the audited form, with and without
+    /// the guard, with every number of lanes in the branch and counts of 0 to 9, in one group and in
+    /// many: every dispatch finishes and every thread comes past the barrier.
+    fn the_skip_over_a_loop_with_a_later_barrier_finishes_on(host: &Host, label: &str) {
+        let guard = hang::Guard { spins: 1 << 12, budget: 1 << 16, loops: 1 << 12 };
+        let _watching = Watchdog::new("a skip over a loop with a later group barrier", 240);
+        for body in [Body::Serial, Body::SerialNested] {
+            for guard in [None, Some(guard)] {
+                let native = lane_branch_with(Over::Skip, body, 64, false, true);
+                let (result, form, _) = lowered(&native, Mode::Audited, guard);
+                let shader = result.unwrap_or_else(|e| panic!("{body:?}: {e:?}"));
+                assert_eq!(form, Form::KeptSkipsWide, "{body:?} guard={}", guard.is_some());
+                for below in [64u32, 48, 33, 32, 31, 16, 1, 0] {
+                    for count in [0u32, 1, 3, 9] {
+                        for groups in [1u32, 64] {
+                            match run_with(&shader, host, [below, count, 2, 0], groups) {
+                                Ok(Some(out)) => assert!(
+                                    out[..64].iter().all(|&w| w == AFTER_THE_BARRIER),
+                                    "{label} {body:?} guard={} {below} lanes, count {count}, {groups} groups: not every thread came past the barrier: {:x?}",
+                                    guard.is_some(),
+                                    &out[..64]
+                                ),
+                                Ok(None) => {
+                                    eprintln!("{label}: the pipeline was not made; not run");
+                                    return;
+                                }
+                                Err(e) => panic!("{label} {body:?} guard={} {below} lanes, count {count}, {groups} groups: {e}", guard.is_some()),
+                            }
+                        }
+                    }
+                }
+                eprintln!("{label} {body:?} guard={}: finished", guard.is_some());
+            }
+        }
+    }
+
+    /// The kept skips' form with a group barrier after the skip does not deadlock on the software
+    /// device (WARP), where a group that waits for threads that never come does not finish.
+    #[test]
+    fn the_skip_over_a_loop_with_a_later_group_barrier_finishes_on_warp() {
+        let _one = super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(true) else {
+            eprintln!("no SM 6.6 software device; not run");
+            return;
+        };
+        the_skip_over_a_loop_with_a_later_barrier_finishes_on(&host, "warp");
+    }
+
+    /// The same on the card.
+    #[test]
+    #[ignore = "can lose the card: run alone, with no game"]
+    fn the_skip_over_a_loop_with_a_later_group_barrier_finishes_on_the_card() {
+        let _one = super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; not run");
+            return;
+        };
+        the_skip_over_a_loop_with_a_later_barrier_finishes_on(&host, "hardware");
     }
 
     /// Whether the hardware finishes a group whose halves do not pass the same barriers: the shapes

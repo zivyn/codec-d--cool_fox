@@ -7,10 +7,28 @@
 use std::ffi::c_void;
 
 type Handle = *mut c_void;
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn LookupPrivilegeValueA(system: *const u8, name: *const u8, luid: *mut i64) -> i32;
+    fn AdjustTokenPrivileges(
+        token: Handle,
+        disable_all: i32,
+        new: *const [u32; 4],
+        len: u32,
+        old: *mut c_void,
+        ret: *mut u32,
+    ) -> i32;
+}
+
 unsafe extern "system" {
     fn LoadLibraryA(name: *const u8) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
+    fn VirtualAlloc(addr: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+    fn AllocateUserPhysicalPages(process: Handle, pages: *mut usize, pfns: *mut usize) -> i32;
+    fn MapUserPhysicalPages(addr: *mut c_void, pages: usize, pfns: *mut usize) -> i32;
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
     fn GetCurrentProcess() -> Handle;
     fn WriteProcessMemory(
         process: Handle,
@@ -544,6 +562,92 @@ fn main() {
                 if v.is_null() { "REFUSED" } else { "ok" },
                 GetLastError()
             );
+        }
+
+        // Q10 (TITLE5): AWE. Reserve write-watched physical regions, take the privilege to lock pages, allocate physical
+        // pages, map the same pages at two addresses: does the write watch of the one see a write through it, do the two
+        // show the same bytes, and what does the system allow without the privilege (the user's PC would need the right
+        // "Lock pages in memory" granted to the account, then a new logon).
+        {
+            let mut token: Handle = std::ptr::null_mut();
+            let opened = OpenProcessToken(me, 0x28, &mut token);
+            let mut luid = 0i64;
+            let found = LookupPrivilegeValueA(
+                std::ptr::null(),
+                c"SeLockMemoryPrivilege".as_ptr().cast(),
+                &mut luid,
+            );
+            let one = [1u32, (luid & 0xFFFF_FFFF) as u32, (luid >> 32) as u32, 2u32];
+            SetLastError(0);
+            let adjusted = AdjustTokenPrivileges(
+                token,
+                0,
+                &one,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            let e = GetLastError();
+            println!(
+                "Q10a SeLockMemoryPrivilege: token opened {}, found {}, adjusted {}, error {e} (1300 = not held by this account)",
+                opened != 0,
+                found != 0,
+                adjusted != 0
+            );
+            let mut pages = 16usize;
+            let mut pfns = [0usize; 16];
+            let got = AllocateUserPhysicalPages(me, &mut pages, pfns.as_mut_ptr());
+            println!(
+                "Q10b AllocateUserPhysicalPages 16 pages: ok {} (pages {pages}, error {})",
+                got != 0,
+                GetLastError()
+            );
+            let len = 16 * 4096;
+            let watched = VirtualAlloc(
+                std::ptr::null_mut(),
+                len,
+                MEM_RESERVE | MEM_PHYSICAL | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            );
+            let plain = VirtualAlloc(
+                std::ptr::null_mut(),
+                len,
+                MEM_RESERVE | MEM_PHYSICAL,
+                PAGE_READWRITE,
+            );
+            println!(
+                "Q10c AWE regions: write-watched {} plain {}",
+                !watched.is_null(),
+                !plain.is_null()
+            );
+            if got != 0 && pages == 16 && !watched.is_null() && !plain.is_null() {
+                let a = MapUserPhysicalPages(watched, 16, pfns.as_mut_ptr());
+                let b = MapUserPhysicalPages(plain, 16, pfns.as_mut_ptr());
+                println!(
+                    "Q10d the same pages mapped at two addresses: first {} second {} (error {})",
+                    a != 0,
+                    b != 0,
+                    GetLastError()
+                );
+                if a != 0 && b != 0 {
+                    *(watched as *mut u8).add(4096) = 7;
+                    *(watched as *mut u8).add(3 * 4096) = 8;
+                    println!(
+                        "Q10e a write through the watched address is read through the other: {} {}",
+                        *(plain as *const u8).add(4096),
+                        *(plain as *const u8).add(3 * 4096)
+                    );
+                    println!(
+                        "Q10f GetWriteWatch over the watched AWE region, (error, pages) {:?} (want (0, 2))",
+                        ww_count(watched as usize, len, false)
+                    );
+                    *(plain as *mut u8).add(5 * 4096) = 9;
+                    println!(
+                        "Q10g after a write through the OTHER address, the watched region says (error, pages) {:?} (2 if only its own writes count, 3 if it sees both)",
+                        ww_count(watched as usize, len, false)
+                    );
+                }
+            }
         }
     }
 }

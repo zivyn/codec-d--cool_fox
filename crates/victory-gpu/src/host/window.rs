@@ -199,6 +199,8 @@ pub(super) struct Taken<F> {
 
 /// How long the lane waits for a slot of the window before it says so (once for each wait).
 const WATCHDOG: std::time::Duration = std::time::Duration::from_millis(200);
+/// After this long the lane's wait for a thread of the window says what every thread is doing ([`stuck::dump`]).
+const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long the lane waits for a thread that claimed an entry and has not said it is about to take its number
 /// ([`Window::confirm`]): then the entry is the lane's again and the thread, when it asks, is told no. A thread that has its number
@@ -601,6 +603,10 @@ impl<F> Window<F> {
                     wait = true;
                     if began.elapsed() >= next_say {
                         text = Some(describe_wait(began.elapsed(), s));
+                    }
+                    // Past a second the stacks of the threads are said (REVIEW11: the next hang names its wait).
+                    if began.elapsed() >= STUCK_AFTER {
+                        stuck::dump(&format!("the lane has waited {} ms for the window's entry {entry} ({:?})", began.elapsed().as_millis(), s.st));
                     }
                 }
                 St::Ready => {
@@ -1008,8 +1014,8 @@ fn redo(front: front::Front) -> front::Front {
 }
 
 /// Entries whose stage A was done by the window's threads since the last frame line, and the rest of the counts.
-static STATS: [std::sync::atomic::AtomicU64; 22] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 22];
+static STATS: [std::sync::atomic::AtomicU64; 24] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 24];
 const NAMED: usize = 0;
 const POOL_OFFERS: usize = 1;
 const CLAIMED: usize = 2;
@@ -1039,6 +1045,9 @@ const ORDERED_US: usize = 19;
 const ORDERED_TIMEOUT: usize = 20;
 /// Entries named in a chain that nobody claimed before the lane's turn.
 const UNCLAIMED: usize = 21;
+/// Conflicts on title bytes by what they were: the exact bytes of the two entries overlap (a data flow), or only the grains do.
+const REAL_CONFLICT: usize = 22;
+const GRAIN_CONFLICT: usize = 23;
 static WHY: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 /// The same reasons by class, since the last frame line.
 static CLASSES: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
@@ -1108,6 +1117,16 @@ fn wait_staged_in<F>(window: &Window<F>, entries: &[u64], most: std::time::Durat
         );
     }
     ok
+}
+
+/// An entry was given back for a conflict on title bytes: whether the exact bytes overlap (`real`) or only the grains; the first few
+/// are said with the ranges (REVIEW11: which of the window's conflicts are data flow and which are the grain).
+pub(super) fn conflict_seen(real: bool, text: &str) {
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    STATS[if real { REAL_CONFLICT } else { GRAIN_CONFLICT }].fetch_add(1, Ordering::Relaxed);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+        tracing::info!("stage A, a conflict of the window ({}): {text}", if real { "the bytes overlap" } else { "only the grains overlap, the bytes do not" });
+    }
 }
 
 /// `victory-front` finished the stage of `entry` (or the lane, for an entry it did itself: [`lane_numbered`]).
@@ -1204,7 +1223,7 @@ pub(super) fn frame_line(frames: f64) {
     let (done, back, unclaimed) = (s[DONE], s[GAVE_BACK], s[UNCLAIMED]);
     let all = done + back + unclaimed;
     tracing::info!(
-        "stage A, the window, why entries were not done by it (VICTORY_STAGE_A_WHOLE_GPU={}, VICTORY_STAGE_A_GPU_RANGES={}), per frame: {:.2} done, {:.2} given back by class [{}], {:.2} never claimed before the lane's turn (the depth was full or the chain waited for a number); share done by the window {:.0} %; {:.2} entries declared after an entry before them that declares the same (waited {:.2} ms, {:.2} times the wait ran out and the entry was given back to the lane: must be 0)",
+        "stage A, the window, why entries were not done by it (VICTORY_STAGE_A_WHOLE_GPU={}, VICTORY_STAGE_A_GPU_RANGES={}), per frame: {:.2} done, {:.2} given back by class [{}], {:.2} never claimed before the lane's turn (the depth was full or the chain waited for a number); share done by the window {:.0} %; {:.2} entries declared after an entry before them that declares the same (waited {:.2} ms, {:.2} times the wait ran out and the entry was given back to the lane: must be 0); conflicts on title bytes: {:.2} where the bytes overlap (a data flow), {:.2} where only the grains do (nothing shared)",
         u8::from(whole::gpu_allowed()),
         u8::from(whole::gpu_ranges_on()),
         done / frames,
@@ -1214,7 +1233,9 @@ pub(super) fn frame_line(frames: f64) {
         if all > 0.0 { 100.0 * done / all } else { 0.0 },
         s[ORDERED_WAITS] / frames,
         s[ORDERED_US] / 1000.0 / frames,
-        s[ORDERED_TIMEOUT] / frames
+        s[ORDERED_TIMEOUT] / frames,
+        s[REAL_CONFLICT] / frames,
+        s[GRAIN_CONFLICT] / frames
     );
     let _ = s[BEHIND];
     tracing::info!(

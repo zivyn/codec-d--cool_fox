@@ -156,6 +156,10 @@ pub(super) struct Foot {
     /// What the steps read and write of title memory, as they name it (not widened), while the footprint is made.
     raw_reads: Vec<(usize, usize)>,
     raw_writes: Vec<(usize, usize)>,
+    /// What the steps read and write of title memory, as they name it (sorted and joined, not widened): what says whether a
+    /// conflict by grain is about the same bytes ([`Foot::real_overlap`]).
+    exact_reads: Vec<(usize, usize)>,
+    exact_writes: Vec<(usize, usize)>,
     /// A step reads bytes that a step of the same submission writes, so that doing the steps again over what the title wrote
     /// meanwhile is not what doing them once makes ([`Foot::redoable`]).
     selfdep: bool,
@@ -182,6 +186,21 @@ fn overlaps(a: &[(usize, usize)], b: &[(usize, usize)]) -> bool {
         }
     }
     false
+}
+
+/// The first range two lists of ranges, each sorted and joined, have in common.
+fn first_common(a: &[(usize, usize)], b: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].1 <= b[j].0 {
+            i += 1;
+        } else if b[j].1 <= a[i].0 {
+            j += 1;
+        } else {
+            return Some((a[i].0.max(b[j].0), a[i].1.min(b[j].1)));
+        }
+    }
+    None
 }
 
 /// The same for ranges of host copies, by copy.
@@ -248,6 +267,8 @@ impl Foot {
         join_ranges(&mut reads, std::mem::take(&mut self.raw_reads));
         join_ranges(&mut writes, std::mem::take(&mut self.raw_writes));
         self.selfdep = overlaps(&reads, &writes);
+        self.exact_reads = reads;
+        self.exact_writes = writes;
         self
     }
 
@@ -261,6 +282,8 @@ impl Foot {
             out.decl.extend_from_slice(&foot.decl);
             out.late.extend_from_slice(&foot.late);
             out.refreshed.extend_from_slice(&foot.refreshed);
+            out.raw_reads.extend_from_slice(&foot.exact_reads);
+            out.raw_writes.extend_from_slice(&foot.exact_writes);
             out.unknown |= foot.unknown;
         }
         out.finish()
@@ -383,6 +406,24 @@ impl Foot {
         overlaps(&self.decl, &later.decl)
     }
 
+    /// For a conflict on title bytes (`why`, from [`Foot::conflicts`], this footprint being the earlier): whether the bytes the two
+    /// entries name overlap (a real data flow between them), or only the grains the footprints are widened to (nothing the
+    /// entries share), with where, for the log. None for the conflicts that are not about title bytes.
+    pub(super) fn real_overlap(&self, later: &Foot, why: &str) -> Option<(bool, String)> {
+        let (a, b) = (self, later);
+        let (grain, exact) = match why {
+            "both write title memory in a grain" => ((a.writes.as_slice(), b.writes.as_slice()), (a.exact_writes.as_slice(), b.exact_writes.as_slice())),
+            "it reads what the one before writes" => ((a.writes.as_slice(), b.reads.as_slice()), (a.exact_writes.as_slice(), b.exact_reads.as_slice())),
+            "it writes what the one before reads" => ((b.writes.as_slice(), a.reads.as_slice()), (b.exact_writes.as_slice(), a.exact_reads.as_slice())),
+            _ => return None,
+        };
+        let real = overlaps(exact.0, exact.1);
+        // The first grain they share, and the exact ranges of each inside it.
+        let (lo, hi) = first_common(grain.0, grain.1)?;
+        let inside = |ranges: &[(usize, usize)]| -> Vec<(usize, usize)> { ranges.iter().copied().filter(|r| r.0 < hi && lo < r.1).take(3).collect() };
+        Some((real, format!("{why}: the grains share {lo:#x}..{hi:#x}; the earlier names {:#x?}, the later {:#x?} there", inside(exact.0), inside(exact.1))))
+    }
+
     /// Why a submission with this footprint and the one after it with `later` cannot be prepared at the same time, if so: an
     /// access of one meets a write of the other, a copy they both refresh in the same grain, or a step of either may do
     /// anything.
@@ -440,6 +481,9 @@ impl Ctx {
             return Some("it declares what shaders write (VICTORY_STAGE_A_WHOLE_GPU=0)");
         }
         if let Some(why) = self.before.conflicts(foot) {
+            if self.window && let Some((real, text)) = self.before.real_overlap(foot, why) {
+                window::conflict_seen(real, &text);
+            }
             return Some(why);
         }
         // Declared ranges that overlap are bookkeeping of one copy done in the order of the line: where nobody can say that an
@@ -1188,6 +1232,32 @@ mod tests {
             assert_eq!(shared.world(), serial, "seed {seed}");
         }
         assert!(besides > 100, "{besides} pairs were done beside each other");
+    }
+
+    /// REVIEW11: a conflict on title bytes says whether the exact bytes of the two entries overlap (a data flow) or only the grains
+    /// they are widened to (two entries that name different bytes of the same 64 KiB), and where; other conflicts say nothing.
+    #[test]
+    fn a_conflict_says_whether_the_bytes_overlap_or_only_the_grains() {
+        let g = cell(10);
+        let writes = Foot::from_accesses([Access::Write(g, g + 16)]);
+        // The same grain, other bytes: a conflict by grain only.
+        let reads_near = Foot::from_accesses([Access::Read(g + 64, g + 80)]);
+        let why = writes.conflicts(&reads_near).expect("the grain is shared");
+        let (real, text) = writes.real_overlap(&reads_near, why).expect("it is about title bytes");
+        assert!(!real, "{text}");
+        assert!(text.contains("the grains share"), "{text}");
+        // The same bytes: a data flow.
+        let reads_same = Foot::from_accesses([Access::Read(g + 8, g + 24)]);
+        let why = writes.conflicts(&reads_same).expect("the bytes are shared");
+        assert!(writes.real_overlap(&reads_same, why).expect("title bytes").0);
+        // The union of entries keeps the exact bytes of each.
+        let union = Foot::union_of([&writes, &Foot::from_accesses([Access::Write(cell(20), cell(20) + 8)])]);
+        let why = union.conflicts(&reads_near).expect("the grain is shared");
+        assert!(!union.real_overlap(&reads_near, why).expect("title bytes").0);
+        // What is left to shaders is not about bytes this way.
+        let shaded = Foot::from_accesses([Access::Gpu(g, g + 8)]);
+        let why = shaded.conflicts(&reads_near).expect("it reads what shaders write");
+        assert!(shaded.real_overlap(&reads_near, why).is_none());
     }
 
     /// A submission whose steps are all of one of the copies and cells nothing else names is free beside any other that

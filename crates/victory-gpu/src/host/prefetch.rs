@@ -147,6 +147,9 @@ impl<W> Gate<W> {
                     began.elapsed().as_millis(),
                     if state.1 { "being done by the thread" } else { "offered and not taken by the thread" }
                 );
+                if began.elapsed() >= std::time::Duration::from_secs(1) {
+                    super::stuck::dump(&format!("the lane has waited {} ms for {what}", began.elapsed().as_millis()));
+                }
             }
         }
         waited

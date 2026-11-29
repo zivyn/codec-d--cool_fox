@@ -277,7 +277,14 @@ pub(super) fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     waits::flight(kind, oldest);
     let (mut mark, mut first) = (waiting, 1u64);
     while !done(&line) {
-        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        let (woken, timeout) = LINE_LANDED.wait_timeout(line, std::time::Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner());
+        line = woken;
+        if timeout.timed_out() && waiting.elapsed() >= std::time::Duration::from_secs(2) {
+            // A wait for flights that has lasted this long is not one the card makes: what every thread is doing is said (REVIEW11).
+            drop(line);
+            stuck::dump(&format!("the lane has waited {} ms for flights to land (reason {})", waiting.elapsed().as_millis(), why));
+            line = super::line();
+        }
         if counted {
             let now = std::time::Instant::now();
             waits::note_part(

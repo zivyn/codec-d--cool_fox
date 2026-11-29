@@ -354,7 +354,7 @@ jobs:
             fails=$((fails + 1))
             grep -h '^test .* FAILED' "$RUNNER_TEMP/suite.log" >> "$RUNNER_TEMP/failed.txt"
             grep -h 'is not after' "$RUNNER_TEMP/suite.log" | head -3 >> "$RUNNER_TEMP/failed.txt"
-            grep -h -A1 'panicked at' "$RUNNER_TEMP/suite.log" | grep -v '^--$' | sed -E "s/thread '([^']*)' \([0-9]+\)//" | paste -sd' ' | cut -c1-400 | head -3 >> "$RUNNER_TEMP/failed.txt"
+            grep -h -A1 'panicked at' "$RUNNER_TEMP/suite.log" | grep -v '^--$' | sed -E "s/ \([0-9]+\) panicked/ panicked/" | paste -sd' ' | cut -c1-400 | head -3 >> "$RUNNER_TEMP/failed.txt"
           done
           {
             echo "## Suite filter='${{ matrix.filter }}' threads=${{ matrix.threads }} ($GITHUB_REF_NAME $GITHUB_SHA)"

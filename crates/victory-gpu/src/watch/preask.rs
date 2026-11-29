@@ -143,10 +143,10 @@ fn runs() -> std::sync::MutexGuard<'static, Table> {
     RUNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Records that pages `[first, last)` were asked about after ticket `begin`, if no memory changed hands since `gen`.
-fn record(first: usize, last: usize, begin: u64, gen: u64) {
+/// Records that pages `[first, last)` were asked about after ticket `begin`, if no memory changed hands since `epoch`.
+fn record(first: usize, last: usize, begin: u64, epoch: u64) {
     let mut runs = runs();
-    if GEN.load(SeqCst) != gen {
+    if GEN.load(SeqCst) != epoch {
         return;
     }
     runs.record(first, last, begin);
@@ -270,7 +270,7 @@ const IDLE: usize = 11;
 fn ask_run(first: usize, last: usize, parts: &[(usize, usize)]) {
     let began = std::time::Instant::now();
     let _held = Asking::hold(first, last);
-    let gen = GEN.load(SeqCst);
+    let epoch = GEN.load(SeqCst);
     let begin = ticket();
     STATS[CALLS].fetch_add(1, Relaxed);
     match kernel_written(first, last) {
@@ -283,7 +283,7 @@ fn ask_run(first: usize, last: usize, parts: &[(usize, usize)]) {
                     j.note(page, parts, now);
                 }
             }
-            record(first, last, begin, gen);
+            record(first, last, begin, epoch);
             STATS[MICROS].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         }
         None => {

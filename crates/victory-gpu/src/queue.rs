@@ -462,6 +462,12 @@ pub(crate) fn no_drain_here() {
     behind::no_drain_here();
 }
 
+/// The state of `VICTORY_HEAPS_EARLY` as read (on unless `=0`).
+#[cfg(windows)]
+pub(crate) fn heaps_early_switch() -> bool {
+    behind::heaps_early_switch()
+}
+
 /// The round of the heaps' records that was asked for ahead for what our
 /// thread of [`behind`] prepares now, 0 if none (`VICTORY_HEAPS_EARLY`).
 #[cfg(windows)]

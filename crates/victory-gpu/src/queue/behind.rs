@@ -395,7 +395,12 @@ pub(super) fn stamp() -> u64 {
 pub(super) fn heaps_early() -> bool {
     // (With `VICTORY_HEAP_FENCE` the round is asked for here too: the card's queue waits for it, and the sooner it is asked
     // the sooner it ends.)
-    crate::ab::live_flag_on!("VICTORY_HEAPS_EARLY") || crate::descriptor::fence_on()
+    heaps_early_switch() || crate::descriptor::fence_on()
+}
+
+/// The state of `VICTORY_HEAPS_EARLY` itself (on unless `=0`), for the line that says what is on by default.
+pub(super) fn heaps_early_switch() -> bool {
+    crate::ab::live_flag_on!("VICTORY_HEAPS_EARLY")
 }
 
 /// See the module's text.

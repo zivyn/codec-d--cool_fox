@@ -458,11 +458,35 @@ pub(crate) fn start() {
     if DONE.swap(true, Relaxed) {
         return;
     }
+    tracing::info!("{}", defaults_line());
     crate::vram::watch_budget(host);
     let mb = hog_mb();
     if mb != 0 {
         hold(host, mb);
     }
+}
+
+/// The line that says, once, what the switches that became the default in integ41d are as read (the environment
+/// included: `=0` shows as 0), so that a log proves them on or off.
+#[cfg(windows)]
+fn defaults_line() -> String {
+    defaults_text(
+        crate::queue::heaps_early_switch(),
+        crate::land::unwatch_on(),
+        crate::pagedrive::mode(),
+        governing(),
+    )
+}
+
+/// [`defaults_line`]'s text for the given states. Grep: `switches on by default in this build`.
+fn defaults_text(heaps_early: bool, land_unwatch: bool, page_refresh: u8, room_govern: bool) -> String {
+    format!(
+        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={} (=0 turns each off)",
+        u8::from(heaps_early),
+        u8::from(land_unwatch),
+        page_refresh,
+        u8::from(room_govern)
+    )
 }
 
 /// The memory `VICTORY_VRAM_HOG_MB` holds: 64 MB buffers of the card's own memory at maximum priority, kept to the
@@ -724,6 +748,15 @@ mod tests {
         assert_eq!(clamp_with(7094 * MB, Some(6144 * MB)), 6144 * MB);
         assert_eq!(clamp_with(5000 * MB, Some(6144 * MB)), 5000 * MB);
         assert_eq!(clamp_with(7094 * MB, None), 7094 * MB);
+    }
+
+    #[test]
+    fn the_line_of_defaults_says_each_state_as_read() {
+        assert_eq!(
+            defaults_text(true, true, 2, true),
+            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1 (=0 turns each off)"
+        );
+        assert!(defaults_text(false, true, 0, false).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0"));
     }
 
     #[test]

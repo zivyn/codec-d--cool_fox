@@ -407,23 +407,41 @@ impl<W: Work> Lane<W> {
     /// Waits until everything in the line that is free to run has been done
     /// (what comes in after this call may not be).
     pub(super) fn drain(&self) {
+        self.drain_with(|| crate::degrade::begin(crate::degrade::Site::Drain));
+    }
+
+    /// [`Lane::drain`] with the start of its bounded wait given. `true`: the wait ran out or was refused.
+    fn drain_with(&self, begin: impl FnOnce() -> crate::degrade::Start) -> bool {
         let folded: Vec<W::Ask> =
             self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
         folded.iter().for_each(W::settle);
         let mut state = self.lock();
         if state.items.is_empty() && state.running.is_none() && state.held.is_none() {
-            return;
+            return false;
         }
         state.asked += 1;
         let ticket = state.asked;
         self.work.notify_one();
-        while state.served < ticket {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        // Bounded (`crate::degrade`): a lane that is stuck inside a call of the card's or the system's would hold the
+        // title's thread here for as long as it stands, and the title ends itself after 30 s without a frame.
+        crate::degrade::wait_while_with(begin, &self.moved, state, |s| s.served < ticket).1
     }
 
-    /// Waits until at most `most` presents are in the line.
+    /// Waits until at most `most` presents are in the line, as long as the bound allows (`crate::degrade`): a lane
+    /// that does not move leaves the present to go on with more in the line.
     pub(super) fn wait_presents(&self, most: usize) {
+        self.wait_presents_with(most, || crate::degrade::begin(crate::degrade::Site::PresentLine));
+    }
+
+    /// [`Lane::wait_presents`] with the start of its bounded wait given. `true`: the wait ran out or was refused.
+    fn wait_presents_with(&self, most: usize, begin: impl FnOnce() -> crate::degrade::Start) -> bool {
+        let state = self.lock();
+        crate::degrade::wait_while_with(begin, &self.moved, state, |s| s.presents > most).1
+    }
+
+    /// Waits until at most `most` presents are in the line, as long as it takes (the way without the line is next).
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn wait_presents_all(&self, most: usize) {
         let mut state = self.lock();
         while state.presents > most {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -431,12 +449,11 @@ impl<W: Work> Lane<W> {
     }
 
     /// Waits until at most `most` submissions are in the line, or what is
-    /// left of it stands at something.
+    /// left of it stands at something, as long as the bound allows
+    /// (`crate::degrade`).
     pub(super) fn wait_runs(&self, most: usize) {
-        let mut state = self.lock();
-        while state.runs > most && state.served < state.asked {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        let state = self.lock();
+        let _ = crate::degrade::wait_while(crate::degrade::Site::RunsLine, &self.moved, state, |s| s.runs > most && s.served < s.asked);
     }
 
     /// Looks at the line for as long as the process runs.
@@ -1327,7 +1344,7 @@ pub(super) fn on() -> bool {
 /// done first. (At a present, by the title's thread that submits.)
 #[cfg(feature = "diagnostics")]
 pub(super) fn leave() {
-    LANE.wait_presents(0);
+    LANE.wait_presents_all(0);
     LANE.drain();
 }
 
@@ -2200,5 +2217,43 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    /// HANG1, a lane that is stuck inside a call that does not come back (the card's or the system's, with the card at
+    /// its budget): the title's thread that waits for it (a present, a drain before a synchronous submission) is not
+    /// held for as long as the lane stands. It comes back "degraded" within the bound, and the ones that follow at
+    /// once; when the lane moves again the waits are as they were.
+    #[test]
+    fn a_lane_that_is_stuck_does_not_hold_the_title_past_the_bound() {
+        static GATE: crate::degrade::Gate = crate::degrade::Gate::new();
+        let bound = Duration::from_millis(150);
+        let start = || crate::degrade::begin_with(&GATE, Some(bound), "test lane", "the thread goes on");
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let log: Log = Default::default();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        // The submission stands (stuck) and two presents are behind it.
+        lane.push(1, [T::Slow("stuck", log.clone(), gate.clone())]);
+        lane.push(1, [T::Present("present 1", log.clone())]);
+        lane.push(1, [T::Present("present 2", log.clone())]);
+        while lane.lock().running.is_none() {
+            std::thread::yield_now();
+        }
+        let began = Instant::now();
+        assert!(lane.wait_presents_with(1, start), "the lane did not move: degraded");
+        let first = began.elapsed();
+        assert!(first >= bound && first < bound * 20, "within the bound: {first:?}");
+        // The drain of a synchronous submission, and the next present: refused at once, no wait.
+        let began = Instant::now();
+        assert!(lane.drain_with(start));
+        assert!(lane.wait_presents_with(0, start));
+        assert!(began.elapsed() < bound, "refused at once: {:?}", began.elapsed());
+        assert!(log.lock().unwrap().is_empty(), "nothing was done: it was only not waited for");
+        // The lane moves again: everything is done in order, and a wait that is made now is waited for as always.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        lane.drain();
+        assert_eq!(*log.lock().unwrap(), ["stuck", "present 1", "present 2"]);
+        assert_eq!(GATE.totals().0, 1, "one wait ran out; the others were refused");
     }
 }

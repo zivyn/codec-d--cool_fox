@@ -276,8 +276,15 @@ pub(super) fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let (mut on_card, oldest) = if counted { card_bound(&line) } else { (false, 0) };
     waits::flight(kind, oldest);
     let (mut mark, mut first) = (waiting, 1u64);
+    // Bounded (`crate::degrade`): the landing is waited for as long as the card and the relay are not stuck. A title
+    // thread that waits for them without end is what the title's watchdog ends the game for; past the bound the
+    // thread goes on (what it reads may be older, and the log says how often).
+    let mut patience = crate::degrade::Patience::new(crate::degrade::Site::Landings);
+    let mut gave_up = false;
     while !done(&line) {
-        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        let (back, up) = patience.wait(&LINE_LANDED, line);
+        line = back;
+        gave_up = up && !done(&line);
         if counted {
             let now = std::time::Instant::now();
             waits::note_part(
@@ -288,7 +295,11 @@ pub(super) fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
             );
             (mark, first, on_card) = (now, 0, card_bound(&line).0);
         }
+        if gave_up {
+            break;
+        }
     }
+    patience.finish(gave_up);
     drop(line);
     stood(waiting);
     working(was_working);

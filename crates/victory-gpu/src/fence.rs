@@ -41,6 +41,9 @@ pub(crate) struct Cell {
     /// none yet. The first set answers the first signal, and so on.
     sets: [AtomicU64; 4],
     calls: [AtomicU64; 4],
+    /// The value of each of the last four signals handed to us, in the places of `calls` (the signal that goes behind
+    /// flights finds its own time by its value: a fence's values only go up).
+    call_values: [AtomicU64; 4],
     nsets: AtomicU32,
     ncalls: AtomicU32,
     /// The type of the queue that last signalled it, plus one (0: none yet).
@@ -60,16 +63,29 @@ impl Cell {
             value: AtomicU64::new(value),
             sets: [const { AtomicU64::new(0) }; 4],
             calls: [const { AtomicU64::new(0) }; 4],
+            call_values: [const { AtomicU64::new(0) }; 4],
             nsets: AtomicU32::new(0),
             ncalls: AtomicU32::new(0),
             signaller: AtomicU32::new(signaller),
         }
     }
 
-    /// The title hands us a signal at `us` (`us` is not 0).
-    pub(crate) fn call(&self, us: u64) {
+    /// The title hands us a signal of `value` at `us` (`us` is not 0).
+    pub(crate) fn call(&self, us: u64, value: u64) {
         let n = self.ncalls.fetch_add(1, Ordering::Relaxed);
+        self.call_values[n as usize % 4].store(value, Ordering::Relaxed);
         self.calls[n as usize % 4].store(pack(n, us), Ordering::Relaxed);
+    }
+
+    /// When the title handed us the signal of `value`, if it is one of the last four (the newest, if a value came twice).
+    pub(crate) fn call_time_of(&self, value: u64) -> Option<u64> {
+        (0..4)
+            .filter_map(|i| {
+                let c = self.calls[i].load(Ordering::Relaxed);
+                (c != 0 && self.call_values[i].load(Ordering::Relaxed) == value).then_some(c)
+            })
+            .max_by_key(|c| c >> TIME_BITS)
+            .map(|c| c & TIME_MASK)
     }
 
     /// Notes a set at `us` (not 0), before the value is stored, so that a thread that sees the value finds the time of the
@@ -272,7 +288,7 @@ pub(crate) fn set(this: This, value: u64) {
 }
 /// The title's `Signal` on the fence itself: a signal handed to us, answered at once.
 extern "system" fn signal_called(this: This, value: u64) -> HRESULT {
-    fence(this).cell.call(now_us());
+    fence(this).cell.call(now_us(), value);
     signal(this, value)
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
@@ -308,14 +324,47 @@ fn now_us() -> u64 {
 }
 
 /// The type of the queue that signals `fence` (a list's own type: 0 direct, 2 compute, 3 copy), for the waits' census.
-pub(crate) fn note_signaller(fence: This, queue_type: u32) {
+pub(crate) fn note_signaller(fence: This, queue_type: u32, value: u64) {
     if !fence.is_null() {
         let cell = self::fence(fence).cell;
         cell.signaller
             .store(queue_type.saturating_add(1), Ordering::Relaxed);
         // (The queue's `Signal` is a signal handed to us: its set comes when the flights before it have landed.)
-        cell.call(now_us());
+        cell.call(now_us(), value);
     }
+}
+
+/// When the title handed us the signal of `value` on `fence`, and the type of the queue that signals it (a list's own
+/// type: 0 direct, 2 compute, 3 copy; 4 if none was noted), for the census of the signals that go behind flights.
+pub(crate) fn call_of(fence: This, value: u64) -> (Option<u64>, u32) {
+    if fence.is_null() {
+        return (None, 4);
+    }
+    let cell = self::fence(fence).cell;
+    let kind = cell.signaller.load(Ordering::Relaxed);
+    (
+        cell.call_time_of(value),
+        if kind == 0 { 4 } else { (kind - 1).min(4) },
+    )
+}
+
+/// What the signals that went behind flights cost before our set, by the type of the queue (direct, bundle, compute, copy,
+/// unknown), in microseconds, since the last line: how many, and the sums of the time from the title's call to the line
+/// (our lane), in the line while the thread that lands was busy with earlier flights, in the line while the card had not
+/// run the flights before it, in its own landing, and of flights behind it in the landing it was told in.
+static TOLD: [[AtomicU64; 6]; 5] = [const { [const { AtomicU64::new(0) }; 6] }; 5];
+
+/// A signal that went behind flights was set: its queue's type (`call_of`) and the parts of its latency.
+pub(crate) fn told(kind: u32, lane: u64, busy: u64, card: u64, landing: u64, behind: u64) {
+    let row = &TOLD[(kind as usize).min(4)];
+    for (cell, add) in row.iter().zip([1, lane, busy, card, landing, behind]) {
+        cell.fetch_add(add, Ordering::Relaxed);
+    }
+}
+
+/// [`told`]'s sums since the last call, by the type of queue.
+pub(crate) fn told_take() -> [[u64; 6]; 5] {
+    std::array::from_fn(|t| std::array::from_fn(|i| TOLD[t][i].swap(0, Ordering::Relaxed)))
 }
 
 /// IUnknown 3, object 4, device child 1, fence 3, fence 1 (2, a console
@@ -386,9 +435,9 @@ mod tests {
             (None, 0)
         );
         assert_eq!(std::mem::size_of::<Cell>(), 128);
-        note_signaller(f, 2);
+        note_signaller(f, 2, 9);
         assert_eq!(cell.signaller.load(Ordering::Relaxed), 3);
-        note_signaller(std::ptr::null(), 2);
+        note_signaller(std::ptr::null(), 2, 9);
         set(f, 9);
         assert_eq!(cell.value.load(Ordering::Acquire), 9);
         #[cfg(windows)]

@@ -833,7 +833,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     // (Which kind of queue signals the fence, for the census of the title's fence waits: `syncshim`.)
     #[cfg(windows)]
     if !this.is_null() {
-        crate::fence::note_signaller(fence, queue(this).kind);
+        crate::fence::note_signaller(fence, queue(this).kind, value);
     }
     #[cfg(windows)]
     if behind::on() && !this.is_null() {

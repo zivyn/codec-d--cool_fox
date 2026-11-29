@@ -25,6 +25,8 @@ mod meter;
 use meter::Meter;
 mod batches;
 mod landing;
+mod early;
+pub(crate) use early::{mode as fence_early_mode, named as fence_early_named};
 mod prepare;
 mod sweep_slice;
 mod card_sync;
@@ -2943,8 +2945,9 @@ enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence (its address) signalled behind the flights before it, and when the title handed us the signal and when it
+    /// went into the line (for the census, [`early`]).
+    Signal(usize, u64, early::Told),
 }
 
 struct Line {
@@ -4057,7 +4060,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push(Late::Signal(fence, value, early::stamp(fence, value)));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake

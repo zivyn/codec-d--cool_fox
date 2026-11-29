@@ -905,8 +905,9 @@ fn waits_now() -> Waits {
 fn fence_line() {
     static LAST: std::sync::Mutex<Option<(std::time::Instant, Waits)>> =
         std::sync::Mutex::new(None);
-    let named =
-        fence_wait_us() > 0 || (BOUND.load(Relaxed) && FW_ALL[FW_EPISODES].load(Relaxed) > 0);
+    let named = fence_wait_us() > 0
+        || (BOUND.load(Relaxed) && FW_ALL[FW_EPISODES].load(Relaxed) > 0)
+        || crate::host::fence_early_named();
     if !stat_on() && !named {
         return;
     }
@@ -929,7 +930,50 @@ fn fence_line() {
         ) {
             tracing::info!("{line}");
         }
+        if let Some(line) = told_text(
+            &crate::fence::told_take(),
+            if frames > 0.0 { frames } else { wall },
+            frames > 0.0,
+            crate::host::fence_early_mode(),
+        ) {
+            tracing::info!("{line}");
+        }
     }
+}
+
+/// The line of the signals that went behind flights (`VICTORY_FENCE_EARLY`, [`crate::fence::told`]): by the type of the
+/// queue that signals, how many a frame, the time from the title's signal to our set and its parts (our lane, the thread
+/// that lands busy with earlier flights, the card not done, the signal's own landing) and the flights that stood behind it
+/// in its landing. `None` when none went. `mode` is the switch now (it may flip in the A/B between lines).
+fn told_text(rows: &[[u64; 6]; 5], per: f64, frames: bool, mode: u8) -> Option<String> {
+    let types = ["direct", "bundle", "compute", "copy", "unknown"];
+    let ms = |us: u64, n: u64| us as f64 / n as f64 / 1000.0;
+    let parts: Vec<String> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r[0] > 0)
+        .map(|(t, r)| {
+            format!(
+                "{} {:.2} signals, {:.1} ms = lane {:.1} + thread busy {:.1} + card {:.1} + landing {:.1}, {:.2} flights behind it in its landing",
+                types[t],
+                r[0] as f64 / per,
+                ms(r[1] + r[2] + r[3] + r[4], r[0]),
+                ms(r[1], r[0]),
+                ms(r[2], r[0]),
+                ms(r[3], r[0]),
+                ms(r[4], r[0]),
+                r[5] as f64 / r[0] as f64
+            )
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the signals that went behind flights, a {} (VICTORY_FENCE_EARLY={mode}; mean ms from the title's signal to our set, by the queue that signals: the title's call to the line, the line while the thread that lands was busy with earlier flights, the line while the card had not run the flights before it, its own landing): {}",
+        if frames { "frame" } else { "second" },
+        parts.join("; ")
+    ))
 }
 
 /// The line of the fence sets themselves: how long after the title handed us each signal we set the fence, whether or not
@@ -1249,7 +1293,7 @@ mod tests {
         let by = |i: usize| FW_BY[2][i].load(Relaxed);
         let (be, bw, bl) = (by(0), by(1), by(2));
         // The signal reached us at 400 and was answered at 1000.
-        cell.call(400);
+        cell.call(400, 7);
         assert_eq!(cell.stamp(1_000), Some(600));
         let q = all(FW_QUEUED);
         book(Mark {
@@ -1329,6 +1373,28 @@ mod tests {
             line.contains("a frame: 2.0 sets")
                 && line.contains("30.0 ms from the title's signal")
                 && line.contains("90.0 ms at most"),
+            "{line}"
+        );
+    }
+
+    /// The line of the signals behind flights names the queue type, the parts of the mean latency (they add up) and the flights
+    /// that stood behind it, and says nothing when none went.
+    #[test]
+    fn the_line_of_the_signals_behind_flights_gives_the_parts_by_queue() {
+        let none = [[0u64; 6]; 5];
+        assert_eq!(told_text(&none, 10.0, true, 1), None);
+        let mut rows = none;
+        // Direct: 40 signals in 10 frames, with sums (µs) of lane 40 ms, busy 80 ms, card 120 ms, landing 160 ms, 80 behind.
+        rows[0] = [40, 40_000, 80_000, 120_000, 160_000, 80];
+        // Copy: 10 signals, 5 ms in all, all of it the lane.
+        rows[3] = [10, 50_000, 0, 0, 0, 0];
+        let line = told_text(&rows, 10.0, true, 2).expect("a line");
+        assert!(
+            line.contains("VICTORY_FENCE_EARLY=2")
+                && line.contains("a frame")
+                && line.contains("direct 4.00 signals, 10.0 ms = lane 1.0 + thread busy 2.0 + card 3.0 + landing 4.0, 2.00 flights behind it")
+                && line.contains("copy 1.00 signals, 5.0 ms = lane 5.0 + thread busy 0.0 + card 0.0 + landing 0.0, 0.00 flights behind it")
+                && !line.contains("compute"),
             "{line}"
         );
     }

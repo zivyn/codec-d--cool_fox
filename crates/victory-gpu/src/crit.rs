@@ -7,7 +7,8 @@
 //! - the title: Present N called and returned (it returns when the lane has finished Present N-1: the title is at most
 //!   one frame ahead, `VICTORY_SUBMIT_FRAMES`), its submission calls, what it was blocked on in our code (the present,
 //!   room in the line, drains, the frame-event sleeps), the waits of its imports (the present thread's and all threads'),
-//!   the present thread's processor cycles;
+//!   the present thread's processor cycles, and the present thread's long waits as events (what it waited on, the title's
+//!   code that called, who set the event it waited for: a fence of ours, `fence::set`, or a title thread's `SetEvent`);
 //! - the translators: recordings made and finished, the time between;
 //! - the lane (`victory-submit`): its first job of the frame, its Present job's start and end, its time in jobs, every
 //!   wait it counts (`host::waits`) by group and kind, and the longer ones as events;
@@ -275,8 +276,29 @@ pub(crate) fn blocked(what: usize, began: u64) {
     }
 }
 
-/// A wait in one of the title's imports ended; it began at `began` ([`now`]). The present thread's are told apart.
-pub(crate) fn wait_end(began: u64, class: usize) {
+/// A wait of the present thread at least this long (nanoseconds) is an event of its own.
+const PT_WAIT_NS: u64 = 200_000;
+
+/// What the present thread is waiting on now (the handle, or the address; 0: nothing), for [`title_set`].
+static PT_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// A wait in one of the title's imports begins (`ms` the time it was given; `what` the handle or address it waits on): the
+/// moment, or 0 when the trace is off or the call does not wait. The present thread says what it waits on.
+#[inline]
+pub(crate) fn wait_begin(ms: u32, what: usize) -> u64 {
+    if ms == 0 || !on() {
+        return 0;
+    }
+    if thread_id() == PRESENT_TID.load(Relaxed) {
+        PT_WAITING.store(what as u64, Relaxed);
+    }
+    ticks()
+}
+
+/// A wait in one of the title's imports ended; it began at `began` ([`wait_begin`]). The present thread's are told apart,
+/// and the long ones of that thread are events: how long, what kind and what it waited on, and who called.
+#[inline(never)]
+pub(crate) fn wait_end(began: u64, class: usize, what: usize) {
     if began == 0 {
         return;
     }
@@ -284,8 +306,73 @@ pub(crate) fn wait_end(began: u64, class: usize) {
     let took = end.saturating_sub(began);
     SLOTS.add(frame, TA_WAIT, took);
     if thread_id() == PRESENT_TID.load(Relaxed) {
+        PT_WAITING.store(0, Relaxed);
         SLOTS.add(frame, PT_WAIT_OBJ + class.min(3), took);
+        if took >= ns_to_ticks_at(PT_WAIT_NS, freq()) {
+            EV.push(
+                math::EV_PT_WAIT,
+                end,
+                frame,
+                [took, math::pt_wait_what(class, what), caller()],
+            );
+        }
     }
+}
+
+/// The title sets an event (`SetEvent`): if it is the one the present thread waits on, who did it and when. (The
+/// wake of that thread: with the wait's end, the time between is the wake's latency.)
+#[inline(never)]
+pub(crate) fn title_set(handle: usize) {
+    if !on() || handle == 0 || PT_WAITING.load(Relaxed) != handle as u64 {
+        return;
+    }
+    EV.push(
+        math::EV_PT_WOKEN,
+        ticks(),
+        title_frame(),
+        [handle as u64, caller(), thread_id()],
+    );
+}
+
+/// A fence of ours reached `value` and set the event `event` the title asked to be told by (`fence` its address).
+pub(crate) fn fence_set(event: usize, fence: usize, value: u64) {
+    if on() {
+        EV.push(
+            math::EV_FENCE_SET,
+            ticks(),
+            title_frame(),
+            [event as u64, fence as u64, value],
+        );
+    }
+}
+
+/// The title asked a fence of ours to set `event` at `value` (`SetEventOnCompletion`), and it was not reached yet.
+pub(crate) fn fence_ask(event: usize, fence: usize, value: u64) {
+    if on() {
+        EV.push(
+            math::EV_FENCE_ASK,
+            ticks(),
+            title_frame(),
+            [event as u64, fence as u64, value],
+        );
+    }
+}
+
+/// The return address of whoever called our caller's caller (the title's code, for a hook that its call reaches): where
+/// the call came from, as the address itself (the reader groups by it; the title's image base is in the log).
+#[inline(never)]
+fn caller() -> u64 {
+    let mut frame = std::ptr::null_mut();
+    // SAFETY: room for one frame; skips this function, the hook that called it and the wrapper of the import.
+    let got = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+            3,
+            1,
+            &mut frame,
+            std::ptr::null_mut(),
+        )
+    };
+    if got == 1 { frame as u64 } else { 0 }
 }
 
 /// A recording is made: the frame the title is in and when.
@@ -548,7 +635,11 @@ mod tests {
         assert_eq!(lane_job(), (0, 0));
         drop(submit());
         blocked(ROOM, 0);
-        wait_end(0, WAIT_OBJ);
+        wait_end(0, WAIT_OBJ, 0);
+        assert_eq!(wait_begin(5, 1), 0);
+        title_set(1);
+        fence_set(1, 2, 3);
+        fence_ask(1, 2, 3);
         title_present(5);
         title_present_ret(5, 10);
         lane_wait(8, 0, 1_000_000);

@@ -97,6 +97,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
+            #[cfg(windows)]
+            crate::crit::fence_set(event as usize, this as usize, value);
             set_event(event as usize);
         }
         return S_OK;
@@ -148,6 +150,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "blocking fence wait not implemented");
         return E_NOTIMPL;
     }
+    #[cfg(windows)]
+    crate::crit::fence_ask(event as usize, this as usize, value);
     waiters.push((value, event as usize));
     S_OK
 }
@@ -161,6 +165,8 @@ pub(crate) fn set(this: This, value: u64) {
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
+            #[cfg(windows)]
+            crate::crit::fence_set(event, this as usize, wanted);
             set_event(event);
         }
         !reached

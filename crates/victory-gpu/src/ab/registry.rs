@@ -98,6 +98,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_LUX", Kind::Float),
     ("VICTORY_MAKE_ASIDE", Kind::OnByDefault),
     ("VICTORY_MAP_THREADS", Kind::Flag),
+    ("VICTORY_METER_ASIDE", Kind::Flag),
     ("VICTORY_MIRROR_FAST", Kind::Flag),
     ("VICTORY_ONE_CALL", Kind::Flag),
     ("VICTORY_ONE_PASS", Kind::Flag),

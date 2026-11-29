@@ -288,9 +288,24 @@ pub const EV_DONE: u64 = 2;
 pub const EV_LANE_WAIT: u64 = 3;
 pub const EV_TITLE_WAIT: u64 = 4;
 pub const EV_TRANSLATED: u64 = 5;
+pub const EV_PT_WAIT: u64 = 6;
+pub const EV_FENCE_SET: u64 = 7;
+pub const EV_FENCE_ASK: u64 = 8;
+pub const EV_PT_WOKEN: u64 = 9;
+
+/// The `b` of a present thread's wait: what it waited on (the handle, the address, or the time of a sleep) shifted past
+/// the two bits of the kind of wait (0 object, 1 address, 2 condition variable, 3 sleep).
+pub fn pt_wait_what(class: usize, what: usize) -> u64 {
+    ((what as u64) << 2) | (class.min(3) as u64)
+}
+
+/// The kind of wait and what it waited on, out of [`pt_wait_what`].
+pub fn pt_wait_parts(b: u64) -> (usize, u64) {
+    ((b & 3) as usize, b >> 2)
+}
 
 /// What an event line explains, for the head of the file.
-pub const EVENT_KINDS: &str = "kinds: 1 send (a: the card clock's signal value) | 2 done (a: the value, b: when it was sent, us) | 3 lane wait (t: its end, a: its length us, b: the kind of wait, c: who is waited for) | 4 title wait (t: its end, a: its length us, b: 0 present, 1 room, 2 drain, 3 pace) | 5 recording translated (a: when it was made, us)";
+pub const EVENT_KINDS: &str = "kinds: 1 send (a: the card clock's signal value) | 2 done (a: the value, b: when it was sent, us) | 3 lane wait (t: its end, a: its length us, b: the kind of wait, c: who is waited for) | 4 title wait (t: its end, a: its length us, b: 0 present, 1 room, 2 drain, 3 pace) | 5 recording translated (a: when it was made, us) | 6 the present thread waited in an import (t: its end, a: its length us, b: what it waited on shifted left 2 | 0 object 1 address 2 condition variable 3 sleep, c: the title code that called) | 7 a fence of ours set an event the title asked for (a: the event, b: the fence, c: the value) | 8 the title asked a fence to set an event, not reached yet (a: the event, b: the fence, c: the value) | 9 the title set the event the present thread waits on (a: the event, b: the title code that called, c: the thread)";
 
 /// One line of the event file for an event of `kind` of frame `frame` that happened at `t` (ticks); `a`, `b`, `c` are as
 /// the kind says (ticks where a duration or a moment is meant).
@@ -307,7 +322,7 @@ pub fn event_line(kind: u64, t: u64, frame: u64, abc: [u64; 3], clock: (u64, u64
     };
     let (a, b) = match kind {
         EV_DONE => (a, stamp(b)),
-        EV_LANE_WAIT | EV_TITLE_WAIT => (us(a), b),
+        EV_LANE_WAIT | EV_TITLE_WAIT | EV_PT_WAIT => (us(a), b),
         EV_TRANSLATED => (stamp(a), b),
         _ => (a, b),
     };
@@ -934,6 +949,62 @@ mod tests {
             (base, FREQ),
         );
         assert_eq!(line, "30000,4,6,25000,0,0");
+        // The present thread's wait: its length in microseconds, what it waited on and the caller as they were given.
+        let b = pt_wait_what(0, 0x5a4);
+        let line = event_line(
+            EV_PT_WAIT,
+            base + ticks(40.0),
+            7,
+            [ticks(12.0), b, 0x7ff6_1234_5678],
+            (base, FREQ),
+        );
+        assert_eq!(line, format!("40000,6,7,12000,{b},{}", 0x7ff6_1234_5678u64));
+        // Fence events and the title's SetEvent are moments, their fields as given.
+        let line = event_line(
+            EV_FENCE_SET,
+            base + ticks(41.0),
+            7,
+            [0x5a4, 0xabc0, 77],
+            (base, FREQ),
+        );
+        assert_eq!(line, "41000,7,7,1444,43968,77");
+        let line = event_line(
+            EV_FENCE_ASK,
+            base + ticks(2.0),
+            7,
+            [0x5a4, 0xabc0, 77],
+            (base, FREQ),
+        );
+        assert_eq!(line, "2000,8,7,1444,43968,77");
+        let line = event_line(
+            EV_PT_WOKEN,
+            base + ticks(3.0),
+            7,
+            [0x5a4, 0x7ff6_0000_0001, 9],
+            (base, FREQ),
+        );
+        assert_eq!(line, format!("3000,9,7,1444,{},9", 0x7ff6_0000_0001u64));
+    }
+
+    #[test]
+    fn what_a_present_thread_waited_on_and_how_survive_the_packing() {
+        for class in 0..4 {
+            for what in [0usize, 4, 0x5a4, 0x7ff6_0000_1000, 1_000] {
+                assert_eq!(
+                    pt_wait_parts(pt_wait_what(class, what)),
+                    (class, what as u64)
+                );
+            }
+        }
+        // A kind of wait beyond the four is a sleep (the field has two bits).
+        assert_eq!(pt_wait_parts(pt_wait_what(9, 8)), (3, 8));
+    }
+
+    #[test]
+    fn the_head_of_the_event_file_names_every_kind() {
+        for kind in 1..=9 {
+            assert!(EVENT_KINDS.contains(&format!("{kind} ")), "kind {kind}");
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! The lines logged per frame next to the frame-rate line (the card's clock, the blame, the line of flights, the split of the preparing, the lines made aside). `Meter` stays in host.rs: its frame-rate line is parsed by target (`victory_gpu::host`).
+//! The lines logged per frame next to the frame-rate line (the card's clock, the blame, the line of flights, the split of the preparing, the lines made aside). `Meter` is in host/meter.rs and says its lines with the target `victory_gpu::host` (the frame-rate line is parsed by target).
 
 use super::*;
 

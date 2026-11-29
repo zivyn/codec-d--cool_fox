@@ -34,7 +34,11 @@ use std::sync::OnceLock;
 /// The level: 0 off, 1 the caps, 2 the caps and finer windows.
 pub(crate) fn level() -> u8 {
     static LEVEL: OnceLock<u8> = OnceLock::new();
-    *LEVEL.get_or_init(|| level_of(std::env::var("VICTORY_RAM_LEAN").ok().as_deref()))
+    *LEVEL.get_or_init(|| {
+        let set = std::env::var("VICTORY_RAM_LEAN").ok();
+        // (RAM4: `VICTORY_RAM_SMALL=2` is level 2 unless the variable says otherwise.)
+        level_of(set.as_deref().or((crate::ram::small() >= 2).then_some("2")))
+    })
 }
 
 fn level_of(value: Option<&str>) -> u8 {

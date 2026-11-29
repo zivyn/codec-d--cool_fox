@@ -63,20 +63,47 @@ pub(crate) fn count_cause(cause: usize, bytes: u64) {
 }
 
 /// What the card holds of a host copy, level by level: the digest of the title memory the level was written from.
+///
+/// Made empty (no allocation) and grown to the highest level noted (RAM4: a table of 32 digests of 32 bytes was 1 KB
+/// for each of the 17,000 host copies alive and the 72,000 made in a run, most of them never noted at all: textures
+/// the title does not hold by levels, or that never had a verdict).
 #[derive(Default)]
 pub(crate) struct Table {
-    digests: [Option<Digest>; 32],
+    digests: Vec<Option<Digest>>,
 }
 
 impl Table {
-    /// Forgets everything: the host copy was written by something that did not note its levels.
+    /// Forgets everything: the host copy was written by something that did not note its levels. The memory goes too.
     pub(crate) fn clear(&mut self) {
-        self.digests = [None; 32];
+        if !self.digests.is_empty() {
+            self.digests = Vec::new();
+        }
     }
 
+    /// The digest noted for `level`, if one is.
+    pub(crate) fn get(&self, level: usize) -> Option<Digest> {
+        self.digests.get(level).copied().flatten()
+    }
+
+    /// Notes `digest` for `level` (`None` forgets it); a level past the 32 a texture can have is not noted.
+    pub(crate) fn set(&mut self, level: usize, digest: Option<Digest>) {
+        if level >= 32 {
+            return;
+        }
+        if level >= self.digests.len() {
+            if digest.is_none() {
+                return;
+            }
+            self.digests.reserve_exact(level + 1 - self.digests.len());
+            self.digests.resize(level + 1, None);
+        }
+        self.digests[level] = digest;
+    }
+
+    /// The bytes the table holds (for the memory line and the test).
     #[cfg(test)]
-    fn level(&self, level: usize) -> Option<Digest> {
-        self.digests[level]
+    fn bytes(&self) -> usize {
+        self.digests.capacity() * size_of::<Option<Digest>>()
     }
 }
 
@@ -191,7 +218,7 @@ pub(crate) fn look(
         }
         let now = unit_digest(read, unit);
         let same = lacking & unit.mask == 0
-            && unit.levels().all(|level| table.digests[level] == Some(now));
+            && unit.levels().all(|level| table.get(level) == Some(now));
         if !same {
             changed |= unit.mask;
         }
@@ -229,10 +256,13 @@ pub(crate) fn commit(
             .map(|&(_, d)| d);
         let backed = with_tiles & unit.mask == unit.mask;
         for level in unit.levels() {
-            table.digests[level] = match taken {
-                Some(d) if backed => Some(d),
-                _ => None,
-            };
+            table.set(
+                level,
+                match taken {
+                    Some(d) if backed => Some(d),
+                    _ => None,
+                },
+            );
         }
         STATS[if taken.is_some() && backed { 8 } else { 9 }].fetch_add(1, Relaxed);
     }
@@ -643,17 +673,45 @@ mod tests {
         let digests = vec![(unit.mask, unit_digest(&memory, unit))];
         // Written, but the step found no tiles for it: nothing is known of the card's copy.
         commit(&mut table, &units, &digests, 1 << 1, 0);
-        assert_eq!(table.level(1), None);
+        assert_eq!(table.get(1), None);
         // Written and backed: known.
         commit(&mut table, &units, &digests, 1 << 1, 1 << 1);
-        assert_eq!(table.level(1), Some(digests[0].1));
+        assert_eq!(table.get(1), Some(digests[0].1));
         // Written again, the refresh took no bytes of it: forgotten.
         commit(&mut table, &units, &[], 1 << 1, 1 << 1);
-        assert_eq!(table.level(1), None);
+        assert_eq!(table.get(1), None);
         // A level the upload did not write keeps what it held.
         commit(&mut table, &units, &digests, 1 << 1, 1 << 1);
         commit(&mut table, &units, &[], 1 << 2, 1 << 2);
-        assert_eq!(table.level(1), Some(digests[0].1));
+        assert_eq!(table.get(1), Some(digests[0].1));
+    }
+
+    #[test]
+    fn a_table_takes_memory_only_for_the_levels_noted() {
+        let mut table = Table::default();
+        // A new table, or one asked about, holds nothing: no allocation for the host copies that never note a level.
+        assert_eq!(table.bytes(), 0);
+        assert_eq!(table.get(0), None);
+        assert_eq!(table.get(31), None);
+        // Forgetting what was never noted allocates nothing.
+        table.set(5, None);
+        assert_eq!(table.bytes(), 0);
+        // Level 3 noted: room for levels 0 to 3 only, the others read as none.
+        let d = Digest(7);
+        table.set(3, Some(d));
+        assert_eq!(table.get(3), Some(d));
+        assert_eq!(table.get(2), None);
+        assert_eq!(table.get(4), None);
+        assert!(table.bytes() <= 4 * size_of::<Option<Digest>>());
+        // The highest level a texture has is held; a level past 32 is ignored.
+        table.set(31, Some(d));
+        assert_eq!(table.get(31), Some(d));
+        table.set(32, Some(d));
+        assert_eq!(table.get(32), None);
+        // Cleared: the memory goes with the digests.
+        table.clear();
+        assert_eq!(table.get(3), None);
+        assert_eq!(table.bytes(), 0);
     }
 
     #[test]

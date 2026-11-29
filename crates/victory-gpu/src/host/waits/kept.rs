@@ -325,9 +325,13 @@ mod tests {
         for _ in 0..20_000 {
             let (a, c) = (next(40_000), next(40_000));
             let (b, d) = (a + next(9_000), c + next(9_000));
-            let bytes = (a..b).any(|x| (c..d).contains(&x));
-            let pages = (a..b).any(|x| (c..d).any(|y| x / 4096 == y / 4096));
-            assert_eq!(pages_overlap(a, b, c, d), pages || bytes);
+            // The pages each touches, one by one (no byte in a range of nothing).
+            let pages_of = |from: usize, to: usize| -> std::collections::HashSet<usize> {
+                if from >= to { std::collections::HashSet::new() } else { (from / 4096..=(to - 1) / 4096).collect() }
+            };
+            let pages = pages_of(a, b).intersection(&pages_of(c, d)).next().is_some();
+            let bytes = a < b && c < d && a < d && c < b;
+            assert_eq!(pages_overlap(a, b, c, d), pages);
             // Never a miss: bytes in common are pages in common.
             assert!(!bytes || pages_overlap(a, b, c, d));
         }

@@ -86,6 +86,9 @@ pub(crate) struct Pending {
     asked_frame: AtomicU64,
     /// Whether the log has said that a frame went on without it ([`proceeded`]).
     said_proceeded: AtomicBool,
+    /// No earlier run drew or dispatched with a pipeline of this key ([`super::library::wanted_early`] when the title
+    /// created it): the library does not hold it, so making it is a compile and not a load ([`expected_for_draw`]).
+    unseen: bool,
 }
 
 /// Whether the ray-tracing resolves are made in the background
@@ -256,6 +259,7 @@ pub(super) fn key_of(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(&shaders, graphics.as_deref());
+        let unseen = never_drawn(&key);
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
@@ -282,6 +286,7 @@ impl Pending {
             as_resolve: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             said_proceeded: AtomicBool::new(false),
+            unseen,
         }
     }
 
@@ -293,9 +298,14 @@ impl Pending {
         self.made.get_or_init(|| {
             let began = Instant::now();
             self.making_at.store(began.duration_since(epoch()).as_micros() as u64 + 1, Ordering::Relaxed);
+            super::library::take_compiled();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-            note_made(began.elapsed(), self.background);
+            note_made(
+                began.elapsed(),
+                self.background,
+                super::library::take_compiled(),
+            );
             made
         });
         let (lock, done) = &DONE;
@@ -408,15 +418,25 @@ fn epoch() -> Instant {
 /// of the last eight or so; 0 before the first), the workers that are not
 /// screen-only, and how many of them are making one now.
 static AVERAGE_US: AtomicU64 = AtomicU64::new(0);
+/// The same of the pipelines the library did not hold, which the driver compiled (0 before the first): a compile takes
+/// seconds where a load takes milliseconds, and the average above is mostly loads (a run's 2,300 of 2,500 pipelines).
+static COMPILE_US: AtomicU64 = AtomicU64::new(0);
+/// Draws dropped at once because their pipeline had to be compiled and compiles take longer than what was left of the
+/// frame's wait ([`expected_for_draw`], `VICTORY_PIPELINE_WAIT_FRESH`).
+static FRESH_SKIPS: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
 
-fn note_made(took: Duration, background: bool) {
+fn note_made(took: Duration, background: bool, compiled: bool) {
     // (A resolve made in the background is not what a draw waits for: its seconds would tell
     // every wait that the pipelines take too long to be worth it.)
     if !background {
         let old = AVERAGE_US.load(Ordering::Relaxed);
         AVERAGE_US.store(averaged(old, took.as_micros() as u64), Ordering::Relaxed);
+        if compiled {
+            let old = COMPILE_US.load(Ordering::Relaxed);
+            COMPILE_US.store(averaged(old, took.as_micros() as u64), Ordering::Relaxed);
+        }
     }
     let us = took.as_micros() as u64;
     BATCH_WORK_US.fetch_add(us, Ordering::Relaxed);
@@ -488,6 +508,52 @@ fn expected(p: &Pending) -> Duration {
     };
     let ahead = p.seq.load(Ordering::Relaxed).saturating_sub(RECENT_FRONT.load(Ordering::Relaxed));
     until_made(average, making, ahead, workers.saturating_sub(busy), workers)
+}
+
+/// Whether a draw does not wait for a pipeline the library does not hold, when the compiles of this run
+/// take longer than the wait has left (`VICTORY_PIPELINE_WAIT_FRESH=1`; off).
+///
+/// The average [`expected`] goes by is over every pipeline a worker made, and nine in ten are loaded
+/// from the library in 25 ms: after a compile of 2.7 s it reads 360 ms and falls back at once, so a
+/// draw whose pipeline is new waited its whole half second, and the one after it, frame after frame,
+/// to drop the draw anyway (CRIT-D1: 25 of the 31 logged waits that ended without a pipeline were
+/// the full 500 ms, 81 of them and 47 s by the end of the world's loading; the lane stood idle at a
+/// gate and the title at its present for each, 0.2-0.5 s frames, every few seconds in each new
+/// area). The draw is dropped now and drawn in the frame after the pipeline is made, which is when
+/// it would have been drawn after the futile wait too.
+fn fresh_wait() -> bool {
+    crate::ab::live_flag!("VICTORY_PIPELINE_WAIT_FRESH")
+}
+
+/// Whether no earlier run drew or dispatched with the pipeline of `key`, nor has this one yet: the library has not
+/// been given it to hold.
+fn never_drawn(key: &str) -> bool {
+    !super::library::wanted_early(key)
+}
+
+/// What a wait for a pipeline that has to be compiled expects, given `own`, what [`until_made`] says of it by the
+/// average of all, the average of the compiles `compile` (zero: none yet) and, if a worker is at it, for how long: not
+/// less than a compile takes, less what it has taken. A pipeline the library holds is only loaded, and `own` stands.
+fn until_compiled(own: Duration, compile: Duration, making: Option<Duration>) -> Duration {
+    own.max(compile.saturating_sub(making.unwrap_or_default()))
+}
+
+/// [`expected`] for a draw's wait: [`until_compiled`] if the switch is on and no earlier run drew with this pipeline.
+fn expected_for_draw(p: &Pending) -> Duration {
+    let own = expected(p);
+    if !fresh_wait() || !p.unseen {
+        return own;
+    }
+    let making = (p.queue_state.load(Ordering::Relaxed) == MAKING).then(|| {
+        let at = p.making_at.load(Ordering::Relaxed);
+        let now = Instant::now().duration_since(epoch()).as_micros() as u64 + 1;
+        Duration::from_micros(if at == 0 { 0 } else { now.saturating_sub(at) })
+    });
+    until_compiled(
+        own,
+        Duration::from_micros(COMPILE_US.load(Ordering::Relaxed)),
+        making,
+    )
 }
 
 /// Pipelines queued and not made yet.
@@ -864,10 +930,16 @@ fn wait(p: &Pending, frame: u64, rest: Option<Duration>) {
         let left = budget::capped(budget.saturating_sub(spent.1), rest);
         // Not worth a thread's time: the draw is dropped now, and drawn in
         // a later frame, when the pipeline is made.
-        if !screen && !left.is_zero() && prioritised() && expected(p) > left {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::PipelineSkips, 1);
-            return;
+        if !screen && !left.is_zero() && prioritised() {
+            let own = expected(p);
+            if own > left || expected_for_draw(p) > left {
+                if own <= left {
+                    FRESH_SKIPS.fetch_add(1, Ordering::Relaxed);
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::PipelineSkips, 1);
+                return;
+            }
         }
         if shared {
             spent.1 += left;
@@ -1447,6 +1519,7 @@ fn drained() {
             resolves_dropped = NOT_WAITED.load(Ordering::Relaxed),
             frames_proceeded_without = PROCEEDED.load(Ordering::Relaxed),
             proceeded_wait_ms = PROCEEDED_MS.load(Ordering::Relaxed),
+            skipped_for_compiles = FRESH_SKIPS.load(Ordering::Relaxed),
             "host pipelines all made"
         );
         tracing::info!(
@@ -1726,6 +1799,44 @@ mod tests {
         queue.touch(&b, 4);
         assert_eq!(queue.recent.len(), 1);
         assert!(Arc::ptr_eq(&queue.recent[0], &b));
+    }
+
+    /// CRIT-D1: the average over everything a worker made is mostly loads (25 ms), after a compile of 2.7 s it reads
+    /// ~360 ms and a draw whose pipeline is new waited its whole half second to drop the draw anyway. The compiles'
+    /// own average says it will not be made in time; a pipeline the library holds is judged by the average of all.
+    #[test]
+    fn a_pipeline_the_library_does_not_hold_is_not_waited_for_when_compiles_are_long() {
+        let ms = Duration::from_millis;
+        let budget = ms(500);
+        // The averages as the workers keep them: 2,300 loads of 25 ms and then one compile of 2.7 s.
+        let after_one_compile = averaged(ms(25).as_micros() as u64, ms(2700).as_micros() as u64);
+        let all = Duration::from_micros(after_one_compile);
+        let compile = Duration::from_micros(averaged(0, ms(2700).as_micros() as u64));
+        assert!(all > ms(300) && all < budget, "the average of all reads {all:?}");
+        // Idle workers, nothing ahead: the old rule waits the whole budget for it.
+        let own = until_made(all, None, 0, 8, 8);
+        assert!(own <= budget);
+        // A compile is known to take more than the budget: no wait.
+        assert!(until_compiled(own, compile, None) > budget);
+        // No compile seen yet in this run: as before.
+        assert_eq!(until_compiled(own, Duration::ZERO, None), own);
+        // One a worker has been at for 2.4 s of the 2.7 usual is close to done: wait for it.
+        assert!(until_compiled(own, compile, Some(ms(2400))) <= budget);
+        // And past the usual it may end any moment.
+        assert!(until_compiled(own, compile, Some(ms(5000))) <= budget);
+        // A compile that is short (the driver's own cache): waited for as before.
+        assert!(until_compiled(own, ms(120), None) <= budget);
+        // What the queue says is kept when it is the longer.
+        assert_eq!(until_compiled(ms(4000), compile, None), ms(4000));
+    }
+
+    #[test]
+    fn a_pipeline_is_new_until_a_draw_has_asked_for_its_key() {
+        let key = "hitch1-never-drawn-key";
+        assert!(never_drawn(key));
+        super::super::library::note_used(key);
+        assert!(!never_drawn(key));
+        assert!(never_drawn("hitch1-another-key"));
     }
 
     /// A thread waits only for a pipeline the workers will have made within

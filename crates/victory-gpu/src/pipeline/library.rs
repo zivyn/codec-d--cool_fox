@@ -258,6 +258,14 @@ thread_local! {
     /// Whether the pipeline this thread makes has static samplers
     /// ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this thread has compiled a pipeline (the library did not hold it) since [`take_compiled`] last said.
+    static COMPILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`pipeline`] compiled one on this thread since the last call, and forgets it: what a worker
+/// that makes a pipeline asks, to tell what compiles take from what loads take.
+pub(crate) fn take_compiled() -> bool {
+    COMPILED.with(|c| c.replace(false))
 }
 
 /// The pipelines this thread makes while the guard lives have static
@@ -650,6 +658,7 @@ pub(crate) fn pipeline(
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
+        COMPILED.with(|c| c.set(true));
         return create();
     };
     let began = std::time::Instant::now();
@@ -711,6 +720,7 @@ pub(crate) fn pipeline(
         create()?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
+    COMPILED.with(|c| c.set(true));
     timed(Kind::Made);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
@@ -1010,6 +1020,17 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    /// What a worker asks after making a pipeline (did the library hold it?) is per thread and said once.
+    #[test]
+    fn a_compile_is_told_once_and_only_to_the_thread_that_made_it() {
+        assert!(!take_compiled());
+        COMPILED.with(|c| c.set(true));
+        let other = std::thread::spawn(take_compiled).join().unwrap();
+        assert!(!other);
+        assert!(take_compiled());
+        assert!(!take_compiled());
     }
 
     /// A worker whose pipeline is made while a save has the library alone does not wait for the save (it serialises

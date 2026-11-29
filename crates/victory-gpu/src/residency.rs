@@ -293,6 +293,65 @@ mod tests {
         assert!(state);
     }
 
+    /// One sample a second of a pressure event, as TITLE4-A1 (14:28:59, 40 GiB PC: 1,596 MiB free, 7,450 MiB of commit
+    /// left, cleared 5 s later) and VR2-0b-1 (4 events, the first at 1,928 MiB free and 4,497 MiB of commit left) saw it:
+    /// the state is entered by the physical bound while the commit is above its own, it is left at the first sample over
+    /// both leaving bounds, and everything the state held back is back at that sample (the prefetch limit and the
+    /// spare blocks): nothing here is kept for later.
+    #[test]
+    fn a_pressure_event_ends_at_the_first_sample_over_both_leaving_bounds_and_the_admission_is_whole_again() {
+        let bounds = physical_bounds(40 * GIB, false);
+        // (free physical MiB, commit left MiB) per second.
+        let samples: [(u64, u64); 14] = [
+            (7_500, 13_500),
+            (4_700, 10_500),
+            (2_033, 8_293),
+            (1_596, 7_450),
+            (1_491, 7_582),
+            (2_900, 9_000),
+            (3_369, 10_251),
+            (7_000, 13_000),
+            (1_581, 7_707),
+            (3_000, 8_000),
+            (3_072, 6_143),
+            (3_072, 6_144),
+            (7_000, 13_000),
+            (7_000, 13_000),
+        ];
+        let mut state = false;
+        let mut states = Vec::new();
+        for (free, commit) in samples {
+            state = next_pressure(state, free * MIB, commit * MIB, bounds);
+            states.push(state);
+            // The admission follows the state and nothing else.
+            let limit = prefetch_limit(512 << 20, state, false, true, 0);
+            assert_eq!(limit, if state { 64 << 20 } else { 512 << 20 });
+        }
+        assert_eq!(
+            states,
+            // 2,033 MiB is under 2 GiB: entered; 3,369 left; 1,581 entered again; 3,000 is under 3 GiB: stays; 3,072 MiB
+            // free with 6,143 MiB of commit is under 6 GiB: stays; 6,144: left.
+            [false, false, true, true, true, true, false, false, true, true, true, false, false, false]
+        );
+        // From the sample that clears the memory to the sample that ends the state: at most one second.
+        let began = states.iter().position(|&s| s).expect("entered");
+        let cleared = began + samples[began..].iter().position(|&(f, c)| f >= 3_072 && c >= 6_144).expect("cleared");
+        assert_eq!(states[cleared..].iter().position(|&s| !s), Some(0));
+    }
+
+    /// The PC runs near its commit limit in the dayroom (the title at 22 GB private, 7.5 GB of commit left with 7 GB of
+    /// memory free): that alone is not pressure, a fall of 3.5 GB of commit is, and it is left at 6 GiB, which the
+    /// steady state is above.
+    #[test]
+    fn a_pc_near_its_commit_limit_is_not_under_pressure_until_the_commit_falls_to_four_gib() {
+        let bounds = physical_bounds(40 * GIB, false);
+        assert!(!next_pressure(false, 7 * GIB, 7_500 * MIB, bounds));
+        assert!(!next_pressure(false, 7 * GIB, 4 * GIB + MIB, bounds));
+        assert!(next_pressure(false, 7 * GIB, 4 * GIB, bounds));
+        assert!(next_pressure(true, 7 * GIB, 6 * GIB - MIB, bounds));
+        assert!(!next_pressure(true, 7 * GIB, 7_500 * MIB, bounds));
+    }
+
     #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
         assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);

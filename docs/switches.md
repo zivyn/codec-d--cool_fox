@@ -324,6 +324,7 @@ switch is read.
 | `VICTORY_UNDER_TRY` | off | yes | Copies whose locks are free go first, copies a landing holds go last. |
 | `VICTORY_UNDER_WIDE` | on (=0 turns off) | no | Compares pages of merged under-writes on several threads instead of the submitting thread. |
 | `VICTORY_UNWATCHED_FRAMES` | 1 | yes | Refreshes copies of memory that is not write-watched every N frames; 1 is every frame. |
+| `VICTORY_UNWATCHED_RETRY` | on (=0 turns off) | no | A copy of title memory marked not write-watched is asked about again after 1 s (doubling to 16 s while it keeps failing or flaps); when the watch answers it forgets what it took and takes each range whole once, then goes by the watch. Off: the mark is for good, as before (PRESS1: the title's 174 MB heap copied whole 3 times a frame for 20 minutes). |
 | `VICTORY_UPLOAD_AHEAD` | on (built-in default 1; =0 turns off) | no | Reads, detiles and copies texture uploads ahead on threads of ours. |
 | `VICTORY_UPLOAD_DIRECT` | off | yes | The refreshes of copies in the card's memory also write the bytes they take into upload memory (`host::direct`), and a submission sends the parts of its dirty ranges that those records hold from there, not out of the CPU side: no copy of them on the submitting thread and the pool (`send::take`, 2.76 ms of the lane). The CPU side still has every byte (perf/upload1). |
 | `VICTORY_UPLOAD_HELD_ONLY` | off | yes | Upload copies only the texture levels the title holds. |

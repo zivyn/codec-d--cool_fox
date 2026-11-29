@@ -793,7 +793,7 @@ fn the_gate_under_flights_leaves_alone_only_what_the_title_did_not_write() {
                 assert!(c.shadow.under_quiet(c.start, c.start + c.len), "round {round}");
             }
             if driven && gate && round % 2 == 1 {
-                assert_eq!(why, "a page noted after the whole take", "round {round}: a dword was written, the ledger says so");
+                assert!(why.starts_with("a page noted after the whole take"), "round {round}: a dword was written, the ledger says so: {why}");
                 assert!(!c.shadow.under_quiet(c.start, c.start + c.len), "round {round}");
             }
             let found = c.shadow.merge_under_writes_with(c.start, c.len, &mut runs, Locks::Wait);

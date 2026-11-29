@@ -5586,31 +5586,36 @@ impl Shadow {
 
     /// What [`Shadow::under_quiet`] stops at for `[from, to)` (inside the copy), in words: the first condition that fails, or "quiet".
     #[cfg(test)]
-    pub(crate) fn under_why(&self, from: usize, to: usize) -> &'static str {
+    pub(crate) fn under_why(&self, from: usize, to: usize) -> String {
         if self.place.is_some() {
-            return "the copy is in place";
+            return "the copy is in place".into();
         }
         if crate::pagedrive::mode() != 2 {
-            return "not the driven mode";
+            return "not the driven mode".into();
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
-            return "not watched";
+            return "not watched".into();
         }
         if !crate::watch::covered(from, to) {
-            return "not covered by the asking";
+            return "not covered by the asking".into();
         }
         crate::pagedrive::drain();
         let ranged = self.ranged(from, to);
         if ranged == 0 {
-            return "not taken whole";
+            return "not taken whole".into();
         }
         if self.ledger.any_after(from / PAGE, to.div_ceil(PAGE), ranged) {
-            return "a page noted after the whole take";
+            return format!(
+                "a page noted after the whole take: taken whole at {ranged}, the ledger holds {:?}, copied {:?}, asked so far {}",
+                self.ledger.dirty_in(from / PAGE, to.div_ceil(PAGE)),
+                self.copied.lock().unwrap_or_else(|e| e.into_inner()),
+                crate::watch::asked_so_far()
+            );
         }
         if crate::land::owed::owed_in(from, to - from) {
-            return "owed by a flight";
+            return "owed by a flight".into();
         }
-        "quiet"
+        "quiet".into()
     }
 
     /// [`Shadow::under_quiet`] of the span a submission refreshes of the copy, counted.

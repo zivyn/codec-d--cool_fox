@@ -303,7 +303,7 @@ translation of shaders.
 | Switch | Default | Kind | Translation | A/B | Cache | What it is for |
 |---|---|---|---|---|---|---|
 | `VICTORY_DLSS` | unset = automatic | text |  |  |  | `1`: DLSS Super Resolution does the title's FidelityFX upscaling (its `ffxDispatch`), from the same inputs into the same output (anything missing is a warning). `0`: off. Unset (the default): on only with the Series S profile, an NVIDIA adapter, NVIDIA's files in place (see `VICTORY_HOME`), no frame generation asked alone, and Streamline's own feature check saying the GPU has DLSS; else the title's own upscaler runs and the start prints one line saying why. The title renders through its FidelityFX path (the image is patched, cached in `images\upscaler-<mode>`). Decision: `crates/victory-gpu/src/streamline/choose.rs`. |
-| `VICTORY_HOME` | beside the cache folder, else beside the exe | path |  |  |  | The folder that holds `nvidia-sdk\Streamline\bin\x64` (NVIDIA's files, never in the repository; `Play-VIctory.cmd get-dlss` or `get-nvidia-dlss.ps1` fetch them from NVIDIA, with your yes). Not set: `victory-home` beside the folder of the cache (`VICTORY_CACHE_DIR` or `cache_dir`, so on the cache's drive), else `victory-home` beside `victory.exe`. Never `%LOCALAPPDATA%`. Set, only that folder is looked in. |
+| `VICTORY_HOME` | beside the cache folder if named, else `victory-data\home` beside the game's folder | path |  |  |  | The folder that holds `nvidia-sdk\Streamline\bin\x64` (NVIDIA's files, never in the repository; `Play-VIctory.cmd get-dlss` or `get-nvidia-dlss.ps1` fetch them from NVIDIA, with your yes). Not set: `victory-home` beside the folder of the cache if one was named (`VICTORY_CACHE_DIR` or `cache_dir`, so on the cache's drive), else `victory-data\home` beside the game's folder (`VICTORY_GAME_DIR`, or the folder of the game being run), on the game's drive. Never `%LOCALAPPDATA%`. Set, only that folder is looked in. |
 | `VICTORY_DLSS_MODE` | quality (dlaa with frame generation alone) | text |  |  |  | dlaa, quality, balanced, performance, ultraperformance: the scene's size, 1, 2/3, 0.58, 1/2, 1/3 of the output. |
 | `VICTORY_DLSS_PRESET` | default | text |  |  |  | The DLSS model: default, j, k, l, m. |
 | `VICTORY_DLSS_JITTER`, `VICTORY_DLSS_MV` | `1,1` | text |  |  |  | Multipliers for the jitter and the motion-vector scale DLSS is given (sign and scale checks). |
@@ -388,7 +388,7 @@ translation of shaders.
 | `VICTORY_BVH_SIZES` | off | text |  |  |  | How compacted structure sizes the title reads are handled: off, wait, predict or both. |
 | `VICTORY_BVH_SIZES_WAIT` | off | flag |  |  |  | Older switch: waits on the card for every compacted-size ask; same as VICTORY_BVH_SIZES=wait. |
 | `VICTORY_BVH_TRACE` | off | flag |  |  | diag | Logs the sizes the structure builder is asked for and when title memory has them. |
-| `VICTORY_CACHE_DIR` | n/a | path |  |  |  | Folder for the shader and other caches; overrides the config file's cache_dir. |
+| `VICTORY_CACHE_DIR` | `victory-data\cache` beside the game's folder | path |  |  |  | Folder for the shader and other caches (and the patched game image); overrides the config file's cache_dir. |
 | `VICTORY_CAPTURE` | off | path |  |  | diag | Folder where frames are captured, the base for most VICTORY_CAPTURE_* settings. |
 | `VICTORY_CAPTURE_BUFFER_WORDS` | off (0) | number |  |  | diag | Lists non-zero dwords of raw title buffers, and of buffer views (shader and unordered access) of that many bytes or fewer, in the frame listing. |
 | `VICTORY_CAPTURE_CBV` | off | list |  |  | diag | Program hashes whose constant buffers the frame listing prints whole. |
@@ -442,7 +442,7 @@ translation of shaders.
 | `VICTORY_D3D12_DRED` | off | text |  |  | diag | Turns on device-removed data; light and faults select lighter or fault modes. |
 | `VICTORY_D3D12_GBV` | off | flag |  |  | diag | Turns on GPU-based validation of the debug layer. |
 | `VICTORY_D3D12_WARP` | off | flag |  |  | diag | Uses the software adapter so wild shader accesses crash the process. |
-| `VICTORY_DATA_DIR` | n/a | path |  |  |  | Directory for the data files; default is a built-in data folder. |
+| `VICTORY_DATA_DIR` | `victory-data\data` beside the game's folder | path |  |  |  | Directory for the data files (per title id: storage, saves, the title's temporary folder, `crashes.log`); overrides the config file's data_dir. A warning is logged if the saves land on the system drive. |
 | `VICTORY_DECLARE_ONCE` | on (=0 turns off) | flag |  |  |  | A frame's dispatches are declared once for deferred GPU writes. |
 | `VICTORY_DEPTH_TWINS` | on (=0 turns off) | text |  |  |  | Makes extra depth and stencil twin views of typeless textures. |
 | `VICTORY_DESC_WHY` | off | flag |  |  |  | Prints a debug line to stderr about descriptor lane handling during translation. |

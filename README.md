@@ -29,15 +29,15 @@ them in one folder. The game itself is not included: you supply your own dump.
 
 ## Run
 
-Open PowerShell in that folder and point the launcher at your own complete dump:
+Double-click `Play-VIctory.cmd`, or run it from a console, and give it the folder of your own complete dump (it asks
+if you did not; you can also drag the folder onto the file):
 
-```powershell
-$env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
-$env:VICTORY_CACHE_DIR = 'D:\VIctory\cache'   # recommended: keeps the shader cache off the system drive
-.\Play-VIctory.cmd pareto-residency
+```
+Play-VIctory.cmd "D:\Games\MyDump"
 ```
 
-The launcher selects the Series S profile. The settings the title is played with
+Nothing else needs setting. `VICTORY_GAME_DIR` instead of the argument works too. The launcher selects the Series S
+profile and prints where every file goes (next section). The settings the title is played with
 (the ones checked in the game on the RTX 4060: relay, card steps, thin lists,
 joined parts, upload ahead, ambient light and the rest) are built into the
 executable, so `victory.exe run <game> --console series-s --execute` with no
@@ -48,14 +48,39 @@ number; `VICTORY_AMBIENT=0` and `VICTORY_AMBIENT_AIR=0` leave the title's own li
 Other switches that won their comparison are on in the code without an entry in that file (the ray-tracing pair, the
 loop fixes, the seven switches of the submit thread's lane, `VICTORY_CLEAR_UAV` and more), and the rest of the
 `VICTORY_*` variables are for comparing and for diagnostics: [docs/switches.md](docs/switches.md) lists every one with its
-default. Without `VICTORY_CACHE_DIR`, `Play-VIctory.cmd` puts the cache in `cache-pareto` beside the exe (on its drive; a
-`%LOCALAPPDATA%\VIctory\cache-pareto` an earlier version made stays in use), and it grows large (the pipeline library
-alone is 0.5 to 1 GB): set it to a folder on a drive with room, as above. Requirements:
+default. Requirements:
 Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader model 6.6 and
 mesh shader support. The first run builds shader pipelines and stutters (a first launch on an empty cache took about
 21 minutes to reach the world); `victory warm --used` makes them ahead. Since `integ/validation-28` every start also
 compiles, in the process, the pipelines whose root signature has static samplers (about 1,300 of 2,100; see the
 white-out below), which adds roughly 110 to 130 s to a start with a warm cache.
+
+### First run
+
+What happens the first time you start it:
+
+- **Where the files go.** Everything this makes goes into one folder, `victory-data`, **beside the folder of your game**
+  (`D:\Games\MyDump` gives `D:\Games\victory-data`), so on the game's drive, and never into your user profile or
+  `%TEMP%`. The start prints it in one line (`files ...`). Inside: `cache` (shaders, pipelines and the patched game image:
+  it grows large, the pipeline library alone is 0.5 to 1 GB, and can be deleted at any time), `data` (your saves, the
+  title's storage and `crashes.log`, per title id: keep it), `home` (NVIDIA's DLSS files, below), `logs` and `temp`. If the
+  game itself is on `C:`, the files stay beside it and the start says they are on the system drive. To put one of them
+  elsewhere set `VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR` or `VICTORY_HOME` (or `cache_dir` and `data_dir` in `victory.toml`).
+  A `%LOCALAPPDATA%\victory` folder from an earlier version is no longer read: the start names it, and copying its `data`
+  folder into the new one keeps your saves.
+- **Shaders compile.** The title's shaders and pipelines are built on the first start (the cache is empty), which takes
+  many minutes (about 21 on the test PC) and stutters. The progress is on the window's **title bar**, as `COMPILING SHADERS`
+  and how many pipelines are ready and how long is left (builds with the first-run progress line, `perf/cold3`; an
+  older build just stays slow and shows only the frame rate). Let it run; the next starts reuse the cache and are much
+  faster, though every start still compiles a part of them (about two minutes).
+- **DLSS question.** On a GeForce RTX, once, the console asks whether to download NVIDIA's DLSS files (about 70 MB, to
+  `home`). Answer `n` and it does not ask again; `Play-VIctory.cmd get-dlss` fetches them later.
+- **Controllers.** Plug in an Xbox, DualShock 4 or DualSense pad before you start (hot-plug works later too), or use the
+  keyboard: see [Controls](#controls) for the layout.
+- **Two things outside this folder.** The graphics driver keeps its own shader cache (its `DXCache` and `D3DSCache`
+  folders under `%LOCALAPPDATA%`); that is a driver setting, which the driver's control panel (Shader Cache Size) or a
+  junction to another drive moves. And Windows PowerShell, started only to fetch the DLSS files, keeps a few small files
+  of its own in your profile.
 
 ### DLSS (NVIDIA RTX): on by default once NVIDIA's files are in place
 
@@ -68,8 +93,8 @@ arena copy-back goes away, and the picture is equal or slightly crisper). Two th
    `Play-VIctory.cmd` on an RTX PC where they are missing asks once, in the console, whether to download them
    (`y` downloads, anything else is a no and is not asked again); `Play-VIctory.cmd get-dlss` downloads without asking.
    Nothing is ever downloaded without one of the two. They go to `<home>\nvidia-sdk\Streamline\bin\x64`, where `<home>` is,
-   in order: `VICTORY_HOME`; else `victory-home` beside the folder of `VICTORY_CACHE_DIR` (the cache's drive); else
-   `victory-home` beside `victory.exe` (what `Play-VIctory.cmd` uses without a cache folder). Never the user profile: nothing
+   in order: `VICTORY_HOME`; else `victory-home` beside the folder of `VICTORY_CACHE_DIR` if you named one (the cache's
+   drive); else `victory-data\home` beside your game's folder (what `Play-VIctory.cmd` uses). Never the user profile: nothing
    here is written to the system drive (the fetcher's temporary files go into `<home>\tmp`). `VICTORY_STREAMLINE_DIR` names
    the folder of `sl.interposer.dll` itself if you have NVIDIA's SDK already (then nothing is fetched).
 2. **Streamline says this GPU has DLSS** (its own feature check, not the card's name). Otherwise, or on AMD or Intel,

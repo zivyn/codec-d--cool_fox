@@ -14,8 +14,9 @@
 #
 # The home folder is the one victory.exe looks in (crates\victory-gpu\src\streamline\choose.rs): -To, else VICTORY_HOME,
 # else victory-home beside the folder of VICTORY_CACHE_DIR (the cache's drive; also read from cache_dir in the config
-# file), else victory-home beside victory.exe. Never %LOCALAPPDATA%: nothing is written to the system drive here (the
-# temporary files go into the home folder too). VICTORY_STREAMLINE_DIR set means the files are yours: nothing is done.
+# file), else victory-data\home beside the game's folder (VICTORY_GAME_DIR), else victory-data\home beside victory.exe.
+# Never %LOCALAPPDATA%: nothing is written to the system drive here (the temporary files go into the home folder too).
+# VICTORY_STREAMLINE_DIR set means the files are yours: nothing is done.
 #
 # The zip-in-place fetch is adapted from the VIctory-NVIDIA fork's get-nvidia-sdks.ps1 (GPL-3.0-or-later).
 param(
@@ -58,7 +59,14 @@ $home_ = if ($To) { $To }
         $parent = Split-Path ([IO.Path]::GetFullPath($cache).TrimEnd('\')) -Parent
         if ($parent) { [IO.Path]::Combine($parent, 'victory-home') } else { [IO.Path]::Combine([IO.Path]::GetFullPath($cache), 'victory-home') }
     }
-    else { [IO.Path]::Combine([IO.Path]::GetFullPath($ExeDir), 'victory-home') }
+    elseif ($env:VICTORY_GAME_DIR) {
+        # What victory.exe derives from the game's folder: <game folder>\..\victory-data\home (the game's drive).
+        $game = [IO.Path]::GetFullPath($env:VICTORY_GAME_DIR).TrimEnd('\')
+        $parent = Split-Path $game -Parent
+        if (-not $parent) { $parent = $game + '\' }
+        [IO.Path]::Combine($parent, 'victory-data', 'home')
+    }
+    else { [IO.Path]::Combine([IO.Path]::GetFullPath($ExeDir), 'victory-data', 'home') }
 $home_ = [IO.Path]::GetFullPath($home_)
 $sdk = [IO.Path]::Combine($home_, 'nvidia-sdk')
 $sl = [IO.Path]::Combine($sdk, 'Streamline')

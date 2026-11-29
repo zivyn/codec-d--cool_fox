@@ -3568,6 +3568,12 @@ impl State {
             Some((ms, bytes, _)) => {
                 (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
             }
+            // The ordinary pass, and the backlog's, follow the frame time when `VICTORY_TEXTURE_PACE_MS` says so
+            // (`crate::pace`): a share of what they would have, by how slow the frames are.
+            None if !required => {
+                let (bytes, span) = crate::pace::scaled(per_frame, span, crate::pace::share(frame, crate::host::now_ms()));
+                (span, bytes)
+            }
             None => (span, per_frame),
         };
         // Apply the shared frame ceiling after early-pass and catch-up budgets.

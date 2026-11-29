@@ -299,6 +299,7 @@ switch is read.
 | `VICTORY_SUBMIT_FRAMES` | 1 | yes | How many presents may be in the line when a present returns. |
 | `VICTORY_TABLE_READY` | off | yes | A list does not bring a shader view of a table entry up to date again for the same record while nothing in the list changed (the entries of the title's tables are ~80 % the records of the call before). |
 | `VICTORY_TAKE_PARTS` | on (=0 turns off) | no | Takes only the parts of a page written since last taken instead of the whole page. |
+| `VICTORY_TEXTURE_PACE_MS` | off | yes | The texture catch-up (the pass that makes and uploads the textures shaders pick by index) takes a share of its budget that follows the frame time against this target in ms (20 to 5000): slower frames take the share down, faster ones give it back (CUT6). |
 | `VICTORY_TABLE_OVERLAY` | off | yes | Overlay tables, the translation side (see the list above); the host side is `VICTORY_OVERLAY_HOST`. |
 | `VICTORY_UNDER_TRY` | off | yes | Copies whose locks are free go first, copies a landing holds go last. |
 | `VICTORY_UNDER_WIDE` | on (=0 turns off) | no | Compares pages of merged under-writes on several threads instead of the submitting thread. |
@@ -669,7 +670,7 @@ translation of shaders.
 | `VICTORY_LIST_NICE` | off | number |  | live |  | Runs list-translating threads this many priority levels below the guest's; 0 is normal. |
 | `VICTORY_LIST_POOL` | on (=0 turns off) | flag |  |  |  | Reuses command lists from a pool instead of making and dropping each. |
 | `VICTORY_LIST_SLOTS` | off | list |  |  | diag | Hash prefixes of pixel shaders whose draws get their slots listed in the frame listing. |
-| `VICTORY_LIST_OPS` | off | flag |  |  |  | Diagnostics: per frame, how often and how long each operation of the list translators ran (view_at, shadow lookup, hosted, keep, make_listed, make_twinned, readable, tables, bind). |
+| `VICTORY_LIST_OPS` | off | number |  |  |  | Diagnostics: per frame, how often and how long each operation of the list translators ran (view_at, shadow lookup, hosted, keep, make_listed, make_twinned, readable, tables, bind, make_resident, loose, placed_at, staging, retire); `=2` also says, from one call in sixteen, how much of that time the thread was on a processor and how much it was blocked. |
 | `VICTORY_LIST_URGENT` | off | flag |  | live |  | The lane, idle at lists not translated yet, has the recordings no translator thread has taken go first in the queue (perf/lanewait1). |
 | `VICTORY_LIST_VIEWS` | on (=0 turns off) | flag |  | live |  | Makes a view its tables hold once per list instead of once per table. |
 | `VICTORY_LOCK_ASIDE` | off | flag |  | live |  | Tables grown by one thread are made with their lock let go (claims); retired host resources queue per thread. |
@@ -922,6 +923,7 @@ translation of shaders.
 | `VICTORY_TEXTURE_BACK` | on (the four default kinds; 0 none) | list |  |  |  | Copies back into title memory textures of listed kinds that shaders write. |
 | `VICTORY_TEXTURE_BUDGET_MB` | none (share of the card budget) | number |  |  |  | Limits in MB the bytes of host texture copies instead of the card-budget share. |
 | `VICTORY_TEXTURE_CATCHUP` | on (=0 turns off) | flag |  |  |  | Gives a backlog of texture slots three times the per-frame byte and time budget. |
+| `VICTORY_TEXTURE_PACE_MS` | off | number |  | live |  | Target frame time in ms (20 to 5000) for the texture catch-up: the pass takes a share (1/16 to 1) of its bytes and time that follows how slow the frames are (down 30 % at most a frame when slower, up 15 % when faster). Time to the final textures against frame time; the opening cutscene (190 to 310 MB of textures a frame, 0.92 ms for each) is where it matters (CUT6). |
 | `VICTORY_TEXTURE_COPY` | off | flag |  |  |  | Fills textures through the kernel's copy instead of in place. |
 | `VICTORY_TEXTURE_FILL` | on (=0 turns off) | flag |  |  |  | Fills a texture staging buffer from the pages present when a no-wait refresh finds a page missing. |
 | `VICTORY_TEXTURE_GUARD` | on (=0 turns off) | flag |  |  |  | Uses the write watch to skip texture hash checks when no write was seen in the range. |

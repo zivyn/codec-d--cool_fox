@@ -356,6 +356,9 @@ system calls, faults and the handlers that run inside them; a thread of ours at 
   places (`module+rva`) that hold most of it. It is how to read what `VICTORY_WAIT_NICE` can save before and after.
 - `VICTORY_LIST_OPS=1` (diagnostics): per frame, calls and time of `view_at`, `shadow::lookup`, `hosted`, `keep`, `make_listed`, `make_twinned`,
   `readable`, `tables` and `bind` (inclusive of each other, wall time of the thread, 25-30 ns of clock in each), in the `VICTORY_THIN` line's place.
+  CUT6 adds `make_resident`, `loose`, `placed_at`, `staging` and `retire` (the sites where a recording thread makes or hands on a resource), and
+  `VICTORY_LIST_OPS=2`: one call in sixteen of each operation also reads the thread's cycle counter, and the line says what share of the
+  sampled wall time was on a processor and how many ms a frame were blocked (a lock, `MakeResident`, a page brought back, a driver call).
 
 ## What fix/gi3-bounce adds to the A/B (2026-11-28)
 

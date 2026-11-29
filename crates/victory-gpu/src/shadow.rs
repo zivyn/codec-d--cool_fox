@@ -8440,6 +8440,7 @@ static LOOSE: crate::lockstat::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> =
     crate::lockstat::RwLock::new(crate::lockstat::id::LOOSE, BTreeMap::new());
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    let _time = crate::opcost::time(crate::opcost::Op::Loose);
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.

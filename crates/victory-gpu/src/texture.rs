@@ -1986,6 +1986,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 static STAGING_MAKING: crate::claims::Claims = crate::claims::Claims::new();
 
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
+    let _time = crate::opcost::time(crate::opcost::Op::Staging);
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();

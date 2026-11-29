@@ -422,13 +422,16 @@ mod tests {
     fn the_room_comes_back_after_the_window_without_a_dip() {
         let mut r = LowWater::new();
         r.note(0, LOW_LEVEL);
-        for t in (2_000..200_000).step_by(1_000) {
+        for t in (2_000..10_000).step_by(1_000) {
             r.note(t, HIGH);
         }
         assert_eq!(
             counted_with(HIGH, r.low(10_000, 90_000), 128 * MB),
             6663 * MB
         );
+        for t in (10_000..100_000).step_by(1_000) {
+            r.note(t, HIGH);
+        }
         assert_eq!(
             counted_with(HIGH, r.low(100_000, 90_000), 128 * MB),
             6848 * MB

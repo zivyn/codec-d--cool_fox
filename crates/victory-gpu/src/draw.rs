@@ -4177,8 +4177,8 @@ impl State {
     }
 
     /// `VICTORY_EXPOSURE_RATE` (`crate::exposure`): before the title's exposure pass draws, the step of its adaptation
-    /// is multiplied by the factor, in the constants its pixel stage reads.
-    fn force_exposure_rate(&self, p: &HostPipeline, factor: f32) {
+    /// is multiplied by the rate's factor, in the constants its pixel stage reads.
+    fn force_exposure_rate(&self, p: &HostPipeline, rate: crate::exposure::Rate) {
         let Some(stage) = p.stages.iter().find(|s| s.shader.stage == "pixel") else {
             return;
         };
@@ -4193,8 +4193,8 @@ impl State {
             let needs = crate::exposure::RATE_NEEDS;
             if size >= needs && crate::texture::committed(address as *const u8, needs as usize) {
                 // SAFETY: the constants are committed title memory of at least RATE_NEEDS bytes.
-                if unsafe { crate::exposure::scale_rate(address, factor) } {
-                    once!(factor, "VICTORY_EXPOSURE_RATE: the step of the title's exposure adaptation is multiplied by the factor");
+                if unsafe { crate::exposure::scale_rate(address, rate) } {
+                    once!(?rate, "VICTORY_EXPOSURE_RATE: the step of the title's exposure adaptation is multiplied by the rate's factor");
                     return;
                 }
             }
@@ -5307,11 +5307,11 @@ impl State {
         {
             self.force_exposure(p, bias);
         }
-        if let Some(factor) = crate::exposure::rate()
+        if let Some(rate) = crate::exposure::rate()
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
             && p.stages.iter().any(|s| s.shader.exposure)
         {
-            self.force_exposure_rate(p, factor);
+            self.force_exposure_rate(p, rate);
         }
         if crate::exposure::trace()
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)

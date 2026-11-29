@@ -808,8 +808,41 @@ static PHYSICAL: LazyLock<victory_gpu::lockstat::Mutex<Physical>> =
     LazyLock::new(|| victory_gpu::lockstat::Mutex::with_default(victory_gpu::lockstat::id::PHYSICAL));
 
 fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+    WAITING.fetch_add(1, Ordering::SeqCst);
+    let held = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    WAITING.fetch_sub(1, Ordering::SeqCst);
+    held
 }
+
+/// Threads that ask for [`PHYSICAL`] and have not got it yet ([`hand_over`]).
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// A thread that let go of [`PHYSICAL`] between two slices of a long call (`VICTORY_ALIAS_SLICE`) gives the threads that
+/// wait for it the time to take it, instead of taking it again at once: the mutex is not fair, and the thread that
+/// frees it and asks for it again a few nanoseconds later is the one that gets it. Returns when one of them has it, or
+/// after a millisecond.
+fn hand_over() {
+    let waiting = WAITING.load(Ordering::SeqCst);
+    if waiting == 0 {
+        return;
+    }
+    #[cfg(test)]
+    HANDED.fetch_add(1, Ordering::Relaxed);
+    let began = std::time::Instant::now();
+    while WAITING.load(Ordering::SeqCst) >= waiting && began.elapsed() < std::time::Duration::from_millis(1) {
+        // SAFETY: gives the processor to another thread.
+        unsafe { windows_sys::Win32::System::Threading::Sleep(0) };
+        std::hint::spin_loop();
+    }
+}
+
+/// Times a thread had someone waiting for [`PHYSICAL`] when it let go between slices (for the tests).
+#[cfg(test)]
+static HANDED: AtomicUsize = AtomicUsize::new(0);
+
+/// A long alias map is between two slices: it has let go of [`PHYSICAL`] and not taken it again (for the tests).
+#[cfg(test)]
+static BETWEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The title's pages. Apart from the views: DirectStorage looks pages up at
 /// every request, from 24 workers, and used to wait there for the title's
@@ -1458,19 +1491,28 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _timed = calls::Timed::begin(calls::Kind::Alias, len.div_ceil(PAGE));
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
+    let slice = alias_slice();
+    if slice != 0 && sliceable(to, from, len) {
+        return alias_in_slices(to, from, len, slice);
+    }
     let asked = std::time::Instant::now();
     let mut physical = physical();
     calls::waited_for_views(asked.elapsed());
+    alias_range(&mut physical, to, from, len)
+}
+
+/// The change of mapping of one range of an alias map ([`map_alias`]), with [`PHYSICAL`] held.
+fn alias_range(physical: &mut Physical, to: usize, from: usize, len: usize) -> bool {
     if private::any() {
-        private::prepare(&mut physical, &[(to, len), (from, if from != 0 { len } else { 0 })], &[]);
+        private::prepare(physical, &[(to, len), (from, if from != 0 { len } else { 0 })], &[]);
     }
-    if noop_ok() && alias_leaves_alone(&physical, to, from, len) {
+    if noop_ok() && alias_leaves_alone(physical, to, from, len) {
         calls::skipped(len.div_ceil(PAGE) as u64);
         return true;
     }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = changing(from != 0 && fresh_maps() && no_view(&physical, to, len), &physical, || vec![(to, len)]);
-    unmap(&mut physical, to, len);
+    let _changing = changing(from != 0 && fresh_maps() && no_view(physical, to, len), physical, || vec![(to, len)]);
+    unmap(physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
             break;
@@ -1479,11 +1521,121 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let Some(slice) = physical.slice_at(at) else {
             return false;
         };
-        if !map(&mut physical, to + k, PAGE, slice) {
+        if !map(physical, to + k, PAGE, slice) {
             return false;
         }
     }
     true
+}
+
+/// Pages of an alias map done under one hold of [`PHYSICAL`] (`VICTORY_ALIAS_SLICE=1`; 0: the call is done whole, as
+/// it was).
+///
+/// The streaming threads of the title ask for ranges of hundreds and thousands of pages (`CopyPageMappingsBatchX`:
+/// the median of the calls over 100 ms is 189 pages, the longest 3,481) and each page costs the host two calls that
+/// wait for the process's one address-space lock behind the guards' protection changes: 0.3 to 0.7 ms a page, and
+/// when that lock is crowded 2 ms. One call held [`PHYSICAL`] and the readers' lock of its whole range for all of
+/// it, 0.5 to 2.5 s, and every single-page map and unmap of the title's other threads waited behind it (158 map calls
+/// of 100 ms or more in a run of LEV41-SCR, 26.9 s, 19.4 s of it under another thread's long alias map), while
+/// three of four pages it was asked for were unmapped already or showed what they were to show.
+///
+/// With the switch the range goes in slices: under one hold of [`PHYSICAL`] only the pages of a slice that change are
+/// unmapped and mapped (the others are left as they are, as `VICTORY_ALIAS_FAST` does in the grouped path: a page
+/// that shows what it is to show, or is unmapped and to be unmapped, needs nothing from the host, nothing told to
+/// the GPU side and no wait for the readers), and then the lock is let go and handed to whoever waits for it
+/// ([`hand_over`]). In the grouped path (`VICTORY_MAP_THREADS` above 1, or `VICTORY_REMAP_BATCH`) the switch does the
+/// same of its groups of 64 pages: pages that show what they are to show are left alone as with `VICTORY_ALIAS_FAST`,
+/// and the lock is handed over between groups.
+fn alias_slice() -> usize {
+    #[cfg(test)]
+    {
+        let pages = SLICE.load(Ordering::Relaxed);
+        if pages != 0 {
+            return pages;
+        }
+    }
+    if live_flag!("VICTORY_ALIAS_SLICE") { SLICE_PAGES } else { 0 }
+}
+
+/// Pages of a slice (a hold of [`PHYSICAL`] of 16 x 0.1 to 0.7 ms at the usual cost of a page).
+const SLICE_PAGES: usize = 16;
+
+/// Tests turn the slices on (their size in pages).
+#[cfg(test)]
+static SLICE: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Slices this thread has run, in the tests (they run side by side: a count of the process would not be theirs).
+    static SLICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a range can go in slices: whole pages, and the pages that are to be shown are not in the range they are
+/// shown at (a slice would change what a later slice is to show).
+fn sliceable(to: usize, from: usize, len: usize) -> bool {
+    len != 0
+        && to.is_multiple_of(PAGE)
+        && from.is_multiple_of(PAGE)
+        && len.is_multiple_of(PAGE)
+        && (from == 0 || from + len <= to || to + len <= from)
+}
+
+/// [`map_alias`] a slice of `pages` pages at a time.
+fn alias_in_slices(to: usize, from: usize, len: usize, pages: usize) -> bool {
+    // As `map_aliases` does for a batch: the title's streaming thread runs below normal priority.
+    lift_thread();
+    let mut done = 0;
+    while done < len {
+        let n = (pages * PAGE).min(len - done);
+        {
+            let asked = std::time::Instant::now();
+            let mut physical = physical();
+            calls::waited_for_views(asked.elapsed());
+            #[cfg(test)]
+            SLICES.set(SLICES.get() + 1);
+            if !alias_slice_of(&mut physical, to + done, if from != 0 { from + done } else { 0 }, n) {
+                return false;
+            }
+        }
+        done += n;
+        if done < len {
+            #[cfg(test)]
+            BETWEEN.store(true, Ordering::SeqCst);
+            hand_over();
+            #[cfg(test)]
+            BETWEEN.store(false, Ordering::SeqCst);
+        }
+    }
+    true
+}
+
+/// The pages of `[to, to + len)` that are not as the alias map is to leave them, done in runs of pages one after the
+/// other; those that are, left alone ([`shows_already`]). With [`PHYSICAL`] held.
+fn alias_slice_of(physical: &mut Physical, to: usize, from: usize, len: usize) -> bool {
+    let changes = |physical: &Physical, k: usize| {
+        let slice = (from != 0).then(|| physical.slice_at(from + k));
+        !shows_already(physical, to + k, slice.as_ref())
+    };
+    let mut left = 0u64;
+    let mut ok = true;
+    let mut k = 0;
+    while k < len {
+        if !changes(&*physical, k) {
+            left += 1;
+            k += PAGE;
+            continue;
+        }
+        let first = k;
+        while k < len && changes(&*physical, k) {
+            k += PAGE;
+        }
+        ok = alias_range(physical, to + first, if from != 0 { from + first } else { 0 }, k - first);
+        if !ok {
+            break;
+        }
+    }
+    calls::left_alone(left);
+    ok
 }
 
 /// [`map_alias`] of many ranges, in order.
@@ -1507,7 +1659,11 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     }
     let mut ok = true;
     let mut at = 0;
+    let slices = alias_slice() != 0;
     while at < pages.len() {
+        if slices && at != 0 {
+            hand_over();
+        }
         let _busy = Busy::begin();
         let asked = std::time::Instant::now();
         let mut physical = physical();
@@ -1527,7 +1683,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             let slice = from.map(|from| physical.slice_at(from));
             ok &= !matches!(slice, Some(None));
             at += 1;
-            if (alias_fast() || noop_ok()) && shows_already(&physical, to, slice.as_ref()) {
+            if (alias_fast() || noop_ok() || slices) && shows_already(&physical, to, slice.as_ref()) {
                 left += 1;
                 continue;
             }
@@ -2436,6 +2592,11 @@ mod tests {
         fn noop(&self, value: u8) {
             NOOP.store(value, Ordering::Relaxed);
         }
+
+        /// `VICTORY_ALIAS_SLICE`: the pages of a slice, 0 as the environment says.
+        fn slice(&self, pages: usize) {
+            SLICE.store(pages, Ordering::Relaxed);
+        }
     }
 
     impl Drop for AliasSet<'_> {
@@ -2443,6 +2604,7 @@ mod tests {
             ALIAS.store(0, Ordering::Relaxed);
             remap_batch::BATCH.store(0, Ordering::Relaxed);
             NOOP.store(0, Ordering::Relaxed);
+            SLICE.store(0, Ordering::Relaxed);
         }
     }
 
@@ -3661,10 +3823,11 @@ mod tests {
     #[test]
     fn random_calls_never_lose_or_overlap_a_mapping() {
         let set = AliasSet::take();
-        for bits in 0..8u8 {
+        for bits in 0..16u8 {
             set.noop(if bits & 1 != 0 { 2 } else { 0 });
             set.set(if bits & 2 != 0 { 2 } else { 0 });
             set.batch(if bits & 4 != 0 { 2 } else { 0 });
+            set.slice(if bits & 8 != 0 { 2 } else { 0 });
             let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ u64::from(bits + 1));
             let mut world = World::new();
             for step in 0..250 {
@@ -3680,10 +3843,11 @@ mod tests {
     #[test]
     fn calls_from_many_threads_never_lose_or_overlap_a_mapping() {
         let set = AliasSet::take();
-        for bits in [0u8, 7] {
+        for bits in [0u8, 7, 8, 15] {
             set.noop(if bits & 1 != 0 { 2 } else { 0 });
             set.set(if bits & 2 != 0 { 2 } else { 0 });
             set.batch(if bits & 4 != 0 { 2 } else { 0 });
+            set.slice(if bits & 8 != 0 { 2 } else { 0 });
             std::thread::scope(|scope| {
                 for t in 0..4u64 {
                     scope.spawn(move || {
@@ -3698,6 +3862,142 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// `VICTORY_ALIAS_SLICE`: a range goes in slices of the asked size, only the pages that change are unmapped and
+    /// mapped, the others (a page that shows what it is to show, one unmapped that is to be unmapped) keep their
+    /// views, and the result is what the call whole would have left.
+    #[test]
+    fn an_alias_map_in_slices_changes_only_what_differs() {
+        let set = AliasSet::take();
+        set.slice(2);
+        let mut world = World::new();
+        let (heap, pool) = (world.heap, world.pool);
+        let at = move |k: usize| heap + k * PAGE;
+        let before = SLICES.get();
+        // Six pages of the pool at six pages of the heap: three slices.
+        assert!(map_alias(at(4) as u64, pool as u64, (6 * PAGE) as u64));
+        assert_eq!(SLICES.get() - before, 3);
+        for i in 0..6 {
+            world.shows[4 + i] = Some(i);
+        }
+        world.virgin[4..10].fill(false);
+        world.check("six pages in three slices");
+        // The same call again: every page shows what it is to show, so no host call is made and no view is touched.
+        let views: Vec<(usize, usize)> = physical().views.range(heap..heap + WORLD_HEAP * PAGE).map(|(a, v)| (*a, v.0)).collect();
+        let (unmaps, maps) = (host_calls(Call::Unmap), host_calls(Call::Map));
+        assert!(map_alias(at(4) as u64, pool as u64, (6 * PAGE) as u64));
+        assert_eq!(physical().views.range(heap..heap + WORLD_HEAP * PAGE).map(|(a, v)| (*a, v.0)).collect::<Vec<_>>(), views);
+        assert_eq!((host_calls(Call::Unmap), host_calls(Call::Map)), (unmaps, maps));
+        world.check("the same call again");
+        // One page of them to another page: the one that changes, and nothing more.
+        let (unmaps, maps) = (host_calls(Call::Unmap), host_calls(Call::Map));
+        assert!(map_alias(at(6) as u64, (pool + 5 * PAGE) as u64, PAGE as u64));
+        world.shows[6] = Some(5);
+        assert_eq!((host_calls(Call::Unmap) - unmaps, host_calls(Call::Map) - maps), (1, 1));
+        world.check("one page changed");
+        // A range whose first and last pages differ and the pages between them show what they are to show.
+        assert!(map_alias(at(4) as u64, pool as u64, (6 * PAGE) as u64));
+        world.shows[6] = Some(2);
+        world.check("one page back");
+        // Unmapping: the pages that are mapped go, the one that never was is left as it is.
+        assert!(map_alias(at(2) as u64, 0, (6 * PAGE) as u64));
+        world.shows[2..8].fill(None);
+        world.check("unmapped");
+        world.end();
+    }
+
+    /// The host calls of one kind made so far (the count the line of the memory calls keeps).
+    fn host_calls(call: Call) -> u64 {
+        match call {
+            Call::Unmap => calls::host_count(0),
+            Call::Split => calls::host_count(1),
+            Call::Map => calls::host_count(2),
+            Call::Commit => calls::host_count(3),
+        }
+    }
+
+    /// A thread that waits for the lock of the views gets it between the slices of a long alias map, not after the
+    /// call: the thread that made the call let go of the lock and handed it over.
+    #[test]
+    fn a_thread_that_waits_for_the_views_gets_in_between_slices() {
+        let set = AliasSet::take();
+        set.slice(2);
+        let world = World::new();
+        let (heap, pool) = (world.heap, world.pool);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let during = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let held = physical();
+                    // Did this thread get the lock in the middle of an alias map (a slice run, the call not over)?
+                    if BETWEEN.load(Ordering::SeqCst) {
+                        during.fetch_add(1, Ordering::Relaxed);
+                    }
+                    drop(held);
+                    std::thread::yield_now();
+                }
+            });
+            for round in 0..400 {
+                // Two ranges that differ every time: four pages of the pool, then another run of them.
+                let k = round % 2;
+                assert!(map_alias((heap + 6 * PAGE) as u64, (pool + k * PAGE) as u64, (4 * PAGE) as u64));
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        // The thread that waited got the lock while the call was under way, which is not so when the call keeps it
+        // for all its slices.
+        assert!(during.load(Ordering::Relaxed) > 0, "the waiting thread never got in between two slices of the call");
+        assert!(HANDED.load(Ordering::Relaxed) > 0, "the call never found a thread waiting for the lock");
+        world.end();
+    }
+
+    /// Alias maps of the same pages from four threads at once, in slices, with unmapping among them: what the views
+    /// say, what the host maps and where each page is seen agree when they are through, whichever call came last.
+    #[test]
+    fn overlapping_alias_maps_in_slices_from_many_threads_leave_views_and_host_agreeing() {
+        let set = AliasSet::take();
+        set.slice(2);
+        let world = World::new();
+        let (heap, pool) = (world.heap, world.pool);
+        std::thread::scope(|scope| {
+            for t in 0..4u64 {
+                scope.spawn(move || {
+                    let mut rng = Rng(0xA5A5_1234_9ABC_DEF1 ^ ((t + 1) * 0x0123_4567_89AB_CDEF));
+                    for _ in 0..200 {
+                        let m = 1 + rng.below(8);
+                        let a = rng.below(WORLD_HEAP - m + 1);
+                        let to = (heap + a * PAGE) as u64;
+                        if rng.below(4) == 0 {
+                            assert!(map_alias(to, 0, (m * PAGE) as u64));
+                        } else {
+                            let m = m.min(WORLD_POOL);
+                            let k = rng.below(WORLD_POOL - m + 1);
+                            assert!(map_alias(to, (pool + k * PAGE) as u64, (m * PAGE) as u64));
+                        }
+                    }
+                });
+            }
+        });
+        let first = world.first;
+        let mut shown = vec![None; WORLD_HEAP];
+        {
+            let physical = physical();
+            let mut end = heap;
+            for (&at, (size, slice)) in physical.views.range(heap..heap + WORLD_HEAP * PAGE) {
+                assert!(at >= end, "views overlap at {at:#x}");
+                assert!(at + size <= heap + WORLD_HEAP * PAGE, "a view out of its heap");
+                for j in 0..size / PAGE {
+                    shown[(at - heap) / PAGE + j] = Some(slice.index + j - first);
+                }
+                end = at + size;
+            }
+        }
+        let mut world = world;
+        world.shows = shown;
+        world.check("after the threads");
+        world.end();
     }
 
     /// What a title that maps and unmaps pages all the time costs the

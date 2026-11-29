@@ -78,6 +78,9 @@ const PH: usize = 6;
 thread_local! {
     /// The kind of call this thread is in (`Kind as u8`), 255 for none.
     static IN: std::cell::Cell<u8> = const { std::cell::Cell::new(255) };
+    /// What this thread's calls have spent in each phase since it began, ns: a call that ran long says where it went
+    /// ([`Timed`]).
+    static SPENT: std::cell::Cell<[u64; PH]> = const { std::cell::Cell::new([0; PH]) };
 }
 
 /// `ns` of the current call of this thread went into `phase`.
@@ -85,6 +88,9 @@ pub(super) fn phase(phase: Phase, ns: u64) {
     let kind = IN.get();
     if (kind as usize) < KINDS.len() {
         PHASE[kind as usize * PH + phase as usize].fetch_add(ns, Ordering::Relaxed);
+        let mut spent = SPENT.get();
+        spent[phase as usize] += ns;
+        SPENT.set(spent);
     }
 }
 
@@ -152,6 +158,18 @@ pub(super) fn locked(took: bool) {
     LOCKED[usize::from(!took)].fetch_add(1, Ordering::Relaxed);
 }
 
+/// How many host calls of a kind (0 unmap, 1 split, 2 map, 3 commit) this thread made since the start; the tests read it.
+#[cfg(test)]
+pub(super) fn host_count(kind: usize) -> u64 {
+    HOST_HERE.get()[kind]
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The host calls this thread made, by kind (the tests run side by side, so a count of the process would not be theirs).
+    static HOST_HERE: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
 /// A call to the host, `ns` long.
 pub(super) fn host(call: Call, ns: u64) {
     let i = match call {
@@ -160,6 +178,12 @@ pub(super) fn host(call: Call, ns: u64) {
         Call::Map => 2,
         Call::Commit => 3,
     } * 3;
+    #[cfg(test)]
+    {
+        let mut here = HOST_HERE.get();
+        here[i / 3] += 1;
+        HOST_HERE.set(here);
+    }
     HOST[i].fetch_add(1, Ordering::Relaxed);
     HOST[i + 1].fetch_add(ns, Ordering::Relaxed);
     HOST[i + 2].fetch_max(ns, Ordering::Relaxed);
@@ -167,29 +191,103 @@ pub(super) fn host(call: Call, ns: u64) {
 }
 
 /// A call of the title's, counted when it ends.
+///
+/// A call of a kind that is made inside a call of the same kind on the same thread (`map_aliases` that does its ranges
+/// one by one through `map_alias`) is not counted again: the outer one holds its time, and the inner one's phases are
+/// the outer one's. Until perf/hitch2 both were counted, so the time of an alias map was twice in the line (the
+/// "own work" of the alias maps was the other half).
 pub(super) struct Timed {
     kind: Kind,
     pages: usize,
     started: std::time::Instant,
     /// The kind this thread was in (a scatter that maps page by page is in a map call).
     outer: u8,
+    /// Inside a call of the same kind: not counted.
+    nested: bool,
+    /// What the thread had spent in each phase when the call began.
+    spent: [u64; PH],
+    /// The thread's CPU time (user + kernel, 100 ns) when a call of several pages began; 0 if not read.
+    cpu: u64,
 }
+
+/// A call at least this long says where its time went, once, up to [`SLOW_SAID`] times.
+const SLOW_NS: u64 = 250_000_000;
+const SLOW_SAID: u64 = 200;
 
 impl Timed {
     pub(super) fn begin(kind: Kind, pages: usize) -> Timed {
         let outer = IN.replace(kind as u8);
+        let nested = outer == kind as u8;
         Timed {
             kind,
             pages,
             started: std::time::Instant::now(),
             outer,
+            nested,
+            spent: SPENT.get(),
+            cpu: if nested || pages < 8 { 0 } else { thread_cpu() },
         }
     }
+
+    /// A call that ran long: what its thread spent in each phase, and how much of the time it was on a processor.
+    /// What is in none of the phases (`rest`) and not on a processor is the thread waiting for the system or the
+    /// processors, not for a lock of ours or a call of ours.
+    fn say_slow(&self, ns: u64) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) >= SLOW_SAID {
+            return;
+        }
+        let spent = SPENT.get();
+        let by = |p: Phase| ms(spent[p as usize] - self.spent[p as usize]);
+        let parts = [Phase::Physical, Phase::Readers, Phase::Host, Phase::Told, Phase::Viewed, Phase::Noted].map(by);
+        let rest = (ms(ns) - parts.iter().sum::<f64>()).max(0.0);
+        let on = match (self.cpu, thread_cpu()) {
+            (0, _) | (_, 0) => String::from("not read"),
+            (before, now) => format!("{:.0} ms", now.saturating_sub(before) as f64 / 1e4),
+        };
+        tracing::warn!(
+            "a title memory call ran long: {} {} pages {:.0} ms (waiting for the views' lock {:.0}, for the readers' lock {:.0}; host calls {:.0}; told {:.0}, viewed {:.0}, noted {:.0}; in none of them {:.0}); the thread was on a processor for {on}",
+            KINDS[self.kind as usize],
+            self.pages,
+            ms(ns),
+            parts[0],
+            parts[1],
+            parts[2],
+            parts[3],
+            parts[4],
+            parts[5],
+            rest,
+        );
+    }
+}
+
+/// The calling thread's CPU time, user and kernel, in 100 ns (0 if the system does not say).
+#[cfg(windows)]
+fn thread_cpu() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the pseudo handle of this thread and four FILETIMEs of ours.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    if ok == 0 {
+        return 0;
+    }
+    let of = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    of(kernel) + of(user)
+}
+
+#[cfg(not(windows))]
+fn thread_cpu() -> u64 {
+    0
 }
 
 impl Drop for Timed {
     fn drop(&mut self) {
         IN.set(self.outer);
+        if self.nested {
+            return;
+        }
         let (i, ns) = (self.kind as usize, self.started.elapsed().as_nanos() as u64);
         CALLS[i].fetch_add(1, Ordering::Relaxed);
         PAGES[i].fetch_add(self.pages as u64, Ordering::Relaxed);
@@ -197,6 +295,9 @@ impl Drop for Timed {
         LONGEST[i].fetch_max(ns, Ordering::Relaxed);
         #[cfg(windows)]
         victory_gpu::syncshim::title_call(i as u64, ns, self.pages as u64);
+        if ns >= SLOW_NS {
+            self.say_slow(ns);
+        }
         report_if_due();
     }
 }

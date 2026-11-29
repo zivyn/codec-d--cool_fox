@@ -721,3 +721,11 @@ On integ/validation-42 (cabca70cb). `ab/registry.rs` gets two live switches, bot
 | `VICTORY_GUARD_PIN` (`=<frames>`, up to 600; `VICTORY_GUARD_PIN_NOTES` (6) and `VICTORY_GUARD_PIN_ALL=1` are read once) | `watch::rests` (each asking), `watch::opened_block` (each write fault) | how long a block that has another view and that faults in each of the last 3 frames stays open, counted written at each asking; a block asked about more than the cap in one frame is guarded at once and left alone for 30 frames | `watch::tests::a_pin_leaves_a_hot_block_with_another_view_open_for_its_frames_and_bans_one_asked_about_too_often`, `many_askers_tests::pinned_blocks_lose_no_write_and_are_pinned` |
 
 `ab/registry.rs` has two more entries than integ/validation-42's.
+
+## What perf/hitch2 adds to the A/B (2026-11-29, tasks\hitch2.md)
+
+| switch | read by | what a flip changes | why a flip is safe / tests |
+|---|---|---|---|
+| `VICTORY_ALIAS_SLICE` (`=1`) | `xmem::alias_slice`, once per `map_alias` call and once per `map_aliases` call | an alias map goes in slices of 16 pages, each under its own hold of `PHYSICAL`; in a slice only the pages that are not as the call leaves them are unmapped and mapped; the lock is let go and handed to a waiting thread between slices. In the grouped path (`VICTORY_MAP_THREADS` above 1, `VICTORY_REMAP_BATCH`) the groups of 64 pages skip the pages that show what they are to show (as `VICTORY_ALIAS_FAST`) and hand the lock over between them | the call reads it once and keeps the answer; the result of a call is the pages shown as the call asked, whichever way (tests `an_alias_map_in_slices_changes_only_what_differs`, `random_calls_never_lose_or_overlap_a_mapping` in 16 combinations with `VICTORY_ALIAS_FAST`/`REMAP_BATCH`/`MAP_NOOP`, `overlapping_alias_maps_in_slices_from_many_threads_leave_views_and_host_agreeing`, `a_thread_that_waits_for_the_views_gets_in_between_slices`); a flip between two calls leaves nothing half done, and one inside a call is not seen by it |
+
+The `title memory calls` line no longer counts an alias map twice (`map_aliases` through `map_alias`), and a title memory call of 250 ms or more says where its thread's time went (`a title memory call ran long`, up to 200 lines).

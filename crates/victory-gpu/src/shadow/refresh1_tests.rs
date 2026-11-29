@@ -333,7 +333,8 @@ fn refresh_bench_walk_by_mode() {
                 let mut spans: Vec<(usize, usize, usize)> = Vec::new();
                 for _ in 0..20 {
                     let first = random.below(BIG - 8);
-                    let pages = 1 + random.below(if random.below(10) == 0 { 64 } else { 3 });
+                    let long = random.below(10) == 0;
+                    let pages = 1 + random.below(if long { 64 } else { 3 });
                     let (a, b) = (
                         at + first * PAGE + random.below(PAGE / 2),
                         at + (first + pages.min(BIG - first)) * PAGE,

@@ -350,8 +350,17 @@ jobs:
           for i in $(seq 1 ${{ inputs.stress_suite_n }}); do
             if [ $((SECONDS - started)) -gt 2400 ]; then echo "stopped by time after $((i - 1)) runs"; break; fi
             runs=$i
-            "$exe" ${{ matrix.filter }} --test-threads=${{ matrix.threads }} --skip pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws > "$RUNNER_TEMP/suite.log" 2>&1 && continue
+            "$exe" ${{ matrix.filter }} --test-threads=${{ matrix.threads }} --skip pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws > "$RUNNER_TEMP/suite.log" 2>&1
+            code=$?
+            [ $code -eq 0 ] && continue
             fails=$((fails + 1))
+            if ! grep -q 'FAILED\|panicked at' "$RUNNER_TEMP/suite.log"; then
+              # The program died (an access violation, an abort) with no test failed: the tests that had not finished
+              # when it did are the ones it ran meanwhile.
+              "$exe" --list --format terse ${{ matrix.filter }} 2>/dev/null | sed -n 's/: test$//p' | sort > "$RUNNER_TEMP/all.txt"
+              grep -h '^test .* \.\.\. ' "$RUNNER_TEMP/suite.log" | sed -E 's/^test (.*) \.\.\. .*/\1/' | sort > "$RUNNER_TEMP/done.txt"
+              echo "DIED exit $code, unfinished: $(comm -23 "$RUNNER_TEMP/all.txt" "$RUNNER_TEMP/done.txt" | head -8 | tr '\n' ' ' | cut -c1-600) ; tail: $(tail -n 4 "$RUNNER_TEMP/suite.log" | tr '\n' ' ' | cut -c1-300)" >> "$RUNNER_TEMP/failed.txt"
+            fi
             grep -h '^test .* FAILED' "$RUNNER_TEMP/suite.log" >> "$RUNNER_TEMP/failed.txt"
             grep -h 'is not after' "$RUNNER_TEMP/suite.log" | head -3 >> "$RUNNER_TEMP/failed.txt"
             grep -h -A1 'panicked at' "$RUNNER_TEMP/suite.log" | grep -v '^--$' | sed -E "s/ \([0-9]+\) panicked/ panicked/" | paste -sd' ' | cut -c1-400 | head -3 >> "$RUNNER_TEMP/failed.txt"

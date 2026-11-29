@@ -2,10 +2,12 @@
 //! title's that came after the asking the refresh was made under.
 //!
 //! What a copy holds after a refresh is title memory as of the refresh's asking (`now`); a store of the title's after it is
-//! the next asking's, and its note (the guards of a mapped view note a store before it executes) carries a number above
-//! `now`. A block the title rewrites every frame therefore differs at every look, under every asking, with nothing wrong
-//! (the WARNs of one 50 MiB buffer on 2026-11-29: the journal's number of each block above the refresh's asking). A store
-//! that nothing notes (through a view the runtime knows nothing of) is what the check is for, and still says.
+//! the next asking's. A store through a guarded view opens the guard of the block before it executes, and the number of
+//! the store is the number of the asking that finds it, so until then the journal has nothing of it (and after, a number
+//! above `now`). A block the title rewrites every frame therefore differs at every look, under every asking, with nothing
+//! wrong (the WARNs of one 50 MiB buffer on 2026-11-29, five of them, the journal's number of each block one to eight
+//! askings old). A store that nothing notes (through a view the runtime knows nothing of: the guard stays up and the
+//! journal says nothing) is what the check is for, and still says.
 
 use super::{PAGE, Shadow};
 use windows_sys::Win32::System::Memory::{
@@ -165,6 +167,10 @@ fn a_write_nothing_notes_is_still_said_at_the_third_asking() {
             unsafe { ((silent + 2 * PAGE + 16) as *mut u32).write_volatile(0xB000 + i) };
         });
         assert!(differs(&side, g, 2), "round {i}");
+        assert!(
+            crate::watch::block_published(g / PAGE + 2),
+            "round {i}: the guard of the block is up"
+        );
         assert!(
             !Shadow::written_after(g + 2 * PAGE, now),
             "round {i}: nothing noted it"

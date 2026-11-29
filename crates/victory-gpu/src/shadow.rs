@@ -6632,16 +6632,22 @@ impl Shadow {
         found
     }
 
-    /// Whether the journal has a write of the title's to the 64 KiB block at `at` (or to a page that shows the same memory)
-    /// numbered above `now`, the asking a refresh was made under: a write that came after the asking, which that refresh
-    /// leaves to the next one ([`Shadow::refresh_check`]). Read AFTER the title's bytes were: a store is noted before it
-    /// executes, so a store the bytes show is in the journal.
+    /// Whether the title wrote the 64 KiB block at `at` (or a page that shows the same memory) after the asking `now` that a
+    /// refresh was made under: what that refresh leaves to the next one ([`Shadow::refresh_check`]). Two signs, both read
+    /// AFTER the title's bytes were (a store through a guarded view opens the guard of all the views of its page BEFORE it
+    /// executes, so a store the bytes show has left one of them):
+    /// - the guard of a view block is open or has something put in beside it: nothing has asked about it since (an asking
+    ///   notes and guards again; the number of a store is the number of the asking that finds it);
+    /// - the journal has a number above `now` for it: an asking found it since.
+    ///
+    /// A block that is neither (guard up, journal at or below `now`) was not written through any view the runtime knows.
     fn written_after(at: usize, now: u64) -> bool {
-        let page = at / crate::watch::PAGE;
-        crate::watch::journal_written(page) > now
-            || crate::inplace::pages_of(page * crate::watch::PAGE)
-                .into_iter()
-                .any(|other| crate::watch::journal_written(other / crate::watch::PAGE) > now)
+        use crate::watch::{block_published, journal_written};
+        let page = at / PAGE;
+        let views = crate::inplace::pages_of(page * PAGE);
+        (!views.is_empty() && !(block_published(page) && views.iter().all(|&view| block_published(view / PAGE))))
+            || journal_written(page) > now
+            || views.iter().any(|&view| journal_written(view / PAGE) > now)
     }
 
     /// For the log of a stale block ([`Shadow::refresh_check`]; STALE41): what each record says of the 64 KiB block at

@@ -296,6 +296,84 @@ impl Config {
     }
 }
 
+/// What [`copy_earlier_saves`] copied.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Copied {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// The folders of a title, inside its folder of the data folder, that a player cannot get back (the temporary
+/// folder and `crashes.log` are not among them).
+const KEPT_FOLDERS: [&str; 2] = ["saves", "storage"];
+
+/// Copies the saves and the storage of every title from an earlier version's data folder `old` (under the user
+/// profile) into `new`, for a folder that is missing or empty there: nothing already in `new` is overwritten and
+/// nothing in `old` is touched or deleted. A folder is copied under a temporary name and renamed when it is whole,
+/// so that a failure in the middle leaves nothing that looks like a save and the next start tries again.
+pub fn copy_earlier_saves(old: &Path, new: &Path) -> std::io::Result<Copied> {
+    let mut done = Copied::default();
+    for title in std::fs::read_dir(old)? {
+        let title = title?;
+        if !title.file_type()?.is_dir() {
+            continue;
+        }
+        for name in KEPT_FOLDERS {
+            let from = title.path().join(name);
+            let to = new.join(title.file_name()).join(name);
+            if !from.is_dir() || !empty_or_missing(&to)? {
+                continue;
+            }
+            let staging = to.with_file_name(format!("{name}.migrating"));
+            if staging.exists() {
+                std::fs::remove_dir_all(&staging)?;
+            }
+            let part = match copy_tree(&from, &staging) {
+                Ok(part) => part,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(e);
+                }
+            };
+            if to.exists() {
+                std::fs::remove_dir(&to)?;
+            }
+            std::fs::rename(&staging, &to)?;
+            done.files += part.files;
+            done.bytes += part.bytes;
+        }
+    }
+    Ok(done)
+}
+
+fn empty_or_missing(dir: &Path) -> std::io::Result<bool> {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => Ok(entries.next().is_none()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Copies the files of `from` (and its folders) into `to`, one file at a time.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<Copied> {
+    std::fs::create_dir_all(to)?;
+    let mut done = Copied::default();
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            let inner = copy_tree(&entry.path(), &target)?;
+            done.files += inner.files;
+            done.bytes += inner.bytes;
+        } else if kind.is_file() {
+            done.bytes += std::fs::copy(entry.path(), &target)?;
+            done.files += 1;
+        }
+    }
+    Ok(done)
+}
+
 /// Whether `path` is on the drive named by `system` (`SystemDrive`, such as `C:`).
 pub fn on_system_drive(path: &Path, system: Option<&OsStr>) -> bool {
     let path = path.to_string_lossy();
@@ -318,7 +396,12 @@ fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Opt
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     let dir = root.join(sub);
     ensure_outside_repo(&dir)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    std::fs::create_dir_all(&dir).with_context(|| {
+        format!(
+            "creating {} (if this folder cannot be written, set VICTORY_CACHE_DIR and VICTORY_DATA_DIR to folders you can write to)",
+            dir.display()
+        )
+    })?;
     Ok(dir)
 }
 
@@ -565,6 +648,54 @@ mod tests {
             cfg.earlier_folders(Some(local), |p| p.ends_with("data"))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn earlier_saves_are_copied_once_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        let write = |p: &Path, text: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write(&old.join("7952987A/saves/xuid/scid/slot/blob"), "autosave");
+        write(&old.join("7952987A/saves/profile"), "profile");
+        write(&old.join("7952987A/storage/settings"), "settings");
+        write(&old.join("7952987A/temp/scratch"), "not kept");
+        write(&old.join("7952987A/crashes.log"), "not kept");
+        write(&old.join("loose-file"), "not a title");
+        let copied = copy_earlier_saves(&old, &new).unwrap();
+        assert_eq!(copied.files, 3);
+        assert_eq!(
+            copied.bytes,
+            ("autosave".len() + "profile".len() + "settings".len()) as u64
+        );
+        let blob = new.join("7952987A/saves/xuid/scid/slot/blob");
+        assert_eq!(std::fs::read_to_string(&blob).unwrap(), "autosave");
+        assert_eq!(
+            std::fs::read_to_string(new.join("7952987A/storage/settings")).unwrap(),
+            "settings"
+        );
+        assert!(!new.join("7952987A/temp").exists());
+        assert!(!new.join("7952987A/crashes.log").exists());
+        assert!(!new.join("7952987A/saves.migrating").exists());
+        // The earlier folder is left as it was.
+        assert!(old.join("7952987A/saves/profile").is_file());
+        // A second start finds the saves there and copies nothing; what the new version wrote is not overwritten.
+        write(&blob, "newer");
+        assert_eq!(copy_earlier_saves(&old, &new).unwrap(), Copied::default());
+        assert_eq!(std::fs::read_to_string(&blob).unwrap(), "newer");
+        // An empty folder of the new version is filled; a leftover of a failed copy is cleared.
+        std::fs::remove_dir_all(new.join("7952987A/storage")).unwrap();
+        std::fs::create_dir_all(new.join("7952987A/storage")).unwrap();
+        write(&new.join("7952987A/storage.migrating/half"), "x");
+        let again = copy_earlier_saves(&old, &new).unwrap();
+        assert_eq!(again.files, 1);
+        assert!(new.join("7952987A/storage/settings").is_file());
+        assert!(!new.join("7952987A/storage/half").exists());
+        assert!(!new.join("7952987A/storage.migrating").exists());
+        // No earlier folder at all is an error the caller can name, not a panic.
+        assert!(copy_earlier_saves(&dir.path().join("missing"), &new).is_err());
     }
 
     #[test]

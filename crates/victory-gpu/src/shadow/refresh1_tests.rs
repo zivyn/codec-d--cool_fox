@@ -272,10 +272,94 @@ fn refresh_stress_no_write_is_missed() {
     println!("refresh_bench stress: {seconds} s, no write missed");
 }
 
+/// The spans of one submission as a frame has them (a frame's 6,200 spans cover some 5 GB of range, 350 MB a submission):
+/// on the big view a few short ones, some of tens of pages and a few of hundreds, and whole small copies.
+fn bench_spans(
+    copies: &[Copy],
+    random: &mut Random,
+    big_pages: usize,
+) -> Vec<(usize, usize, usize)> {
+    let at = copies[0].start;
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    for (count, least, most) in [(10, 1, 3), (6, 16, 64), (4, 400, 1500)] {
+        for _ in 0..count {
+            let pages = least + random.below(most - least + 1);
+            let first = random.below(big_pages - pages);
+            let (a, b) = (
+                at + first * PAGE + random.below(PAGE / 2),
+                at + (first + pages) * PAGE,
+            );
+            spans.push((0, a, b));
+        }
+    }
+    for _ in 0..170 {
+        let i = 1 + random.below(copies.len() - 1);
+        spans.push((i, copies[i].start, copies[i].start + copies[i].len));
+    }
+    spans
+}
+
+/// A flush by `threads` threads, a job for each copy (its spans in turn: the gate, the look, the refresh, as a
+/// submission's flush does them), the next copy to whichever thread is free. Returns the wall and the busy time of the
+/// threads, in nanoseconds, and the counts of spans left after the gate, stale after the look, and bytes copied.
+fn bench_flush(
+    copies: &[Copy],
+    spans: &[(usize, usize, usize)],
+    threads: usize,
+) -> (u64, u64, [usize; 3]) {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut at: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (i, &(c, ..)) in spans.iter().enumerate() {
+        let g = *at.entry(c).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(i);
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let busy = AtomicU64::new(0);
+    let counts = [const { AtomicU64::new(0) }; 3];
+    let began = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let mine = std::time::Instant::now();
+                crate::pagedrive::force_mode(Some(copies[0].mode));
+                loop {
+                    let g = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(group) = groups.get(g) else { break };
+                    for &i in group {
+                        let (c, a, b) = spans[i];
+                        let shadow = &copies[c].shadow;
+                        if shadow.nothing_new_noted(a, b - a) {
+                            continue;
+                        }
+                        counts[0].fetch_add(1, Ordering::Relaxed);
+                        if shadow.nothing_new(a, b - a) {
+                            continue;
+                        }
+                        counts[1].fetch_add(1, Ordering::Relaxed);
+                        counts[2].fetch_add(shadow.update(a, b - a) as u64, Ordering::Relaxed);
+                    }
+                }
+                crate::pagedrive::force_mode(None);
+                busy.fetch_add(mine.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            });
+        }
+    });
+    let wall = began.elapsed().as_nanos() as u64;
+    (
+        wall,
+        busy.load(Ordering::Relaxed),
+        counts.map(|c| c.load(Ordering::Relaxed) as usize),
+    )
+}
+
 /// What a frame's refresh walk costs on write-watched memory, by mode: a big view (a copy of 2,900 pages that holds one
 /// entry in the journal for each page the title ever wrote), small copies, the title writing a few hundred pages a frame,
-/// 14 submissions of some 190 spans: the asking, the gate, the look, the refresh, in nanoseconds a span and
-/// microseconds a submission, on one thread (the lane's own part) and then on four.
+/// 14 submissions of some 190 spans of the sizes a frame has: the asking, the gate, the look, the refresh, in
+/// milliseconds a frame and nanoseconds a span, on one thread (the lane's own part), and the whole flush on four threads
+/// (wall and the threads' busy time). Mode 0 here keeps the ledgers beside (the game does not with the switch off).
 #[test]
 #[ignore]
 fn refresh_bench_walk_by_mode() {
@@ -284,12 +368,12 @@ fn refresh_bench_walk_by_mode() {
         .unwrap_or_else(|e| e.into_inner());
     assert!(crate::safecopy::on());
     const BIG: usize = 2900;
-    const SMALL: usize = 600;
-    const SMALL_PAGES: usize = 2;
+    const SMALL: usize = 300;
+    const SMALL_PAGES: usize = 8;
     const PAGES: usize = BIG + SMALL * SMALL_PAGES;
     const SUBS: usize = 14;
-    const FRAMES: usize = 40;
-    const WARM: usize = 8;
+    const FRAMES: usize = 30;
+    const WARM: usize = 6;
     const WRITES: usize = 600;
     let at = region(PAGES);
     let write = |page: usize, offset: usize, byte: u8| {
@@ -316,98 +400,100 @@ fn refresh_bench_walk_by_mode() {
         crate::watch::ask_once_end();
         let mut random = Random(0x1357_9BDF_2468_ACE1);
         let mut byte = 1u8;
-        let mut totals = [0f64; 4];
-        let mut counts = [0u64; 3];
-        let mut bytes = 0usize;
-        let mut spans_all = 0usize;
-        let mut frames_done = 0usize;
-        for frame in 0..WARM + FRAMES {
-            let measured = frame >= WARM;
-            for _ in 0..SUBS {
-                // The title's writes of this part of the frame.
-                for _ in 0..WRITES / SUBS {
-                    byte = byte.wrapping_add(1).max(1);
-                    write(random.below(PAGES), 100 + random.below(60_000), byte);
-                }
-                // The spans of the submission: some on the big view, most whole small copies.
-                let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-                for _ in 0..20 {
-                    let first = random.below(BIG - 8);
-                    let long = random.below(10) == 0;
-                    let pages = 1 + random.below(if long { 64 } else { 3 });
-                    let (a, b) = (
-                        at + first * PAGE + random.below(PAGE / 2),
-                        at + (first + pages.min(BIG - first)) * PAGE,
-                    );
-                    spans.push((0, a, b));
-                }
-                for _ in 0..170 {
-                    let i = 1 + random.below(SMALL);
-                    spans.push((i, copies[i].start, copies[i].start + copies[i].len));
-                }
-                let t = std::time::Instant::now();
-                let ranges: Vec<(usize, usize)> = spans.iter().map(|&(_, a, b)| (a, b)).collect();
-                crate::watch::ask_once(&ranges);
-                let asked = t.elapsed();
-                crate::pagedrive::force_mode(Some(mode));
-                let t = std::time::Instant::now();
-                let mut left: Vec<usize> = Vec::new();
-                for (i, &(c, a, b)) in spans.iter().enumerate() {
-                    if !copies[c].shadow.nothing_new_noted(a, b - a) {
-                        left.push(i);
+        // Single thread: asking, gate, look, refresh (ms); then the four-thread flush: wall, busy (ms); counts.
+        let mut ms = [0f64; 6];
+        let mut counts = [0u64; 5];
+        let mut frames_done = [0usize; 2];
+        for pass in 0..2 {
+            let threads = if pass == 0 { 1 } else { 4 };
+            for frame in 0..WARM + FRAMES {
+                let measured = frame >= WARM;
+                for _ in 0..SUBS {
+                    // The title's writes of this part of the frame.
+                    for _ in 0..WRITES / SUBS {
+                        byte = byte.wrapping_add(1).max(1);
+                        write(random.below(PAGES), 100 + random.below(60_000), byte);
                     }
-                }
-                let gated = t.elapsed();
-                let t = std::time::Instant::now();
-                let mut stale: Vec<usize> = Vec::new();
-                for &i in &left {
-                    let (c, a, b) = spans[i];
-                    if !copies[c].shadow.nothing_new(a, b - a) {
-                        stale.push(i);
+                    let spans = bench_spans(&copies, &mut random, BIG);
+                    let t = std::time::Instant::now();
+                    let ranges: Vec<(usize, usize)> =
+                        spans.iter().map(|&(_, a, b)| (a, b)).collect();
+                    crate::watch::ask_once(&ranges);
+                    let asked = t.elapsed();
+                    if pass == 0 {
+                        crate::pagedrive::force_mode(Some(mode));
+                        let t = std::time::Instant::now();
+                        let left: Vec<usize> = (0..spans.len())
+                            .filter(|&i| {
+                                let (c, a, b) = spans[i];
+                                !copies[c].shadow.nothing_new_noted(a, b - a)
+                            })
+                            .collect();
+                        let gated = t.elapsed();
+                        let t = std::time::Instant::now();
+                        let stale: Vec<usize> = left
+                            .iter()
+                            .copied()
+                            .filter(|&i| {
+                                let (c, a, b) = spans[i];
+                                !copies[c].shadow.nothing_new(a, b - a)
+                            })
+                            .collect();
+                        let looked = t.elapsed();
+                        let t = std::time::Instant::now();
+                        let mut copied = 0usize;
+                        for &i in &stale {
+                            let (c, a, b) = spans[i];
+                            copied += copies[c].shadow.update(a, b - a);
+                        }
+                        let updated = t.elapsed();
+                        crate::pagedrive::force_mode(None);
+                        if measured {
+                            ms[0] += asked.as_nanos() as f64 / 1e6;
+                            ms[1] += gated.as_nanos() as f64 / 1e6;
+                            ms[2] += looked.as_nanos() as f64 / 1e6;
+                            ms[3] += updated.as_nanos() as f64 / 1e6;
+                            counts[0] += spans.len() as u64;
+                            counts[1] += left.len() as u64;
+                            counts[2] += stale.len() as u64;
+                            counts[3] += copied as u64;
+                        }
+                    } else {
+                        let (wall, busy, found) = bench_flush(&copies, &spans, threads);
+                        if measured {
+                            ms[4] += wall as f64 / 1e6;
+                            ms[5] += busy as f64 / 1e6;
+                            counts[4] += found[1] as u64;
+                        }
                     }
+                    crate::watch::ask_once_end();
                 }
-                let looked = t.elapsed();
-                let t = std::time::Instant::now();
-                let mut copied = 0usize;
-                for &i in &stale {
-                    let (c, a, b) = spans[i];
-                    copied += copies[c].shadow.update(a, b - a);
-                }
-                let updated = t.elapsed();
-                crate::pagedrive::force_mode(None);
-                crate::watch::ask_once_end();
                 if measured {
-                    totals[0] += asked.as_nanos() as f64;
-                    totals[1] += gated.as_nanos() as f64;
-                    totals[2] += looked.as_nanos() as f64;
-                    totals[3] += updated.as_nanos() as f64;
-                    counts[0] += spans.len() as u64;
-                    counts[1] += left.len() as u64;
-                    counts[2] += stale.len() as u64;
-                    bytes += copied;
-                    spans_all += spans.len();
+                    frames_done[pass] += 1;
                 }
-            }
-            if measured {
-                frames_done += 1;
             }
         }
-        let f = frames_done as f64;
+        let (f, g) = (frames_done[0] as f64, frames_done[1] as f64);
         println!(
-            "refresh_bench mode {mode}: per frame {:.0} spans, {:.0} left after the gate, {:.0} stale after the look, {:.2} MB copied; \
-             ms a frame: asking {:.3}, gate {:.3}, look {:.3}, refresh {:.3} (all {:.3}); ns a span: gate {:.0}, look {:.0} (of those left), refresh {:.0} (of those stale)",
+            "refresh_bench mode {mode}, one thread, per frame: {:.0} spans, {:.0} left after the gate, {:.0} stale after the look, {:.2} MB copied; ms: asking {:.3}, gate {:.3}, look {:.3}, refresh {:.3} (without the asking {:.3}); ns a span: gate {:.0}, look {:.0} (of those left), refresh {:.0} (of those stale)",
             counts[0] as f64 / f,
             counts[1] as f64 / f,
             counts[2] as f64 / f,
-            bytes as f64 / f / 1e6,
-            totals[0] / f / 1e6,
-            totals[1] / f / 1e6,
-            totals[2] / f / 1e6,
-            totals[3] / f / 1e6,
-            (totals[0] + totals[1] + totals[2] + totals[3]) / f / 1e6,
-            totals[1] / spans_all as f64,
-            totals[2] / counts[1].max(1) as f64,
-            totals[3] / counts[2].max(1) as f64,
+            counts[3] as f64 / f / 1e6,
+            ms[0] / f,
+            ms[1] / f,
+            ms[2] / f,
+            ms[3] / f,
+            (ms[1] + ms[2] + ms[3]) / f,
+            ms[1] * 1e6 / counts[0] as f64,
+            ms[2] * 1e6 / counts[1].max(1) as f64,
+            ms[3] * 1e6 / counts[2].max(1) as f64,
+        );
+        println!(
+            "refresh_bench mode {mode}, four threads, per frame: the flushes' wall {:.3} ms, the threads busy {:.3} ms in all ({:.0} spans stale)",
+            ms[4] / g,
+            ms[5] / g,
+            counts[4] as f64 / g,
         );
         // Everything once more: every copy is the title's memory.
         crate::watch::ask_once(&[(at, at + PAGES * PAGE)]);

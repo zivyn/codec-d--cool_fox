@@ -130,6 +130,8 @@ pub use switch::on as env_on;
 #[cfg(windows)]
 pub mod ab;
 mod opcost;
+#[cfg(windows)]
+mod pace;
 mod viewat;
 #[cfg(windows)]
 mod echo;

@@ -125,6 +125,8 @@ pub mod signature;
 pub mod streamline;
 #[cfg(windows)]
 mod hotkeys;
+#[cfg(windows)]
+mod pace;
 mod switch;
 pub use switch::on as env_on;
 #[cfg(windows)]

@@ -6988,9 +6988,13 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let stamped = crate::pace::mark();
+            // (`VICTORY_FG_SYNC=1`: one vertical blank between frames while frame generation runs; 0 otherwise.)
+            let _ = p.swap_chain.Present(crate::streamline::present_interval(), DXGI_PRESENT(0));
+            let returned = crate::pace::mark();
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
+            crate::pace::host_present(frame, stamped, returned, crate::streamline::shown_per_frame());
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -7008,6 +7012,7 @@ impl Host {
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
+        crate::pace::detach();
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -7069,6 +7074,7 @@ impl Host {
             };
             let copy = self.new_list()?;
             copy.close();
+            crate::pace::attach(&swap_chain);
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {

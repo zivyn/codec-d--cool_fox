@@ -903,7 +903,7 @@ translation of shaders.
 | `VICTORY_RECORD_AT` | n/a | text |  |  | diag | When to record: seconds or f<frame>; else a file trigger. |
 | `VICTORY_RECORD_FRAMES` | 1 | number |  |  | diag | How many frames to record. |
 | `VICTORY_REFRESH_AHEAD` | on (=0 turns off) | flag |  |  |  | Bring the copies a submission shaders write up to date together on several threads, ahead of its steps. |
-| `VICTORY_REFRESH_CHECK` | off | flag |  |  |  | Checks after each refresh that title memory pages match the card copy, reporting differences. |
+| `VICTORY_REFRESH_CHECK` | off | flag |  |  |  | Checks after each refresh that title memory pages match the card copy, reporting differences that persist under three askings with no write of the title's noted after the asking (a block the title rewrites every frame is not reported). |
 | `VICTORY_REFRESH_FRONT` | on (effectively, via VICTORY_JOIN_PARTS default 8; needs >=4 CPUs) | flag |  |  |  | Refreshes everything a submission needs in one go on several threads before its steps. |
 | `VICTORY_REFRESH_LPT` | off | flag |  |  |  | Orders refresh work longest-piece-first so the last piece of work to finish waits less. |
 | `VICTORY_REFRESH_FASTGATE` | off | flag |  | live |  | (perf/refresh1) With `VICTORY_PAGE_REFRESH=2`: a copy that holds no page in its ledger, was taken whole once and has no range declared to shaders is told to need no look from its own atomics and one look at the coverage. |

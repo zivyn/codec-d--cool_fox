@@ -400,6 +400,16 @@ pub(super) fn join() {
     }
 }
 
+/// [`join`] at the top of the submission whose lists are `lists` (addresses): not for the whole stage A of the entry after it, once
+/// the thread has its number ([`whole::beside_other`]): its footprint and the submission's leave each other alone, and the
+/// lane waits for it at its own turn.
+pub(super) fn join_for(lists: &[usize]) {
+    if whole::beside_other(lists) {
+        return;
+    }
+    join();
+}
+
 /// What the thread left, once, for the offer of the entry it was made for.
 pub(super) fn retire() -> Option<Cert> {
     if !OFFERED_EVER.load(Ordering::Acquire) {
@@ -490,6 +500,7 @@ fn whole_run(offered: &Offered, parts: &[usize]) -> bool {
     match result {
         Ok(Ok(front)) => {
             whole::store(offered.entry, front);
+            whole::finished();
             whole::done(began.elapsed());
             true
         }

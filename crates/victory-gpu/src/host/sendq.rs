@@ -135,7 +135,8 @@ impl Sender {
         true
     }
 
-    /// How many jobs were given and run so far (the tests, and the frame line).
+    /// How many jobs were given and run so far (the tests).
+    #[cfg(test)]
     pub(super) fn counts(&self) -> (u64, u64) {
         (
             self.given.load(Ordering::Acquire),

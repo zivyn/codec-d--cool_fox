@@ -829,6 +829,12 @@ impl Host {
         };
         let number = previous + 1;
         crate::shadow::preparing(number);
+        if beside.is_some() {
+            // (The second thread has its number: the lane need not wait for it at the submission before, and the threads that
+            // make a number of their own wait until the lane has taken this entry, as for the one before it.)
+            whole::committed(&asked.lists);
+            HOLD.set(true);
+        }
         // The certificate was made for the number before this one: if another submission took one in between (a thread
         // that waited for its number gave up waiting), nothing is taken as done, and the refreshes are made after all (the
         // asking left out ranges only; what the refresh needs it asks itself).

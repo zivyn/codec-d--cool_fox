@@ -55,8 +55,12 @@
 //! ## What the lane does differently
 //!
 //! `front::offer` for E2 finds it done ([`named`]) and does not wake `victory-front`; at E2's turn `front::take` finds it
-//! here when `victory-front` has nothing ([`take`]). The lane joins the second thread at the top of E1's submission, as it
-//! does for the certificate, so every copy is the lane's when it takes E1.
+//! here when `victory-front` has nothing ([`take`]). The lane joins the second thread at the top of E1's submission as it
+//! does for the certificate, **except** once the thread has taken E2's number ([`committed`]): from there it does nothing but
+//! E2's steps, whose footprint leaves E1's alone, so the lane takes E1 (the marks of every copy, E2's among them, go up with
+//! it: a mark is made after its bytes are in, so a take that meets a range being written sends bytes that are sent again
+//! with E2's own take) without waiting, and waits for the thread at E2's own turn ([`beside_other`]). Without that wait the
+//! two threads' stages would not overlap with the lane's: the lane would take E1 only when both were done.
 //!
 //! Tests: footprints (`foot_*`), the model of effects (random pairs, interleavings, real threads, forced conflicts), the
 //! names the line gives (`behind.rs`), and the stress test with the switch flipped under load.
@@ -188,6 +192,7 @@ impl Foot {
     }
 
     /// What `accesses` do.
+    #[cfg(test)]
     pub(super) fn from_accesses(accesses: impl IntoIterator<Item = Access>) -> Foot {
         let mut foot = Foot::default();
         for access in accesses {
@@ -231,6 +236,7 @@ impl Foot {
     }
 
     /// What `steps` do.
+    #[cfg(test)]
     pub(super) fn of_steps<'a>(steps: impl IntoIterator<Item = &'a Step>) -> Foot {
         let mut foot = Foot::default();
         for step in steps {
@@ -307,6 +313,30 @@ impl Ctx {
     }
 }
 
+/// The lists (addresses) of the entry the second thread has taken the number of and is doing the steps of: from there its
+/// footprint is the only thing it needs of the others, so the lane may go on with the submission before it ([`beside_other`]).
+static COMMITTED: Mutex<Option<Vec<usize>>> = Mutex::new(None);
+
+/// The second thread took the number of the entry whose lists are `lists`: nothing of it is given back any more.
+pub(super) fn committed(lists: &[usize]) {
+    *COMMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(lists.to_vec());
+}
+
+/// The second thread is done with the entry it was doing (its result is in [`store`], or it was given back).
+pub(super) fn finished() {
+    *COMMITTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Whether the second thread is doing the steps of an entry other than the one whose lists are `lists` (the lane is at the
+/// submission before it): the lane need not wait for it, as the footprints of the two leave each other alone.
+pub(super) fn beside_other(lists: &[usize]) -> bool {
+    COMMITTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|committed| committed != lists)
+}
+
 /// What the second thread did for an entry, until the lane takes it.
 struct Ready {
     entry: u64,
@@ -320,9 +350,15 @@ pub(super) fn store(entry: u64, front: front::Front) {
     *READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ready { entry, front });
 }
 
-/// Whether an entry was done whole and not taken yet: threads that make a number of their own stay held back until it is.
+/// Whether an entry has its number from the second thread and the lane has not taken it (it is being done, or was done whole
+/// and waits): threads that make a number of their own stay held back until it is, or their number would be ahead of the
+/// entry's and their lists sent before it.
 pub(super) fn pending() -> bool {
-    READY.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    COMMITTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+        || READY.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// For `front::offer`, which names `entry` (its lists and parts) as the submission to prepare next: whether it was done whole.
@@ -882,6 +918,119 @@ mod tests {
         }
     }
 
+    /// The model's world in atomics, for threads that step on it at the same time.
+    struct Shared {
+        memory: Vec<std::sync::atomic::AtomicU64>,
+        host: Vec<std::sync::atomic::AtomicU64>,
+        seen: Mutex<Vec<Vec<u64>>>,
+        declared: Vec<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Shared {
+        fn from(world: &World) -> Shared {
+            use std::sync::atomic::{AtomicBool, AtomicU64};
+            Shared {
+                memory: world.memory.iter().map(|&v| AtomicU64::new(v)).collect(),
+                host: world.host.iter().map(|&v| AtomicU64::new(v)).collect(),
+                seen: Mutex::new(world.seen.clone()),
+                declared: world.declared.iter().map(|&v| AtomicBool::new(v)).collect(),
+            }
+        }
+
+        fn stage(&self, n: usize, op: Op) {
+            use std::sync::atomic::Ordering::SeqCst;
+            match op {
+                Op::Copy { dst, src } => {
+                    self.memory[dst].store(self.memory[src].load(SeqCst) + 1, SeqCst)
+                }
+                Op::Refresh { copy, at } => {
+                    if !self.declared[copy].load(SeqCst) {
+                        self.host[at].store(self.memory[at].load(SeqCst), SeqCst);
+                    }
+                }
+                Op::Fill { src } => {
+                    self.seen.lock().unwrap()[n].push(self.memory[src].load(SeqCst))
+                }
+                Op::Declare { .. } => {}
+            }
+        }
+
+        fn lane(&self, ops: &[Op]) {
+            for op in ops {
+                if let Op::Declare { copy } = *op {
+                    self.declared[copy].store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+
+        fn world(&self) -> World {
+            use std::sync::atomic::Ordering::SeqCst;
+            World {
+                memory: self.memory.iter().map(|v| v.load(SeqCst)).collect(),
+                host: self.host.iter().map(|v| v.load(SeqCst)).collect(),
+                seen: self.seen.lock().unwrap().clone(),
+                declared: self.declared.iter().map(|v| v.load(SeqCst)).collect(),
+            }
+        }
+    }
+
+    /// The A/B flip under load: a long run of random submissions, the lane doing each pair beside each other on two real threads
+    /// when the switch is on and the footprints leave each other alone, and one after the other when it is off, while another
+    /// thread flips the switch as fast as it can: the state at the end is the serial one, every time.
+    #[test]
+    fn a_flip_between_serial_and_beside_under_load_makes_the_serial_state() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let mut besides = 0;
+        for seed in 1..=10u64 {
+            let mut rng = Rng(seed.wrapping_mul(0xd6e8_feb8_6659_fd93) | 1);
+            let n = 600;
+            let subs: Vec<Vec<Op>> = (0..n).map(|_| random_ops(&mut rng, COPIES)).collect();
+            let foots: Vec<Foot> = subs
+                .iter()
+                .map(|ops| Foot::from_accesses(ops.iter().flat_map(|o| o.access())))
+                .collect();
+            let world = World::new(&mut rng, n);
+            let mut serial = world.clone();
+            for (i, ops) in subs.iter().enumerate() {
+                ops.iter().for_each(|&op| serial.stage(i, op));
+                serial.lane(ops);
+            }
+            let shared = Shared::from(&world);
+            let (flip, stop) = (AtomicBool::new(true), AtomicBool::new(false));
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !stop.load(SeqCst) {
+                        flip.fetch_xor(true, SeqCst);
+                        std::hint::spin_loop();
+                    }
+                });
+                let mut i = 0;
+                while i < n {
+                    let on = flip.load(SeqCst);
+                    if on && i + 1 < n && foots[i].conflicts(&foots[i + 1]).is_none() {
+                        besides += 1;
+                        std::thread::scope(|pair| {
+                            pair.spawn(|| subs[i].iter().for_each(|&op| shared.stage(i, op)));
+                            pair.spawn(|| {
+                                subs[i + 1].iter().for_each(|&op| shared.stage(i + 1, op))
+                            });
+                        });
+                        shared.lane(&subs[i]);
+                        shared.lane(&subs[i + 1]);
+                        i += 2;
+                    } else {
+                        subs[i].iter().for_each(|&op| shared.stage(i, op));
+                        shared.lane(&subs[i]);
+                        i += 1;
+                    }
+                }
+                stop.store(true, SeqCst);
+            });
+            assert_eq!(shared.world(), serial, "seed {seed}");
+        }
+        assert!(besides > 100, "{besides} pairs were done beside each other");
+    }
+
     /// A submission whose steps are all of one of the copies and cells nothing else names is free beside any other that
     /// leaves them alone; one that declares a copy is refused unless the switch for them is on.
     #[test]
@@ -908,5 +1057,17 @@ mod tests {
         assert!(!pending());
         assert!(take(&[1, 2], &[]).is_none());
         assert!(!named(9, &[1, 2], &[]));
+        // The lane need not wait for the second thread at the submission before the one it does, once it has its number.
+        assert!(!beside_other(&[3]), "nothing is being done");
+        committed(&[1, 2]);
+        assert!(pending(), "an entry that has its number is not taken");
+        assert!(
+            beside_other(&[3]) && beside_other(&[1]),
+            "at another submission"
+        );
+        assert!(!beside_other(&[1, 2]), "at its own turn the lane waits");
+        finished();
+        assert!(!beside_other(&[3]));
+        assert!(!pending());
     }
 }

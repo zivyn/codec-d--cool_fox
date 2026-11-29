@@ -2023,7 +2023,45 @@ mod tests {
     fn spin_here(stop: &AtomicBool) {
         INSIDE_SPIN.store(here(), Ordering::SeqCst);
         while !stop.load(Ordering::Relaxed) {
-            std::hint::spin_loop();
+            // A run of `pause` instructions between two looks at the flag: nearly every sample of this thread stands at or
+            // just after one, whatever the processor does with a single `pause` (on some a stopped thread is hardly ever
+            // found at the one `pause` of a loop that is mostly other instructions, and the test saw no `[spin]` sample).
+            // SAFETY: `pause` touches nothing.
+            unsafe {
+                std::arch::asm!("pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+pause
+", options(nomem, nostack, preserves_flags));
+            }
         }
     }
 

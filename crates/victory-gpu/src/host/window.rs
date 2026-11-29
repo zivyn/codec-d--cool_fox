@@ -396,11 +396,12 @@ impl<F> Window<F> {
             if let Some(claim) = Self::claim_locked(&mut w, now_depth, now_may_start) {
                 return claim;
             }
-            let _ = self
-                .changed
-                .wait_timeout(w, std::time::Duration::from_millis(2))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+            drop(
+                self.changed
+                    .wait_timeout(w, std::time::Duration::from_millis(2))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0,
+            );
         }
     }
 

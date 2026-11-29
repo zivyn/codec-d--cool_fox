@@ -542,6 +542,7 @@ translation of shaders.
 | `VICTORY_DECLARE_ONCE` | on (=0 turns off) | flag |  |  |  | A frame's dispatches are declared once for deferred GPU writes. |
 | `VICTORY_DEPTH_TWINS` | on (=0 turns off) | text |  |  |  | Makes extra depth and stencil twin views of typeless textures. |
 | `VICTORY_DESC_WHY` | off | flag |  |  |  | Prints a debug line to stderr about descriptor lane handling during translation. |
+| `VICTORY_DIRTY_LANE` | off | flag |  |  |  | (perf/lane9, stage 1) Shadow of the lane driven by the pages the title wrote: a dense record for each copy (its ledger holds a page, a flight's range is declared on it, it is not known write-watched, the two ranges it last took whole) is kept beside the ledgers, and at each flush of a submission's refreshes and each refresh that takes pages the log line `dirty lane, shadow` says what the records would have decided against what the walk did (copies the index would touch, spans it would skip, and the would-be misses: a refresh that took pages where the record said nothing was to be taken, or the journal said the copy was stale: all must be 0). Changes no behaviour; not live in `VICTORY_AB`. |
 | `VICTORY_DIRECT_WRITES` | on (=0 turns off) | flag |  |  |  | Writes to title memory go directly instead of the earlier way. |
 | `VICTORY_DISPLAY_MODE` | 3840x2160 | text |  |  |  | WxH display size reported to the title. |
 | `VICTORY_DRIVER_CACHE` | off | text |  |  |  | =off turns the driver's and runtime's shader caches off for this process. |

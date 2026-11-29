@@ -1072,6 +1072,8 @@ impl Batch {
             FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         }
         let _flush = crate::timeline::span("refreshes of copies");
+        // (Shadow of the lane driven by the pages written, `VICTORY_DIRTY_LANE`: what the dense index says of each span.)
+        crate::dirtylane::flush_begin(&spans);
         REFRESH_SIZE[0].fetch_add(spans.len() as u64, Ordering::Relaxed);
         REFRESH_SIZE[1].fetch_add(spans.iter().map(|s| (s.2 - s.1) as u64).sum(), Ordering::Relaxed);
         let started = std::time::Instant::now();
@@ -1104,6 +1106,7 @@ impl Batch {
         Self::lap(&mut lap, crate::copystat::C::FlushPruneNs);
         let prune_ns = started.elapsed().as_nanos() as u64;
         let spans_left = spans.len();
+        crate::dirtylane::flush_left(&spans);
         REFRESH_SIZE[2].fetch_add(spans.len() as u64, Ordering::Relaxed);
         if refresh_lpt() {
             longest_first(&mut spans);

@@ -113,6 +113,7 @@ impl Shadow {
         if to - from >= ranged[1].1 - ranged[1].0 {
             ranged[1] = (from, to, now);
         }
+        crate::dirtylane::publish_ranged(self.ledger.slot(), &ranged);
         if from <= start && to >= end {
             self.whole.fetch_max(now, Ordering::Release);
         }

@@ -272,6 +272,7 @@ impl Lines {
         crate::echo::line(frames);
         crate::shadow::back_line(frames);
         crate::pagedrive::line(frames);
+        crate::dirtylane::line(frames);
         crate::refresh1::line(frames);
         super::pieces::line(frames);
         #[cfg(feature = "diagnostics")]

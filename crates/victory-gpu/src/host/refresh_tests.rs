@@ -1,4 +1,5 @@
 mod alias;
+mod dirty;
 
 use super::Batch;
 use crate::shadow::Shadow;
@@ -699,6 +700,13 @@ fn at_once(patch: bool) {
         }
         drop(fly);
     });
+    // The dense index of the lane driven by the pages written (`VICTORY_DIRTY_LANE`, shadow, always on in the tests) never
+    // said "nothing is to be taken" where the walk took pages, nor where the journal says a copy is stale.
+    {
+        let ids: Vec<u64> = carded.iter().map(|c| c.shadow.ledger().id()).chain(plains.iter().map(|p| p.0.ledger().id())).collect();
+        let missed = crate::dirtylane::missed_ids();
+        assert!(ids.iter().all(|id| !missed.contains(id)), "the dense index disagreed with the walk: {missed:?}");
+    }
     if patch {
         use crate::shadow::patch::{COUNT, OVER, PATCHED};
         let (over, patched) = (COUNT[OVER].load(Ordering::Relaxed), COUNT[PATCHED].load(Ordering::Relaxed));

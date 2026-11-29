@@ -111,7 +111,7 @@ fn env_number(name: &str, default: u64) -> u64 {
 
 /// A section of `len` bytes shown at two addresses (the first the copies' title address, the second the alias the title
 /// writes through), told to the records as the runtime tells of its views.
-fn many_views(len: usize, aliases: usize) -> Vec<usize> {
+pub(super) fn many_views(len: usize, aliases: usize) -> Vec<usize> {
     // SAFETY: plain mappings of our own, never given back.
     unsafe {
         let section = CreateFileMappingW(

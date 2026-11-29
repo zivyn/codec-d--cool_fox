@@ -129,6 +129,8 @@ mod bvhres;
 #[cfg(windows)]
 mod pagedrive;
 #[cfg(windows)]
+mod dirtylane;
+#[cfg(windows)]
 mod refresh1;
 #[cfg(windows)]
 mod placedcache;

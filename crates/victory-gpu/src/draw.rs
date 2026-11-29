@@ -4609,6 +4609,9 @@ impl State {
         let lanes = key_lanes();
         self.overlay_words.clear();
         let mut fresh = [0u64; 4];
+        // The groups made afresh only because their table reaches past the host's slots (timed:
+        // `descriptor::usage`).
+        let mut past = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
@@ -4622,6 +4625,9 @@ impl State {
                             let snapshot = last.is_some_and(|i| i >= host.count());
                             if let Some(last) = last {
                                 host.usage().table(last, snapshot);
+                            }
+                            if snapshot {
+                                past[usize::from(slot / 64)] |= 1u64 << (slot % 64);
                             }
                             snapshot
                         })
@@ -4658,6 +4664,7 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
+            let _remade = selected_slot(&past, slot).then(|| host.usage().remake());
             let mut selected: Vec<u32> = group
                 .indexed
                 .iter()

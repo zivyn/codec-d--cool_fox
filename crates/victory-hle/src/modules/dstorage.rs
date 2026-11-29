@@ -1672,6 +1672,17 @@ pub(crate) mod stats {
     pub(super) fn request(request: &Request) {
         DONE.fetch_add(1, Relaxed);
         SOURCE.fetch_add(u64::from(request.source_size), Relaxed);
+        SOURCE_TOTAL.fetch_add(u64::from(request.source_size), Relaxed);
+    }
+
+    /// Bytes read since the process began (`SOURCE` is cleared by every line).
+    static SOURCE_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+    /// Bytes the title's requests have read since the process began: what
+    /// `VICTORY_AUTOSTART` watches to tell a title that loads from one that
+    /// waits.
+    pub(crate) fn source_total() -> u64 {
+        SOURCE_TOTAL.load(Relaxed)
     }
 
     pub(super) fn on() -> bool {

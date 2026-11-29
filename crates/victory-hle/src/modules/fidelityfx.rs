@@ -342,8 +342,18 @@ fn refused(why: &'static str) {
     }
 }
 
+/// The title has made its first upscale dispatch: it draws a 3D frame, so it
+/// is past the sign-in and start screens (`VICTORY_AUTOSTART` stops there).
+/// Only seen while the title's FidelityFX goes through ours.
+pub(crate) fn drawing() -> bool {
+    DRAWING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static DRAWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The first upscale dispatch, all of it.
 fn first_dispatch(d: &DispatchUpscale, created: &Created) {
+    DRAWING.store(true, std::sync::atomic::Ordering::Relaxed);
     once!(
         info,
         render = ?d.render_size,

@@ -240,9 +240,14 @@ impl Gate {
     }
 
     /// Waits that ran out and waits refused since the start.
+    pub(crate) fn total_counts(&self) -> (u64, u64) {
+        (self.total[0].load(Relaxed), self.total[1].load(Relaxed))
+    }
+
+    /// Waits that ran out and waits refused since the start.
     #[cfg(test)]
     pub(crate) fn totals(&self) -> (u64, u64) {
-        (self.total[0].load(Relaxed), self.total[1].load(Relaxed))
+        self.total_counts()
     }
 }
 
@@ -309,6 +314,8 @@ pub(crate) struct Ticket {
     began: Instant,
     /// The bound this wait has (shorter for a probe).
     allowed: Duration,
+    /// A wait for new card memory: one that runs out is the card in trouble (`crate::room`).
+    room: bool,
 }
 
 impl Ticket {
@@ -339,6 +346,9 @@ impl Ticket {
         if let Some(line) = line {
             tracing::warn!("{line}");
         }
+        if self.room {
+            crate::room::distress(crate::room::Cause::WaitRanOut);
+        }
     }
 }
 
@@ -349,12 +359,34 @@ pub(crate) fn tripped(site: Site) -> bool {
 
 /// A wait at `site` begins.
 pub(crate) fn begin(site: Site) -> Start {
-    begin_with(
+    match begin_with(
         &GATES[site as usize],
         bound(site),
         site.name(),
         site.instead(),
-    )
+    ) {
+        Start::Wait(mut ticket) => {
+            ticket.room = site.is_room();
+            Start::Wait(ticket)
+        }
+        other => other,
+    }
+}
+
+/// Room came back (the system's budget notification says the card has more free): the breakers of the waits for new
+/// memory close, so that the next one waits for the whole bound again instead of being refused until the pause is over.
+pub(crate) fn room_arrived() {
+    for site in [Site::Resident, Site::Mapped] {
+        GATES[site as usize].completed();
+    }
+}
+
+/// Waits for new memory that ran out and that were refused at once, since the start, both sites together.
+pub(crate) fn room_totals() -> (u64, u64) {
+    [Site::Resident, Site::Mapped]
+        .iter()
+        .map(|&s| GATES[s as usize].total_counts())
+        .fold((0, 0), |a, t| (a.0 + t.0, a.1 + t.1))
 }
 
 /// [`begin`] with the gate and the bound named (the tests' own).
@@ -384,6 +416,7 @@ pub(crate) fn begin_with(
         bound,
         began: Instant::now(),
         allowed,
+        room: false,
     })
 }
 
@@ -734,5 +767,24 @@ mod tests {
             began.elapsed()
         );
         assert_eq!(GATE.totals().0, 1);
+    }
+
+    /// A budget notification that shows room coming back closes the breakers of the waits for new memory: the next
+    /// wait takes its whole bound again and is not refused until the pause is over.
+    #[test]
+    fn room_that_comes_back_closes_the_breakers_of_the_waits_for_new_memory() {
+        let gate = &GATES[Site::Resident as usize];
+        gate.ran_out(
+            now_ms(),
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+            "test: resident",
+            "none",
+            0,
+        );
+        assert!(tripped(Site::Resident));
+        room_arrived();
+        assert!(!tripped(Site::Resident));
+        assert!(!tripped(Site::Mapped));
     }
 }

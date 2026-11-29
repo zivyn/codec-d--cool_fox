@@ -1890,11 +1890,21 @@ fn tail_floor(memory: Option<[u64; 4]>) -> i64 {
             .and_then(|v| v.trim().parse::<i64>().ok())
             .map_or(TAIL_MB, |mb| mb.clamp(0, 8192))
     });
-    let share = memory.map_or(i64::MAX, |[budget, ..]| {
-        i64::try_from(budget / 100 * 97u64.saturating_sub(room_percent())).unwrap_or(i64::MAX)
+    tail_floor_for(asked, memory.map(|[budget, ..]| budget), room_percent(), crate::room::backoff())
+}
+
+/// [`tail_floor`] for `asked` megabytes of tail, a card of `budget`, a line of `room_percent` of it and
+/// `backoff` bytes of it not counted (`crate::room`: the budget is lowered while the card is in trouble, and the
+/// line with it; the tail zone moves down by as much, so that a texture the card had room for the tail of is
+/// still given it: blurred, not black).
+#[cfg(any(windows, test))]
+pub(crate) fn tail_floor_for(asked: i64, budget: Option<u64>, room_percent: u64, backoff: u64) -> i64 {
+    let share = budget.map_or(i64::MAX, |budget| {
+        i64::try_from(budget / 100 * 97u64.saturating_sub(room_percent)).unwrap_or(i64::MAX)
     });
     const LEAST: i64 = 128 << 20;
-    if asked == 0 { -LEAST } else { -(asked << 20).min(share).max(LEAST) }
+    let floor = if asked == 0 { -LEAST } else { -(asked << 20).min(share).max(LEAST) };
+    floor.saturating_sub(i64::try_from(backoff).unwrap_or(i64::MAX))
 }
 
 /// [`level_cap_for`] for the card as it is now. `VICTORY_TEXTURE_SQUEEZE=0`:

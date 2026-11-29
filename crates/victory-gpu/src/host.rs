@@ -503,6 +503,10 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
         bounded::make_resident(device, &[Some(object)])
     };
     let us = started.elapsed().as_micros() as u64;
+    if us >= crate::room::SLOW_MS * 1000 {
+        // It came back, but the card is in trouble all the same (`crate::room`).
+        crate::room::distress(crate::room::Cause::SlowResident);
+    }
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -596,6 +600,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    // The system's budget notifications and the memory `VICTORY_VRAM_HOG_MB` holds, once (`crate::room`).
+    crate::room::start();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -603,7 +609,8 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    // (A step down of the layer's budget, `crate::room`, asks for the sweep at once.)
+    if (now < last + 1000 && !crate::room::take_sweep_now())
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -615,6 +622,12 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+    }
+    // The layer's budget gives back what trouble took off it, with the calm; the heaps of tiles are the first the
+    // system moves while it is lowered (`crate::room`).
+    crate::room::tick();
+    if let Some(lowered) = crate::room::take_priority_change() {
+        crate::tiles::set_priority(lowered);
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -7195,7 +7208,8 @@ impl Host {
     /// pool's pressure, the idle sweep and the rest count against.
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let mut memory = self.video_memory_os()?;
-        memory[0] = crate::streamline::effective_budget(memory[0]);
+        // (Then what `crate::room` takes off while the card is in trouble: nothing while it is not.)
+        memory[0] = crate::room::govern(crate::streamline::effective_budget(memory[0]));
         Some(memory)
     }
 
@@ -7216,6 +7230,9 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        // (`VICTORY_VRAM_CLAMP_MB`: the budget the layer reads is that if it is lower: a starved accounting on
+        // purpose, `crate::room`.)
+        own.Budget = crate::room::clamped(own.Budget);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -7259,7 +7276,9 @@ impl Host {
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
-        Some([all(&own), all(&shared)])
+        let mut own = all(&own);
+        own[0] = crate::room::clamped(own[0]);
+        Some([own, all(&shared)])
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
@@ -7345,6 +7364,7 @@ impl Host {
             Err(e) => {
                 // (Said once a second, with how many more there were: a card at its budget refuses them in bursts.)
                 static SAID: crate::degrade::Limited = crate::degrade::Limited::new();
+                crate::room::none_made();
                 if let Some(more) = SAID.take() {
                     tracing::warn!(error = %e, size, more, "no shared buffer");
                 }
@@ -7499,6 +7519,7 @@ impl Host {
             Err(e) => {
                 // (Said once a second, with how many more there were: a card at its budget refuses them in bursts.)
                 static SAID: crate::degrade::Limited = crate::degrade::Limited::new();
+                crate::room::none_made();
                 if let Some(more) = SAID.take() {
                     tracing::warn!(error = %e, size, more, "no unordered-access buffer");
                 }

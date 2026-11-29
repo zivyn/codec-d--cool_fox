@@ -138,7 +138,9 @@ static SET_FAILED: AtomicU64 = AtomicU64::new(0);
 /// `class` when it chooses what to move to the PC's memory. A failed call
 /// changes nothing (the priority stays the default one) and is counted.
 pub(crate) fn prioritize(device: &ID3D12Device, object: &impl Interface, bytes: u64, class: Class) {
-    if !priorities() {
+    // (While the layer's budget is lowered (`crate::room`) the priorities are set on what is made, as they are with
+    // the switch.)
+    if !priorities() && !crate::room::distressed() {
         return;
     }
     let done = (|| -> windows::core::Result<()> {
@@ -160,6 +162,31 @@ pub(crate) fn prioritize(device: &ID3D12Device, object: &impl Interface, bytes: 
             }
         }
     }
+}
+
+/// Sets the residency priority of one object, whatever the switches say (the priority the system keeps while it
+/// chooses what to move to the PC's memory). A failed call changes nothing.
+pub(crate) fn set_priority(device: &ID3D12Device, object: &impl Interface, priority: D3D12_RESIDENCY_PRIORITY) {
+    let done = (|| -> windows::core::Result<()> {
+        let device = device.cast::<ID3D12Device1>()?;
+        let objects = [Some(object.cast::<ID3D12Pageable>()?)];
+        // SAFETY: one live object of this device, one priority.
+        unsafe { device.SetResidencyPriority(1, objects.as_ptr(), &priority) }
+    })();
+    if done.is_err() {
+        SET_FAILED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The priority the tile heaps have while the layer's budget is lowered (`lowered`: the system moves them first)
+/// and after it (`VICTORY_RESIDENCY_PRIORITY`'s low, or the default).
+pub(crate) fn tile_heap_priority(lowered: bool) -> D3D12_RESIDENCY_PRIORITY {
+    if lowered || priorities() { D3D12_RESIDENCY_PRIORITY_LOW } else { D3D12_RESIDENCY_PRIORITY_NORMAL }
+}
+
+/// Starts the system's budget notifications (`os::start`), once.
+pub(crate) fn watch(host: &'static crate::host::Host) {
+    os::start(host);
 }
 
 /// [`prioritize`] for a resource of ours that is not a heap (`resource`'s
@@ -288,7 +315,7 @@ pub(crate) fn trim_on() -> bool {
         hold()
             || crate::pool::compact_on()
             || std::env::var_os("VICTORY_TILE_TRIM").is_some_and(|v| v == "1")
-    })
+    }) || crate::room::distressed()
 }
 
 /// Total moves seen and the last reading.
@@ -404,6 +431,7 @@ pub(crate) fn log() {
         TRIMMED[1].load(Ordering::Relaxed) / MB,
     );
     census::log(parts.used);
+    tracing::info!("{}", crate::room::line());
     crate::streamline::budget_line(parts.budget);
     os::start(host);
     os::log(

@@ -620,8 +620,12 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
     let hundredths = copy_line(size, card_room_kept_on(), big_first());
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
+    // (And, while the layer's budget is lowered, `crate::room`: nothing new that takes the card past it. The buffer is
+    // served from its copy in the PC's memory, which the card reads over the bus.)
+    let memory = host.video_memory();
+    if let Some([budget, used, ..]) = memory
+        && (used + size > budget / 100 * hundredths
+            || crate::room::denies(memory, size, crate::room::Kind::CardCopy))
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every

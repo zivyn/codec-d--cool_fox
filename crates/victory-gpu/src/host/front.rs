@@ -1413,16 +1413,16 @@ mod tests {
     fn a_parked_entry_says_the_line_it_read_at_and_one_taken_at_its_turn_does_not() {
         let _serial = serial();
         let in_line = |_: u64| true;
-        let mut parked = made(51, vec![0x70]);
+        let mut parked = made(5100, vec![0x70]);
         parked.read_at = 1234;
         park(parked);
-        let mut again = take_addresses_with(&[0x70], &[], Some(51), in_line).expect("its own entry takes it");
+        let mut again = take_addresses_with(&[0x70], &[], Some(5100), in_line).expect("its own entry takes it");
         assert_eq!(again.parked_read_at(), Some(1234));
         assert!(again.take_plan().is_none(), "it has no plan");
-        let mut straight = made(52, vec![0x80]);
+        let mut straight = made(5200, vec![0x80]);
         straight.read_at = 99;
         *DONE.lock().unwrap() = Some(straight);
-        let straight = take_addresses_with(&[0x80], &[], Some(52), in_line).expect("what was prepared for these lists");
+        let straight = take_addresses_with(&[0x80], &[], Some(5200), in_line).expect("what was prepared for these lists");
         assert_eq!(straight.parked_read_at(), None);
         let now = line().generation;
         assert!(!plan::parked_stands(now.wrapping_sub(1)), "a line that is not where the steps read says so");

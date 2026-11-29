@@ -86,6 +86,9 @@ pub struct Asked {
     pub reactive: bool,
     /// `VICTORY_STREAMLINE_LOG=<folder>`: Streamline's own log there, verbose.
     pub log_dir: Option<PathBuf>,
+    /// The folder Streamline and NGX keep their own files in when no verbose log is asked for
+    /// ([`Asked::keep_files_in`]): on the data drive, never a place of their own choosing.
+    pub files_dir: Option<PathBuf>,
     /// `VICTORY_FRAMEGEN_HUDLESS=0`: with frame generation, no colour
     /// without the interface is copied or tagged where the title draws its
     /// interface into the frame (Series X).
@@ -169,6 +172,7 @@ impl Asked {
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
+            files_dir: None,
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
             fsr_framegen,
@@ -184,6 +188,20 @@ impl Asked {
 
     pub fn any(&self) -> bool {
         self.dlss || self.framegen
+    }
+
+    /// Where the files go when the environment named neither `VICTORY_HOME` nor
+    /// `VICTORY_STREAMLINE_DIR`: NVIDIA's files are looked for in `<home>/nvidia-sdk/Streamline/bin/x64`
+    /// (`home`, if the caller has one), and Streamline's and NGX's own files go to `files`.
+    pub fn keep_files_in(&mut self, home: Option<&Path>, files: &Path) {
+        let named = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        if let Some(home) = home
+            && !named("VICTORY_HOME")
+            && !named("VICTORY_STREAMLINE_DIR")
+        {
+            self.dir = choose::sdk_dir(home);
+        }
+        self.files_dir = Some(files.to_path_buf());
     }
 }
 
@@ -726,7 +744,13 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     let sl = SL.get_or_init(|| sl);
     let dir_wide: Vec<u16> = wide(&asked.dir);
     let paths = [dir_wide.as_ptr()];
-    let log_wide = asked.log_dir.as_deref().map(wide);
+    // The verbose log's folder if one was asked for, else the folder of the data drive: with none,
+    // Streamline and NGX pick a place themselves.
+    let logs_to = asked.log_dir.as_deref().or(asked.files_dir.as_deref());
+    if let Some(dir) = logs_to {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let log_wide = logs_to.map(wide);
     // Frame generation presents from the line's thread, in order with the
     // submissions: without the line it is not loaded at all.
     let framegen_asked = asked.framegen && (!require_line || line_asked());

@@ -455,7 +455,7 @@ impl Provider {
         if on_system_drive(&root, std::env::var_os("SystemDrive").as_deref()) {
             tracing::warn!(
                 root = %root.display(),
-                "game saves are on the system drive: set VICTORY_DATA_DIR (or data_dir in victory.toml) to keep them elsewhere"
+                "game saves are on the system drive (the game folder is there, or VICTORY_DATA_DIR names it): set VICTORY_DATA_DIR (or data_dir in victory.toml) to keep them elsewhere"
             );
         }
         let _saves = saves_lock();
@@ -485,7 +485,7 @@ impl Provider {
 }
 
 /// Whether `path` is on the drive named by `system` (`SystemDrive`, such as
-/// `C:`); the saves land there when the data directory was never set.
+/// `C:`); the saves land there when the game folder or the data directory is.
 fn on_system_drive(path: &Path, system: Option<&std::ffi::OsStr>) -> bool {
     let path = path.to_string_lossy();
     let path = path.strip_prefix(r"\\?\").unwrap_or(&path);

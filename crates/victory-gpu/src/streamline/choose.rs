@@ -13,8 +13,9 @@
 //! NVIDIA's files are looked for in one place, never under `%LOCALAPPDATA%`:
 //! `VICTORY_STREAMLINE_DIR` (the folder itself), else `VICTORY_HOME` (its
 //! `nvidia-sdk\Streamline\bin\x64`), else `victory-home` beside the folder of
-//! `VICTORY_CACHE_DIR` (the cache's drive), else `victory-home` beside the
-//! program.
+//! `VICTORY_CACHE_DIR` (the cache's drive), else the `home` folder of
+//! `victory_core::config::Layout` (beside the game's folder; `Asked::keep_files_in`
+//! sets it), else `victory-home` beside the program.
 
 use std::path::{Path, PathBuf};
 

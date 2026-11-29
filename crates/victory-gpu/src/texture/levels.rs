@@ -28,11 +28,11 @@ use victory_formats::texture::Layout;
 
 use super::{Digest, ranges};
 
-/// Whether textures made level by level are uploaded by the levels that changed (`VICTORY_UPLOAD_LEVELS=1`; off by
-/// default; read once: not live, since a host copy's digests are noted only while it is on).
+/// Whether textures made level by level are uploaded by the levels that changed (`VICTORY_UPLOAD_LEVELS`; on by default
+/// since integ46f, `=0` turns it off; read once: not live, since a host copy's digests are noted only while it is on).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_LEVELS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::ab::on_unless_zero(std::env::var_os("VICTORY_UPLOAD_LEVELS").as_deref()))
 }
 
 /// Since the start: looks at a due slot (the pass asked what changed), looks that found nothing changed (the upload
@@ -273,6 +273,18 @@ pub(crate) fn take_pending(resource: usize) -> Option<Verdict> {
 mod tests {
     use super::*;
     use victory_formats::texture::{Desc, Dimension, Swizzle};
+
+    /// `VICTORY_UPLOAD_LEVELS` is on unless its variable is `0` (integ46f).
+    #[test]
+    fn the_uploads_by_levels_are_on_by_default_and_off_with_zero() {
+        use std::ffi::OsStr;
+        assert!(crate::ab::on_unless_zero(None));
+        assert!(crate::ab::on_unless_zero(Some(OsStr::new("1"))));
+        assert!(!crate::ab::on_unless_zero(Some(OsStr::new("0"))));
+        if std::env::var_os("VICTORY_UPLOAD_LEVELS").is_none() {
+            assert!(on());
+        }
+    }
 
     fn layout(width: u32, height: u32, mips: u32) -> Layout {
         Layout::new(&Desc {

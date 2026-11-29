@@ -505,22 +505,48 @@ pub(crate) fn start() {
 /// included: `=0` shows as 0), so that a log proves them on or off.
 #[cfg(windows)]
 fn defaults_line() -> String {
-    defaults_text(
-        crate::queue::heaps_early_switch(),
-        crate::land::unwatch_on(),
-        crate::pagedrive::mode(),
-        governing(),
-    )
+    defaults_text(&Defaults {
+        heaps_early: crate::queue::heaps_early_switch(),
+        land_unwatch: crate::land::unwatch_on(),
+        page_refresh: crate::pagedrive::mode(),
+        room_govern: governing(),
+        heap_private: crate::watch::heap_switch(),
+        upload_levels: crate::texture::levels::on(),
+        tex_onscreen: crate::texprio::on(),
+        room_prio: crate::roomprio::on(),
+        recheck_late: crate::draw::changed::late_every_frames(),
+    })
+}
+
+/// What [`defaults_line`] says: the switches that became the default, as read.
+#[derive(Clone, Copy, Debug)]
+struct Defaults {
+    heaps_early: bool,
+    land_unwatch: bool,
+    page_refresh: u8,
+    room_govern: bool,
+    /// Since integ46f.
+    heap_private: bool,
+    upload_levels: bool,
+    tex_onscreen: bool,
+    room_prio: bool,
+    /// Frames between the looks of a slot found changed late; 0: off.
+    recheck_late: u64,
 }
 
 /// [`defaults_line`]'s text for the given states. Grep: `switches on by default in this build`.
-fn defaults_text(heaps_early: bool, land_unwatch: bool, page_refresh: u8, room_govern: bool) -> String {
+fn defaults_text(d: &Defaults) -> String {
     format!(
-        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={} (=0 turns each off)",
-        u8::from(heaps_early),
-        u8::from(land_unwatch),
-        page_refresh,
-        u8::from(room_govern)
+        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={}, VICTORY_HEAP_PRIVATE={}, VICTORY_UPLOAD_LEVELS={}, VICTORY_TEX_ONSCREEN={}, VICTORY_ROOM_PRIO={}, VICTORY_TEX_RECHECK_LATE={} (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN)",
+        u8::from(d.heaps_early),
+        u8::from(d.land_unwatch),
+        d.page_refresh,
+        u8::from(d.room_govern),
+        u8::from(d.heap_private),
+        u8::from(d.upload_levels),
+        u8::from(d.tex_onscreen),
+        u8::from(d.room_prio),
+        d.recheck_late
     )
 }
 
@@ -787,11 +813,33 @@ mod tests {
 
     #[test]
     fn the_line_of_defaults_says_each_state_as_read() {
+        let on = Defaults {
+            heaps_early: true,
+            land_unwatch: true,
+            page_refresh: 2,
+            room_govern: true,
+            heap_private: true,
+            upload_levels: true,
+            tex_onscreen: true,
+            room_prio: true,
+            recheck_late: 120,
+        };
         assert_eq!(
-            defaults_text(true, true, 2, true),
-            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1 (=0 turns each off)"
+            defaults_text(&on),
+            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1, VICTORY_HEAP_PRIVATE=1, VICTORY_UPLOAD_LEVELS=1, VICTORY_TEX_ONSCREEN=1, VICTORY_ROOM_PRIO=1, VICTORY_TEX_RECHECK_LATE=120 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN)"
         );
-        assert!(defaults_text(false, true, 0, false).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0"));
+        let off = Defaults {
+            heaps_early: false,
+            page_refresh: 0,
+            room_govern: false,
+            heap_private: false,
+            upload_levels: false,
+            tex_onscreen: false,
+            room_prio: false,
+            recheck_late: 0,
+            ..on
+        };
+        assert!(defaults_text(&off).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0, VICTORY_HEAP_PRIVATE=0, VICTORY_UPLOAD_LEVELS=0, VICTORY_TEX_ONSCREEN=0, VICTORY_ROOM_PRIO=0, VICTORY_TEX_RECHECK_LATE=0"));
     }
 
     #[test]

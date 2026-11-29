@@ -103,7 +103,7 @@ thread_local! {
     pub(super) static HEAP_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `VICTORY_HEAP_PRIVATE=1`: the placed shader-visible descriptor heaps are named to the runtime when they are made (and
+/// `VICTORY_HEAP_PRIVATE` (on by default since integ46f; `=0` turns it off): the placed shader-visible descriptor heaps are named to the runtime when they are made (and
 /// again when a run of theirs was put back), without waiting for their blocks to fault in three frames in a row, so that
 /// the kernel's dirty bit and not a write fault tells the heap-sync rounds what the title wrote. Live in the A/B.
 pub(crate) fn heap_on() -> bool {
@@ -113,17 +113,30 @@ pub(crate) fn heap_on() -> bool {
     }
     #[cfg(not(test))]
     {
-        crate::ab::live_flag!("VICTORY_HEAP_PRIVATE")
+        heap_switch()
     }
 }
 
-/// Whether the switch can ever be on: named in the environment or in `VICTORY_AB`.
+/// The state of `VICTORY_HEAP_PRIVATE` itself (on unless `=0`; live in the A/B: the A phase is off), for [`heap_on`] and for
+/// the line that says what is on by default.
+pub(crate) fn heap_switch() -> bool {
+    crate::ab::live_flag_on!("VICTORY_HEAP_PRIVATE")
+}
+
+/// Whether the switch can ever be on: on by default, so unless the environment says `VICTORY_HEAP_PRIVATE=0` (and
+/// `VICTORY_WATCH2` does not ask for the runs) or the A/B names it.
 fn possible() -> bool {
-    if std::env::var_os("VICTORY_WATCH2").is_some_and(|v| v != "0")
-        || std::env::var_os("VICTORY_HEAP_PRIVATE").is_some_and(|v| v != "0")
-    {
-        return true;
-    }
+    possible_with(
+        std::env::var_os("VICTORY_WATCH2").as_deref(),
+        std::env::var_os("VICTORY_HEAP_PRIVATE").as_deref(),
+    ) || ab_names_it()
+}
+
+fn possible_with(watch2: Option<&std::ffi::OsStr>, heap_private: Option<&std::ffi::OsStr>) -> bool {
+    watch2.is_some_and(|v| v != "0") || crate::ab::on_unless_zero(heap_private)
+}
+
+fn ab_names_it() -> bool {
     #[cfg(feature = "diagnostics")]
     {
         crate::ab::bit("VICTORY_WATCH2").is_some()
@@ -696,6 +709,25 @@ impl Drop for Frozen {
                 }
                 CloseHandle(*handle);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod default_tests {
+    use std::ffi::OsStr;
+
+    /// `VICTORY_HEAP_PRIVATE` is on unless its variable is `0` (it won its screen: LEV43-SCR, TITLE4-A1; integ46f).
+    #[test]
+    fn the_private_heaps_are_on_by_default_and_off_with_zero() {
+        assert!(super::possible_with(None, None));
+        assert!(super::possible_with(None, Some(OsStr::new("1"))));
+        assert!(!super::possible_with(None, Some(OsStr::new("0"))));
+        // (`VICTORY_WATCH2` asks for the runs even with the heaps off.)
+        assert!(super::possible_with(Some(OsStr::new("1")), Some(OsStr::new("0"))));
+        // (The tests run with the variable unset and no A/B list: the switch reads its default.)
+        if std::env::var_os("VICTORY_HEAP_PRIVATE").is_none() && std::env::var_os("VICTORY_AB").is_none() {
+            assert!(super::heap_switch());
         }
     }
 }

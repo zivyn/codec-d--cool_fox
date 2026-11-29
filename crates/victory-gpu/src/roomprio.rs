@@ -42,12 +42,13 @@ fn number(name: &str, default: u64, least: u64, most: u64) -> u64 {
         .map_or(default, |n| n.clamp(least, most))
 }
 
-/// Whether textures on screen get room first (`VICTORY_ROOM_PRIO=1`; off by default; read once). It implies
+/// Whether textures on screen get room first (`VICTORY_ROOM_PRIO`; on by default since integ46f, `=0` turns it off; read
+/// once). It implies
 /// `VICTORY_TEX_ONSCREEN` (the signals of what is on screen) and needs levels on demand and the texture priority
 /// (`crate::priority::enabled`).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOM_PRIO").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::ab::on_unless_zero(std::env::var_os("VICTORY_ROOM_PRIO").as_deref()))
 }
 
 /// Whether the policy acts now: the switch, and levels on demand with the texture priority.
@@ -273,6 +274,18 @@ pub(crate) fn retire_due(after: u64, from: u64, finished: u64, now: u64) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_ROOM_PRIO` is on unless its variable is `0` (integ46f).
+    #[test]
+    fn the_room_priority_is_on_by_default_and_off_with_zero() {
+        use std::ffi::OsStr;
+        assert!(crate::ab::on_unless_zero(None));
+        assert!(crate::ab::on_unless_zero(Some(OsStr::new("1"))));
+        assert!(!crate::ab::on_unless_zero(Some(OsStr::new("0"))));
+        if std::env::var_os("VICTORY_ROOM_PRIO").is_none() {
+            assert!(on());
+        }
+    }
 
     const MB: u64 = 1 << 20;
     const IMB: i64 = 1 << 20;

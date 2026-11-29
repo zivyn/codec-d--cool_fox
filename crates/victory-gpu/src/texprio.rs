@@ -16,17 +16,23 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Whether the pass puts the slots that matter first (`VICTORY_TEX_ONSCREEN=1`; off by default; read once).
+/// Whether the pass puts the slots that matter first (`VICTORY_TEX_ONSCREEN`; on by default since integ46f, `=0` turns it
+/// off unless `VICTORY_ROOM_PRIO` is on, which implies it; read once).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // `VICTORY_ROOM_PRIO=1` (ROOM2) needs these signals of what is on screen.
+        // `VICTORY_ROOM_PRIO` (ROOM2) needs these signals of what is on screen.
         #[cfg(windows)]
         let implied = crate::roomprio::on();
         #[cfg(not(windows))]
         let implied = false;
-        implied || std::env::var_os("VICTORY_TEX_ONSCREEN").is_some_and(|v| v == "1")
+        on_of(implied, std::env::var_os("VICTORY_TEX_ONSCREEN").as_deref())
     })
+}
+
+/// [`on`] for what the room priority is (`implied`) and the text of the variable (`None`: not set).
+fn on_of(implied: bool, text: Option<&std::ffi::OsStr>) -> bool {
+    implied || crate::ab::on_unless_zero(text)
 }
 
 /// Since the start: passes that ordered, slots put first for a level that arrived, slots put first for being seen.
@@ -97,6 +103,19 @@ pub(crate) fn order(due: &mut [(u32, u64)], ask: impl Fn(u32) -> (bool, bool)) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    /// `VICTORY_TEX_ONSCREEN` is on unless its variable is `0`, and the room priority implies it (integ46f).
+    #[test]
+    fn the_slots_that_matter_go_first_by_default_and_not_with_zero() {
+        assert!(on_of(false, None));
+        assert!(on_of(false, Some(OsStr::new("1"))));
+        assert!(!on_of(false, Some(OsStr::new("0"))));
+        assert!(on_of(true, Some(OsStr::new("0"))), "VICTORY_ROOM_PRIO implies it");
+        if std::env::var_os("VICTORY_TEX_ONSCREEN").is_none() && std::env::var_os("VICTORY_ROOM_PRIO").is_none() {
+            assert!(on());
+        }
+    }
 
     #[test]
     fn slots_whose_level_arrived_go_first_then_the_seen_and_the_rest_keep_their_order() {

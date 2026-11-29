@@ -38,7 +38,7 @@ mod stripes;
 pub(crate) mod texblocks;
 
 pub use private::{Frozen, PrivateBacker, freeze_others, set_private_backer, title_memory_private, title_memory_unprivate};
-pub(crate) use private::{heap_created, heap_dropped};
+pub(crate) use private::{heap_created, heap_dropped, heap_switch};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's

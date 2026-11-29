@@ -43,26 +43,38 @@ pub(crate) fn was_late(index: u32) -> bool {
     LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|slots| slots.contains(&index))
 }
 
-/// `VICTORY_TEX_RECHECK_LATE=<frames>` (1: 120): a slot found changed late keeps being looked at that often while it
-/// is resident, after the schedule's last look, instead of never again (a write after the fifth look was never found).
+/// `VICTORY_TEX_RECHECK_LATE=<frames>` (on by default since integ46f: 120; `=0` turns it off; `=1`: 120): a slot found
+/// changed late keeps being looked at that often while it is resident, after the schedule's last look, instead of never again
+/// (a write after the fifth look was never found).
 ///
-/// Live in the A/B (`VICTORY_AB=10,VICTORY_TEX_RECHECK_LATE=120`): read at each look, the A phases are off.
+/// Live in the A/B, but its unset value is the default now, so a phase is off only with `=0`: `VICTORY_AB=10,VICTORY_TEX_RECHECK_LATE=0`
+/// has its A phases on and its B phases off.
 pub(super) fn late_every() -> Option<u64> {
     crate::ab::live_value!("VICTORY_TEX_RECHECK_LATE", Option<u64>, late_every_of)
 }
 
-fn late_every_of(text: Option<&str>) -> Option<u64> {
-    text.and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .map(|n| if n == 1 { 120 } else { n })
+/// The looks' period in frames for the text of the variable (`None`: not set, the default 120); 0 is off, a text that is not a
+/// number is off as it was.
+pub(crate) fn late_every_of(text: Option<&str>) -> Option<u64> {
+    let Some(text) = text else { return Some(LATE_DEFAULT) };
+    text.trim().parse::<u64>().ok().filter(|&n| n > 0).map(|n| if n == 1 { LATE_DEFAULT } else { n })
+}
+
+/// The period of [`late_every`] when the variable is not set.
+const LATE_DEFAULT: u64 = 120;
+
+/// What [`late_every`] says for the state of the process, for the line of defaults: the frames, 0 when off.
+pub(crate) fn late_every_frames() -> u64 {
+    late_every().unwrap_or(0)
 }
 
 /// Whether the bookkeeping of the texture pass that only feeds counters is done (TEXIDX1/TEXUP2): the windows' baseline of each
 /// slot (which windows of the fingerprint changed), and the cause of each upload. Off by default: a lock of the map on every upload
 /// with memory and every look, and two locks of the texture queue per due slot, were paid by every run for numbers nobody read.
-/// On with the levels (`VICTORY_UPLOAD_LEVELS=1`) or with `VICTORY_RECHECK_REPORT=all`; the counts of findings by look stay on.
+/// On only with `VICTORY_RECHECK_REPORT=all` (NOT with the levels, which are on by default since integ46f and do not read
+/// them); the counts of findings by look stay on.
 pub(super) fn tracked() -> bool {
-    crate::texture::levels::on() || report_all()
+    report_all()
 }
 
 /// The fingerprint's windows when the slot was last uploaded or found changed.
@@ -168,6 +180,20 @@ pub(crate) fn line() -> String {
 mod tests {
     use super::*;
 
+    /// `VICTORY_TEX_RECHECK_LATE` is 120 frames unless its variable says otherwise, and off with `0` (integ46f).
+    #[test]
+    fn the_late_looks_are_on_by_default_and_off_with_zero() {
+        assert_eq!(late_every_of(None), Some(120));
+        assert_eq!(late_every_of(Some("1")), Some(120));
+        assert_eq!(late_every_of(Some("60")), Some(60));
+        assert_eq!(late_every_of(Some("0")), None);
+        assert_eq!(late_every_of(Some("many")), None);
+        if std::env::var_os("VICTORY_TEX_RECHECK_LATE").is_none() && std::env::var_os("VICTORY_AB").is_none() {
+            assert_eq!(late_every(), Some(120));
+            assert_eq!(late_every_frames(), 120);
+        }
+    }
+
     #[test]
     fn the_windows_that_differ_are_a_mask() {
         let a = [1, 2, 3];
@@ -189,7 +215,7 @@ mod tests {
 
     #[test]
     fn nothing_is_kept_while_the_counters_of_the_windows_are_off() {
-        // (The test process sets neither `VICTORY_UPLOAD_LEVELS` nor `VICTORY_RECHECK_REPORT`.)
+        // (The test process does not set `VICTORY_RECHECK_REPORT`.)
         assert!(!tracked());
         baseline(0xdead_0002, [1, 2, 3]);
         assert_eq!(swap_baseline(0xdead_0002, [4, 5, 6]), None);

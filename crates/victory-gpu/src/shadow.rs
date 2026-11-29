@@ -2806,6 +2806,42 @@ pub(crate) fn under_stats() -> [u64; 8] {
     std::array::from_fn(|i| UNDER[i].swap(0, Ordering::Relaxed))
 }
 
+/// Since the last frame-rate line, of `VICTORY_UNDER_GATE`: the spans of copies (all a submission refreshes of one) and the
+/// declared ranges of flights that [`Shadow::under_quiet`] left alone.
+static UNDER_GATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`UNDER_GATED`], taken: spans, ranges.
+pub(crate) fn under_gated() -> [u64; 2] {
+    std::array::from_fn(|i| UNDER_GATED[i].swap(0, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test makes [`under_gate`] say on its thread (0: the switch, 1: on, 2: off).
+    static GATE_TEST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes [`under_gate`] say `on` on this thread (`None`: what the switch says).
+#[cfg(test)]
+pub(crate) fn under_gate_for_test(on: Option<bool>) {
+    GATE_TEST.with(|g| g.set(on.map_or(0, |on| if on { 1 } else { 2 })));
+}
+
+/// Whether the title's bytes put in under flights' writes leave alone what the ledger says nobody wrote
+/// (`VICTORY_UNDER_GATE=1`; off by default, live in the A/B): a range of a flight's shaders that no page of which was noted
+/// written since the copy took it whole is not looked at (no journal, no copy lock, no compare), as a refresh of such a
+/// range is not (`Shadow::nothing_new`); and a copy that has no flight's range is told from its count, without its lock.
+/// Read once for each span and for each call that puts bytes in.
+pub(crate) fn under_gate() -> bool {
+    #[cfg(test)]
+    match GATE_TEST.with(std::cell::Cell::get) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    crate::ab::live_flag!("VICTORY_UNDER_GATE")
+}
+
 /// Why [`Shadow::merge_under_writes`] last left the caller to wait.
 static STALE_WHY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -5522,7 +5558,39 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
+        // (With `VICTORY_UNDER_GATE` the count every change of the ranges leaves, under their lock, is read: a submission asks
+        // it of each of the 4,500 copies its steps name, once each.)
+        if under_gate() {
+            return self.pending_n.load(Ordering::Acquire) != 0;
+        }
         !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether `[from, to)` of the copy needs nothing put in it under flights' writes, from the copy's ledger alone
+    /// (`VICTORY_UNDER_GATE`): the driven mode (`VICTORY_PAGE_REFRESH=2`), the memory watched, the asking that stands covers the
+    /// range, a range that holds it was taken whole, no page of it noted written after that, and nothing owed there by a
+    /// flight that has not landed. Then no page of it is stale in the sense of [`Shadow::merge_under_writes_with`] (the
+    /// pages it takes are those the ledger holds newer than the copy's), and the call would have found nothing to put in.
+    /// `false` leaves everything to that call.
+    pub(crate) fn under_quiet(&self, from: usize, to: usize) -> bool {
+        if self.place.is_some() || crate::pagedrive::mode() != 2 {
+            return false;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return true;
+        }
+        self.gate_by_ledger(from, to) && !crate::land::owed::owed_in(from, to - from)
+    }
+
+    /// [`Shadow::under_quiet`] of the span a submission refreshes of the copy, counted.
+    pub(crate) fn under_quiet_span(&self, from: usize, to: usize) -> bool {
+        let quiet = self.under_quiet(from, to);
+        if quiet {
+            UNDER_GATED[0].fetch_add(1, Ordering::Relaxed);
+        }
+        quiet
     }
 
     /// Whether one of those submissions may be writing in title memory
@@ -5623,7 +5691,15 @@ impl Shadow {
         let busy = if crate::watch::light() { joined(busy) } else { busy };
         let base = start / PAGE;
         let mode = crate::pagedrive::mode();
+        // (Read once: a range the ledger says nobody wrote is not looked at, `VICTORY_UNDER_GATE`.)
+        let gate = mode == 2 && under_gate();
         for (a, e) in busy {
+            if gate && self.under_quiet(a, e) {
+                UNDER[0].fetch_add(1, Ordering::Relaxed);
+                UNDER[1].fetch_add((e - a) as u64, Ordering::Relaxed);
+                UNDER_GATED[1].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             // What is owed there is landed before the lock is taken alone.
             crate::land::owed::land_range(a, e - a);
             // As the refresh itself asks (`update_free`): the journal if

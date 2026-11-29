@@ -252,6 +252,11 @@ fn declare_as(
         (None, _) => VIEWS[5].fetch_add(1, Relaxed),
     };
     VIEWS[2].fetch_add(ranges.as_ref().map_or(len, |r| r.iter().map(|&(a, b)| b - a).sum()), Relaxed);
+    if !narrow && no_store(ranges.as_deref()) {
+        // (What `VICTORY_PRECISE_VIEWS` leaves undeclared; counted when looking too, which changes nothing.)
+        DROPPED[0].fetch_add(1, Relaxed);
+        DROPPED[1].fetch_add(len, Relaxed);
+    }
     if narrow {
         match ranges {
             Some(ranges) => {
@@ -266,8 +271,6 @@ fn declare_as(
     if views && !look {
         // Views only: whole, unless the shader's code has no store through the view at all.
         if no_store(ranges.as_deref()) {
-            DROPPED[0].fetch_add(1, Relaxed);
-            DROPPED[1].fetch_add(len, Relaxed);
             if check() {
                 list.deferred().precise.dropped.push((shadow.clone(), address as usize, len as usize));
             }
@@ -292,8 +295,9 @@ fn declare_as(
     }
 }
 
-/// Since the last frame-rate line: views `VICTORY_PRECISE_VIEWS` left undeclared and their bytes, and pieces of
-/// them that the check found changed.
+/// Since the last frame-rate line: views no store of the shader goes through (what `VICTORY_PRECISE_VIEWS` leaves
+/// undeclared, counted under `VICTORY_PRECISE_LOOK` as well) and their bytes, and pieces of them that the check found
+/// changed.
 static DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The views the lists of `runs` left undeclared, each once, for the compare to look at (`check`).
@@ -525,7 +529,7 @@ pub(crate) fn line(frames: f64) {
     let dropped: Vec<u64> = DROPPED.iter().map(|v| v.swap(0, Relaxed)).collect();
     if dropped[0] > 0 {
         tracing::info!(
-            "views left undeclared by VICTORY_PRECISE_VIEWS, per frame: {:.1} views, {:.1} MB; looked at by VICTORY_PRECISE_VIEWS_CHECK: {:.2} pieces found changed (0 is what makes the switch sound)",
+            "views no store of the shader goes through (left undeclared by VICTORY_PRECISE_VIEWS; counted under VICTORY_PRECISE_LOOK too), per frame: {:.1} views, {:.1} MB; looked at by VICTORY_PRECISE_VIEWS_CHECK: {:.2} pieces found changed (0 is what makes the switch sound)",
             dropped[0] as f64 / frames,
             dropped[1] as f64 / (1 << 20) as f64 / frames,
             dropped[2] as f64 / frames,

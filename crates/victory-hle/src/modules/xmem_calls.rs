@@ -245,7 +245,7 @@ impl Timed {
             (0, _) | (_, 0) => String::from("not read"),
             (before, now) => format!("{:.0} ms", now.saturating_sub(before) as f64 / 1e4),
         };
-        tracing::warn!(
+        tracing::info!(
             "a title memory call ran long: {} {} pages {:.0} ms (waiting for the views' lock {:.0}, for the readers' lock {:.0}; host calls {:.0}; told {:.0}, viewed {:.0}, noted {:.0}; in none of them {:.0}); the thread was on a processor for {on}",
             KINDS[self.kind as usize],
             self.pages,

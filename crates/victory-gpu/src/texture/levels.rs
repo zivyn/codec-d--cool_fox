@@ -88,6 +88,29 @@ pub(crate) fn clear(holds: &Holds) {
     holds.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// Reads the bytes of the held levels' units into `read` (as `memory` lies at offset 0), each range through `from`
+/// (which returns how many bytes it found there). `false` when a range of a held unit came back with none: that level
+/// is unreadable now, `read` holds nothing of it, and a digest of it would be of the buffer's old bytes, so there is
+/// no verdict (the pass uploads as it did).
+pub(crate) fn read_held(
+    units: &[Unit],
+    held: u32,
+    read: &mut [u8],
+    mut from: impl FnMut(usize, &mut [u8]) -> usize,
+) -> bool {
+    for unit in units {
+        if held & unit.mask == 0 {
+            continue;
+        }
+        for &(a, b) in &unit.ranges {
+            if b > a && from(a, &mut read[a..b]) == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// The bytes of title memory that go together: one level's, or the block of the smallest levels the console puts first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unit {
@@ -294,6 +317,45 @@ mod tests {
             swizzle: Swizzle(9),
         })
         .expect("a layout")
+    }
+
+    #[test]
+    fn an_unreadable_held_level_fails_the_read_of_the_units() {
+        let layout = console(512, 512, 10);
+        let size = layout.size as usize;
+        let units = units(&layout, size);
+        assert!(units.len() > 1);
+        let held = u32::MAX;
+        // Every range is there: read, and `true`.
+        let mut read = vec![0xAAu8; size];
+        let mut calls = 0;
+        assert!(read_held(&units, held, &mut read, |_, dst| {
+            calls += 1;
+            dst.fill(7);
+            dst.len()
+        }));
+        assert!(calls > 0);
+        // One range of one held unit comes back with nothing: no verdict.
+        let (dead_a, _) = units[1].ranges[0];
+        let mut read = vec![0xAAu8; size];
+        assert!(!read_held(&units, held, &mut read, |at, dst| {
+            if at == dead_a {
+                0
+            } else {
+                dst.fill(7);
+                dst.len()
+            }
+        }));
+        // The same unit not held: it is not asked, so it cannot fail the read.
+        let mut read = vec![0xAAu8; size];
+        let held = held & !units[1].mask;
+        assert!(read_held(&units, held, &mut read, |at, dst| {
+            if at == dead_a {
+                return 0;
+            }
+            dst.fill(7);
+            dst.len()
+        }));
     }
 
     #[test]

@@ -2075,18 +2075,14 @@ pub(crate) fn levels_verdict(resource: This) -> Option<levels::Verdict> {
     }
     let units = levels::units(layout, size);
     let lacking = tiled.without(held);
+    // A held level that cannot be read now leaves the reusable buffer with the bytes of an earlier read: no verdict.
     let verdict = with_read(size, |read| {
-        for unit in &units {
-            if held & unit.mask == 0 {
-                continue;
-            }
-            for &(a, b) in &unit.ranges {
-                crate::host::read_there(memory.wrapping_add(a), &mut read[a..b]);
-            }
+        if !levels::read_held(&units, held, read, |a, dst| crate::host::read_there(memory.wrapping_add(a), dst)) {
+            return None;
         }
         let table = copy.levels.lock().unwrap_or_else(|e| e.into_inner());
-        levels::look(&units, read, held, lacking, &table, |level| tiled.with_level(level))
-    });
+        Some(levels::look(&units, read, held, lacking, &table, |level| tiled.with_level(level)))
+    })?;
     let stats = &levels::STATS;
     stats[0].fetch_add(1, Relaxed);
     let left = held & !verdict.mask;

@@ -904,9 +904,10 @@ mod tests {
         // The empty footprint conflicts with nothing.
         assert_eq!(f(&[]).conflicts(&f(&[Access::Write(0, 100)])), None);
         // Joined and widened: two writes that touch are one.
+        // (By grain: the exact bytes the two name are not the same, and are kept apart.)
         assert_eq!(
-            f(&[Access::Write(0, 1), Access::Write(G, G + 1)]),
-            f(&[Access::Write(0, 2 * G)])
+            f(&[Access::Write(0, 1), Access::Write(G, G + 1)]).writes,
+            f(&[Access::Write(0, 2 * G)]).writes
         );
     }
 

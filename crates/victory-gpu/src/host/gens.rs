@@ -246,8 +246,10 @@ impl Gens {
     }
 
     fn note(&self, cause: Cause) {
-        self.last.store(cause as u8, Relaxed);
-        self.bumps[cause as usize].fetch_add(1, Relaxed);
+        if census() {
+            self.last.store(cause as u8, Relaxed);
+            self.bumps[cause as usize].fetch_add(1, Relaxed);
+        }
     }
 
     /// Something that may touch anything changed.
@@ -386,21 +388,25 @@ impl Gens {
         }
     }
 
-    /// The list begins again (or is dropped): its counts go to the frame's.
+    /// The list begins again (or is dropped): its counts go to the frame's (only the ones that are not 0: a list is reset
+    /// hundreds of times a frame).
     pub(crate) fn flush(&self) {
+        if !census() {
+            return;
+        }
+        fn add<'a>(to: impl Iterator<Item = &'a AtomicU64>, from: impl Iterator<Item = &'a AtomicU64>) {
+            for (to, from) in to.zip(from) {
+                let n = from.swap(0, Relaxed);
+                if n > 0 {
+                    to.fetch_add(n, Relaxed);
+                }
+            }
+        }
         LISTS.fetch_add(1, Relaxed);
-        for (to, from) in BUMPS.iter().zip(&self.bumps) {
-            to.fetch_add(from.swap(0, Relaxed), Relaxed);
-        }
-        for (to, from) in LOST.iter().flatten().zip(self.lost.iter().flatten()) {
-            to.fetch_add(from.swap(0, Relaxed), Relaxed);
-        }
-        for (to, from) in SAVABLE.iter().zip(&self.savable) {
-            to.fetch_add(from.swap(0, Relaxed), Relaxed);
-        }
-        for (to, from) in KEPT.iter().zip(&self.kept) {
-            to.fetch_add(from.swap(0, Relaxed), Relaxed);
-        }
+        add(BUMPS.iter(), self.bumps.iter());
+        add(LOST.iter().flatten(), self.lost.iter().flatten());
+        add(SAVABLE.iter(), self.savable.iter());
+        add(KEPT.iter(), self.kept.iter());
     }
 }
 
@@ -739,9 +745,11 @@ mod tests {
             assert_eq!(g.lost[Use::Entry as usize][Cause::TextureFirstUse as usize].load(Relaxed), 1);
             assert_eq!(g.savable[Use::Entry as usize].load(Relaxed), 1, "the targeted rule keeps it");
         }
-        assert_eq!(g.bumps[Cause::TextureFirstUse as usize].load(Relaxed), 2);
         g.bump(Cause::Defer);
-        assert_eq!(g.bumps[Cause::Defer as usize].load(Relaxed), 1);
+        if census() {
+            assert_eq!(g.bumps[Cause::TextureFirstUse as usize].load(Relaxed), 2);
+            assert_eq!(g.bumps[Cause::Defer as usize].load(Relaxed), 1);
+        }
         assert_eq!(NAMES.len(), CAUSES);
         assert!(bucket(usize::MAX) < BUCKETS && bucket(0) < BUCKETS && bucket(0x7ffe_1234_5670) < BUCKETS);
     }

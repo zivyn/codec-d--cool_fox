@@ -9,22 +9,36 @@
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
+//!
+//! Once a report is written the process ends here (`finish_unhandled`):
+//! with `EXCEPTION_CONTINUE_SEARCH` the system would go on to Windows Error
+//! Reporting, and on a machine with WER `LocalDumps` set up that writes a
+//! full dump to `%LOCALAPPDATA%\CrashDumps` on the C: drive (135 MB for one
+//! crash). `VICTORY_WER=1` lets WER run as before, for debugging. See
+//! [`keep_wer_out`] for what no filter can catch.
 
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
-    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, GetErrorMode, M128A,
+    RtlLookupFunctionEntry, RtlVirtualUnwind, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+    SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+};
+use windows_sys::Win32::System::ErrorReporting::{
+    WER_FAULT_REPORTING_FLAG_NOHEAP, WER_FAULT_REPORTING_NO_UI, WerSetFlags,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadStackLimits, TerminateProcess,
+};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -57,7 +71,99 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
+            // `panic = "abort"` would end in a fail-fast, which only WER sees.
+            if cfg!(panic = "abort") && !wer_runs() {
+                end_process(PANIC_EXIT_CODE);
+            }
         }));
+    }
+}
+
+/// Exit code of a process ended after a panic (Rust's own).
+const PANIC_EXIT_CODE: u32 = 101;
+/// What an abort or a fail-fast ends the process with: `STATUS_STACK_BUFFER_OVERRUN`.
+pub(crate) const FAIL_FAST_EXIT_CODE: u32 = 0xC000_0409;
+
+/// Whether `VICTORY_WER` is set to something that means yes (not empty, `0`
+/// or `false`): the process then leaves its crashes to Windows Error Reporting.
+fn wer_wanted(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false")))
+}
+
+/// Whether a crash that no filter took ends in our own `TerminateProcess`: the
+/// filter chain said `EXCEPTION_CONTINUE_SEARCH` (the system would hand the
+/// process to WER now) and WER is not wanted. A filter that handled the
+/// exception (`EXCEPTION_EXECUTE_HANDLER`, `EXCEPTION_CONTINUE_EXECUTION`)
+/// is left alone: the system ends or resumes the process without WER.
+fn ends_here(verdict: i32, wer: bool) -> bool {
+    verdict == EXCEPTION_CONTINUE_SEARCH && !wer
+}
+
+/// Set by [`keep_wer_out`] from `VICTORY_WER`.
+static WER_RUNS: AtomicBool = AtomicBool::new(false);
+
+/// Whether `VICTORY_WER` asked for the old behaviour (WER runs after a crash).
+pub fn wer_runs() -> bool {
+    WER_RUNS.load(Ordering::Relaxed)
+}
+
+/// Ends the process now with `code`, with no exception left for Windows
+/// Error Reporting to find: no `LocalDumps` file, no report. Output written
+/// before this is already in the OS (the crash log is appended unbuffered).
+pub fn end_process(code: u32) -> ! {
+    // SAFETY: ends this process; the pseudo handle needs no closing.
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
+    // Not reached (the call does not return for the current process).
+    std::process::abort()
+}
+
+/// The CRT's `abort` for our own process: a fail-fast, which is caught by
+/// nothing and reaches WER (a full dump on C: where `LocalDumps` is set up).
+/// Ends it with the same exit code instead, unless `VICTORY_WER` wants WER.
+pub fn abort_process() -> ! {
+    if wer_runs() {
+        std::process::abort()
+    }
+    end_process(FAIL_FAST_EXIT_CODE)
+}
+
+/// For an unhandled-exception filter, after its verdict (ours, then the
+/// title's): ends the process without WER when the verdict leaves the
+/// exception to the system, and returns the verdict otherwise.
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched.
+pub unsafe fn finish_unhandled(info: *const EXCEPTION_POINTERS, verdict: i32) -> i32 {
+    if ends_here(verdict, wer_runs()) {
+        // SAFETY: the system passes valid exception pointers.
+        let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
+        end_process(code as u32);
+    }
+    verdict
+}
+
+/// Keeps Windows Error Reporting from writing a dump of a crash of ours, with
+/// no change to the machine's settings (the registry, `LocalDumps`): reads
+/// `VICTORY_WER` (set: nothing here changes) and then, for the crashes no
+/// filter sees, sets `SEM_NOGPFAULTERRORBOX` and the WER flags `NO_UI` and
+/// `NOHEAP` for this process (inherited by children). Call early, once.
+///
+/// What a filter cannot catch, and these calls may or may not stop (they are
+/// not measured; `tasks/crashc.md` has the check): `__fastfail` (the
+/// `int 0x29` of `std::process::abort`, MSVC's `/GS` cookie check, a panic that
+/// cannot unwind, the CRT's `abort` in a DLL of the title) and
+/// `STATUS_STACK_BUFFER_OVERRUN`, which go straight to the kernel and WER with
+/// no filter run. Our own aborts use [`abort_process`] instead.
+/// A process killed from outside (Task Manager) is no crash.
+pub fn keep_wer_out() {
+    let wer = wer_wanted(std::env::var_os("VICTORY_WER").as_deref());
+    WER_RUNS.store(wer, Ordering::Relaxed);
+    if !wer {
+        // SAFETY: plain calls on process state.
+        unsafe {
+            SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX);
+            WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP | WER_FAULT_REPORTING_NO_UI);
+        }
     }
 }
 
@@ -121,10 +227,13 @@ fn title_output() -> String {
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    keep_wer_out();
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
-        unsafe { report_unhandled(info) };
-        EXCEPTION_CONTINUE_SEARCH
+        unsafe {
+            report_unhandled(info);
+            finish_unhandled(info, EXCEPTION_CONTINUE_SEARCH)
+        }
     }
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
@@ -1626,5 +1735,101 @@ mod tests {
             assert_eq!(instruction_bytes(end as usize), "0f 01 fd");
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    /// A crash of any test of this crate must not leave a dump on C: either.
+    #[used]
+    #[unsafe(link_section = ".CRT$XCU")]
+    static KEEP_WER_OUT_IN_TESTS: extern "C" fn() = {
+        extern "C" fn init() {
+            keep_wer_out();
+        }
+        init
+    };
+
+    #[test]
+    fn the_wer_switch_reads_like_the_other_switches() {
+        use std::ffi::OsStr;
+        assert!(!wer_wanted(None));
+        for off in ["", "0", "false", "FALSE"] {
+            assert!(!wer_wanted(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", "true", "yes", "2"] {
+            assert!(wer_wanted(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_verdict_that_leaves_the_exception_to_the_system_ends_the_process() {
+        const EXECUTE_HANDLER: i32 = 1;
+        const CONTINUE_EXECUTION: i32 = -1;
+        // Nobody took it: the system would hand it to WER, so we end it first.
+        assert!(ends_here(EXCEPTION_CONTINUE_SEARCH, false));
+        // VICTORY_WER=1: the old behaviour.
+        assert!(!ends_here(EXCEPTION_CONTINUE_SEARCH, true));
+        // The title's filter took it (its own dump, or it goes on): left alone.
+        for handled in [EXECUTE_HANDLER, CONTINUE_EXECUTION] {
+            assert!(!ends_here(handled, false), "{handled}");
+            assert!(!ends_here(handled, true), "{handled}");
+        }
+    }
+
+    #[test]
+    fn the_error_mode_has_the_fault_box_off() {
+        if std::env::var_os("VICTORY_WER").is_some() {
+            return; // run with the old behaviour on purpose
+        }
+        keep_wer_out();
+        assert!(!wer_runs());
+        // SAFETY: reads process state.
+        let mode = unsafe { GetErrorMode() };
+        assert_ne!(mode & SEM_NOGPFAULTERRORBOX, 0, "{mode:#x}");
+    }
+
+    const CHILD_LOG: &str = "VICTORY_CRASHC_CHILD_LOG";
+
+    /// The crash of `an_unhandled_exception_ends_the_process_by_itself`: does
+    /// nothing in a normal run, and faults when the parent runs it as a child.
+    #[test]
+    fn crashc_child() {
+        let Some(log) = std::env::var_os(CHILD_LOG) else {
+            return;
+        };
+        report_crashes();
+        log_crashes_to(log.into());
+        // SAFETY: a deliberate fault, to be reported and ended by the filter.
+        unsafe { std::ptr::null_mut::<u8>().write_volatile(1) };
+        unreachable!("the write to address 0 did not fault");
+    }
+
+    #[test]
+    fn an_unhandled_exception_ends_the_process_by_itself() {
+        if std::env::var_os(CHILD_LOG).is_some() {
+            return; // this is the child's own process
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("crashes.log");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "crash::tests::crashc_child",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD_LOG, &log)
+            .env_remove("VICTORY_WER")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        // The exit code is the exception's, as the filter ends the process
+        // with it (WER would give the same: the point is the log is written
+        // first and the child is gone with nothing left to report).
+        assert_eq!(status.code(), Some(0xC000_0005_u32 as i32), "{status:?}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            text.contains("VIctory: unhandled exception 0xc0000005"),
+            "{text}"
+        );
     }
 }

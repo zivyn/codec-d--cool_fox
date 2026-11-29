@@ -227,6 +227,9 @@ enum Console {
 
 fn main() -> Result<()> {
     victory_core::logging::init("info");
+    // No Windows Error Reporting dump on C: for a crash of ours (VICTORY_WER=1 allows it).
+    #[cfg(windows)]
+    victory_loader::keep_wer_out();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

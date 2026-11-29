@@ -247,21 +247,26 @@ pub extern "C" fn exit(code: i32) -> ! {
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
-    tracing::error!(from = %host::callers(), "title aborts");
-    host::abort()
+    let from = host::callers();
+    tracing::error!(%from, "title aborts");
+    host::abort(&format!("VIctory: title aborts from {from}"))
 }
 
 /// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
-    tracing::error!(from = %host::callers(), "title calls terminate");
-    host::abort()
+    let from = host::callers();
+    tracing::error!(%from, "title calls terminate");
+    host::abort(&format!("VIctory: title calls terminate from {from}"))
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
-    tracing::error!(from = %host::callers(), "title passed an invalid parameter");
-    host::abort()
+    let from = host::callers();
+    tracing::error!(%from, "title passed an invalid parameter");
+    host::abort(&format!(
+        "VIctory: title passed an invalid parameter, from {from}"
+    ))
 }
 
 /// The title's unhandled-exception filter. Ours stands in front of it and
@@ -275,7 +280,7 @@ pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
 
 extern "system" fn report_unhandled(info: *const c_void) -> i32 {
     host::report_unhandled(info);
-    match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
+    let verdict = match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
             type Filter = extern "system" fn(*const c_void) -> i32;
@@ -283,7 +288,11 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
             let filter: Filter = unsafe { std::mem::transmute(filter) };
             filter(info)
         }
-    }
+    };
+    // Still unhandled after the title's own filter (its crash dump, if it
+    // writes one, is done): the process ends here and not in Windows Error
+    // Reporting, which would write a full dump to C: (`VICTORY_WER=1` allows it).
+    host::finish_unhandled(info, verdict)
 }
 
 /// See [`exit`]; only the current process is logged.
@@ -498,8 +507,6 @@ mod host {
     unsafe extern "C" {
         #[link_name = "exit"]
         fn crt_exit(code: i32) -> !;
-        #[link_name = "abort"]
-        fn crt_abort() -> !;
     }
 
     // SAFETY (every function): forwarding the title's own arguments to the
@@ -567,9 +574,11 @@ mod host {
         unsafe { crt_exit(code) }
     }
 
-    pub(super) fn abort() -> ! {
-        // SAFETY: see above.
-        unsafe { crt_abort() }
+    /// Ends the process like the CRT's `abort` (a fail-fast, which WER would
+    /// dump to C:), after a line in the crash log; see `victory_loader::abort_process`.
+    pub(super) fn abort(reason: &str) -> ! {
+        victory_loader::log_crash(reason);
+        victory_loader::abort_process()
     }
 
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
@@ -592,6 +601,11 @@ mod host {
     pub(super) fn report_unhandled(info: *const c_void) {
         // SAFETY: the system's exception pointers, passed to the filter.
         unsafe { victory_loader::report_unhandled(info.cast()) };
+    }
+
+    pub(super) fn finish_unhandled(info: *const c_void, verdict: i32) -> i32 {
+        // SAFETY: as above.
+        unsafe { victory_loader::finish_unhandled(info.cast(), verdict) }
     }
 
     pub(super) fn note_title_output(line: &str) {
@@ -664,7 +678,7 @@ mod host {
         std::process::exit(code)
     }
 
-    pub(super) fn abort() -> ! {
+    pub(super) fn abort(_: &str) -> ! {
         std::process::abort()
     }
 
@@ -675,6 +689,10 @@ mod host {
     pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
 
     pub(super) fn report_unhandled(_: *const c_void) {}
+
+    pub(super) fn finish_unhandled(_: *const c_void, verdict: i32) -> i32 {
+        verdict
+    }
 
     pub(super) fn note_title_output(_: &str) {}
 

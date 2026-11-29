@@ -315,11 +315,12 @@ impl Ctx {
 
 /// The lists (addresses) of the entry the second thread has taken the number of and is doing the steps of: from there its
 /// footprint is the only thing it needs of the others, so the lane may go on with the submission before it ([`beside_other`]).
-static COMMITTED: Mutex<Option<Vec<usize>>> = Mutex::new(None);
+static COMMITTED: Mutex<Option<(u64, Vec<usize>, Vec<usize>)>> = Mutex::new(None);
 
-/// The second thread took the number of the entry whose lists are `lists`: nothing of it is given back any more.
-pub(super) fn committed(lists: &[usize]) {
-    *COMMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(lists.to_vec());
+/// The second thread took the number of `entry` (its lists and parts): nothing of it is given back any more.
+pub(super) fn committed(entry: u64, lists: &[usize], parts: &[usize]) {
+    *COMMITTED.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((entry, lists.to_vec(), parts.to_vec()));
 }
 
 /// The second thread is done with the entry it was doing (its result is in [`store`], or it was given back).
@@ -334,7 +335,7 @@ pub(super) fn beside_other(lists: &[usize]) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|committed| committed != lists)
+        .is_some_and(|committed| committed.1 != lists)
 }
 
 /// What the second thread did for an entry, until the lane takes it.
@@ -365,6 +366,21 @@ pub(super) fn pending() -> bool {
 /// One that was done for another submission cannot be undone: the process stops, as `front::take` does for lists it did not
 /// prepare.
 pub(super) fn named(entry: u64, lists: &[usize], parts: &[usize]) -> bool {
+    // Being done by the second thread, which has its number (the lane did not wait for it at the submission before): it is
+    // this entry, or the process stops.
+    if let Some((number, done_lists, done_parts)) =
+        COMMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        if *number != entry || !front::same_lists(done_lists, done_parts, lists, parts) {
+            fail(format_args!(
+                "stage A is being done whole for entry {number} ({} lists) and the line names entry {entry} ({} lists): its steps cannot be undone",
+                done_lists.len(),
+                lists.len()
+            ));
+        }
+        STATS[NAMED].fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
     let ready = READY.lock().unwrap_or_else(|e| e.into_inner());
     let Some(ready) = ready.as_ref() else {
         return false;
@@ -1059,8 +1075,12 @@ mod tests {
         assert!(!named(9, &[1, 2], &[]));
         // The lane need not wait for the second thread at the submission before the one it does, once it has its number.
         assert!(!beside_other(&[3]), "nothing is being done");
-        committed(&[1, 2]);
+        committed(7, &[1, 2], &[]);
         assert!(pending(), "an entry that has its number is not taken");
+        assert!(
+            named(7, &[1, 2], &[]),
+            "being done: the thread of stage A is not asked for it"
+        );
         assert!(
             beside_other(&[3]) && beside_other(&[1]),
             "at another submission"

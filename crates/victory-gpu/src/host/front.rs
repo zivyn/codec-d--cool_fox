@@ -832,7 +832,7 @@ impl Host {
         if beside.is_some() {
             // (The second thread has its number: the lane need not wait for it at the submission before, and the threads that
             // make a number of their own wait until the lane has taken this entry, as for the one before it.)
-            whole::committed(&asked.lists);
+            whole::committed(asked.entry, &asked.lists, &asked.parts);
             HOLD.set(true);
         }
         // The certificate was made for the number before this one: if another submission took one in between (a thread

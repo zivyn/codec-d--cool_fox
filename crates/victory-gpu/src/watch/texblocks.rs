@@ -21,7 +21,7 @@ static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A block was opened (`opened`) or noted written (not): remembered if it is watched.
 #[inline]
-pub(super) fn touched(block: usize, opened: bool) {
+pub(crate) fn touched(block: usize, opened: bool) {
     if WATCHED.any(block, block + 1) {
         SEEN[usize::from(!opened)].fetch_add(1, Relaxed);
         TOUCHED.set(block);

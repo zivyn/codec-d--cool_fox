@@ -1,3 +1,5 @@
+mod alias;
+
 use super::Batch;
 use crate::shadow::Shadow;
 use std::sync::Arc;

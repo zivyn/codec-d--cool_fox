@@ -1,7 +1,7 @@
 //! What a piece of a copy needs to be left on the card (`crate::land::own`): who else may read its bytes from title
 //! memory, and what it owes the copy's CPU side.
 
-use super::{OverlapIndex, PAGE, Shadow};
+use super::{KERNEL_PAGE, OverlapIndex, PAGE, Shadow};
 use std::sync::atomic::Ordering;
 
 /// What a fetched piece is to a lazy landing, in the order the counters print.
@@ -120,6 +120,77 @@ impl Shadow {
         !(s / PAGE..=(e - 1) / PAGE).any(|page| copied.get(page - base).is_some_and(|&at| at != 0))
     }
 
+    /// Whether title memory holds, in each 4 KiB page of `pages` (numbers, a page cut by the copy's ends in the part
+    /// that lies inside), the bytes this copy's CPU side holds: what a copy needs before it is told it holds the pages
+    /// a landing put into clean write-watched memory (`crate::land::Notes::flush`). A page that cannot be read is
+    /// not equal. The CPU side is compared as it is: a thread that writes it meanwhile makes the answer "no" or it is
+    /// "yes" for the bytes at the instant they were compared, and a copy that is told "yes" and then written is
+    /// written by its own refresh, which is taken after the title's write sets its bit (it stays noted).
+    pub(crate) fn holds_title_pages(&self, pages: &[usize]) -> bool {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let mut title = [0u8; KERNEL_PAGE];
+        for &page in pages {
+            let (lo, hi) = ((page * KERNEL_PAGE).max(start), ((page + 1) * KERNEL_PAGE).min(end));
+            if lo >= hi {
+                continue;
+            }
+            let n = hi - lo;
+            if !crate::host::read_into(lo as *const u8, &mut title[..n]) {
+                return false;
+            }
+            // SAFETY: inside the copy's mapping, `n` bytes from `lo - start`; read only.
+            let held = unsafe { std::slice::from_raw_parts(self.data.add(lo - start).cast_const(), n) };
+            if held != &title[..n] {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The locks a piece of this copy needs to be guarded as kept (`crate::land::own::offer_in`): shared hold of the
+    /// lock of landings, which no thread that merges title memory into the copy under the flights' writes
+    /// ([`Shadow::merge_under_writes`]) holds alone while one is armed, and the stamps of its pages, which no refresh
+    /// holds while it reads title memory. `None` if either is held by another thread: the piece lands now.
+    ///
+    /// Why. A guard armed under a thread that is reading the copy's range with one of the two held makes that thread
+    /// land the piece from inside the lock (the guard, or `host::read`, runs the landing on the thread that touches
+    /// it), and the landing needs the lock of landings: it waits for the thread that holds it, which waits for the lock
+    /// this one holds. The threads that take either lock look again for what is owed in their range after they hold
+    /// it (`Shadow::copy_stale`, `Shadow::merge_under_writes_with`), so a guard is armed either before they look, and
+    /// they land it outside their lock, or not while they hold it.
+    pub(crate) fn try_hold_for_keeping(
+        &self,
+    ) -> Option<(std::sync::RwLockReadGuard<'_, ()>, std::sync::MutexGuard<'_, Vec<u64>>)> {
+        let merging = match self.merging.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let copied = match self.copied.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some((merging, copied))
+    }
+
+    /// For the tests of own-landed pages: what a refresh does with the 64 KiB block `block` (number) of this copy,
+    /// asked at `now`, where the journal says it was last written at `write`: takes it from title memory if it was never
+    /// taken or written since, with the stamps held, as `Shadow::copy_stale` does. Whether it took it.
+    #[cfg(test)]
+    pub(crate) fn model_take(&self, block: usize, write: u64, now: u64) -> bool {
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let at = &mut copied[block - self.start as usize / PAGE];
+        if *at != 0 && write <= *at {
+            return false;
+        }
+        *at = now;
+        let from = block * PAGE;
+        // SAFETY: inside the copy's mapping, which the test's landings do not write meanwhile (they hold the block).
+        assert!(unsafe { crate::safecopy::copy(self.data.add(from - self.start as usize), from as *const u8, PAGE) });
+        true
+    }
+
     /// A reader of ours (not the title's) made a kept piece of this copy land.
     pub(crate) fn note_own_forced(&self) {
         self.own_forced.fetch_add(1, Ordering::Relaxed);
@@ -169,6 +240,28 @@ mod tests {
     fn copy(start: usize, len: usize, side: &mut Vec<u8>) -> Arc<Shadow> {
         side.resize(len, 0);
         Shadow::unbacked(start as u64, side.as_mut_ptr(), len as u64, true)
+    }
+
+    /// A guard is armed under the copy's two locks held shared and free, and not while another thread holds either.
+    #[test]
+    fn a_guard_is_armed_only_while_nobody_holds_the_copys_locks() {
+        let (mut side, start) = (Vec::new(), 0x6800_0000usize);
+        let a = copy(start, 2 * BLOCK, &mut side);
+        assert!(a.try_hold_for_keeping().is_some());
+        {
+            let _alone = a.hold_merging();
+            assert!(a.try_hold_for_keeping().is_none(), "a thread merges under flights' writes");
+        }
+        {
+            let _stamps = a.copied.lock().unwrap();
+            assert!(a.try_hold_for_keeping().is_none(), "a refresh holds the stamps");
+        }
+        let one = a.try_hold_for_keeping().expect("free again");
+        drop(one);
+        // Another landing, which holds the lock of landings shared, does not keep a guard from being armed.
+        let landing = a.merging.read().unwrap();
+        assert!(a.try_hold_for_keeping().is_some());
+        drop(landing);
     }
 
     /// A copy that nothing took is untaken; one that took a block, a range or is shaders' to write is not, and a

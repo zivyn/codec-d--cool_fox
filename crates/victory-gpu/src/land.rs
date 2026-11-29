@@ -128,10 +128,20 @@ fn beside_on() -> bool {
 /// ([`Notes::flush`]): the copies of the same memory take them again, the
 /// copy landed through knows it holds them ([`crate::shadow::Shadow::landed`]),
 /// and a write of the title's after the reset sets its bit again.
+///
+/// What makes it safe to tell the copy it holds the pages (the refresh then takes nothing of them): the bits were clean
+/// before the piece, the reset is made inside the journal's hold ([`crate::watch::landed_beside_resetting`]), and the
+/// copy's CPU side is compared with title memory, page by page, after the reset ([`Notes::flush`]): a write of the title's
+/// before the reset is in the bytes compared and the copy is not told it holds the page, one after it sets the bit again.
+/// Live in the A/B (`VICTORY_AB=10,VICTORY_LAND_UNWATCH`).
 pub(crate) fn unwatch_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_UNWATCH").is_some_and(|v| v == "1"))
+    crate::ab::live_flag!("VICTORY_LAND_UNWATCH")
 }
+
+/// Since the last frame-rate line, in bytes of 4 KiB pages: landed into clean write-watched blocks and then found equal
+/// to the copy's CPU side (the copy is told it holds them: the refresh does not read them), and found different (a
+/// write of the title's before the reset: left to the refresh).
+pub(crate) static OWN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether pieces an earlier fetch holds as they are now are left out
 /// ([`Had`]; `VICTORY_LAND_SKIP=1`, off by default: counted either way).
@@ -822,23 +832,31 @@ static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
+        self.flush_with(true);
+    }
+
+    /// [`Notes::flush`] of the landing of a kept piece (`own::lander`): the pages are noted for every copy, and no copy
+    /// is told that it holds them. That landing runs on the thread of whoever touched the piece, which may hold a lock
+    /// of the copy (its pages' stamps, `Shadow::landed`): the copy takes the pages again, as it does when it is not told.
+    pub(crate) fn flush_owed(&mut self) {
+        self.flush_with(false);
+    }
+
+    fn flush_with(&mut self, ack: bool) {
         self.tally.flush();
         if self.pages.is_empty() {
             return;
         }
         let noting = std::time::Instant::now();
-        // The kernel's bits of what we wrote, off before it is noted: a write
-        // of the title's after this sets them again.
-        if !self.reset.is_empty() {
-            self.reset.sort_unstable();
-            self.reset.dedup();
-            for run in self.reset.chunk_by(|a, b| a + 1 == *b) {
-                crate::watch::kernel_reset(run[0] * PAGE, run.len() * PAGE);
-            }
-        }
-        let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
+        // The kernel's bits of what we wrote are taken off in the journal's hold, with the note: a write of the title's
+        // after this sets them again.
+        self.reset.sort_unstable();
+        self.reset.dedup();
+        let reset = std::mem::take(&mut self.reset);
+        let (now, blocks) = crate::watch::landed_beside_resetting(&self.pages, &self.spans, &reset);
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
-        if taken() {
+        if ack && taken() {
+            const PER_BLOCK: usize = BLOCK / PAGE;
             for (block, before) in blocks {
                 let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
                 let Some(copy) = through.next() else {
@@ -848,14 +866,26 @@ impl Notes {
                     // SAFETY: the job holds its copies until this is done.
                     let copy = unsafe { &*copy };
                     let clean = self.clean.contains(&block);
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now, clean)), Ordering::Relaxed);
+                    // Pages put where the kernel's bits were clean, and taken off them: told to hold them only if
+                    // title memory is what the copy holds now. A write of the title's between ours and the reset is in
+                    // title memory and not in the copy; one after the reset has set its bit.
+                    let equal = !clean || {
+                        let first = reset.partition_point(|&p| p < block * PER_BLOCK);
+                        let last = reset.partition_point(|&p| p < (block + 1) * PER_BLOCK);
+                        let pages = &reset[first..last];
+                        let equal = copy.holds_title_pages(pages);
+                        OWN[usize::from(!equal)].fetch_add((pages.len() * PAGE) as u64, Ordering::Relaxed);
+                        equal
+                    };
+                    if equal {
+                        TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now, clean)), Ordering::Relaxed);
+                    }
                 }
             }
         }
         self.pages.clear();
         self.spans.clear();
         self.landed.clear();
-        self.reset.clear();
         self.clean.clear();
         spent(stat::NOTES, noting);
     }

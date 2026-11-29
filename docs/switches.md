@@ -586,7 +586,7 @@ translation of shaders.
 | `VICTORY_LAND_TAIL_THREADS` | off | number |  | live |  | Threads for the tail of a landing; 0 uses the ordinary landing threads (max 16). |
 | `VICTORY_LAND_TAKEN` | on (=0 turns off) | flag |  |  |  | Counts a block with one landed copy as taken so the next refresh does not copy it again. |
 | `VICTORY_LAND_THREADS` | cores/4, 1 to 4 | number |  |  |  | Number of landing threads (1 to 16). |
-| `VICTORY_LAND_UNWATCH` | off | flag |  |  |  | Resets write watch bits after landing so only later guest writes set them again. |
+| `VICTORY_LAND_UNWATCH` | off | flag |  | live |  | (perf/landown2) Takes the pages a landing wrote through the title's address off the kernel's write watch, in the journal's hold, and tells the copy it holds them only after comparing its CPU side with title memory: the refresh then reads none of them. A write of the title's before the reset is found by the compare, one after it by the bit. |
 | `VICTORY_LANE_CORE` | off | flag |  | live |  | Pins the lane thread to one logical processor of one core and moves others off it. |
 | `VICTORY_LANE_HIGH` | off | flag |  | live |  | Gives the lane thread the highest priority of the process. |
 | `VICTORY_LATE_WAIT` | on, 3 | number |  |  |  | Late-wait stage 0 to 3: when to settle flights; 1 and 2 are earlier stages, 3 is on top. |

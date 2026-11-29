@@ -35,7 +35,7 @@ fn env_number(name: &str, default: u64) -> u64 {
 
 /// A section of `len` bytes shown at two addresses (the first the copies' title address, the second the alias the title
 /// writes through), told to the records as the runtime tells of its views.
-fn two_views(len: usize) -> (usize, usize) {
+fn many_views(len: usize, aliases: usize) -> Vec<usize> {
     // SAFETY: plain mappings of our own, never given back.
     unsafe {
         let section = CreateFileMappingW(
@@ -47,14 +47,14 @@ fn two_views(len: usize) -> (usize, usize) {
             std::ptr::null(),
         );
         crate::title_memory_section(section as usize, len as u64, true);
-        let mut views = [0usize; 2];
-        for view in &mut views {
+        let mut views = vec![0usize; 1 + aliases];
+        for view in views.iter_mut() {
             *view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
             assert_ne!(*view, 0);
             crate::title_memory_remapped(*view, len);
             crate::title_memory_view(*view, len, section as usize, 0);
         }
-        (views[0], views[1])
+        views
     }
 }
 
@@ -91,7 +91,8 @@ fn submission_with(
 /// The copies of one title memory.
 struct Shared {
     g: usize,
-    a: usize,
+    /// The other views of the section (the title's aliases).
+    a: Vec<usize>,
     len: usize,
     carded: [Carded; 2],
     plains: Vec<(Arc<Shadow>, usize, usize, usize)>,
@@ -107,8 +108,10 @@ struct Flight {
 }
 
 impl Shared {
-    fn new(len: usize) -> Shared {
-        let (g, a) = two_views(len);
+    fn new(len: usize, aliases: usize) -> Shared {
+        let mut views = many_views(len, aliases);
+        let g = views.remove(0);
+        let a = views;
         let carded = [
             Carded::new(g, len, 3),
             Carded::new(g + 4 * BLOCK + 1000, len - 6 * BLOCK - 4, 5),
@@ -281,9 +284,15 @@ impl Shared {
         // Which 4 KiB pages a flight holds, before the submission: none is declared during it, and the landing only lets go.
         let held: Vec<Vec<bool>> = ranges
             .iter()
-            .map(|(shadow, at, n)| {
+            .map(|(_, at, n)| {
+                // (Held by any copy's flight: what a landing has put into title memory and not yet noted is in flux
+                // for every copy, by design: the note comes after the bytes, and the title is told after the note.)
                 (at / 4096..(at + n).div_ceil(4096))
-                    .map(|page| shadow.writes_pending_in(page * 4096, page * 4096 + 4096))
+                    .map(|page| {
+                        self.carded
+                            .iter()
+                            .any(|c| c.shadow.writes_pending_in(page * 4096, page * 4096 + 4096))
+                    })
                     .collect()
             })
             .collect();
@@ -298,7 +307,7 @@ impl Shared {
                 .any(|c| c.shadow.writes_pending_in(self.g + at, self.g + at + n))
             {
                 let bytes: Vec<u8> = (0..n).map(|_| random.below(256) as u8).collect();
-                step = Some((self.a + at, bytes));
+                step = Some((self.a[random.below(self.a.len())] + at, bytes));
             }
         }
         submission_with(
@@ -387,7 +396,7 @@ fn schedules_of_the_steps_of_a_flight_hold_title_memory() {
         env_number("VICTORY_ALIAS_BASE", 0),
     );
     for seed in base + 1..=base + seeds {
-        let world = Shared::new(24 * BLOCK);
+        let world = Shared::new(24 * BLOCK, [1, 3, 20][seed as usize % 3]);
         let mut random = Random(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x1234_5678_9ABC_DEF1));
         let mut flights: [Option<Flight>; 2] = [None, None];
         let mut writes = 0u32;
@@ -400,7 +409,11 @@ fn schedules_of_the_steps_of_a_flight_hold_title_memory() {
                     for _ in 0..1 + random.below(4) {
                         writes += 1;
                         let at = random.below(world.len / 32) * 32 + 4 * (1 + random.below(2));
-                        let base = if via_alias { world.a } else { world.g };
+                        let base = if via_alias {
+                            world.a[random.below(world.a.len())]
+                        } else {
+                            world.g
+                        };
                         // SAFETY: a dword of the view.
                         unsafe { ((base + at) as *mut u32).write_volatile(writes) };
                         say(
@@ -492,9 +505,9 @@ fn alias_writers_landings_and_refreshes_never_lose_a_write() {
         env_number("VICTORY_TEST_ROUNDS", 150) as usize,
         env_number("VICTORY_ALIAS_BASE", 0),
     );
-    let world = Shared::new(24 * BLOCK);
+    let world = Shared::new(24 * BLOCK, env_number("VICTORY_ALIAS_VIEWS", 3) as usize);
     let len = world.len;
-    let (g, a) = (world.g, world.a);
+    let (g, aliases) = (world.g, &world.a);
     // The last value each writer stored in each dword it owns, after the store.
     let floors: Vec<AtomicU32> = (0..len / 4).map(|_| AtomicU32::new(0)).collect();
     let stop = AtomicBool::new(false);
@@ -517,7 +530,11 @@ fn alias_writers_landings_and_refreshes_never_lose_a_write() {
                         value += 1;
                         let at = random.below(len / 32) * 32 + 4 * (1 + t);
                         // The second writer sends one store in four through the first view.
-                        let through = if t == 1 && random.below(4) == 0 { g } else { a };
+                        let through = if t == 1 && random.below(4) == 0 {
+                            g
+                        } else {
+                            aliases[random.below(aliases.len())]
+                        };
                         // SAFETY: a dword of the view.
                         unsafe {
                             ((through + at) as *const AtomicU32)

@@ -53,8 +53,14 @@ impl Probe {
 #[inline(always)]
 pub(super) fn spun(_got_it: bool, _d: std::time::Duration) {}
 
+/// A thread that let go of its stripes waited `d` for the threads that wanted them (`VICTORY_GUARD_HANDOFF`), and they had
+/// them (or not, in the time it gave).
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(super) fn handed(_got_through: bool, _d: std::time::Duration) {}
+
 #[cfg(feature = "diagnostics")]
-pub(super) use on::{Probe, held, holder, lines, spun, waited_on};
+pub(super) use on::{Probe, handed, held, holder, lines, spun, waited_on};
 
 #[cfg(feature = "diagnostics")]
 mod on {
@@ -111,6 +117,9 @@ mod on {
         [const { (AtomicU32::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; HOLDERS];
     /// Looks for a busy stripe (`VICTORY_FAULT_SPIN`): found free, not found in time, ns spent.
     static SPIN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// Stripes let go for the threads that wanted them (`VICTORY_GUARD_HANDOFF`): they had them, they had not in the time
+    /// given, ns waited.
+    static HANDOFF: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
     fn tid() -> u32 {
         // SAFETY: a question about this thread.
@@ -294,6 +303,12 @@ mod on {
         SPIN[2].fetch_add(d.as_nanos() as u64, Relaxed);
     }
 
+    /// A thread let go of its stripes and waited `d` for the threads that wanted them.
+    pub(in crate::watch) fn handed(got_through: bool, d: Duration) {
+        HANDOFF[usize::from(!got_through)].fetch_add(1, Relaxed);
+        HANDOFF[2].fetch_add(d.as_nanos() as u64, Relaxed);
+    }
+
     /// What thread `tid` is, by the census: its group, and whether it is the title's.
     fn group(tid: u32) -> String {
         match crate::threadcpu::census::group_of_tid(tid) {
@@ -421,15 +436,21 @@ mod on {
             .collect();
         held.sort_unstable_by_key(|h| std::cmp::Reverse(h.2));
         let [got, slept, ns] = [0, 1, 2].map(|i| SPIN[i].swap(0, Relaxed));
+        let [through, held_on, handed_ns] = [0, 1, 2].map(|i| HANDOFF[i].swap(0, Relaxed));
         out.push(format!(
             "exceptions passed on, per frame (code, a frame, ms a frame): {}; stripes the faults waited for, by the thread that held them (thread, waits a frame, ms a frame): {}; \
-             looks for a busy stripe (VICTORY_FAULT_SPIN={}): {:.1} found it free, {:.1} gave up, {:.2} ms a frame spent",
+             looks for a busy stripe (VICTORY_FAULT_SPIN={}): {:.1} found it free, {:.1} gave up, {:.2} ms a frame spent; \
+             stripes let go for those that wait for them (VICTORY_GUARD_HANDOFF={}): {:.1} a frame had them, {:.1} did not in time, {:.2} ms a frame waited",
             codes.iter().take(6).map(|c| format!("{:#x} {:.1} {:.2}", c.0, c.1 as f64 / frames, c.2 as f64 / 1e6 / frames)).collect::<Vec<_>>().join(", "),
             held.iter().take(6).map(|h| format!("{} {} {:.1} {:.2}", h.0, group(h.0), h.1 as f64 / frames, h.2 as f64 / 1e6 / frames)).collect::<Vec<_>>().join(", "),
             super::super::lean::spin_us(),
             got as f64 / frames,
             slept as f64 / frames,
-            ns as f64 / 1e6 / frames
+            ns as f64 / 1e6 / frames,
+            super::super::lean::handoff_us(),
+            through as f64 / frames,
+            held_on as f64 / frames,
+            handed_ns as f64 / 1e6 / frames
         ));
         out
     }

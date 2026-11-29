@@ -204,6 +204,7 @@ switch is read.
 | `VICTORY_FOLD_VIEWS` | off | yes | Folds view heap indexing into raw user data in draws and shaders. |
 | `VICTORY_FUSE_RUNS` (needs `VICTORY_FUSE_DISPATCH=1` at translation) | off | yes | The dispatches of one program that follow one another are one table and one dispatch (integ/validation-26). |
 | `VICTORY_GPU_RO_SKIP` | off | yes | Pages the title asked for GPU-read-only are left out of the ranges shaders are declared to write (integ/validation-26). |
+| `VICTORY_GUARD_HANDOFF` | 0 (off) | yes | Microseconds (at most 5,000) a helper thread that lets go of the guards' stripes between two runs of blocks waits for the threads asleep or spinning on them to take them first, before it takes them again (a mutex is not handed over: the helper would take it again before the waiting title thread is awake). |
 | `VICTORY_GUARD_HOT` | off | no | Milliseconds a block that a write fault opened in each of the last 3 frames stays open (counted written at each asking), instead of the 3 ms of `VICTORY_GUARD_REST`: fewer write faults of the title's threads, more compare reads. |
 | `VICTORY_GUARD_REST` | on, 3000 (=0 turns off) | no | Microseconds guard takers rest; value must be above 1. |
 | `VICTORY_GUARD_SHARDS` | 0 (one lock) | yes | Number of stripes the write guards are divided in, at most STRIPES. |
@@ -573,6 +574,7 @@ translation of shaders.
 | `VICTORY_GUARD_ASK` | off | flag |  |  |  | =1 asks the guard sets every time instead of remembering. |
 | `VICTORY_GUARD_CHUNK` | 0 (off) | number |  |  |  | Blocks per call while a guard lock is held; 0 means one call. |
 | `VICTORY_GUARD_HOLES` | on (=0 turns off) | flag |  |  |  | Guard range walk looks past holes instead of the first address only. |
+| `VICTORY_GUARD_HANDOFF` | 0 (off) | number |  | live |  | Microseconds (at most 5,000) a helper that lets go of the guards' stripes between two runs of blocks waits for the threads that want them to take them first. |
 | `VICTORY_GUARD_HOT` | off | number |  | live |  | Milliseconds a block that a write fault opened in each of the last 3 frames stays open (counted written at each asking), instead of the 3 ms of `VICTORY_GUARD_REST` (0 to 2000). |
 | `VICTORY_GUARD_REST` | on, 3000 (=0 turns off) | number |  | live |  | Microseconds guard takers rest; value must be above 1. |
 | `VICTORY_GUARD_SHARDS` | 0 (one lock) | number |  | live |  | Number of stripes the write guards are divided in, at most STRIPES. |

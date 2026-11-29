@@ -6,7 +6,9 @@
 //! the waves of a group may decide differently is how the device was lost.
 //! The form is out unless `VICTORY_KEPT_SKIPS_WIDE=1` (the classes and the audit with memory reads
 //! taken as alike), `=audited` (what the audit proves clean, nested loops with a barrier bounded),
-//! `=strict`, `=classes` or `=all` (whatever the classes say).
+//! `=strict`, `=classes` or `=all` (whatever the classes say). With any of them,
+//! `VICTORY_KEPT_SKIPS_ONLY` limits the programs the form is made for: a program it does not name
+//! is not so much as tried, and is translated exactly as with the switch off.
 
 use super::form::{self, Mode};
 use super::hang;
@@ -17,6 +19,7 @@ use super::*;
 /// of them is asked for.
 pub(super) fn applicable(p: &ir::Program) -> bool {
     form::kept_skips_mode() != Mode::Off
+        && named(super::lower::program_tag())
         && ir::keep_loop_skips()
         && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0")
         && (!ir::drop_early_outs_as(p, true).1.is_empty()
@@ -24,12 +27,22 @@ pub(super) fn applicable(p: &ir::Program) -> bool {
             || !ir::drop_skips_as(p, true, true).1.is_empty())
 }
 
-/// `VICTORY_KEPT_SKIPS_ONLY=<hex>[,<hex>...]` with `=audited`: only the programs whose container
-/// hash starts with one of these (the digits of `#...` in the translate listing and in the audit's
-/// lines) take the form: the programs a pilot names, not a list the code keeps. Unset: every program
-/// the audit takes.
+/// `VICTORY_KEPT_SKIPS_ONLY=<hex>[,<hex>...]`: only the programs whose container hash starts with
+/// one of these (the digits of `#...` in the translate listing and in the audit's lines) take the
+/// form, in every mode: the programs a pilot names, not a list the code keeps. The others are not
+/// tried (they are translated as they are without the switch). Unset: every program the mode takes.
 fn named(tag: u32) -> bool {
+    #[cfg(test)]
+    if let Some(only) = TEST_ONLY.with_borrow(Clone::clone) {
+        return named_in(tag, Some(&only));
+    }
     named_in(tag, std::env::var("VICTORY_KEPT_SKIPS_ONLY").ok().as_deref())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's `VICTORY_KEPT_SKIPS_ONLY`, for its thread only.
+    pub(super) static TEST_ONLY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// [`named`] for the switch's value `only` (None: unset). Pure, for testing.
@@ -49,6 +62,7 @@ pub(super) fn attempt(
 ) -> Option<Result<(HostShader, Option<u32>), ShaderError>> {
     let mode = form::kept_skips_mode();
     if mode == Mode::Off
+        || !named(super::lower::program_tag())
         || !ir::keep_loop_skips()
         || std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "0")
     {
@@ -95,7 +109,6 @@ pub(super) fn attempt(
             Mode::Audited => audit.as_ref().is_none_or(|a| a.safe(false) && a.barrier_nest <= 2),
             _ => true,
         };
-        let audited = audited && (mode != Mode::Audited || named(super::lower::program_tag()));
         let safe = mode == Mode::All || wide_class::safe(&classes) && audited;
         if why {
             eprintln!(

@@ -43,7 +43,10 @@ pub(super) struct Guard {
 }
 
 impl Guard {
-    pub(super) const DEFAULT: Guard = Guard { spins: 1 << 18, budget: 1 << 16, loops: 1 << 10 };
+    /// (`loops` is the loop limit of a compute program: with the guard on a loop is cut where it
+    /// would have been without it, so the guard changes no result by itself; `VICTORY_HANG_LOOP`
+    /// below it is the way to make a loop with a barrier end sooner, and to see it in the log.)
+    pub(super) const DEFAULT: Guard = Guard { spins: 1 << 18, budget: 1 << 16, loops: 1 << 12 };
 
     fn parse(guard: Option<&str>, budget: Option<&str>, loops: Option<&str>) -> Option<Guard> {
         let guard = guard?.trim();
@@ -60,7 +63,9 @@ impl Guard {
     }
 }
 
-/// The guard in force (`None`: the translation is what it was).
+/// The guard in force (`None`: the translation is what it was). With `VICTORY_HANG_GUARD_ONLY=<hash
+/// digits>,...` only for the programs whose container hash starts with one of them (the digits of
+/// `#...` in the translate listing), so that a pilot guards the programs it changed and nothing else.
 pub(super) fn guard() -> Option<Guard> {
     if GUARD_OFF.get() {
         return None;
@@ -70,10 +75,13 @@ pub(super) fn guard() -> Option<Guard> {
         return g;
     }
     static G: std::sync::OnceLock<Option<Guard>> = std::sync::OnceLock::new();
-    *G.get_or_init(|| {
+    static ONLY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let guard = (*G.get_or_init(|| {
         let var = |n: &str| std::env::var(n).ok();
         Guard::parse(var("VICTORY_HANG_GUARD").as_deref(), var("VICTORY_HANG_BUDGET").as_deref(), var("VICTORY_HANG_LOOP").as_deref())
-    })
+    }))?;
+    let only = ONLY.get_or_init(|| std::env::var("VICTORY_HANG_GUARD_ONLY").ok());
+    super::kept_wide::named_in(super::lower::program_tag(), only.as_deref()).then_some(guard)
 }
 
 #[cfg(test)]

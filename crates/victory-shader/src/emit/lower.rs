@@ -2887,6 +2887,7 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        self.guard_mark_exits();
         if self.pair_meet && crate::env_on("VICTORY_WAVE_WHY") {
             eprintln!("WAVE64-MEETINGS {} in the code (lean {}, {} accesses without one)", self.meetings, self.lean, self.lds_skip.len());
         }

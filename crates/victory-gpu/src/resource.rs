@@ -1833,7 +1833,10 @@ fn headroom(memory: Option<[u64; 4]>) -> i64 {
                 i64::try_from(line).unwrap_or(i64::MAX).saturating_sub(i64::try_from(card_use(used)).unwrap_or(i64::MAX));
             // The free parts of the blocks and heaps count as room above; the card's whole use may not stand
             // past its budget by more than `VICTORY_VRAM_OVER_MB` (`VICTORY_VRAM_HOLD`).
-            net.min(crate::vram::gross_room(budget, used))
+            // REG1: the bake's pass (line of 97 %) never takes the card's whole use past the budget (less
+            // what DLSS and frame generation keep): past it Streamline answered every upscaling with "out of
+            // VRAM", no generated frame was shown and the frames took 15 % longer (G35-1).
+            net.min(crate::vram::gross_room(budget, used)).min(bake_gross_room(budget, used, BAKE_ROOM.get()))
         }
         None if filled < WITHOUT_BUDGET => i64::MAX,
         None => i64::MIN,
@@ -2127,6 +2130,21 @@ fn bake_percent() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(97, |percent| if percent == 0 { 0 } else { percent.clamp(50, 97) })
     })
+}
+
+/// The room left to the card's whole use under its budget for the pass ahead of a decoration bake
+/// (`bake`: this thread runs one, with its line of [`bake_percent`] above any other's), in bytes (negative:
+/// past it); `i64::MAX` for any other pass or with the bake's line off. That line counts the free parts of
+/// the blocks and heaps as room, so by itself it let the card's use stand 500 MB past its budget (RED1 in
+/// G35-1: 7.3 GB of 7.19) while the other passes stopped under it.
+#[cfg(any(windows, test))]
+fn bake_gross_room_for(budget: u64, used: u64, bake: bool, percent: u64) -> i64 {
+    if bake && percent > 0 { crate::vram::room_under(budget, used, Some(0)) } else { i64::MAX }
+}
+
+#[cfg(windows)]
+fn bake_gross_room(budget: u64, used: u64, bake: bool) -> i64 {
+    bake_gross_room_for(budget, used, bake, if bake { bake_percent() } else { 0 })
 }
 
 /// Until the guard drops, on this thread the line of the texture room is
@@ -5283,6 +5301,17 @@ float4 lit() : SV_Target { return 1.0; }
     }
 
     #[cfg(windows)]
+    #[test]
+    fn a_bake_pass_never_takes_the_card_past_its_budget() {
+        const MB: u64 = 1 << 20;
+        // REG1 (G35-1): budget less the room kept for DLSS and frame generation, 6,728 MB; use 7,300.
+        assert_eq!(bake_gross_room_for(6728 * MB, 7300 * MB, true, 97), -(572 * MB as i64));
+        assert_eq!(bake_gross_room_for(6728 * MB, 6000 * MB, true, 97), 728 * MB as i64);
+        // Any other pass, and a bake line that is off (VICTORY_BAKE_ROOM_PERCENT=0), are not held by it.
+        assert_eq!(bake_gross_room_for(6728 * MB, 7300 * MB, false, 97), i64::MAX);
+        assert_eq!(bake_gross_room_for(6728 * MB, 7300 * MB, true, 0), i64::MAX);
+    }
+
     #[test]
     fn the_bake_line_holds_only_under_its_guard_and_nests() {
         assert!(!in_bake_room());

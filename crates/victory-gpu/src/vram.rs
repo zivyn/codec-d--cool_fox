@@ -111,7 +111,7 @@ pub(crate) fn gross_room(budget: u64, used: u64) -> i64 {
     room_under(budget, used, gross_over())
 }
 
-fn room_under(budget: u64, used: u64, over: Option<u64>) -> i64 {
+pub(crate) fn room_under(budget: u64, used: u64, over: Option<u64>) -> i64 {
     match over {
         Some(over) if budget > 0 => {
             i64::try_from(budget.saturating_add(over)).unwrap_or(i64::MAX)

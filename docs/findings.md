@@ -100,6 +100,14 @@ in that order of size:
   saves is the key (0.1 us), the dynamic search (1.3 us a table) and the copy, about a sixth of it. So the block-window
   mapping was not built; `VICTORY_DYNAMIC_CHUNK` takes the search out for every table made afresh (8,100 a frame) and
   `VICTORY_REMAKE_NAMED` leaves the gaps of the table unmade, both off until the pilot's A/B.
+  Over the 129 runs of 2026-11-28/29 that carry the line (76 of them with the title's 1,245,184-slot heap):
+  0 records written past the host's slots by a call, pinned 0, the "past the host heap" `WARN` never, the
+  tables made afresh 9.46 % of all read. The line now also says the highest slot a CALL wrote (`call_top`,
+  `call_room` = slots under the host's last title slot: the margin the title's own views have) and the
+  positions of a block (`past_positions`, the lowest listed) the bytes past the host's slots are found at: the
+  ring writes five, so a number above five is a view of another kind past the host. The start-up log says what
+  the device answers to a heap one view over the limit and to the title's whole heap (`plus_one_refusal`,
+  `title_heap_refusal`: "made" or the error code).
 
 ## Measured and not worth it
 

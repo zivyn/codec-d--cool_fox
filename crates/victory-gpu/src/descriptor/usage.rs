@@ -6,12 +6,25 @@
 //!
 //! The numbers are cheap (a few relaxed atomics per record) and always kept;
 //! [`Usage::line`] says them with the frame line, when they changed.
+//!
+//! Two of them answer the question "does the title use slots the host cannot
+//! show": the highest slot a CALL of the API wrote (how near the title's own
+//! views come to the host's last title slot) and the distinct positions
+//! inside a block that the bytes copied in past the host's slots are found
+//! at (the title's per-frame table ring writes a handful of fixed ones per
+//! block: more positions would mean views of another kind past the host).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Slots in a block: the unit "distinct pages of the heap" counts in (the
 /// title lays its per-frame table ring out in blocks of this size).
 pub(crate) const BLOCK: u32 = 4096;
+
+/// Words of the bitmap of positions inside a block.
+const POSITION_WORDS: usize = BLOCK as usize / 64;
+
+/// The positions [`Numbers::positions_seen`] lists.
+pub(crate) const POSITIONS_LISTED: usize = 8;
 
 /// Words of the bitmaps: blocks of every slot the strides table covers
 /// (2^21 slots).
@@ -34,9 +47,15 @@ pub(crate) struct Usage {
     /// View records written to slots the host mirrors, and past them, by
     /// calls and copies of the API (`Create*View`, `CopyDescriptors*`).
     api: [AtomicU64; 2],
+    /// One more than the highest slot a call of the API wrote a record to
+    /// (0: none).
+    api_top: AtomicU32,
     /// View records the title copied in as bytes (found by the heap sync)
     /// past the host's slots.
     bytes_past: AtomicU64,
+    /// The positions inside a block (slot modulo [`BLOCK`]) such records were
+    /// found at.
+    positions: [AtomicU64; POSITION_WORDS],
     /// Tables a draw reads: read in place (every entry below the host's
     /// slots), made afresh from the title's records in dynamic slots because
     /// they reach past them.
@@ -61,7 +80,9 @@ impl Usage {
             top: AtomicU32::new(0),
             blocks: [const { AtomicU64::new(0) }; WORDS],
             api: [const { AtomicU64::new(0) }; 2],
+            api_top: AtomicU32::new(0),
             bytes_past: AtomicU64::new(0),
+            positions: [const { AtomicU64::new(0) }; POSITION_WORDS],
             tables: [const { AtomicU64::new(0) }; 2],
             table_top: AtomicU32::new(0),
             remake_ns: AtomicU64::new(0),
@@ -75,6 +96,9 @@ impl Usage {
     /// many slots the host mirrors.
     pub(crate) fn written(&self, index: u32, host: u32) {
         self.api[usize::from(index >= host)].fetch_add(1, Relaxed);
+        if index >= self.api_top.load(Relaxed) {
+            self.api_top.fetch_max(index.saturating_add(1), Relaxed);
+        }
         self.block(index);
     }
 
@@ -83,6 +107,13 @@ impl Usage {
     /// the host makes them).
     pub(crate) fn found_past(&self, index: u32) {
         self.bytes_past.fetch_add(1, Relaxed);
+        // The same few positions are found again every round: look before
+        // writing, so the hot path does not take the line exclusively.
+        let at = (index % BLOCK) as usize;
+        let (word, bit) = (&self.positions[at / 64], 1u64 << (at % 64));
+        if word.load(Relaxed) & bit == 0 {
+            word.fetch_or(bit, Relaxed);
+        }
         self.block(index);
     }
 
@@ -163,7 +194,14 @@ impl Usage {
             blocks: all,
             blocks_past: past,
             api: [self.api[0].load(Relaxed), self.api[1].load(Relaxed)],
+            api_top: self.api_top.load(Relaxed).saturating_sub(1),
             bytes_past: self.bytes_past.load(Relaxed),
+            positions: self
+                .positions
+                .iter()
+                .map(|w| w.load(Relaxed).count_ones())
+                .sum(),
+            positions_seen: self.positions_seen(),
             tables: [self.tables[0].load(Relaxed), self.tables[1].load(Relaxed)],
             table_top: self.table_top.load(Relaxed).saturating_sub(1),
             remake_ns: self.remake_ns.load(Relaxed),
@@ -171,6 +209,22 @@ impl Usage {
             remakes: std::array::from_fn(|i| self.remakes[i].load(Relaxed)),
             in_place: [PLACE_NS.load(Relaxed), PLACE_ENTRIES.load(Relaxed)],
         }
+    }
+
+    /// The lowest [`POSITIONS_LISTED`] positions inside a block the bytes
+    /// past the host's slots were found at (`u32::MAX`: no more).
+    fn positions_seen(&self) -> [u32; POSITIONS_LISTED] {
+        let mut out = [u32::MAX; POSITIONS_LISTED];
+        let mut n = 0;
+        for (w, word) in self.positions.iter().enumerate() {
+            let mut bits = word.load(Relaxed);
+            while bits != 0 && n < POSITIONS_LISTED {
+                out[n] = (w * 64) as u32 + bits.trailing_zeros();
+                bits &= bits - 1;
+                n += 1;
+            }
+        }
+        out
     }
 
     /// Says [`Numbers`] (title heap of `title` slots, `host` of them
@@ -188,7 +242,9 @@ impl Usage {
             u64::from(n.blocks_past),
             n.api[0],
             n.api[1],
+            u64::from(n.api_top),
             n.bytes_past,
+            u64::from(n.positions),
             n.tables[0],
             n.tables[1],
             u64::from(n.table_top),
@@ -210,8 +266,11 @@ impl Usage {
             of_blocks = title.div_ceil(BLOCK),
             pinned,
             remake_ms = n.remake_ns / 1_000_000,
+            call_top = n.api_top,
+            call_room = i64::from(host) - i64::from(n.api_top) - 1,
+            past_positions = n.positions,
             "title view heap use: view records were written up to slot {} ({} of {} blocks of {BLOCK} slots touched, {} of them from the host's {host} slots on); records by calls: {} below the host's slots, {} past them (pinned: {pinned}); \
-             {} copied in as bytes past them; draws read {} tables in place and {} made afresh in dynamic slots (the highest table entry: slot {}), {} ms of all threads spent making them",
+             {} copied in as bytes past them; draws read {} tables in place and {} made afresh in dynamic slots (the highest table entry: slot {}), {} ms of all threads spent making them; the highest slot a call wrote is {} ({} slots under the host's last title slot), the bytes past the host's slots were found at {} positions of a block, the lowest {}",
             n.top,
             n.blocks,
             title.div_ceil(BLOCK),
@@ -223,6 +282,10 @@ impl Usage {
             n.tables[1],
             n.table_top,
             n.remake_ns / 1_000_000,
+            n.api_top,
+            i64::from(host) - i64::from(n.api_top) - 1,
+            n.positions,
+            listed(&n.positions_seen),
         );
         if n.remakes[0] != 0 {
             let ms = |stage: Stage| n.stage_ns[stage as usize] / 1_000_000;
@@ -293,6 +356,19 @@ pub(crate) fn in_place(ns: u64, entries: u64) {
     PLACE_ENTRIES.fetch_add(entries, Relaxed);
 }
 
+/// `positions` said as a list ("none" when there are no positions).
+fn listed(positions: &[u32; POSITIONS_LISTED]) -> String {
+    let mut out: Vec<String> = positions
+        .iter()
+        .take_while(|&&p| p != u32::MAX)
+        .map(u32::to_string)
+        .collect();
+    if out.is_empty() {
+        out.push("none".into());
+    }
+    out.join(", ")
+}
+
 /// [`Usage::numbers`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Numbers {
@@ -301,7 +377,13 @@ pub(crate) struct Numbers {
     pub blocks: u32,
     pub blocks_past: u32,
     pub api: [u64; 2],
+    /// The highest slot a call of the API wrote a record to.
+    pub api_top: u32,
     pub bytes_past: u64,
+    /// How many positions of a block the bytes past the host's slots were
+    /// found at, and the lowest of them.
+    pub positions: u32,
+    pub positions_seen: [u32; POSITIONS_LISTED],
     pub tables: [u64; 2],
     pub table_top: u32,
     pub remake_ns: u64,
@@ -379,6 +461,67 @@ mod tests {
         );
         assert_eq!(1_100_000 / BLOCK, 268);
         assert_eq!(1_245_183 / BLOCK, 303);
+    }
+
+    /// The highest slot a call wrote is kept apart from the bytes found, and
+    /// the positions inside a block of the bytes past the host's slots are
+    /// counted once each and listed lowest first.
+    #[test]
+    fn the_highest_call_and_the_positions_past_the_host_are_kept() {
+        let u = Usage::new();
+        let host = 745_023;
+        u.written(700_000, host);
+        u.written(741_277, host);
+        u.written(5, host);
+        // Bytes found are not calls.
+        u.found_past(1_200_000 + 100);
+        let n = u.numbers(host);
+        assert_eq!(n.api_top, 741_277);
+        assert_eq!(i64::from(host) - i64::from(n.api_top) - 1, 3_745);
+        assert_eq!((n.positions, n.positions_seen[0]), (1, 1_200_100 % BLOCK));
+        // The ring: the same few positions in many blocks, many times.
+        for block in 190..300u32 {
+            for at in [3862u32, 3994, 3995, 3996, 3997] {
+                for _ in 0..3 {
+                    u.found_past(block * BLOCK + at);
+                }
+            }
+        }
+        let n = u.numbers(host);
+        assert_eq!(n.positions, 6, "five ring positions and the one before");
+        let mut seen = n.positions_seen;
+        assert_eq!(seen.iter().take_while(|&&p| p != u32::MAX).count(), 6);
+        seen.sort_unstable();
+        assert_eq!(
+            &seen[..6],
+            &[1_200_100 % BLOCK, 3862, 3994, 3995, 3996, 3997]
+        );
+        assert_eq!(n.api_top, 741_277, "found bytes never move the call top");
+        // More than the list holds: the lowest are listed, all are counted.
+        for at in 0..20u32 {
+            u.found_past(300_000 + at);
+        }
+        let n = u.numbers(host);
+        assert!(n.positions >= 6 + 19, "{}", n.positions);
+        assert!(n.positions_seen.iter().all(|&p| p != u32::MAX));
+        assert!(
+            n.positions_seen.windows(2).all(|w| w[0] < w[1]),
+            "lowest first"
+        );
+        assert_eq!(
+            listed(&[
+                3,
+                9,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX
+            ]),
+            "3, 9"
+        );
+        assert_eq!(listed(&[u32::MAX; POSITIONS_LISTED]), "none");
     }
 
     /// The time of making tables afresh adds up from guards, nested or on

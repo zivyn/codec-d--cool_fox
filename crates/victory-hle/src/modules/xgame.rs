@@ -350,7 +350,8 @@ mod tests {
         }
         assert_eq!(census::count("game event", "svc1_test_event"), 3);
         // No name, no dimensions: still accepted, nothing counted for it.
-        let nothing = write(&EVENTS_OBJECT, null, null, null, null, null, null);
+        let none: *const c_char = std::ptr::null();
+        let nothing = write(&EVENTS_OBJECT, null, none, none, none, none, none);
         assert_eq!(nothing, S_OK);
         let checks = census::count("feature check", "18 yes");
         type Check = extern "system" fn(This, u32) -> bool;

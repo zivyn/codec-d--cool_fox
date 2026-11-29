@@ -165,7 +165,7 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-//// Diagnostic screenshots and clips are developer tools of the console's
+/// Diagnostic screenshots and clips are developer tools of the console's
 /// capture service (they land in the title's partition for a test lab);
 /// they fail the way the system reports a service the platform does not
 /// have, `ERROR_NOT_SUPPORTED`, and leave what the title passed for the

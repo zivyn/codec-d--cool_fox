@@ -568,21 +568,11 @@ mod tests {
 
     #[test]
     fn half_floats_are_clamped_and_encoded_as_srgb() {
-        let h = |v: f32| -> u16 {
-            // The halves the test needs: 0, 0.5, 1, 2, -1.
-            match v {
-                x if x == 0.0 => 0x0000,
-                x if x == 0.5 => 0x3800,
-                x if x == 1.0 => 0x3c00,
-                x if x == 2.0 => 0x4000,
-                _ => 0xbc00,
-            }
-        };
+        // The halves the test needs: 0, 0.5, 2 and -1 (R, G, B and the alpha that is dropped).
         let mut row = Vec::new();
-        for v in [0.0, 0.5, 2.0, -1.0] {
-            row.extend(h(v).to_le_bytes());
+        for half_bits in [0x0000u16, 0x3800, 0x4000, 0xbc00] {
+            row.extend(half_bits.to_le_bytes());
         }
-        // R, G, B and the alpha that is dropped.
         let rgb = to_rgb(R16G16B16A16_FLOAT, 1, 1, 8, &row).unwrap();
         assert_eq!(rgb, [0, 188, 255]);
         assert_eq!(half(0x3c00), 1.0);

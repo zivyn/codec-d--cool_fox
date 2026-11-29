@@ -328,6 +328,7 @@ switch is read.
 | `VICTORY_TAKE_PARTS` | on (=0 turns off) | no | Takes only the parts of a page written since last taken instead of the whole page. |
 | `VICTORY_TEXTURE_PACE_MS` | off | yes | The texture catch-up (the pass that makes and uploads the textures shaders pick by index) takes a share of its budget that follows the frame time against this target in ms (20 to 5000): slower frames take the share down, faster ones give it back (CUT6). |
 | `VICTORY_TABLE_OVERLAY` | off | yes | Overlay tables, the translation side (see the list above); the host side is `VICTORY_OVERLAY_HOST`. |
+| `VICTORY_UNDER_GATE` | off | yes | (perf/lane8) The title's bytes put in under flights' writes leave alone a range of a flight's shaders that the copy's ledger says nobody wrote since the copy took it whole (no journal read, no copy lock, no compare), and a copy's count of declared ranges is read without its lock. |
 | `VICTORY_UNDER_TRY` | off | yes | Copies whose locks are free go first, copies a landing holds go last. |
 | `VICTORY_UNDER_WIDE` | on (=0 turns off) | no | Compares pages of merged under-writes on several threads instead of the submitting thread. |
 | `VICTORY_UNWATCHED_FRAMES` | 1 | yes | Refreshes copies of memory that is not write-watched every N frames; 1 is every frame. |
@@ -1070,6 +1071,7 @@ translation of shaders.
 | `VICTORY_TRANSLATE_ONLY` | n/a (all containers) | list |  |  | diag | Tool parameter: comma list of hash prefixes, translates only those shader containers. |
 | `VICTORY_TRANSLATOR` | n/a | text |  |  |  | Compile-time stamp (hash of translator sources) set by build.rs and hashed into the shader cache key. |
 | `VICTORY_TRIGGER_RUMBLE` | on (=0 turns off) | flag |  |  |  | The trigger motors' level also drives the main motor on its side at half level (the host pads have no trigger motors); =0 drops the trigger motors. |
+| `VICTORY_UNDER_GATE` | off | flag |  | live |  | (perf/lane8) Under flights' writes, a range the copy's ledger says nobody wrote since the copy took it whole is not looked at (needs `VICTORY_PAGE_REFRESH=2`), and `Shadow::writes_pending` reads the count of declared ranges instead of locking them. |
 | `VICTORY_UNDER_THREADS` | 6 (clamped 1 to 16) | number |  |  |  | Threads in the pool that makes landings under the title's memory. |
 | `VICTORY_UNDER_TRY` | off | flag |  | live |  | Copies whose locks are free go first, copies a landing holds go last. |
 | `VICTORY_UNDER_WIDE` | on (=0 turns off) | flag |  | live |  | Compares pages of merged under-writes on several threads instead of the submitting thread. |

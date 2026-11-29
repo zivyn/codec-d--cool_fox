@@ -3781,7 +3781,15 @@ fn stale_merged(
         if under_try() {
             return merge_under_try_first(spans, &mut runs_left);
         }
-        spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
+        // (`VICTORY_UNDER_GATE`: a copy whose ledger says nobody wrote what the submission refreshes of it has nothing to put
+        // in, and no flight to settle.)
+        let gate = crate::shadow::under_gate();
+        spans.retain(|(shadow, from, to)| {
+            if gate && shadow.under_quiet_span(*from, *to) {
+                return false;
+            }
+            shadow.merge_under_writes(*from, *to - *from, &mut runs_left)
+        });
         return spans;
     }
     spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
@@ -3810,7 +3818,11 @@ fn merge_under_try_first(
     use crate::shadow::{Locks, Merged};
     let mut settle = Vec::with_capacity(spans.len());
     let mut later = Vec::new();
+    let gate = crate::shadow::under_gate();
     for span in spans {
+        if gate && span.0.under_quiet_span(span.1, span.2) {
+            continue;
+        }
         match span.0.merge_under_writes_with(span.1, span.2 - span.1, runs_left, Locks::Try) {
             Merged::Done => {}
             Merged::Settle => settle.push(span),

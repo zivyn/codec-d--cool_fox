@@ -81,6 +81,10 @@ on:
         description: JSON list of the cpu5 switch states to stress (0 off, 1 on; only branches with cpu5 have 1)
         type: string
         default: '["0"]'
+      probe_ww:
+        description: Probe what Windows allows for write-watched memory in place of a placeholder (tools/probes/ww.rs, plain rustc), in the job summary
+        type: boolean
+        default: false
       bench_land:
         description: Measure the landing merge's kernels in release (victory-gpu, ignored test), in the job summary
         type: boolean
@@ -387,6 +391,30 @@ jobs:
             echo "## Audio DSP convolution (release, $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null || echo "runner CPU"))"
             echo '```'
             grep -h "convolution_bench" "$RUNNER_TEMP/bench.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # What Windows allows for write-watched private memory in place of a placeholder (WATCH2): one file, plain rustc, a
+  # second of work; the answers are in the job summary.
+  probe-ww:
+    if: ${{ inputs.probe_ww }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - name: Probe
+        run: |
+          set -o pipefail
+          rustc --edition 2024 -O tools/probes/ww.rs -o "$RUNNER_TEMP/ww.exe"
+          "$RUNNER_TEMP/ww.exe" 2>&1 | tee "$RUNNER_TEMP/ww.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## Write watch in place of a placeholder"
+            echo '```'
+            cat "$RUNNER_TEMP/ww.log" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

@@ -519,6 +519,7 @@ fn at_once(patch: bool) {
         let (over, patched) = (COUNT[OVER].load(Ordering::Relaxed), COUNT[PATCHED].load(Ordering::Relaxed));
         eprintln!("patch: {over} copies over landed blocks, {} patched", patched - patched_before.min(patched));
         assert!(over > 0, "the landing threads never looked for a copy to patch");
+        assert!(patched > patched_before, "no landing thread ever took pages into a copy ({over} looked at, {patched} patched in all)");
     }
 }
 

@@ -6106,6 +6106,16 @@ impl Shadow {
         ranged != 0 && !self.ledger.any_after(from / PAGE, to.div_ceil(PAGE), ranged)
     }
 
+    /// For `VICTORY_GEOM_LOOK` ([`crate::geom`]): what this copy says of the geometry read at `[address, address +
+    /// len)`: a flight's declared shader write touches it, the copy is marked GPU-only (its refreshes skip what
+    /// nobody told of a write), the copy is in the card's memory (and not the PC's).
+    pub(crate) fn geom_look(&self, address: u64, len: u64) -> (bool, bool, bool) {
+        let from = address.max(self.start) as usize;
+        let to = address.saturating_add(len).min(self.start + self.len) as usize;
+        let flight = from < to && self.flight_in(from, to);
+        (flight, self.gpu_only.load(Ordering::Acquire), self.card.is_some())
+    }
+
     /// Whether a flight's declared range (shaders write it) touches `[from, to)`.
     fn flight_in(&self, from: usize, to: usize) -> bool {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)

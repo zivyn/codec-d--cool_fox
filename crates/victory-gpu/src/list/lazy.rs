@@ -79,7 +79,7 @@ pub(super) fn op(list: This, class: Class) {
     with(list, |s| {
         if class == Class::Wait {
             // (What the title's wait always closed: the batch of clamped records.)
-            s.synced();
+            s.title_synced();
         }
         s.lazy_op(class, None)
     });

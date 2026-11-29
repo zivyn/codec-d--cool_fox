@@ -23,6 +23,8 @@
 
 use std::sync::OnceLock;
 
+use crate::modules::audio::denormal::{flush, flush_all};
+
 /// Taps each side of the centre at pitch 1.
 const HALF: usize = 16;
 /// Table steps per input frame.
@@ -187,6 +189,9 @@ impl Pitcher {
             let at = keep - input.len();
             self.hist[at..].copy_from_slice(input);
         }
+        // What the decoder lets fade for good ends in denormals, a hundred
+        // times slower in the resampler's multiplies.
+        flush_all(&mut self.hist);
         self.pos = 0.0;
     }
 
@@ -201,7 +206,7 @@ impl Pitcher {
         let kept = self.hist.len() / ch;
         let mut work = Vec::with_capacity((kept + n) * ch);
         work.extend_from_slice(&self.hist);
-        work.extend_from_slice(&input[..n * ch]);
+        work.extend(input[..n * ch].iter().map(|&v| flush(v)));
         let len = (kept + n) as isize;
         let table = table();
         // How many frames the packet gives at its mean pitch: the ramp's length.
@@ -542,5 +547,26 @@ mod tests {
             assert_eq!(a, r);
         }
         assert!((ramped.pitch - 1.2).abs() < 1e-3, "{}", ramped.pitch);
+    }
+
+    /// What the decoder lets fade for good (denormal floats) goes through
+    /// the resampler as silence: no denormal comes out, and none is kept.
+    #[test]
+    fn a_fade_that_ends_in_denormals_leaves_none() {
+        use crate::modules::audio::denormal::count_denormals;
+        let mut p = Pitcher::new(2, 1.0);
+        let fade: Vec<f32> = (0..960 * 2).map(|n| 0.5f32.powi(n as i32 / 4)).collect();
+        assert!(count_denormals(&fade) > 0);
+        let out = p.process(&fade, 1.25, 0.0, 10_000);
+        assert!(!out.is_empty());
+        assert_eq!(count_denormals(&out), 0);
+        assert_eq!(count_denormals(&p.hist), 0);
+        // The next packet, all denormals, comes out as zeros.
+        let out = p.process(&vec![1e-40f32; 960 * 2], 1.25, 0.0, 10_000);
+        assert!(out.iter().all(|&v| v == 0.0));
+        // At pitch 1 the packet is only noted, and what is kept is clean too.
+        let mut q = Pitcher::new(2, 1.0);
+        q.pass(&vec![1e-40f32; 2 * HIST]);
+        assert!(q.hist.iter().all(|&v| v == 0.0));
     }
 }

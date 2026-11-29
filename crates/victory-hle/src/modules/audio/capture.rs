@@ -5,6 +5,14 @@
 //! moment the recorder started (about the title's start): the second `t` of
 //! the file is the second `t` of the title's log.
 //!
+//! The recording is bounded: `VICTORY_AUDIO_CAPTURE_MAX_S` seconds (default
+//! 1200, 230 MB); after that the file stays as it is and the recorder only
+//! keeps counting. Beside the wav, `<file>.txt` holds what the recorder
+//! counted (packets, discontinuities the system flagged, stretches where
+//! nothing was played, the peak, samples at full scale), kept up to date each
+//! second and logged every 10 s, so that a recording says how clean it is
+//! before anyone listens. A file on the system drive is refused.
+//!
 //! The recorder runs in a child copy of this executable: an audio client
 //! in the title's process raises that process's timer resolution, which
 //! changes how the title's own waits behave.
@@ -31,8 +39,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HRESULT, IUnknown, Interface, Ref, implement};
 
-const RATE: u32 = 48_000;
-const FRAME_BYTES: usize = 4;
+use super::wav::{self, FRAME_BYTES, RATE, Tally};
 
 /// Activation completes asynchronously; the recording thread polls for it.
 #[implement(IActivateAudioInterfaceCompletionHandler)]
@@ -68,6 +75,18 @@ pub fn start() {
                 }
             });
     }
+    if let Some(path) = std::env::var_os("VICTORY_AUDIO_CAPTURE")
+        && wav::on_system_drive(
+            &path.to_string_lossy(),
+            &std::env::var("SystemDrive").unwrap_or_default(),
+        )
+    {
+        tracing::warn!(
+            path = %Path::new(&path).display(),
+            "audio capture not started: nothing of the work goes on the system drive"
+        );
+        return;
+    }
     if victory_gpu::env_on("VICTORY_AUDIO_CAPTURE")
         && let Err(e) = std::env::current_exe().and_then(|exe| {
             std::process::Command::new(exe)
@@ -92,29 +111,6 @@ pub fn child() -> bool {
         tracing::warn!("audio capture stopped: {e}");
     }
     true
-}
-
-fn header(frames: u64) -> [u8; 44] {
-    let data = u32::try_from(frames * FRAME_BYTES as u64).unwrap_or(u32::MAX - 36);
-    let mut h = [0u8; 44];
-    let fields: [(&[u8], usize); 11] = [
-        (b"RIFF", 0),
-        (&(36 + data).to_le_bytes(), 4),
-        (b"WAVEfmt ", 8),
-        (&16u32.to_le_bytes(), 16),
-        (&1u16.to_le_bytes(), 20),
-        (&2u16.to_le_bytes(), 22),
-        (&RATE.to_le_bytes(), 24),
-        (&(RATE * FRAME_BYTES as u32).to_le_bytes(), 28),
-        (&(FRAME_BYTES as u16).to_le_bytes(), 32),
-        (&16u16.to_le_bytes(), 34),
-        (b"data", 36),
-    ];
-    for (bytes, at) in fields {
-        h[at..at + bytes.len()].copy_from_slice(bytes);
-    }
-    h[40..].copy_from_slice(&data.to_le_bytes());
-    h
 }
 
 fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -181,15 +177,22 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         )?;
         let capture: IAudioCaptureClient = client.GetService()?;
         let mut file = File::create(path)?;
-        file.write_all(&header(0))?;
+        file.write_all(&wav::header(0))?;
         client.Start()?;
         // Time zero of the file is this moment (about the title's start, and
         // the time stamp of the log line below), not the first sound.
         let started = Instant::now();
         tracing::info!(path = %path.display(), "recording the title's audio");
 
+        let max = wav::max_frames(std::env::var("VICTORY_AUDIO_CAPTURE_MAX_S").ok().as_deref());
+        let sidecar = {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".txt");
+            std::path::PathBuf::from(name)
+        };
         let (mut written, mut first) = (0u64, None);
-        let mut patched = Instant::now();
+        let mut tally = Tally::default();
+        let (mut patched, mut said) = (Instant::now(), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(10));
             let ended = WaitForSingleObject(target, 0) == WAIT_OBJECT_0;
@@ -205,33 +208,70 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     qpc.saturating_sub(age.as_micros() as u64 * 10)
                 });
                 let at = qpc.saturating_sub(start) * u64::from(RATE) / 10_000_000;
-                if at > written + u64::from(RATE / 500) {
-                    tracing::debug!(
-                        ms = (at - written) * 1000 / u64::from(RATE),
-                        "audio capture: nothing played"
-                    );
-                    let silence = vec![0u8; (at - written) as usize * FRAME_BYTES];
-                    file.write_all(&silence)?;
-                    written = at;
-                }
-                let bytes = frames as usize * FRAME_BYTES;
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                    file.write_all(&vec![0u8; bytes])?;
+                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                let discontinuity = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
+                if written >= max {
+                    // Full: the file stays as it is; the packets are counted.
+                    tally.skipped(u64::from(frames), discontinuity);
                 } else {
-                    file.write_all(std::slice::from_raw_parts(data, bytes))?;
+                    if at > written + u64::from(RATE / 500) {
+                        tracing::debug!(
+                            ms = (at - written) * 1000 / u64::from(RATE),
+                            "audio capture: nothing played"
+                        );
+                        let gap = (at - written).min(max - written);
+                        // A second at a time: a long idle must not take its
+                        // length in memory.
+                        let second = vec![0u8; RATE as usize * FRAME_BYTES];
+                        let mut left = gap as usize * FRAME_BYTES;
+                        while left > 0 {
+                            let n = left.min(second.len());
+                            file.write_all(&second[..n])?;
+                            left -= n;
+                        }
+                        tally.gap(gap);
+                        written += gap;
+                    }
+                    let room = ((max - written) as usize).min(frames as usize);
+                    let silence;
+                    let packet: &[u8] = if silent {
+                        silence = vec![0u8; room * FRAME_BYTES];
+                        &silence
+                    } else {
+                        std::slice::from_raw_parts(data, room * FRAME_BYTES)
+                    };
+                    file.write_all(packet)?;
+                    tally.packet(packet, discontinuity, silent);
+                    written += room as u64;
+                    tally.dropped((frames as usize - room) as u64);
+                    if discontinuity && written > 0 {
+                        tracing::debug!("audio capture: discontinuity");
+                    }
                 }
-                if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && written > 0 {
-                    tracing::debug!("audio capture: discontinuity");
-                }
-                written += u64::from(frames);
                 capture.ReleaseBuffer(frames)?;
             }
             if ended || patched.elapsed() >= Duration::from_secs(1) {
                 // Valid sizes at any time: runs end by being killed.
                 file.seek(SeekFrom::Start(0))?;
-                file.write_all(&header(written))?;
+                file.write_all(&wav::header(written))?;
                 file.seek(SeekFrom::End(0))?;
+                let _ = std::fs::write(&sidecar, tally.text());
                 patched = Instant::now();
+            }
+            if ended || said.elapsed() >= Duration::from_secs(10) {
+                tracing::info!(
+                    seconds = format_args!("{:.1}", tally.frames as f64 / f64::from(RATE)),
+                    packets = tally.packets,
+                    discontinuities = tally.discontinuities,
+                    silent_packets = tally.silent_packets,
+                    gaps = tally.gaps,
+                    gap_ms = tally.gap_frames * 1000 / u64::from(RATE),
+                    peak = tally.peak,
+                    clipped_samples = tally.clipped,
+                    full = written >= max,
+                    "audio capture"
+                );
+                said = Instant::now();
             }
             if ended {
                 return Ok(());

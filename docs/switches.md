@@ -313,6 +313,7 @@ switch is read.
 | `VICTORY_WATCH2` | off | yes | Hot view memory (blocks the title writes in each of the last n frames, default 3) shown at no other address is made private write-watched memory in place of its views, so the GPU side learns what the title wrote from the kernel's dirty bit and the title takes no write faults there; put back to views when the title maps or unmaps any of its pages. Refused with `VICTORY_ZEROCOPY` and `VICTORY_INPLACE`. Off puts every run back. |
 | `VICTORY_WIDE_SPIN` | 0 | yes | Microseconds a wide wait spins awake before sleeping; 0 does not spin. |
 | `VICTORY_WIDE_WHOLE` | on (=0 turns off) | no | Copies a long unwatched range whole on several threads. |
+| `VICTORY_XMA_MMCSS` | off | no | The XMA decoding thread joins the multimedia scheduler's "Pro Audio" task (priority above ordinary threads even when every core is busy) while the switch is on; it leaves the task when it goes off. The thread is re-checked after every pass. |
 | `VICTORY_YIELD_EASE` | off | no | A thread that yields (`Sleep(0)`, `SwitchToThread`) over and over sleeps 1 ms instead after 48 in a row (live in the A/B since syscall1). |
 
 ## Added with the VIctory-NVIDIA port (2026-11-28, `feat/nv1-dlss-sr`)
@@ -380,7 +381,8 @@ translation of shaders.
 | `VICTORY_ASK_TOKENS` | off | flag |  |  |  | Lets a submission's write-watch asking stand beside another's, ground for preparing two submissions at once. |
 | `VICTORY_ASYNC_COMPUTE` | off | number |  | live |  | Runs the title's compute lists on a compute queue (stage 1 or 2; 2 needs submit line, relay). |
 | `VICTORY_ASYNC_SUBMIT` | on (via VICTORY_THIN default 1) | flag |  | live | diag | Prepares and sends submissions on a separate thread of ours instead of the title's thread. |
-| `VICTORY_AUDIO_CAPTURE` | off | path |  |  |  | Records what the title plays to a wav file through a child process loopback recorder. |
+| `VICTORY_AUDIO_CAPTURE` | off | path |  |  |  | Records what the title plays to a wav file through a child process loopback recorder (diagnostics build). Bounded by `VICTORY_AUDIO_CAPTURE_MAX_S`; `<file>.txt` beside it holds the recorder's counts (packets, discontinuities flagged by the system, stretches with nothing played, peak, samples at full scale); a path on the system drive is refused. |
+| `VICTORY_AUDIO_CAPTURE_MAX_S` | 1200 | number |  |  |  | Seconds of audio the recorder keeps in the wav (230 MB at the default); after that it only counts. |
 | `VICTORY_AUDIO_CAPTURE_OF` | n/a | number |  |  |  | Internal: process id the recorder child is told to record, set by the parent. |
 | `VICTORY_AUDIO_STATS` | off | number |  |  |  | Logs a line every n seconds with counts of what the XMA audio decoder did. |
 | `VICTORY_BAKE_EXACT` | on (=0 turns off) | flag |  |  |  | Makes the title's texture-bake draws see textures exactly as title memory holds them now. |
@@ -1034,6 +1036,7 @@ translation of shaders.
 | `VICTORY_ZEROCOPY_MB` | 512 | number |  |  |  | The most MiB of title memory the zero-copy classes hold in place at once. |
 | `VICTORY_ZEROCOPY_MIN_KB` | 64 | number |  |  |  | With VICTORY_ZEROCOPY=2: the least KiB of a title buffer of an upload heap to be placed. |
 | `VICTORY_ZEROCOPY_BUFFER_MB` | 64 | number |  |  |  | With VICTORY_ZEROCOPY=2: the most MiB of such a buffer. |
+| `VICTORY_XMA_MMCSS` | off | flag |  | live |  | The XMA decoding thread joins the multimedia scheduler's "Pro Audio" task, above ordinary threads when every core is busy. |
 | `VICTORY_XMA_PRIORITY` | highest | text |  |  |  | Audio decoder thread priority: normal, critical, anything else highest. |
 | `VICTORY_XOR_READBACK` | on (=0 turns off) | flag |  |  |  | (integ/validation-23) Lands the read-back of textures the title reads on the CPU in the XOR tile modes too. |
 | `VICTORY_XOR_UPLOAD` | on (=0 turns off) | flag |  |  |  | Uploads XOR-swizzled textures by the tile configuration; =0 refuses them. |

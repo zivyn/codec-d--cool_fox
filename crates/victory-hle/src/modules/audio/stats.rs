@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 pub const MIXER_BLOCK: Duration = Duration::from_micros(5_333);
 /// Decoding passes are asked for every 2 ms; this many apart is a stall.
 pub const PASS_STALL: Duration = Duration::from_millis(8);
+/// Takes of the title's mixer this far apart mean it woke late (a block is
+/// 5.3 ms): a block and a half. Longer than [`MIXER_IDLE`] is no sound.
+pub const MIXER_LATE: Duration = Duration::from_millis(8);
+/// A gap this long between takes is the audio being idle, not late.
+pub const MIXER_IDLE: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub struct Counters {
@@ -60,6 +65,14 @@ pub struct Counters {
     opus_packets: AtomicU64,
     opus_errors: AtomicU64,
     opus_pitched: AtomicU64,
+    underruns: AtomicU64,
+    underrun_us: AtomicU64,
+    underrun_max_us: AtomicU64,
+    drained: AtomicU64,
+    short_takes: AtomicU64,
+    mixer_ticks: AtomicU64,
+    mixer_late: AtomicU64,
+    mixer_gap_max_us: AtomicU64,
 }
 
 /// The counters of one window, plain.
@@ -104,9 +117,30 @@ pub struct Window {
     pub opus_packets: u64,
     pub opus_errors: u64,
     pub opus_pitched: u64,
+    pub underruns: u64,
+    pub underrun_us: u64,
+    pub underrun_max_us: u64,
+    pub drained: u64,
+    pub short_takes: u64,
+    pub mixer_ticks: u64,
+    pub mixer_late: u64,
+    pub mixer_gap_max_us: u64,
 }
 
 pub static COUNTERS: Counters = Counters::new();
+
+/// The counts that say whether the audio keeps real time, kept for the
+/// always-on line of the decoding thread (every 5 s while voices play,
+/// without `VICTORY_AUDIO_STATS`). It is a second copy of what
+/// [`COUNTERS`] counts of them, so that the two lines' windows never
+/// take from each other.
+pub static HEALTH: Counters = Counters::new();
+
+/// Counts into both [`COUNTERS`] and [`HEALTH`].
+pub fn both(count: impl Fn(&Counters)) {
+    count(&COUNTERS);
+    count(&HEALTH);
+}
 
 impl Counters {
     pub const fn new() -> Self {
@@ -152,7 +186,15 @@ impl Counters {
             convolve_gain_steps,
             opus_packets,
             opus_errors,
-            opus_pitched
+            opus_pitched,
+            underruns,
+            underrun_us,
+            underrun_max_us,
+            drained,
+            short_takes,
+            mixer_ticks,
+            mixer_late,
+            mixer_gap_max_us
         )
     }
 
@@ -280,6 +322,39 @@ impl Counters {
         self.pass_max_us.fetch_max(took.as_micros() as u64, Relaxed);
     }
 
+    /// A ring that ran dry: the block that refilled it came `late_us`
+    /// microseconds after the sound the title's last take left in it was
+    /// over (the time the voice had nothing to read).
+    pub fn underrun(&self, late_us: u64) {
+        self.underruns.fetch_add(1, Relaxed);
+        self.underrun_us.fetch_add(late_us, Relaxed);
+        self.underrun_max_us.fetch_max(late_us, Relaxed);
+    }
+
+    /// The title's take left a voice's ring empty while its input goes on:
+    /// the next block has to come before the title's next read.
+    pub fn drained(&self) {
+        self.drained.fetch_add(1, Relaxed);
+    }
+
+    /// The title took more blocks than there were in a ring.
+    pub fn short_take(&self) {
+        self.short_takes.fetch_add(1, Relaxed);
+    }
+
+    /// A take command of the title's mixer thread, `gap` after the last
+    /// one (`None` for the first, or after the audio was idle). The mixer
+    /// wakes every 5.3 ms.
+    pub fn mixer_tick(&self, gap: Option<Duration>) {
+        self.mixer_ticks.fetch_add(1, Relaxed);
+        if let Some(gap) = gap {
+            self.mixer_late
+                .fetch_add(u64::from(gap > MIXER_LATE), Relaxed);
+            self.mixer_gap_max_us
+                .fetch_max(gap.as_micros() as u64, Relaxed);
+        }
+    }
+
     /// The counts since the last call.
     pub fn take(&self) -> Window {
         let t = |c: &AtomicU64| c.swap(0, Relaxed);
@@ -323,7 +398,75 @@ impl Counters {
             opus_packets: t(&self.opus_packets),
             opus_errors: t(&self.opus_errors),
             opus_pitched: t(&self.opus_pitched),
+            underruns: t(&self.underruns),
+            underrun_us: t(&self.underrun_us),
+            underrun_max_us: t(&self.underrun_max_us),
+            drained: t(&self.drained),
+            short_takes: t(&self.short_takes),
+            mixer_ticks: t(&self.mixer_ticks),
+            mixer_late: t(&self.mixer_late),
+            mixer_gap_max_us: t(&self.mixer_gap_max_us),
         }
+    }
+}
+
+/// Blocks a ring holds that the title has not taken: `size` blocks, the
+/// write and read blocks, and whether the hardware may still write (a
+/// full ring is not writable, an empty one is).
+pub fn blocks_ready(size: u32, write: u32, read: u32, writable: bool) -> u32 {
+    let size = size.max(1);
+    if writable {
+        (write % size + size - read % size) % size
+    } else {
+        size
+    }
+}
+
+/// What the title's takes and our writes did to one voice's ring, as the
+/// time its sound lasts. The title's mixer takes `k` blocks of a voice every
+/// tick ([`MIXER_BLOCK`]); what a take leaves covers `left / k` more ticks,
+/// so the ring runs short at the tick after those, and the first block
+/// written after the take must come before that tick or the voice had
+/// nothing to read.
+#[derive(Default)]
+pub struct Playout {
+    empty_at: Option<Instant>,
+}
+
+/// What a take left of a ring.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Left {
+    /// The ring is empty and the input goes on: the next block has to
+    /// come before the title's next read.
+    pub drained: bool,
+    /// The title took more than the ring held.
+    pub short: bool,
+}
+
+impl Playout {
+    /// The title took `blocks` of the `ready` blocks of the ring.
+    pub fn taken(&mut self, now: Instant, ready: u32, blocks: u32) -> Left {
+        let left = ready.saturating_sub(blocks);
+        // Ticks the rest covers, taking `blocks` each; the next one is short.
+        let covered = left.checked_div(blocks).unwrap_or(0);
+        self.empty_at = Some(now + MIXER_BLOCK * (covered + 1));
+        Left {
+            drained: left == 0 && blocks > 0,
+            short: blocks > ready,
+        }
+    }
+
+    /// A block was written at `now`: how long the voice had nothing to
+    /// read before it, if it did. Only the first block after a take counts.
+    pub fn written(&mut self, now: Instant) -> Option<Duration> {
+        let empty = self.empty_at.take()?;
+        now.checked_duration_since(empty)
+            .filter(|late| !late.is_zero())
+    }
+
+    /// The voice's input ended: the ring is not refilled, so it is not late.
+    pub fn ended(&mut self) {
+        self.empty_at = None;
     }
 }
 
@@ -400,6 +543,14 @@ pub fn tick(since: &mut Instant, voices: usize) {
         opus_packets = w.opus_packets,
         opus_errors = w.opus_errors,
         opus_pitched = w.opus_pitched,
+        underruns = w.underruns,
+        underrun_ms = ms(w.underrun_us),
+        underrun_max_ms = ms(w.underrun_max_us),
+        drained = w.drained,
+        short_takes = w.short_takes,
+        mixer_ticks = w.mixer_ticks,
+        mixer_late = w.mixer_late,
+        mixer_gap_max_ms = ms(w.mixer_gap_max_us),
         "audio stats"
     );
 }
@@ -434,5 +585,93 @@ mod tests {
         assert_eq!((w.gap_max_us, w.pass_max_us), (20_000, 900));
         // Taking resets: the next window starts empty.
         assert_eq!(c.take(), Window::default());
+    }
+
+    #[test]
+    fn blocks_ready_counts_the_ring_as_the_hardware_leaves_it() {
+        // Writable: what lies between the read and the write block, wrapped.
+        assert_eq!(blocks_ready(8, 5, 2, true), 3);
+        assert_eq!(blocks_ready(8, 1, 6, true), 3);
+        assert_eq!(blocks_ready(8, 4, 4, true), 0);
+        // Not writable is full, whichever blocks are named.
+        assert_eq!(blocks_ready(8, 4, 4, false), 8);
+        // Blocks past the ring's end are taken modulo it, as the decoder does.
+        assert_eq!(blocks_ready(4, 6, 1, true), 1);
+        assert_eq!(blocks_ready(0, 0, 0, true), 0);
+    }
+
+    #[test]
+    fn a_ring_refilled_after_it_ran_dry_is_an_underrun_of_that_long() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        // 6 ready, the title takes 4: the 2 left do not cover a take of 4,
+        // so the next tick (5.3 ms) is short unless a block came first.
+        let mut p = Playout::default();
+        let left = p.taken(t0, 6, 4);
+        assert_eq!(
+            left,
+            Left {
+                drained: false,
+                short: false
+            }
+        );
+        assert_eq!(p.written(t0 + ms(3)), None);
+        // Only the first block after a take is judged.
+        assert_eq!(p.written(t0 + ms(30)), None);
+        // Refilled 9 ms after: late by what passed the tick.
+        p.taken(t0, 6, 4);
+        assert_eq!(p.written(t0 + ms(9)), Some(ms(9) - MIXER_BLOCK));
+        // 8 ready, 2 taken: 6 left cover three more takes of 2, so the ring
+        // is short at the fourth tick (21.3 ms) and 15 ms is in time.
+        p.taken(t0, 8, 2);
+        assert_eq!(p.written(t0 + ms(15)), None);
+        p.taken(t0, 8, 2);
+        assert_eq!(p.written(t0 + ms(25)), Some(ms(25) - MIXER_BLOCK * 4));
+        // A take that empties the ring is drained.
+        let left = p.taken(t0, 4, 4);
+        assert_eq!(
+            left,
+            Left {
+                drained: true,
+                short: false
+            }
+        );
+        assert_eq!(p.written(t0 + ms(7)), Some(ms(7) - MIXER_BLOCK));
+        // More than there was.
+        let left = p.taken(t0, 2, 4);
+        assert_eq!(
+            left,
+            Left {
+                drained: true,
+                short: true
+            }
+        );
+        // The input ended: nothing to refill, nothing late.
+        p.ended();
+        assert_eq!(p.written(t0 + ms(500)), None);
+        // A take of nothing is no drain.
+        assert!(!p.taken(t0, 0, 0).drained);
+    }
+
+    #[test]
+    fn the_mixer_is_late_after_a_gap_of_a_block_and_a_half() {
+        let c = Counters::new();
+        c.mixer_tick(None);
+        c.mixer_tick(Some(Duration::from_micros(5_400)));
+        c.mixer_tick(Some(Duration::from_millis(9)));
+        c.mixer_tick(Some(Duration::from_millis(21)));
+        let w = c.take();
+        assert_eq!((w.mixer_ticks, w.mixer_late), (4, 2));
+        assert_eq!(w.mixer_gap_max_us, 21_000);
+        c.underrun(1_500);
+        c.underrun(700);
+        c.drained();
+        c.short_take();
+        let w = c.take();
+        assert_eq!(
+            (w.underruns, w.underrun_us, w.underrun_max_us),
+            (2, 2_200, 1_500)
+        );
+        assert_eq!((w.drained, w.short_takes), (1, 1));
     }
 }

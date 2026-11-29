@@ -2106,8 +2106,14 @@ thread_local! {
 
 /// RED1: the share of the budget that is the line of the texture room for
 /// the textures a decoration bake reads, `VICTORY_BAKE_ROOM_PERCENT` (50 to
-/// 97, default 97: the line of a run without the fluid mode's 80; 0: the
-/// bake's pass has the same line as any other).
+/// 97; default 0: the bake's pass has the same line as any other; 97 is the
+/// line of a run without the fluid mode's 80).
+///
+/// Off by default since integ/validation-35b: the 97 let the card run past
+/// its budget (2,619 Streamline "out of VRAM (39)" warnings against 0, the
+/// frame generation's inputs failing, p99 +38 %, REG1), and the texture
+/// resolution fix alone cures the red jumpsuit (TR-1a/1b), so the best
+/// measured option is the default. Kept for the A/B.
 ///
 /// A decoration bake (the title's one-shot draws of posters, tints and
 /// tattoos into textures of its own) samples the textures it picks by
@@ -2125,7 +2131,7 @@ fn bake_percent() -> u64 {
         std::env::var("VICTORY_BAKE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(97, |percent| if percent == 0 { 0 } else { percent.clamp(50, 97) })
+            .map_or(0, |percent| if percent == 0 { 0 } else { percent.clamp(50, 97) })
     })
 }
 

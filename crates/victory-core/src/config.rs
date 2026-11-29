@@ -36,7 +36,8 @@ pub struct Layout {
     pub home: PathBuf,
     /// Streamline's and NGX's own log and data files.
     pub logs: PathBuf,
-    /// Pictures of the screen (reserved: this build has no screenshot service).
+    /// Reserved, and empty: the screenshot service (F12, `XAppCaptureTakeScreenshot`) saves in the `screenshots` folder beside
+    /// the title's storage, so under `data` (`Title::screenshots`), which is on the game's drive as well.
     pub screenshots: PathBuf,
     /// The program's own temporary files (`TEMP` and `TMP` of the process).
     pub temp: PathBuf,

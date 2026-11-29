@@ -153,6 +153,8 @@ mod place;
 #[cfg(windows)]
 mod crit;
 #[cfg(windows)]
+mod drvcall;
+#[cfg(windows)]
 mod readprobe;
 #[cfg(windows)]
 mod watch;

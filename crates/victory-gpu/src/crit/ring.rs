@@ -371,6 +371,7 @@ impl Trace {
             out.push(line);
         }
         out.extend(s.phases_line());
+        out.extend(crate::drvcall::line(s.frames));
         let ranking = path::rank(&self.paths);
         self.paths.clear();
         out.extend(ranking.line());

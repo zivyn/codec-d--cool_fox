@@ -837,16 +837,21 @@ fn record(
             READS[0].fetch_add(reads.len() as u64, Ordering::Relaxed);
             READS[1].fetch_add(copies.len() as u64, Ordering::Relaxed);
             READS[2].fetch_add(copies.iter().map(|c| c.1).sum::<u64>() - reads.iter().map(|r| r.3).sum::<u64>(), Ordering::Relaxed);
+            crate::drvcall::count(crate::drvcall::K::CopyBuffer, copies.len() as u64);
             for (first, len) in copies {
                 let (buffer, offset, at, _) = reads[first];
                 list.CopyBufferRegion(between, at, buffer, offset, len);
             }
         } else {
+            crate::drvcall::count(crate::drvcall::K::CopyBuffer, reads.len() as u64);
             for &(buffer, offset, at, len) in reads {
                 list.CopyBufferRegion(between, at, buffer, offset, len);
             }
         }
         list.ResourceBarrier(&barriers);
+        crate::drvcall::count(crate::drvcall::K::CopyBuffer, writes.len() as u64);
+        crate::drvcall::count(crate::drvcall::K::BarrierCall, 2 + u64::from(!done.is_empty()));
+        crate::drvcall::count(crate::drvcall::K::Barrier, (1 + barriers.len() + done.len()) as u64);
         for &(buffer, offset, at, len) in writes {
             list.CopyBufferRegion(buffer, offset, between, at, len);
         }
@@ -859,8 +864,7 @@ fn record(
 /// Whether copies that continue each other, in the buffer and in the one
 /// between, are one copy (`VICTORY_STEP_MERGE=1`, off by default).
 fn merge_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STEP_MERGE").is_some_and(|v| v == "1"))
+    crate::ab::live_flag!("VICTORY_STEP_MERGE")
 }
 
 /// Since the last frame line: the copies recorded as planned, and as joined.

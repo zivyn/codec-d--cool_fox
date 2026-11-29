@@ -95,7 +95,10 @@ impl Host {
         }
         CARD_IDLE.store(false, Ordering::Relaxed);
         // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
+        let _ = unsafe {
+            let _called = crate::drvcall::time(crate::drvcall::K::Signal);
+            self.queue.Signal(&clock.fence, state.0)
+        };
         if let Some((since, worked_then)) = state.1.take() {
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
@@ -280,8 +283,12 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     #[cfg(feature = "diagnostics")]
                     let mut lap = std::time::Instant::now();
+                    let alloc = crate::drvcall::time(crate::drvcall::K::AllocReset);
                     allocator.Reset()?;
+                    drop(alloc);
+                    let reset = crate::drvcall::time(crate::drvcall::K::ListReset);
                     list.Reset(allocator, None)?;
+                    drop(reset);
                     #[cfg(feature = "diagnostics")]
                     sync_lap(0, &mut lap);
                     self.pass_stamp(list, stamps, 0);
@@ -324,6 +331,8 @@ impl Host {
                         }
                     }
                     if !sent.is_empty() {
+                        crate::drvcall::count(crate::drvcall::K::BarrierCall, 1);
+                        crate::drvcall::count(crate::drvcall::K::Barrier, sent.len() as u64);
                         list.ResourceBarrier(&sent);
                     }
                     self.pass_stamp(list, stamps, 1);
@@ -368,7 +377,10 @@ impl Host {
                     self.pass_stamp(list, stamps, 2);
                     #[cfg(feature = "diagnostics")]
                     sync_lap(1, &mut lap);
-                    list.Close()?;
+                    {
+                        let _close = crate::drvcall::time(crate::drvcall::K::Close);
+                        list.Close()?;
+                    }
                     #[cfg(feature = "diagnostics")]
                     sync_lap(2, &mut lap);
                     // Behind the copy of the sends over the bus, if it is
@@ -383,7 +395,11 @@ impl Host {
                     if let Some(own) = &own {
                         own.wait(queue)?;
                     }
-                    queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    {
+                        crate::drvcall::count(crate::drvcall::K::ExecuteLists, 1);
+                        let _called = crate::drvcall::time(crate::drvcall::K::Execute);
+                        queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         sync_lap(3, &mut lap);
@@ -477,8 +493,12 @@ impl Host {
             // compare's own root signature.
             let recorded = unsafe {
                 (|| -> windows::core::Result<ID3D12CommandList> {
+                    let alloc = crate::drvcall::time(crate::drvcall::K::AllocReset);
                     allocator.Reset()?;
+                    drop(alloc);
+                    let reset = crate::drvcall::time(crate::drvcall::K::ListReset);
                     list.Reset(allocator, None)?;
+                    drop(reset);
                     crate::host::ours::drain(crate::host::ours::Site::Compare);
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -506,7 +526,10 @@ impl Host {
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     self.pass_stamp(list, stamps, 4);
-                    list.Close()?;
+                    {
+                        let _close = crate::drvcall::time(crate::drvcall::K::Close);
+                        list.Close()?;
+                    }
                     list.cast()
                 })()
             };

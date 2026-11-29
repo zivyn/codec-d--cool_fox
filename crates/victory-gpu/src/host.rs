@@ -3906,6 +3906,7 @@ pub(crate) mod precise;
 mod prefetch;
 mod front;
 mod front2;
+mod folded;
 mod plan;
 pub(crate) mod relax;
 mod scratch;
@@ -4408,8 +4409,12 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
-        // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        let closed = {
+            let _close = crate::drvcall::time(crate::drvcall::K::Close);
+            // SAFETY: our list.
+            unsafe { self.list.Close() }
+        };
+        if let Err(e) = closed {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -4469,9 +4474,12 @@ impl HostList {
         }
         // SAFETY: the list is not executing.
         let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+            let alloc = crate::drvcall::time(crate::drvcall::K::AllocReset);
+            self.allocator.Reset().and_then(|()| {
+                drop(alloc);
+                let _reset = crate::drvcall::time(crate::drvcall::K::ListReset);
+                self.list.Reset(&self.allocator, None)
+            })
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -4848,11 +4856,21 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        crate::drvcall::count(crate::drvcall::K::Prelude, 1);
+        crate::drvcall::count(
+            crate::drvcall::K::BarrierCall,
+            u64::from(!to_copy.is_empty()) + u64::from(!barriers.is_empty()),
+        );
+        crate::drvcall::count(crate::drvcall::K::Barrier, (to_copy.len() + barriers.len()) as u64);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
+            let alloc = crate::drvcall::time(crate::drvcall::K::AllocReset);
             allocator.Reset().and_then(|()| {
+                drop(alloc);
+                let reset = crate::drvcall::time(crate::drvcall::K::ListReset);
                 list.Reset(allocator, None)?;
+                drop(reset);
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
@@ -4862,6 +4880,7 @@ impl HostList {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
+                let _close = crate::drvcall::time(crate::drvcall::K::Close);
                 list.Close()
             })
         };

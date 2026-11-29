@@ -1,0 +1,790 @@
+//! TEXIDX2: textures picked by index whose title memory is written after their upload are told of at once
+//! (`VICTORY_TEX_WATCH`).
+//!
+//! The title rewrites resident texture memory in place, and nothing tells us: the texture's staging buffer is filled
+//! without asking the write watch or the guards (`VICTORY_TEXTURE_ONCE`), so the only look at it afterwards is the
+//! fingerprint of the pass (`draw.rs`, `RECHECK_FRAMES`: five looks, then none), and until a look finds the change the
+//! card samples the old bytes (TEXIDX1: about 25,000 such findings a run, 70 % of them 40 to 400 frames after the
+//! upload, and a write after the fifth look is never found).
+//!
+//! Here a slot whose texture was found as it was at a look is armed: its memory is asked about once through
+//! [`crate::watch::writes`] (which guards view memory, every view of the pages with it, or reads the kernel's written
+//! pages of private memory) and its blocks are watched ([`crate::watch::texblocks`]). From then on the guards and the
+//! journal do the telling:
+//! - a write through ANY view of the pages faults once, opens the block at all its views and takes its bit
+//!   (`watch::open`, `unpublish`), which touches the watched block; an asking that notes a page written touches it too;
+//! - each frame the pass takes the touched blocks ([`poll`]), finds the slots that lie there and asks the journal again
+//!   (`writes`, which also guards the block anew: the one re-arm of a frame); a page noted after the last asking means
+//!   the slot is due again at once, and its upload (which compares the digest of the whole memory with the host copy's,
+//!   `texture::unchanged`) brings it up to date in that same pass;
+//! - private memory has no fault to tell: its slots are asked about in turns, [`KERNEL_PER_PASS`] a frame.
+//!
+//! What costs: a write to an armed block faults on a title thread, once for each re-arm. So a slot is armed at its
+//! first clean look, not at its upload (a texture streamed once and never touched has paid one ask and no fault), at
+//! most [`ARMS_PER_PASS`] arms and [`ASKS_PER_PASS`] asks a frame, and a slot found written again and again in a row is
+//! parked (not asked, so not guarded again) for 8, 16, 32 then 64 frames: the fingerprint's looks still run for it.
+//! Everything is counted ([`line`]).
+//!
+//! `VICTORY_TEX_WATCH`: 0 or unset off; 1 every watched texture; 2 view memory only for slots found changed late (the
+//! rest only where the kernel keeps written pages, no fault at all). `VICTORY_TEX_WATCH_PARK=0` never parks.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+
+/// The unit watched: a block of 64 KiB.
+const BLOCK: usize = crate::watch::PAGE;
+/// Slots armed in one pass at most (each costs an asking, and guards the blocks of view memory).
+const ARMS_PER_PASS: u32 = 128;
+/// Askings of one pass at most (each re-guards the blocks it finds written).
+const ASKS_PER_PASS: usize = 512;
+/// Slots on private memory asked about in one pass.
+const KERNEL_PER_PASS: usize = 64;
+/// Slots armed at most.
+const MOST_ARMED: usize = 1 << 17;
+/// Events in a row (each within a few frames of the one before) from which a slot is parked.
+const HOT_STREAK: u8 = 4;
+/// Frames of the first parking; doubled for each event in a row after it, to eight times.
+const PARK_FRAMES: u64 = 8;
+/// `Armed::asked` while the first asking is made.
+const ARMING: u64 = u64::MAX;
+
+/// The mode (see the module).
+pub(crate) fn level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(
+        || match std::env::var("VICTORY_TEX_WATCH").as_deref().map(str::trim) {
+            Ok("1" | "on" | "all") => 1,
+            Ok("2" | "hot") => 2,
+            _ => 0,
+        },
+    )
+}
+
+fn parking() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_WATCH_PARK").is_none_or(|v| v != "0"))
+}
+
+/// What the pass knows of an armed slot.
+#[derive(Clone, Copy, Debug)]
+struct Armed {
+    at: u64,
+    len: u64,
+    /// The asking number that holds everything the journal knew of its pages when it was last asked.
+    asked: u64,
+    /// View memory is guarded for it (level 1, or found changed late).
+    guard: bool,
+    /// Private memory: asked about in turns, no fault tells.
+    kernel: bool,
+    /// Events in a row, the frame of the last, and the frames it is parked for.
+    streak: u8,
+    last_event: u64,
+    park_len: u64,
+    park_until: u64,
+}
+
+#[derive(Default)]
+struct State {
+    slots: HashMap<u32, Armed>,
+    /// Block number -> the slots that lie in it.
+    by_block: HashMap<usize, Vec<u32>>,
+    /// Slots touched and not resolved yet (parked, over the pass's askings, or still being armed).
+    pending: Vec<u32>,
+    /// Slots on private memory, in the order they were armed, and where the turns are.
+    kernel: Vec<u32>,
+    cursor: usize,
+    /// The frame of the pass and what it armed.
+    frame: u64,
+    arms: u32,
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+
+fn lock() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+mod count {
+    pub(super) const ARMED: usize = 0;
+    pub(super) const LATER: usize = 1;
+    pub(super) const NOT: usize = 2;
+    pub(super) const REFUSED: usize = 3;
+    pub(super) const TOUCHED: usize = 4;
+    pub(super) const ASKS: usize = 5;
+    pub(super) const FOUND: usize = 6;
+    pub(super) const IDLE: usize = 7;
+    pub(super) const KERNEL: usize = 8;
+    pub(super) const PARKED: usize = 9;
+    pub(super) const HELD: usize = 10;
+    pub(super) const LOST: usize = 11;
+    pub(super) const POLL_NS: usize = 12;
+    pub(super) const POLLS: usize = 13;
+    pub(super) const ARM_NS: usize = 14;
+    pub(super) const N: usize = 15;
+}
+
+/// Counters since the start (see [`line`]).
+static COUNTS: [AtomicU64; count::N] = [const { AtomicU64::new(0) }; count::N];
+
+fn tally(what: usize, n: u64) {
+    COUNTS[what].fetch_add(n, Relaxed);
+}
+
+/// What [`arm`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arm {
+    /// The slot is watched (now, or it was).
+    Armed,
+    /// It cannot be, or not at this level: its looks go on as before.
+    Not,
+    /// The pass has armed enough slots: look again soon.
+    Later,
+}
+
+/// The blocks of `[at, at + len)`.
+fn blocks_of(at: u64, len: u64) -> std::ops::Range<usize> {
+    at as usize / BLOCK..(at as usize).saturating_add(len as usize).div_ceil(BLOCK)
+}
+
+/// Forgets slot `index`; the blocks nothing else lies in are not watched any more.
+fn remove_locked(st: &mut State, index: u32) {
+    let Some(old) = st.slots.remove(&index) else {
+        return;
+    };
+    for block in blocks_of(old.at, old.len) {
+        if let Some(slots) = st.by_block.get_mut(&block) {
+            slots.retain(|&slot| slot != index);
+            if slots.is_empty() {
+                st.by_block.remove(&block);
+                crate::watch::texblocks::unwatch(block);
+            }
+        }
+    }
+    if old.kernel
+        && let Some(at) = st.kernel.iter().position(|&slot| slot == index)
+    {
+        st.kernel.remove(at);
+        if at < st.cursor {
+            st.cursor -= 1;
+        }
+    }
+    st.pending.retain(|&slot| slot != index);
+}
+
+/// Slot `index`'s texture, whole, was found as it was at a look of the pass at `frame`: from now on a write to its memory
+/// is told ([`poll`]). `at` and `len` are its memory. Not for a slot already armed on the same memory.
+pub(crate) fn arm(index: u32, at: u64, len: u64, frame: u64) -> Arm {
+    let level = level();
+    if level == 0 || len == 0 {
+        return Arm::Not;
+    }
+    let began = std::time::Instant::now();
+    let hot = crate::draw::changed::was_late(index);
+    let guard = level == 1 || hot;
+    {
+        let mut st = lock();
+        if st.frame != frame {
+            (st.frame, st.arms) = (frame, 0);
+        }
+        if let Some(old) = st.slots.get(&index) {
+            if old.at == at && old.len == len && (old.guard || !guard) {
+                return Arm::Armed;
+            }
+        }
+        if st.arms >= ARMS_PER_PASS {
+            tally(count::LATER, 1);
+            return Arm::Later;
+        }
+        if st.slots.len() >= MOST_ARMED && !st.slots.contains_key(&index) {
+            tally(count::REFUSED, 1);
+            return Arm::Not;
+        }
+        st.arms += 1;
+        // (An older entry of the slot, at other memory or unguarded, goes.)
+        remove_locked(&mut st, index);
+        // The blocks are watched before the asking: a write after it touches them.
+        let blocks = blocks_of(at, len);
+        crate::watch::texblocks::watch(blocks.start, blocks.end);
+        for block in blocks {
+            st.by_block.entry(block).or_default().push(index);
+        }
+        st.slots.insert(
+            index,
+            Armed {
+                at,
+                len,
+                asked: ARMING,
+                guard,
+                kernel: false,
+                streak: 0,
+                last_event: 0,
+                park_len: 0,
+                park_until: 0,
+            },
+        );
+    }
+    let (start, end) = (at as usize, (at + len) as usize);
+    // The kernel's written pages first (private memory, and memory that is write-watched as it is allocated): no
+    // fault ever. What it does not keep is view memory, guarded if the level says so.
+    let answer = crate::watch::writes(start, end, false)
+        .map(|a| (true, a))
+        .or_else(|| {
+            if guard {
+                crate::watch::writes(start, end, true).map(|a| (false, a))
+            } else {
+                None
+            }
+        });
+    tally(count::ARM_NS, began.elapsed().as_nanos() as u64);
+    let mut st = lock();
+    let st = &mut *st;
+    match answer {
+        Some((kernel, (now, pages))) => {
+            let held = pages.iter().map(|&(_, w)| w).max().unwrap_or(0).max(now);
+            if let Some(a) = st
+                .slots
+                .get_mut(&index)
+                .filter(|a| a.at == at && a.asked == ARMING)
+            {
+                (a.asked, a.kernel) = (held, kernel);
+                if kernel {
+                    st.kernel.push(index);
+                }
+            }
+            tally(count::ARMED, 1);
+            Arm::Armed
+        }
+        None => {
+            remove_locked(st, index);
+            tally(count::NOT, 1);
+            Arm::Not
+        }
+    }
+}
+
+/// Slot `index` is not watched any more (its memory went, or the title made it another texture's).
+pub(crate) fn disarm(index: u32) {
+    if level() == 0 {
+        return;
+    }
+    remove_locked(&mut lock(), index);
+}
+
+/// What the journal says of a slot's pages, as [`resolve`] needs it: asked about `[start, end)` (guarding, or not), the
+/// asking's number and the pages it lists with the asking that last found each written. A test says it with a
+/// journal of its own.
+type Ask<'a> = dyn FnMut(usize, usize, bool) -> Option<(u64, Vec<(usize, u64)>)> + 'a;
+
+/// The slots whose texture memory was written since they were armed or last found written, at the pass of `frame`: due
+/// at once. Takes the blocks touched since the last pass (and the next few slots on private memory) and asks the journal
+/// about the slots that lie there.
+pub(crate) fn poll(frame: u64) -> Vec<u32> {
+    if level() == 0 {
+        return Vec::new();
+    }
+    resolve(frame, &mut |start, end, guard| {
+        crate::watch::writes(start, end, guard)
+    })
+}
+
+fn resolve(frame: u64, ask: &mut Ask<'_>) -> Vec<u32> {
+    let began = std::time::Instant::now();
+    let blocks = crate::watch::texblocks::take_touched();
+    let mut work: Vec<(u32, Armed)> = Vec::new();
+    {
+        let mut st = lock();
+        if st.frame != frame {
+            (st.frame, st.arms) = (frame, 0);
+        }
+        let mut cand: Vec<u32> = std::mem::take(&mut st.pending);
+        for block in &blocks {
+            if let Some(slots) = st.by_block.get(block) {
+                tally(count::TOUCHED, 1);
+                cand.extend(slots.iter().copied());
+            }
+        }
+        let n = st.kernel.len();
+        if n > 0 {
+            let take = n.min(KERNEL_PER_PASS);
+            let cursor = st.cursor;
+            cand.extend((0..take).map(|k| st.kernel[(cursor + k) % n]));
+            st.cursor = (cursor + take) % n;
+        }
+        cand.sort_unstable();
+        cand.dedup();
+        let mut pending = Vec::new();
+        for slot in cand {
+            let Some(&a) = st.slots.get(&slot) else {
+                continue;
+            };
+            if a.asked == ARMING || a.park_until > frame || work.len() >= ASKS_PER_PASS {
+                tally(count::HELD, 1);
+                pending.push(slot);
+                continue;
+            }
+            work.push((slot, a));
+        }
+        st.pending = pending;
+    }
+    if work.is_empty() {
+        tally(count::POLLS, 1);
+        tally(count::POLL_NS, began.elapsed().as_nanos() as u64);
+        return Vec::new();
+    }
+    // The askings are made with no lock of ours held (they take the guards' and the journal's).
+    let answers: Vec<(u32, Armed, Option<(u64, bool)>)> = work
+        .into_iter()
+        .map(|(slot, a)| {
+            tally(count::ASKS, 1);
+            if a.kernel {
+                tally(count::KERNEL, 1);
+            }
+            let answer = ask(a.at as usize, (a.at + a.len) as usize, a.guard && !a.kernel).map(
+                |(now, pages)| {
+                    let changed = pages.iter().any(|&(_, w)| w > a.asked);
+                    (
+                        pages.iter().map(|&(_, w)| w).max().unwrap_or(0).max(now),
+                        changed,
+                    )
+                },
+            );
+            (slot, a, answer)
+        })
+        .collect();
+    let mut found = Vec::new();
+    let mut st = lock();
+    for (slot, was, answer) in answers {
+        match answer {
+            None => {
+                tally(count::LOST, 1);
+                remove_locked(&mut st, slot);
+            }
+            Some((held, changed)) => {
+                let Some(a) = st.slots.get_mut(&slot) else {
+                    continue;
+                };
+                a.asked = a.asked.max(held);
+                if !changed {
+                    tally(count::IDLE, 1);
+                    continue;
+                }
+                tally(count::FOUND, 1);
+                found.push(slot);
+                // Written again and again: the next asking (which guards the block again, and faults the title's next
+                // write) waits.
+                if frame.saturating_sub(was.last_event) <= 2 + was.park_len {
+                    a.streak = a.streak.saturating_add(1);
+                } else {
+                    (a.streak, a.park_len) = (1, 0);
+                }
+                a.last_event = frame;
+                if parking() && a.streak >= HOT_STREAK {
+                    a.park_len = PARK_FRAMES << (a.streak - HOT_STREAK).min(3);
+                    a.park_until = frame + a.park_len;
+                    tally(count::PARKED, 1);
+                }
+            }
+        }
+    }
+    tally(count::POLLS, 1);
+    tally(count::POLL_NS, began.elapsed().as_nanos() as u64);
+    found
+}
+
+/// The line of the memory report: what is armed, what the watch found and what it cost.
+pub(crate) fn line() -> String {
+    let c: Vec<u64> = COUNTS.iter().map(|c| c.load(Relaxed)).collect();
+    let (slots, kernel, blocks) = {
+        let st = lock();
+        (st.slots.len(), st.kernel.len(), st.by_block.len())
+    };
+    let [opened, noted] = crate::watch::texblocks::seen();
+    format!(
+        "VICTORY_TEX_WATCH={}: {slots} slots armed ({kernel} on private memory, {blocks} blocks), since the start {} armed ({} \
+         left for the next pass at {ARMS_PER_PASS} a pass, {} not watchable now, {} over the limit); {opened} watched blocks \
+         opened by a write (the faults of the title's threads, at most) and {noted} noted written; {} blocks touched under \
+         slots, {} askings ({} of private memory, {ASKS_PER_PASS} at most a pass), {} slots found written (due at once), \
+         {} askings that found nothing new, {} found written again and again and parked, {} held for a later pass, {} lost \
+         (no longer watchable); {} passes, {:.3} ms each, arming {:.3} ms in all",
+        level(),
+        c[count::ARMED],
+        c[count::LATER],
+        c[count::NOT],
+        c[count::REFUSED],
+        c[count::TOUCHED],
+        c[count::ASKS],
+        c[count::KERNEL],
+        c[count::FOUND],
+        c[count::IDLE],
+        c[count::PARKED],
+        c[count::HELD],
+        c[count::LOST],
+        c[count::POLLS],
+        c[count::POLL_NS] as f64 / 1e6 / c[count::POLLS].max(1) as f64,
+        c[count::ARM_NS] as f64 / 1e6,
+    )
+}
+
+/// Serializes the tests that arm slots: the state is the process's.
+#[cfg(test)]
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// A journal of our own: pages written with the number of the asking that found them.
+    struct Fake {
+        written: BTreeMap<usize, u64>,
+        next: u64,
+    }
+
+    impl Fake {
+        fn ask(&mut self, start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+            self.next += 1;
+            let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+            Some((
+                self.next,
+                self.written
+                    .range(first..last)
+                    .map(|(&p, &w)| (p, w))
+                    .collect(),
+            ))
+        }
+
+        /// The title wrote the page of `at`: an asking after the write notes it.
+        fn write(&mut self, at: usize) {
+            self.next += 1;
+            self.written.insert(at / BLOCK, self.next);
+        }
+    }
+
+    /// Memory far from anything else a test uses, a block each.
+    const BASE: usize = 0x7d00_0000_0000;
+
+    /// Arms slot `index` on `[at, at + len)` as the journal `fake` knows it, without the real journal (the level is
+    /// whatever the process has: the state is filled by hand).
+    fn arm_by_hand(index: u32, at: usize, len: usize, kernel: bool, fake: &mut Fake) {
+        let asked = fake
+            .ask(at, at + len)
+            .map(|(now, pages)| pages.iter().map(|p| p.1).max().unwrap_or(0).max(now));
+        let mut st = lock();
+        remove_locked(&mut st, index);
+        let blocks = blocks_of(at as u64, len as u64);
+        crate::watch::texblocks::watch(blocks.start, blocks.end);
+        for block in blocks {
+            st.by_block.entry(block).or_default().push(index);
+        }
+        st.slots.insert(
+            index,
+            Armed {
+                at: at as u64,
+                len: len as u64,
+                asked: asked.unwrap(),
+                guard: true,
+                kernel,
+                streak: 0,
+                last_event: 0,
+                park_len: 0,
+                park_until: 0,
+            },
+        );
+        if kernel {
+            st.kernel.push(index);
+        }
+    }
+
+    fn poll_by(frame: u64, fake: &mut Fake) -> Vec<u32> {
+        resolve(frame, &mut |s, e, _| fake.ask(s, e))
+    }
+
+    /// The faults of the guards touch the block (`texblocks::touched`, from `unpublish`).
+    fn touch(at: usize) {
+        crate::watch::texblocks::touched(at / BLOCK, true);
+    }
+
+    #[test]
+    fn a_write_after_the_arming_makes_the_slot_due_in_the_next_pass_and_not_twice() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fake = Fake {
+            written: BTreeMap::new(),
+            next: 10,
+        };
+        let (a, b) = (0xfee0_0001, 0xfee0_0002);
+        let (at_a, at_b) = (BASE + 0x10 * BLOCK, BASE + 0x20 * BLOCK);
+        arm_by_hand(a, at_a, 3 * BLOCK + 100, false, &mut fake);
+        arm_by_hand(b, at_b, 2 * BLOCK, false, &mut fake);
+        assert!(poll_by(1, &mut fake).is_empty(), "nothing was written");
+        // The title writes the last block of a (through any of its views: the guards touch the block at the one
+        // that is armed) and nothing of b.
+        fake.write(at_a + 3 * BLOCK + 8);
+        touch(at_a + 3 * BLOCK + 8);
+        assert_eq!(poll_by(2, &mut fake), [a], "due in the next pass");
+        assert!(poll_by(3, &mut fake).is_empty(), "once");
+        // Written again: found again.
+        fake.write(at_a);
+        touch(at_a);
+        assert_eq!(poll_by(4, &mut fake), [a]);
+        // A touch with nothing written (a remapping that changed no bytes) finds nothing and is counted idle.
+        touch(at_b);
+        assert!(poll_by(5, &mut fake).is_empty());
+        remove_locked(&mut lock(), a);
+        remove_locked(&mut lock(), b);
+    }
+
+    #[test]
+    fn a_write_to_a_slot_on_private_memory_is_found_by_the_turns_with_no_touch() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fake = Fake {
+            written: BTreeMap::new(),
+            next: 10,
+        };
+        let slots: Vec<u32> = (0..3).map(|k| 0xfee0_0100 + k).collect();
+        for (k, &slot) in slots.iter().enumerate() {
+            arm_by_hand(slot, BASE + (0x100 + 4 * k) * BLOCK, BLOCK, true, &mut fake);
+        }
+        fake.write(BASE + 0x108 * BLOCK + 5);
+        assert_eq!(poll_by(1, &mut fake), [slots[2]]);
+        assert!(poll_by(2, &mut fake).is_empty());
+        for slot in slots {
+            remove_locked(&mut lock(), slot);
+        }
+    }
+
+    #[test]
+    fn a_slot_written_every_frame_is_parked_and_asked_less_and_found_when_the_parking_ends() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fake = Fake {
+            written: BTreeMap::new(),
+            next: 10,
+        };
+        let slot = 0xfee0_0200;
+        let at = BASE + 0x200 * BLOCK;
+        arm_by_hand(slot, at, BLOCK, false, &mut fake);
+        let asks_before = COUNTS[count::ASKS].load(Relaxed);
+        let mut found_at = Vec::new();
+        for frame in 1..=40u64 {
+            fake.write(at);
+            touch(at);
+            if !poll_by(frame, &mut fake).is_empty() {
+                found_at.push(frame);
+            }
+        }
+        let asked = COUNTS[count::ASKS].load(Relaxed) - asks_before;
+        // Found at every frame until the streak parks it, then once when each parking ends: far fewer askings
+        // (and re-guards, and faults) than the 40 frames.
+        assert!(parking(), "VICTORY_TEX_WATCH_PARK=0 is not for the tests");
+        assert_eq!(&found_at[..HOT_STREAK as usize], &[1, 2, 3, 4]);
+        assert!(asked < 20, "{asked} askings in 40 frames: {found_at:?}");
+        assert!(
+            found_at.len() >= 6,
+            "found again after each parking: {found_at:?}"
+        );
+        // The slot is not forgotten: a write after the last parking is found at once.
+        let frame = 200;
+        fake.write(at);
+        touch(at);
+        assert_eq!(poll_by(frame, &mut fake), [slot]);
+        remove_locked(&mut lock(), slot);
+    }
+
+    #[test]
+    fn the_pass_asks_about_at_most_its_share_and_keeps_the_rest_for_the_next() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fake = Fake {
+            written: BTreeMap::new(),
+            next: 10,
+        };
+        let n = ASKS_PER_PASS + 40;
+        let slots: Vec<u32> = (0..n as u32).map(|k| 0xfee1_0000 + k).collect();
+        for (k, &slot) in slots.iter().enumerate() {
+            arm_by_hand(slot, BASE + (0x1000 + k) * BLOCK, BLOCK, false, &mut fake);
+        }
+        for k in 0..n {
+            let at = BASE + (0x1000 + k) * BLOCK;
+            fake.write(at);
+            touch(at);
+        }
+        let first = poll_by(1, &mut fake);
+        assert_eq!(
+            first.len(),
+            ASKS_PER_PASS,
+            "no more than the pass's share is asked about"
+        );
+        let second = poll_by(2, &mut fake);
+        assert_eq!(second.len(), 40, "the rest comes in the next pass");
+        let mut all: Vec<u32> = first.into_iter().chain(second).collect();
+        all.sort_unstable();
+        assert_eq!(all, slots, "no slot is lost");
+        for slot in slots {
+            remove_locked(&mut lock(), slot);
+        }
+    }
+
+    #[test]
+    fn a_slot_armed_again_at_other_memory_forgets_the_old_blocks() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fake = Fake {
+            written: BTreeMap::new(),
+            next: 10,
+        };
+        let slot = 0xfee0_0300;
+        let (old, new) = (BASE + 0x300 * BLOCK, BASE + 0x340 * BLOCK);
+        arm_by_hand(slot, old, BLOCK, false, &mut fake);
+        arm_by_hand(slot, new, BLOCK, false, &mut fake);
+        fake.write(old);
+        touch(old);
+        assert!(
+            poll_by(1, &mut fake).is_empty(),
+            "the old memory is nothing of the slot's"
+        );
+        fake.write(new);
+        touch(new);
+        assert_eq!(poll_by(2, &mut fake), [slot]);
+        disarm(slot);
+        let mut st = lock();
+        remove_locked(&mut st, slot);
+        assert!(!st.slots.contains_key(&slot));
+        assert!(
+            !st.by_block.contains_key(&(old / BLOCK)) && !st.by_block.contains_key(&(new / BLOCK))
+        );
+    }
+}
+
+/// With the real journal, view memory and the title's handler: a texture written through the address it is armed at, and
+/// through another view of the same pages, is found by the next pass; the faults are counted.
+#[cfg(test)]
+mod views {
+    use super::*;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+        PAGE_READWRITE, UnmapViewOfFile,
+    };
+
+    /// A pagefile section mapped twice, both views known to the guards as views of the same pages: the section, and
+    /// the two addresses.
+    fn two_views(bytes: usize) -> (usize, usize, usize) {
+        // SAFETY: a fresh pagefile section, mapped twice; the caller closes the handle after unmapping the views.
+        unsafe {
+            let _map = crate::watch::title_memory_remapping();
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                bytes as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let one = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
+            let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
+            assert!(one != 0 && two != 0);
+            crate::inplace::title_memory_view(one, bytes, section as usize, 0);
+            crate::inplace::title_memory_view(two, bytes, section as usize, 0);
+            (section as usize, one, two)
+        }
+    }
+
+    fn drop_views(section: usize, views: &[usize], bytes: usize) {
+        for &view in views {
+            crate::watch::title_memory_remapped(view, bytes);
+            // SAFETY: a view `two_views` mapped.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view as *mut _,
+                })
+            };
+        }
+        // SAFETY: the section's last reference.
+        unsafe { CloseHandle(section as *mut std::ffi::c_void) };
+    }
+
+    /// The test arms a slot by hand with the real asking, as `arm` does when its level is on.
+    fn arm_here(index: u32, at: usize, len: usize) {
+        let blocks = blocks_of(at as u64, len as u64);
+        crate::watch::texblocks::watch(blocks.start, blocks.end);
+        let (now, pages) =
+            crate::watch::writes(at, at + len, true).expect("view memory is guarded");
+        let mut st = lock();
+        remove_locked(&mut st, index);
+        for block in blocks {
+            st.by_block.entry(block).or_default().push(index);
+        }
+        let asked = pages.iter().map(|p| p.1).max().unwrap_or(0).max(now);
+        st.slots.insert(
+            index,
+            Armed {
+                at: at as u64,
+                len: len as u64,
+                asked,
+                guard: true,
+                kernel: false,
+                streak: 0,
+                last_event: 0,
+                park_len: 0,
+                park_until: 0,
+            },
+        );
+    }
+
+    #[test]
+    fn a_write_through_the_main_address_or_through_an_alias_is_found_in_the_next_pass() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        const SIZE: usize = 3 * BLOCK;
+        let (section, main, alias) = two_views(SIZE);
+        let slot = 0xfee0_0400;
+        arm_here(slot, main, SIZE);
+        assert!(
+            resolve(1, &mut |s, e, g| crate::watch::writes(s, e, g)).is_empty(),
+            "nothing written yet"
+        );
+        let faults = crate::watch::texblocks::seen()[0];
+        // Through the address it is armed at.
+        // SAFETY: the view is read-write once the handler has opened it.
+        unsafe { ((main + 16) as *mut u8).write(1) };
+        assert_eq!(
+            resolve(2, &mut |s, e, g| crate::watch::writes(s, e, g)),
+            [slot],
+            "main address"
+        );
+        assert!(
+            crate::watch::texblocks::seen()[0] > faults,
+            "the fault was counted"
+        );
+        assert!(
+            resolve(3, &mut |s, e, g| crate::watch::writes(s, e, g)).is_empty(),
+            "found once"
+        );
+        // Through the alias: the same pages at another address.
+        // SAFETY: as above.
+        unsafe { ((alias + BLOCK + 24) as *mut u8).write(2) };
+        assert_eq!(
+            resolve(4, &mut |s, e, g| crate::watch::writes(s, e, g)),
+            [slot],
+            "alias"
+        );
+        // And again through the alias, last block, and through the alias at the first block the main address wrote:
+        // the asking of each pass put the guard back.
+        // SAFETY: as above.
+        unsafe { ((alias + 2 * BLOCK + 40) as *mut u8).write(3) };
+        assert_eq!(
+            resolve(5, &mut |s, e, g| crate::watch::writes(s, e, g)),
+            [slot],
+            "alias again"
+        );
+        // SAFETY: as above.
+        unsafe { ((alias + 32) as *mut u8).write(4) };
+        assert_eq!(
+            resolve(6, &mut |s, e, g| crate::watch::writes(s, e, g)),
+            [slot],
+            "alias at a block that was found written before"
+        );
+        // A frame with no write finds nothing: the guards are back and the title's threads have not faulted again.
+        assert!(resolve(7, &mut |s, e, g| crate::watch::writes(s, e, g)).is_empty());
+        remove_locked(&mut lock(), slot);
+        drop_views(section, &[main, alias], SIZE);
+    }
+}

@@ -2213,6 +2213,27 @@ impl HostHeap {
         slots.len()
     }
 
+    /// `VICTORY_TEX_WATCH` (`crate::texwatch`): makes due, at this very frame, the slots whose uploaded texture's memory was
+    /// written since they were looked at clean (a write through any view of its pages, found by the guards and the
+    /// journal). The pass then looks at them as at any slot written: the upload compares the whole memory with what the
+    /// host copy holds and skips what is the same. Slots tables read are left to their draws. Returns how many it made
+    /// due.
+    pub(crate) fn texture_slots_watched(&self, frame: u64) -> usize {
+        if self.sampler || crate::texwatch::level() == 0 {
+            return 0;
+        }
+        let mut slots = crate::texwatch::poll(frame);
+        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        if slots.is_empty() {
+            return 0;
+        }
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in &slots {
+            textures.changed(slot, frame, frame);
+        }
+        slots.len()
+    }
+
     /// Makes the slots of the textures filled with less than was mapped
     /// ([`read_short`]) due from the next frame on. Returns how many.
     pub(crate) fn texture_slots_short(&self, frame: u64) -> usize {
@@ -6373,6 +6394,29 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// A slot the watch found written (`VICTORY_TEX_WATCH`) is due in the very pass that found it, whether it left the
+    /// queue after its last look, or waits for one: the look's fingerprint is not asked of it (a write in a part the
+    /// fingerprint does not read is the point), and its upload decides.
+    #[test]
+    fn a_slot_found_written_by_the_watch_is_due_at_once_and_has_no_look_to_pass() {
+        let mut q = TextureQueue::default();
+        // Uploaded whole and waiting for a look in 40 frames.
+        q.written(7, 1, 0, false);
+        let write = q.due(1, 10)[0].1;
+        q.recheck(7, write, 41, (0x1000, 0x2000), 99, 2, 1);
+        assert!(q.checked(7).is_some());
+        assert!(q.due(10, 10).is_empty(), "not due before its look");
+        q.changed(7, 10, 10);
+        assert_eq!(q.due(10, 10).iter().map(|d| d.0).collect::<Vec<_>>(), [7], "due in this pass");
+        assert!(q.checked(7).is_none(), "no fingerprint look stands in the way of the upload");
+        // Out of the queue after its last look: due again all the same.
+        let (_, write) = q.due(10, 10)[0];
+        q.done(7, write);
+        assert!(q.due(11, 10).is_empty());
+        q.changed(7, 11, 11);
+        assert_eq!(q.due(11, 10).len(), 1);
     }
 
     /// Textures of which only the smallest levels are held, packed into

@@ -523,6 +523,9 @@ impl Lines {
                 if crate::texwatch::level() != 0 || crate::texwatch::ever() {
                     tracing::info!(target: "victory_gpu::host", "{}", crate::texwatch::line());
                 }
+                if crate::mosaic::level() != 0 || crate::tilerest::rest_ms() != 0 {
+                    tracing::info!(target: "victory_gpu::host", "{}", crate::mosaic::line());
+                }
             }
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] =

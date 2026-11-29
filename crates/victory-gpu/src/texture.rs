@@ -1842,6 +1842,75 @@ impl Staging {
         }
         ranges::STATS[3].fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
         ranges::TIME[2].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        if crate::mosaic::level() != 0 {
+            self.score_source(tiled, plan, held);
+        }
+    }
+
+    /// MOSAIC1 (`crate::mosaic`): scores the bytes of title memory just detiled for noise, and says when a source
+    /// turns out to be as noisy as random bytes (the card shows a mosaic of random pixels for as long as it holds
+    /// them) and when a later upload of the same memory is a picture.
+    fn score_source(&self, tiled: &[u8], plan: Option<&ranges::Plan>, held: u32) {
+        use crate::mosaic::Verdict;
+        let Some(first) = self.footprints.first() else {
+            return;
+        };
+        let dxgi = first.Footprint.Format.0 as u32;
+        let Some(family) = crate::mosaic::family(dxgi) else {
+            return;
+        };
+        let whole;
+        let spans: &[(usize, usize)] = match plan {
+            Some(plan) => &plan.ranges,
+            None => {
+                whole = ranges::ranges_of(&self.layout, held, tiled.len());
+                &whole
+            }
+        };
+        let at = self.memory as u64;
+        let now = crate::host::now_ms();
+        let score = crate::mosaic::noise(family, tiled, spans);
+        match crate::mosaic::judge(at, now, score) {
+            Verdict::Quiet => {}
+            Verdict::Noisy(n) => {
+                if crate::mosaic::loud(n) {
+                    let score = score.unwrap_or(crate::mosaic::Noise { score: 0.0, pairs: 0 });
+                    tracing::warn!(
+                        address = format_args!("{at:#x}"),
+                        bytes = self.read,
+                        format = dxgi,
+                        width = first.Footprint.Width,
+                        height = first.Footprint.Height,
+                        levels = self.mips - self.first,
+                        first_level = self.first,
+                        held = format_args!("{held:#x}"),
+                        mapped = self.expected.load(std::sync::atomic::Ordering::Relaxed),
+                        tiled = self.on_demand,
+                        score = score.score,
+                        pairs = score.pairs,
+                        frame = crate::frame::current(),
+                        at_ms = now,
+                        nth = n,
+                        "mosaic: the source of an upload is as noisy as random bytes (title memory not filled yet, or holding the last occupant's bytes)"
+                    );
+                }
+            }
+            Verdict::Cleaned { lasted_ms, was, looks } => {
+                tracing::info!(
+                    address = format_args!("{at:#x}"),
+                    bytes = self.read,
+                    format = dxgi,
+                    width = first.Footprint.Width,
+                    height = first.Footprint.Height,
+                    lasted_ms,
+                    was,
+                    looks_made_again = looks,
+                    frame = crate::frame::current(),
+                    at_ms = now,
+                    "mosaic: source cleaned, the memory now reads as a picture"
+                );
+            }
+        }
     }
 }
 

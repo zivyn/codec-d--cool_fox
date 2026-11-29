@@ -198,6 +198,10 @@ mod watch;
 mod texback;
 #[cfg(windows)]
 mod texwatch;
+#[cfg(windows)]
+mod mosaic;
+#[cfg(windows)]
+mod tilerest;
 
 #[cfg(windows)]
 pub use host::on_failure;

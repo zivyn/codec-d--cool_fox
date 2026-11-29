@@ -168,16 +168,17 @@ for comparing; the winner of a comparison becomes the default in the next integr
   console flushes 32-bit denormals. Two clean runs with them on first suggested they cured the white-out; with them on
   the white-out came back in 3 of 5 runs, and with them off it was seen in 14 of 14 on the same day (p about 0.06: at
   most a small part), and the real cause was found elsewhere (above). They stay on because they match the console.
-- **The ray-tracing pair is on** (`VICTORY_ACTIVATE_RAYS`, `VICTORY_RT_RESOLVE`; `=0` turns each off). With it the
-  poster in the cell is the console's pale score in every run; with it off the poster is purple, on the PC and on a
-  cloud GPU. It costs about 10 ms a frame on the RTX 4060 (101.7 ms with it off and 111.7 ms with it on in two and
-  three processes of one session) and makes the first warm-up longer (about 2,700 pipelines). It is kept on because
-  the picture is wrong without it, not because it fixes the white-out: that was seen with it on (above). A later
-  breakdown found the pair's own dispatches cost only about 0.45 ms and the rest comes from the chain that
-  `VICTORY_ACTIVATE_RAYS` turns on (traces about 2 ms, miss shading, bins, gather); the poster needs only
-  `VICTORY_ACTIVATE_RAYS`, so `VICTORY_RT_RESOLVE=0` is the likely default once its measurement rows have run (the
-  estimate: 2 to 4 ms of the lane, about 1,000 pipelines and 13 to 15 minutes of a cold start less); it stays on until
-  then.
+- **The probe ray activation is on** (`VICTORY_ACTIVATE_RAYS`; `=0` turns it off) and **the hit shading follows the
+  structure builder** (`VICTORY_RT_RESOLVE`: off while `VICTORY_BVH_BUILDER` is off, on with it, `=1` keeps it without
+  the builder for an A/B). With the pair on, the poster in the cell is the console's pale score in every run; with
+  both off the poster is purple, on the PC and on a cloud GPU. The pair costs about 10 ms a frame on the RTX 4060
+  (101.7 ms with it off and 111.7 ms with it on in two and three processes of one session). It was kept for the
+  picture, not because it fixes the white-out: that was seen with it on (above). A later breakdown found the hit
+  shading's own dispatches cost only about 0.45 ms (without structures every ray misses and they write nothing) and the
+  rest comes from the chain that `VICTORY_ACTIVATE_RAYS` turns on (traces about 2 ms, miss shading, bins, gather);
+  the poster needs only `VICTORY_ACTIVATE_RAYS`. So since integ/validation-36 (perf/cold3) the ~1,000 hit-shading
+  programs are not made: 13 to 15 minutes of a cold start and 2 to 4 ms of the lane less (estimates; rows RC-W of
+  `tasks/rtcost1.md` and COLD3-* of `tasks/cold3.md` check the poster and the times).
 - **The loop fixes are on** (`VICTORY_KEEP_LOOP_SKIPS`, `VICTORY_HALF_EXIT`): the two host waves of a console wave leave
   a loop of exchanges together, and a wave with no lane left skips its loop as the console does. With the wave-wide
   form of the kept skips the defragmentation pass's loop cut went from 7.78 ms to under 0.5 ms, an alias copy from
@@ -210,10 +211,13 @@ for comparing; the winner of a comparison becomes the default in the next integr
   both paths, so nothing is expected to change (`VICTORY_PRECOMPILED`, off).
 - **Cold start.** A first launch with an empty cache took 21 minutes from the launch to the world (the warm of an
   integration took 29 minutes on the PC and 23 minutes on a cloud GPU). 61 % of a cold start is one frame of about 175
-  large compute programs (the ray-tracing resolves) made one at a time; `VICTORY_PIPELINE_AHEAD`,
-  `VICTORY_PIPELINE_WIDE`, `VICTORY_RESOLVE_ASYNC` and `VICTORY_PIPELINE_NOW_FIRST` (off) queue them ahead, add workers
-  or make them in a lane of their own, with an estimate of 6 to 9 minutes that has not been measured;
-  `victory warm --skip-resolves` leaves the resolves out. The children of `victory warm` read the pipeline library
+  large compute programs (the ray-tracing resolves) made one at a time. Since integ/validation-36 (perf/cold3) the
+  resolves are not made without the structure builder (`VICTORY_RT_RESOLVE` follows it), and while a start compiles more
+  than it loads (an empty cache, a new driver) the binds ask for their pipelines at once, the extra workers help
+  whenever the queue is deeper than the general ones, the frame's own requests go first, and the log, the window's
+  caption and the panel say how far it is (`VICTORY_COLD_START=0` turns that group off). The estimate is 5 to 8
+  minutes and has not been measured (tasks/cold3.md); a warm start (library loaded) is unchanged.
+  `victory warm --skip-resolves` leaves the resolves out (always, for a run that would). The children of `victory warm` read the pipeline library
   (except the entries with static samplers, see above). Copying the cache folder of one
   integration into the next and running `victory warm` is safe (pipelines are keyed by DXIL, root signature and state;
   translations by the translator's sources and settings).
@@ -338,8 +342,8 @@ since `integ/validation-3`, warm caches included.)
   the console's 64-lane waves, so some tiles come out empty and show as dark blocks. The fix
   (`VICTORY_LOOPS_WAVE`, `VICTORY_LDS_FIRST_INIT`, in work) is not in this build. Seen in runs that walked out of the
   cell; the cell window spot, where the measuring runs stay, does not show the water.
-- **Cold start of about 21 minutes** on an empty cache (above); the measurement of the switches meant to shorten it
-  (and of `VICTORY_RT_RESOLVE=0`) is pending.
+- **Cold start of about 21 minutes** on an empty cache with the resolves on (above); the measurement of the changes
+  meant to shorten it (the hit shading left out, the cold-start behaviour) is pending (tasks/cold3.md).
 - **The ray-tracing chain costs about 7 to 10 ms a frame** and is kept for the picture (see above).
 - **Slow and capped.** About 110 to 125 ms a frame on this PC, and the CPU thread that submits the frame is still the limit.
   The estimates for the cuts in progress (not measurements) bring that thread from about 85 ms to 35 to 40 ms, while

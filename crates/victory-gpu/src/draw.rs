@@ -3993,7 +3993,7 @@ impl State {
         if crate::pipeline::is_bvh_skinning_skipped(self.pipeline as This) {
             return;
         }
-        // The hit shading while no structures are built (`VICTORY_RT_RESOLVE=0`): no hit to shade.
+        // The hit shading while no structures are built (the default; `VICTORY_RT_RESOLVE=1` runs it): no hit to shade.
         if crate::pipeline::is_resolve_idle(self.pipeline as This) {
             return;
         }
@@ -5354,7 +5354,7 @@ impl State {
         if crate::pipeline::is_bvh_skinning_skipped(self.pipeline as This) {
             return true;
         }
-        // The hit shading while no structures are built (`VICTORY_RT_RESOLVE=0`): counted as run.
+        // The hit shading while no structures are built (the default; `VICTORY_RT_RESOLVE=1` runs it): counted as run.
         if crate::pipeline::is_resolve_idle(self.pipeline as This) {
             return true;
         }

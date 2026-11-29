@@ -6770,6 +6770,11 @@ impl Meter {
             1 => format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
             per => format!(" | VIctory {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
+        // While the game's shaders are being compiled (a first start, a new driver): how far it is.
+        let text = match crate::pipeline::compile_progress() {
+            Some(progress) => format!("{text} | COMPILING {progress}"),
+            None => text,
+        };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

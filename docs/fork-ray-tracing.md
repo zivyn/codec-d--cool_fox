@@ -36,7 +36,7 @@ nothing. With `VICTORY_BVH_BUILDER=1`:
 | | off (default) | on |
 |---|---|---|
 | the builder's 53 stages (unpack, build, refit, copy) | dropped | run, all or none per frame |
-| the programs that shade ray hits (~1,000 pipelines, 540 to 800 dispatches a frame) | made and run (all miss); `VICTORY_RT_RESOLVE=0` leaves them out (no host pipeline) | run |
+| the programs that shade ray hits (~1,000 pipelines, 540 to 800 dispatches a frame) | left out (no host pipeline, nothing recorded: every ray misses, they write nothing); `VICTORY_RT_RESOLVE=1` makes and runs them (all miss) | run |
 | the probe ray activation (1 dispatch a frame) | runs; `VICTORY_ACTIVATE_RAYS=0` leaves it out: tiles of the screen probes are then never marked and keep what they held, which shows as blocks of the picture's tiles (and runs without it showed the white-out) | runs; `VICTORY_ACTIVATE_RAYS=0` leaves it out |
 | trace programs (probes, visibility buffer, irradiance cache, shadows, reflections) | run on empty structures | run on the built ones |
 | title memory by address (`memory.rs`) | only what a stray trace touches | the arenas: about 1 GB in 19 arenas in a run of the opening; by the code each page is twice in the PC's memory (reserved and staged) and once on the card, twice while shader writes are compared (`shadow::Card::before`) |
@@ -146,7 +146,7 @@ after it was given them as an unordered access view.
 | variable | does |
 |---|---|
 | `VICTORY_BVH_BUILDER=1` | the builder's stages run; the hit shading and the probe activation are not left out; the stand-in rests |
-| `VICTORY_RT_RESOLVE=0` | without the builder: the programs that shade hits are left out again (on by default: all miss; about 1,000 pipelines, ~10 minutes of compiling on a cache that has never made them) |
+| `VICTORY_RT_RESOLVE=1` | without the builder: the programs that shade hits are made and run (all miss; about 1,000 pipelines, 13 to 15 minutes of compiling on a cache that has never made them). The default follows the builder: left out without it, run with it |
 | `VICTORY_BVH_MISS=1` | without the builder: every node test misses without reading the node (a box has no child, anything else is the triangle miss), so a walk ends where it began and the programs that walk structures read no title memory and note no page found empty. The answer for nodes of zeros (what unbuilt structures hold) is the same, tested on the card and WARP; off by default; part of the shader cache's key |
 | `VICTORY_ACTIVATE_RAYS=0` | the probe activation is left out (on by default, with or without the builder) |
 | `VICTORY_MEMORY_FAULT_PAGES=<n>` | the most pages taken from faults in a run (8192; it was 2048 and was spent in seconds) |

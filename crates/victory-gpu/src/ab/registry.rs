@@ -131,7 +131,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_REFRESH_NOTES", Kind::Flag),
     ("VICTORY_RESIDENT_BATCH", Kind::OnByDefault),
     ("VICTORY_RETIRE_BATCH", Kind::OnByDefault),
-    ("VICTORY_RT_RESOLVE", Kind::OnByDefault),
+    ("VICTORY_RT_RESOLVE", Kind::Flag),
     ("VICTORY_SAME_RECORDS", Kind::Flag),
     ("VICTORY_SEND_COPYQ", Kind::Flag),
     ("VICTORY_SHAPE_CACHE", Kind::Flag),

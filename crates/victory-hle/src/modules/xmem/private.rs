@@ -2,7 +2,7 @@
 //! made private, write-watched memory in place of their views, so that the GPU side learns what the title wrote from the
 //! kernel's dirty bit and not from write faults (`victory_gpu::watch::private` says why and how).
 //!
-//! A run is made private when the GPU side names hot blocks (`PrivateBacker::promote`): in a 2 MiB unit, the pages around them
+//! A run is made private when the GPU side names hot blocks (`PrivateBacker::promote`): in an 8 MiB unit, the pages around them
 //! that are views of a section, each shown at no other address, make a run if there are 4 or more side by side. The views
 //! are unmapped, the placeholders joined, private write-watched memory put in place of the placeholder and filled with
 //! what the section holds, all with the change of mapping held (a title thread that touches the range waits for it, as it
@@ -21,9 +21,11 @@
 //! and with `VICTORY_INPLACE` (the GPU pins private memory in place, which a free cannot do).
 
 use super::*;
+use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
 
-/// Pages in a unit a run lies in (2 MiB).
-const UNIT: usize = 32;
+/// Pages in a unit a run lies in (8 MiB): each run costs a kernel asking in every asking of a range that holds it (30-70 us
+/// on a PC with a hypervisor under it), so a few big runs and not many small ones.
+const UNIT: usize = 128;
 /// The fewest pages side by side that make a run (a kernel asking of a run costs the same whatever its length; a run
 /// costs its views' changes).
 const MIN_RUN: usize = 4;
@@ -196,6 +198,15 @@ fn demote(physical: &mut Physical, start: usize, ban: bool) -> bool {
         return true;
     };
     let _change = victory_gpu::title_memory_remapping_of(&[(start, len)]);
+    // From here no write of the title lands in the memory: a thread that writes faults and waits for the change to be over
+    // (`came_back`), so what is copied below is the last of it (a write after the copy and before the free would be lost).
+    let mut old = 0;
+    // SAFETY: the run is private memory of ours.
+    if unsafe { VirtualProtect(start as *const c_void, len, PAGE_READONLY, &mut old) } == 0 {
+        tracing::warn!(at = format_args!("{start:#x}"), len, error = %std::io::Error::last_os_error(), "WATCH2: a private run could not be held");
+        count(FAILED, 1);
+        return false;
+    }
     // What the title wrote since the GPU side last asked is told written now; the blocks are private no more.
     victory_gpu::title_memory_unprivate(start, len);
     victory_gpu::title_memory_unmapping(start, len);
@@ -226,15 +237,17 @@ fn demote(physical: &mut Physical, start: usize, ban: bool) -> bool {
     if !freed {
         tracing::warn!(at = format_args!("{start:#x}"), len, copied, error = %std::io::Error::last_os_error(), "WATCH2: a private run could not be put back to views");
         count(FAILED, 1);
-        // It stays what it was: private, and told so again.
+        // It stays what it was: private, writable again, and told so.
+        // SAFETY: the run is private memory of ours.
+        unsafe { VirtualProtect(start as *const c_void, len, PAGE_READWRITE, &mut old) };
         victory_gpu::title_memory_private(start, len);
         return false;
     }
     {
         let mut p = privs_mut();
         p.runs.remove(&start);
-        for (i, slice) in slices.iter().enumerate() {
-            p.pages.remove(&key(slice, i));
+        for slice in slices.iter() {
+            p.pages.remove(&key(slice, 0));
         }
     }
     ALIVE.fetch_sub(1, Ordering::AcqRel);
@@ -361,7 +374,7 @@ fn make(physical: &mut Physical, start: usize, n: usize) -> bool {
     {
         let mut p = privs_mut();
         for (i, slice) in slices.iter().enumerate() {
-            p.pages.insert(key(slice, i), (start, i));
+            p.pages.insert(key(slice, 0), (start, i));
         }
         p.runs.insert(start, Run { len, slices });
     }
@@ -699,7 +712,10 @@ mod tests {
         // SAFETY: the run's memory.
         let seen =
             unsafe { std::slice::from_raw_parts((heap + PAGE - 50) as *const u8, data.len()) };
-        assert_eq!(seen, &data[..]);
+        assert!(
+            seen == &data[..],
+            "the bytes at the run are not what DirectStorage wrote"
+        );
         let (second, blocks) = ask(heap, 4, first);
         assert_eq!(blocks, [0, 1, 2]);
         // Through a window too, and bytes beside it that the title wrote stay.
@@ -737,8 +753,8 @@ mod tests {
         map_at(pool, &pages[10..11]);
         let hot: Vec<usize> = [3usize, 20, 29].iter().map(|p| start / PAGE + p).collect();
         let made = BACKER.promote(&hot);
-        // 0..10 and 11..32 are runs; each holds a hot block.
-        assert_eq!(made, 10 + 21, "{made}");
+        // 0..10 and 11..UNIT are runs; each holds a hot block.
+        assert_eq!(made, UNIT - 1, "{made}");
         for p in 0..UNIT {
             assert_eq!(is_private(start + p * PAGE), p != 10, "page {p}");
         }

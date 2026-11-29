@@ -201,6 +201,7 @@ switch is read.
 | `VICTORY_GUARD_REST` | on, 3000 (=0 turns off) | no | Microseconds guard takers rest; value must be above 1. |
 | `VICTORY_GUARD_SHARDS` | 0 (one lock) | yes | Number of stripes the write guards are divided in, at most STRIPES. |
 | `VICTORY_HEAPS_EARLY` | off | yes | Asks for a descriptor round ahead of a submission's preparing. |
+| `VICTORY_HEAP_FENCE` | off | yes | The card's queue, not the submitting thread, waits for the heaps' records of a submission sent ahead (a fence the heap-sync thread signals); a round is also asked for as the submission comes into the line. |
 | `VICTORY_HEAP_ROUND` | 16 | yes | Passes after which every buffer slot of the view heap is looked at again for no write (1 to 1,024): each pass looks at the written slots and a 1/round of the others; a longer round is less work a pass and leaves a stale view for longer (perf/bg1). |
 | `VICTORY_HEAP_SYNC_BACKOFF` | 2 | yes | Doublings of the wait between early sync rounds after quiet rounds. |
 | `VICTORY_HOLDER_INDEX` | off | yes | Finds the writers meeting a copy range through an address index instead of scanning. |
@@ -521,6 +522,7 @@ translation of shaders.
 | `VICTORY_HEAP_RECHECK_EVERY` | off | number |  |  |  | Frames between looks at an uploaded texture; diagnostic. |
 | `VICTORY_HEAP_SPARSE` | off | flag |  |  |  | Per-slot arrays of host view heaps take memory only for used slots. |
 | `VICTORY_HEAP_SPREAD` | on (=0 turns off) | flag |  |  |  | Spreads the looks at heap slots over passes, each slot every sixteenth. |
+| `VICTORY_HEAP_FENCE` | off | flag |  | live |  | The card's queue, not the submitting thread, waits for the heaps' records of a submission sent ahead (a fence the heap-sync thread signals); a round is also asked for as the submission comes into the line. |
 | `VICTORY_HEAP_ROUND` | 16 | number |  | live |  | Passes after which every buffer slot of the view heap is looked at again for no write. |
 | `VICTORY_HEAP_SYNC` | on (=0 turns off) | text |  |  |  | Whether descriptor heaps are synced; =all mirrors every new record at once. |
 | `VICTORY_HEAP_SYNC_ASIDE` | on (=0 turns off) | flag |  |  |  | Heap sync is done beside the rest of the preparing. |

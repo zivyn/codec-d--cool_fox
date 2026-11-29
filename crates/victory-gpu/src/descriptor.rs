@@ -285,6 +285,11 @@ fn sync_early() -> Option<std::time::Duration> {
 struct Rounds {
     asked: u64,
     done: u64,
+    /// With `VICTORY_HEAP_FENCE`: the fence the card's queue waits on for the rounds (made on the first wait that needs it,
+    /// with the rounds done so far as its value), and the value it was last signalled to.
+    fence: Option<windows::Win32::Graphics::Direct3D12::ID3D12Fence>,
+    fenced: bool,
+    signalled: u64,
 }
 
 #[cfg(windows)]
@@ -306,6 +311,24 @@ impl Rounds {
 
     fn finish(&mut self, covered: u64) {
         self.done = self.done.max(covered);
+    }
+
+    /// The fence is there (or, in a test, stands for one) with `done` as its value: from now on every round that ends says
+    /// so through [`Rounds::due_signal`].
+    fn fence_made(&mut self) {
+        self.fenced = true;
+        self.signalled = self.done;
+    }
+
+    /// The value the fence is to be signalled to now that a round ended, if there is a fence and it has not reached it. The
+    /// value only rises: a round covers what the ones before it did.
+    fn due_signal(&mut self) -> Option<u64> {
+        if self.fenced && self.done > self.signalled {
+            self.signalled = self.done;
+            Some(self.done)
+        } else {
+            None
+        }
     }
 
     fn covers(&self, mine: u64) -> bool {
@@ -347,7 +370,8 @@ static SYNC_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// The thread's work: rounds asked for, rounds done.
 #[cfg(windows)]
-static SYNC_ROUNDS: (std::sync::Mutex<Rounds>, std::sync::Condvar) = (std::sync::Mutex::new(Rounds { asked: 0, done: 0 }), std::sync::Condvar::new());
+static SYNC_ROUNDS: (std::sync::Mutex<Rounds>, std::sync::Condvar) =
+    (std::sync::Mutex::new(Rounds { asked: 0, done: 0, fence: None, fenced: false, signalled: 0 }), std::sync::Condvar::new());
 
 /// Since the last frame line, the thread's rounds: for submissions, early,
 /// early ones that found nothing, and the longest for a submission in
@@ -376,7 +400,20 @@ fn sync_thread() -> bool {
             struct Over(u64);
             impl Drop for Over {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).finish(self.0);
+                    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let before = rounds.done;
+                    rounds.finish(self.0);
+                    // The card's queue may be waiting for these asks (`VICTORY_HEAP_FENCE`). It is signalled under the lock
+                    // that says they are done and that the fence is made, so that a fence made while the round ran is
+                    // signalled by it, and one made after has the asks in its first value.
+                    if let Some(value) = rounds.due_signal()
+                        && let Some(fence) = &rounds.fence
+                    {
+                        // SAFETY: a fence of ours; the value rises.
+                        let _ = unsafe { fence.Signal(value) };
+                    }
+                    FENCE_STATS[2].fetch_add(rounds.done - before, std::sync::atomic::Ordering::Relaxed);
+                    drop(rounds);
                     SYNC_ROUNDS.1.notify_all();
                 }
             }
@@ -483,15 +520,98 @@ impl Drop for SyncedHeaps {
             return;
         };
         let began = std::time::Instant::now();
-        let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-        // (Raised to the highest priority while the lane waits for it: `VICTORY_WAIT_BOOST`.)
-        let _boost = (!rounds.covers(mine)).then(|| crate::sched::boost(crate::sched::Helper::HeapSync));
-        while !rounds.covers(mine) {
-            rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(rounds);
+        let rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        wait_for_rounds(rounds, mine);
         SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Waits, on this thread, until the rounds cover ask `mine`.
+#[cfg(windows)]
+fn wait_for_rounds(mut rounds: std::sync::MutexGuard<'_, Rounds>, mine: u64) {
+    // (Raised to the highest priority while the lane waits for it: `VICTORY_WAIT_BOOST`.)
+    let _boost = (!rounds.covers(mine)).then(|| crate::sched::boost(crate::sched::Helper::HeapSync));
+    while !rounds.covers(mine) {
+        rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Whether the card's queue, and not the submitting thread, waits for the heaps' records of a submission sent ahead
+/// (`VICTORY_HEAP_FENCE=1`; off by default; live in an A/B). With it a round is also asked for as the submission comes into
+/// the line ([`ask_round`], as `VICTORY_HEAPS_EARLY` does).
+///
+/// The records are what the card reads through the host heap: they have to be made before the lists that index them
+/// RUN, not before the thread that prepares them goes on. The thread left a round in the hands of the heap-sync thread and
+/// stood at its end, for the 15 rounds of a frame, 6.6 ms of the critical path of the frame, the first round after the
+/// title's burst of records the long ones (13 to 27 ms). With the switch the queue is given a wait on a fence the
+/// heap-sync thread signals when the round that covers the ask ends; the thread goes on to the next submission. A round
+/// covers every ask made before it began, so asks made while one runs share the next: fewer rounds, and a round that was
+/// the start of a submission's wait no longer stops the thread that asked.
+#[cfg(windows)]
+pub(crate) fn fence_on() -> bool {
+    crate::ab::live_flag!("VICTORY_HEAP_FENCE")
+}
+
+/// Since the last frame line: submissions sent with a wait of the card's queue on a round, submissions whose round was done
+/// when they were sent, the asks the rounds covered, and the submissions that waited here as before (no fence could be made).
+#[cfg(windows)]
+static FENCE_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(windows)]
+impl SyncedHeaps {
+    /// What the queue of a submission sent ahead is to wait for instead of this thread (`VICTORY_HEAP_FENCE`): the fence and
+    /// the value it reaches when the round that covers the ask ends, or none if the round is done already (or there is
+    /// no round: they were made in place). The thread does not wait. If no fence can be made it waits as it always did.
+    pub(crate) fn for_the_queue(
+        mut self,
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mine = self.0.take()?;
+        let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        if rounds.covers(mine) {
+            FENCE_STATS[1].fetch_add(1, Relaxed);
+            return None;
+        }
+        if rounds.fence.is_none() {
+            // SAFETY: a fence of ours, made with what the rounds have done as its value.
+            match unsafe { device.CreateFence::<windows::Win32::Graphics::Direct3D12::ID3D12Fence>(rounds.done, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) } {
+                Ok(fence) => {
+                    rounds.fence = Some(fence);
+                    rounds.fence_made();
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "no fence for the heaps' records: waiting for them as before");
+                    FENCE_STATS[3].fetch_add(1, Relaxed);
+                    let began = std::time::Instant::now();
+                    wait_for_rounds(rounds, mine);
+                    SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                    return None;
+                }
+            }
+        }
+        FENCE_STATS[0].fetch_add(1, Relaxed);
+        rounds.fence.clone().map(|fence| (fence, mine))
+    }
+}
+
+/// With the frame line: what [`SyncedHeaps::for_the_queue`] did per frame over `frames`.
+#[cfg(windows)]
+fn fence_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [queued, found, asks, plain] = [0, 1, 2, 3].map(|i| FENCE_STATS[i].swap(0, Relaxed));
+    if queued + found + plain == 0 {
+        return;
+    }
+    tracing::info!(
+        "heaps' records waited for by the card's queue (VICTORY_HEAP_FENCE=1): per frame {:.1} submissions sent with a wait on the \
+         heap-sync thread's fence, {:.1} whose round was done already, {:.1} that waited here for want of a fence; {:.1} asks \
+         covered by the rounds of the frame",
+        queued as f64 / frames,
+        found as f64 / frames,
+        plain as f64 / frames,
+        asks as f64 / frames
+    );
 }
 
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
@@ -804,6 +924,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomi
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     usage_line();
+    fence_line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -2056,6 +2177,9 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(all(test, windows))]
+mod gate_tests;
 
 #[cfg(test)]
 mod tests {

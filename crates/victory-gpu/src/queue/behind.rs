@@ -323,7 +323,9 @@ pub(super) fn round() -> u64 {
 /// waits for it at its end as for one begun then. Not for one that waited
 /// for flights ([`crate::host`] begins another after the wait).
 pub(super) fn heaps_early() -> bool {
-    crate::ab::live_flag!("VICTORY_HEAPS_EARLY")
+    // (With `VICTORY_HEAP_FENCE` the round is asked for here too: the card's queue waits for it, and the sooner it is asked
+    // the sooner it ends.)
+    crate::ab::live_flag!("VICTORY_HEAPS_EARLY") || crate::descriptor::fence_on()
 }
 
 /// See the module's text.

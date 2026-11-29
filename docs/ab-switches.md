@@ -525,5 +525,20 @@ between two calls and leaves nothing half done.
 Measured, in each 5 s `title memory calls` line (new in perf/map1): `title thread by phase, ms: map pages (N ms): physical wait, readers' wait, host, told, noted, own work; ...`,
 `answered as nothing (VICTORY_MAP_NOOP) N calls M pages`, and `single pages mapped N, back where and as they were unmapped M (within 50 ms, within 1 s)`.
 
-When perf/watch2 is merged: its `private::prepare` calls come first in the calls above, and `xmem::private_runs()` (false here) becomes `private::any()`,
-so that an unmapping where no view of ours is but a run made private is, is not taken for nothing.
+With perf/watch2 merged (integ/validation-38): `xmem::private_runs()` is `private::any()`, so while any run is private `VICTORY_MAP_NOOP` answers nothing as
+nothing (an unmapping where no view of ours is, over a page of a run made private, is a real unmapping: the run is put back first by `private::prepare`;
+test `an_unmapping_over_a_private_run_is_not_answered_as_nothing`). `map_alias` calls `private::prepare` before its skip. The cost: with WATCH2 and MAP_NOOP both
+on and a run standing, MAP_NOOP saves nothing; a finer rule (prepare before every skip) is open.
+
+## What perf/watch2 adds to the A/B (2026-11-29)
+
+One live switch, `VICTORY_WATCH2=<n>` (`ab/registry.rs`, a number; the A phase is 0). Read by `watch::private::level` (the fault handler's
+candidate test and the promoter thread). B: blocks that faulted in each of the last n frames (1 means 3) are made private,
+write-watched memory in place of their views by the runtime (`victory-hle` xmem `private.rs`) when no other view shows their
+pages; A: the promoter puts every run back to views (about a hundred milliseconds after the flip) and makes none. A flip is safe at any
+instant: a run changes hands with the title's accesses held back and the readers of title memory in place held off, and a block that
+changes hands is told written at the next asking whole (`watch/private.rs`, `title_memory_private`, `title_memory_unprivate`).
+
+| switch | read by | what a flip changes | tests |
+|---|---|---|---|
+| `VICTORY_WATCH2` (`=<n>`; name it with its value, `VICTORY_AB=10,VICTORY_WATCH2=3`) | `watch::private::level` | where the title's hot, unaliased view blocks are tracked: the kernel's dirty bit (B) or write faults and guards (A) | `watch::private_tests`, `xmem::private_tests` |

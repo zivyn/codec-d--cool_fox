@@ -2609,4 +2609,28 @@ void look() {
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
     }
+    /// The floor of `crate::lodfeed`: the levels below it are no longer held, it is never the last level with
+    /// tiles of its own or past it, and a texture the card wrote keeps every level.
+    #[test]
+    fn a_floor_takes_the_levels_below_it_out_of_the_held_ones() {
+        let t = four_levels_given();
+        assert_eq!((t.floor(), t.floor_mask()), (0, 0));
+        t.held.store(0b111_1111, Ordering::Relaxed);
+        assert_eq!(t.set_floor(2), Some(0b11));
+        assert_eq!((t.floor(), t.floor_mask()), (2, 0b11));
+        assert_eq!(t.held.load(Ordering::Relaxed), 0b111_1100);
+        assert_eq!(t.bytes_below(2), (64 + 16) * TILE);
+        assert_eq!(t.given_below(2), (64 + 16) * TILE);
+        assert_eq!(t.bytes_below(0), 0);
+        // Not past the last level that has tiles of its own (the fourth, number 3).
+        assert_eq!(t.set_floor(9), Some(0b111));
+        assert_eq!(t.floor(), 3);
+        // Down again: the mask follows, the held levels are the next upload's to say.
+        assert_eq!(t.set_floor(0), Some(0));
+        assert_eq!(t.floor_mask(), 0);
+        // A level the card wrote is not given up.
+        t.card.store(1, Ordering::Relaxed);
+        assert_eq!(t.set_floor(1), None);
+        assert_eq!(t.floor(), 0);
+    }
 }

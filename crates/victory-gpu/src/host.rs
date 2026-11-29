@@ -152,6 +152,23 @@ fn retired_queue() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>>
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// These submission numbers are over (their flights landed, or what stage A prepared for them was given up unsent): [`FINISHED`]
+/// rises to the first number that is not, never past it ([`watermark`]). The mark afterwards.
+///
+/// Numbers are not always sent in the order they were taken (an entry the window numbered ahead waits for the lane, which may
+/// send another first; prepared work parked for its own turn), so the last flight landed is not "everything before it is over".
+fn finish_numbers(numbers: &[u64]) -> u64 {
+    let mark = watermark::MARKS.finish_all(numbers);
+    FINISHED.fetch_max(mark, Ordering::AcqRel);
+    mark
+}
+
+/// [`finish_numbers`] for a number given up.
+fn abandon_number(number: u64) {
+    let mark = watermark::MARKS.abandon(number);
+    FINISHED.fetch_max(mark, Ordering::AcqRel);
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 #[allow(dead_code)]
 enum Retired {
@@ -3906,6 +3923,7 @@ mod front2;
 mod sendq;
 mod whole;
 mod window;
+mod watermark;
 mod plan;
 pub(crate) mod relax;
 mod scratch;

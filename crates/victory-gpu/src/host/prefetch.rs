@@ -131,6 +131,27 @@ impl<W> Gate<W> {
         self.changed.notify_all();
     }
 
+    /// [`Gate::join`] that says so, after half a second and every five seconds more, when the thread is not done: what it waits
+    /// for (`what`), how long, and whether the work is still offered (the thread did not take it) or being done.
+    pub(super) fn join_watched(&self, what: &str) -> bool {
+        let began = std::time::Instant::now();
+        let mut next = std::time::Duration::from_millis(500);
+        let mut state = self.lock();
+        let waited = state.0.is_some() || state.1;
+        while state.0.is_some() || state.1 {
+            state = self.changed.wait_timeout(state, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+            if (state.0.is_some() || state.1) && began.elapsed() >= next {
+                next += std::time::Duration::from_secs(5);
+                tracing::warn!(
+                    "the lane has waited {} ms for {what}: the work is {}",
+                    began.elapsed().as_millis(),
+                    if state.1 { "being done by the thread" } else { "offered and not taken by the thread" }
+                );
+            }
+        }
+        waited
+    }
+
     /// Waits until nothing is offered or being done; whether it had to.
     pub(super) fn join(&self) -> bool {
         let mut state = self.lock();

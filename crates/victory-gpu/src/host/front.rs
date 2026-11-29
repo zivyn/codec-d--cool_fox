@@ -195,12 +195,27 @@ fn not_offered(why: &'static str) {
 pub(super) struct Front {
     lists: Vec<usize>,
     parts: Vec<usize>,
+    /// The number the line gave the entry it was done for (not the submission number): a pooled host list's address is reused
+    /// by a later submission, an entry is not.
+    entry: u64,
     number: u64,
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
     /// The steps given to the card, planned and committed on the thread (`VICTORY_STAGE_A_PLAN`), and the generation of
     /// the line they were planned against: the list that does them goes in front of the submission's.
     taken: Option<card_steps::Taken>,
     generation: u64,
+    /// The lane used it (its number is a flight's now); else the number is given up when this is dropped.
+    spent: bool,
+}
+
+impl Drop for Front {
+    /// Work that is dropped unsent (let go of parked work, replaced, never taken) gives its number up: the mark of finished
+    /// numbers ([`watermark`]) would stand below it for good.
+    fn drop(&mut self) {
+        if !self.spent {
+            abandon_number(self.number);
+        }
+    }
 }
 
 /// What the thread is asked: the lists (addresses, in order) and where their parts begin, and with
@@ -458,7 +473,12 @@ pub(super) fn offer() -> bool {
     // (Or by a thread of the window, `VICTORY_STAGE_A_DEPTH`, which names the entries after it too.)
     // (With the depth flipped down while entries of the window stand numbered, the thread that has the entry still does it: given to
     // this thread it would be done twice, beside the one that has it.)
-    let done_already = if window_on { window::offer(&chain) == window::Offer::Pool } else { window::holds(entry, &lists, &parts) || whole::named(entry, &lists, &parts) };
+    // (Or prepared already and parked because the lane did another submission first: nobody does its steps a second time.)
+    let done_already = if window_on {
+        window::offer(&chain) == window::Offer::Pool || parked_has(entry, &lists, &parts)
+    } else {
+        window::holds(entry, &lists, &parts) || parked_has(entry, &lists, &parts) || whole::named(entry, &lists, &parts)
+    };
     if done_already {
         OFFERED_EVER.store(true, Ordering::Release);
         LANE.with(|l| l.set(true));
@@ -510,7 +530,7 @@ pub(super) fn join() {
         return;
     }
     let began = std::time::Instant::now();
-    if GATE.join() {
+    if GATE.join_watched("the thread of stage A (victory-front)") {
         STATS[WAITED].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         waits::note(waits::Wait::StageA, began.elapsed().as_nanos() as u64);
     }
@@ -523,22 +543,30 @@ pub(super) fn take(runs: &[&HostList], parts: &[usize]) -> Option<Front> {
         return None;
     }
     let at: Vec<usize> = runs.iter().map(|&run| std::ptr::from_ref::<HostList>(run) as usize).collect();
-    take_addresses(&at, parts)
+    take_addresses(&at, parts, crate::queue::doing_entry())
 }
 
-/// [`take`] for the lists as addresses.
-fn take_addresses(at: &[usize], parts: &[usize]) -> Option<Front> {
-    // What was prepared for these lists and was parked when another submission came first.
-    if let Some(parked) = take_parked(at, parts) {
-        STATS[TAKEN].fetch_add(1, Ordering::Relaxed);
-        return Some(parked);
-    }
-    let front = DONE.lock().unwrap_or_else(|e| e.into_inner()).take();
+/// [`take`] for the lists as addresses, and the entry the line gave the submission the lane does (none off the lane's thread:
+/// nothing parked is for a submission that is not the line's).
+fn take_addresses(at: &[usize], parts: &[usize], entry: Option<u64>) -> Option<Front> {
+    take_addresses_with(at, parts, entry, crate::queue::in_line)
+}
+
+/// [`take_addresses`] with what says whether the line still holds an entry.
+fn take_addresses_with(at: &[usize], parts: &[usize], entry: Option<u64>, in_line: impl Fn(u64) -> bool) -> Option<Front> {
+    // Prepared work whose entry left the line (flushed, reset) will never be taken: its number is given up now.
+    expire_parked(entry, in_line);
+    // What was prepared for these lists, for this entry, and was parked when another submission came first.
+    let parked = take_parked(at, parts, entry);
+    let front = match parked {
+        Some(parked) => Some(parked),
+        None => DONE.lock().unwrap_or_else(|e| e.into_inner()).take(),
+    };
     // (The window's slot of these lists is looked at whatever `victory-front` had: it releases what stands before it, and says whether
     // the title wrote into what was done since.)
     // (Nothing of `victory-front`'s: this may be the entry the second thread did whole.)
     let front = front.or_else(|| whole::take(at, parts));
-    let front = window::take(at, parts, front);
+    let front = window::take(at, parts, entry, front);
     // (Threads that make a number of their own stay held back while an entry that has its number is not taken.)
     HOLD.set(whole::pending() || window::pending());
     let front = front?;
@@ -562,17 +590,69 @@ static PARKED: Mutex<Vec<Front>> = Mutex::new(Vec::new());
 const PARKED_MOST: usize = 8;
 
 pub(super) fn park(front: Front) {
-    let mut parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-    if parked.len() >= PARKED_MOST {
-        parked.remove(0);
+    let oldest = {
+        let mut parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = (parked.len() >= PARKED_MOST).then(|| parked.remove(0));
+        parked.push(front);
+        oldest
+    };
+    // (Its lists will be prepared again by the lane; its number is given up when it is dropped, and the window lets go of its
+    // footprint.)
+    if let Some(oldest) = oldest {
+        window::let_go(oldest.entry);
     }
-    parked.push(front);
 }
 
-fn take_parked(runs: &[usize], parts: &[usize]) -> Option<Front> {
+/// The prepared work for the lists and parts of this entry that was parked, if any. Matched by the entry the line gave the
+/// submission as well as the lists: host lists are pooled and an address is reused by a later submission, which must not pick up
+/// steps made for other title bytes. Off the lane's thread (no entry) nothing is parked for it.
+fn take_parked(runs: &[usize], parts: &[usize], entry: Option<u64>) -> Option<Front> {
+    let entry = entry?;
     let mut parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-    let at = parked.iter().position(|front| same(front, runs, parts))?;
+    let at = parked.iter().position(|front| front.entry == entry && same(front, runs, parts))?;
     Some(parked.remove(at))
+}
+
+/// Whether work for this entry, lists and parts stands parked: such an entry is not asked of anyone again ([`offer`]).
+pub(super) fn parked_has(entry: u64, runs: &[usize], parts: &[usize]) -> bool {
+    PARKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|front| front.entry == entry && same(front, runs, parts))
+}
+
+/// Parked work whose entry is not the one the lane does (`current`) and is not in the line any more will never be taken: it is
+/// dropped (its number given up, its footprint let go in the window). `in_line` says whether the line still holds an entry.
+fn expire_parked(current: Option<u64>, in_line: impl Fn(u64) -> bool) {
+    let mut gone: Vec<Front> = Vec::new();
+    {
+        let mut parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        if parked.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < parked.len() {
+            let entry = parked[i].entry;
+            if Some(entry) == current || in_line(entry) {
+                i += 1;
+            } else {
+                gone.push(parked.remove(i));
+            }
+        }
+    }
+    for front in gone {
+        EXPIRED.fetch_add(1, Ordering::Relaxed);
+        window::let_go(front.entry);
+    }
+}
+
+/// Parked work dropped because its entry left the line, since the last frame line.
+static EXPIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Takes the count of parked work that expired, for the frame line.
+pub(super) fn expired_taken() -> u64 {
+    EXPIRED.swap(0, Ordering::Relaxed)
 }
 
 /// Counts and says (once in a while) that prepared work did not meet its submission.
@@ -617,8 +697,15 @@ impl Front {
         &self.parts
     }
 
-    pub(super) fn into_placed(self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)> {
-        self.placed
+    /// The lane uses it: what the steps placed, and the number is the lane's from here.
+    pub(super) fn into_placed(mut self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)> {
+        self.spent = true;
+        std::mem::take(&mut self.placed)
+    }
+
+    /// The entry the line gave it.
+    pub(super) fn entry(&self) -> u64 {
+        self.entry
     }
 
     /// The plan for the card the thread made, once, and the generation of the line it is against.
@@ -970,6 +1057,12 @@ impl Host {
         // Nothing is declined from here on: the submission has its number, and its steps are done.
         let previous = match beside {
             // (Numbered right after the submission before it, or not at all: nothing is done yet that cannot be given back.)
+            // (An entry of the window says first that it is about to: the lane takes back an entry whose thread was too slow to,
+            // and the thread is then told no, here, before its number.)
+            Some(beside) if beside.window && !window::confirm(asked.entry) => {
+                end(&mut asking);
+                return Err("the lane took the entry back before its number".into());
+            }
             Some(beside) => match STARTED.compare_exchange(beside.after, beside.after + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(previous) => previous,
                 Err(_) => {
@@ -1034,10 +1127,12 @@ impl Host {
         Ok(Front {
             lists: asked.lists.clone(),
             parts: asked.parts.clone(),
+            entry: asked.entry,
             number,
             placed: std::mem::take(&mut batch.placed),
             taken,
             generation,
+            spent: false,
         })
     }
 }
@@ -1046,7 +1141,7 @@ impl Host {
     /// The stage A of an entry done again, over title memory that changed since it was done (the window: [`window::take`]): the
     /// asking, the refreshes, the steps, the fills, with the number and the lists it had, and the plan for the card it did not
     /// make. Only for steps that give the same when done twice ([`whole::Foot::redoable`]).
-    pub(super) fn redo_stage(&self, front: Front) -> Front {
+    pub(super) fn redo_stage(&self, mut front: Front) -> Front {
         // SAFETY: as in `Host::front_with`: the entry is named and prepared, and the lists do not move until the lane takes it.
         let runs: Vec<&HostList> = front.lists.iter().map(|&at| unsafe { &*(at as *const HostList) }).collect();
         crate::shadow::preparing(front.number);
@@ -1065,7 +1160,18 @@ impl Host {
             Some(standing) => crate::watch::end_standing(standing),
             None => crate::watch::ask_once_end(),
         }
-        Front { lists: front.lists, parts: front.parts, number: front.number, placed: std::mem::take(&mut batch.placed), taken: None, generation: 0 }
+        // (The number goes on to the one made again: the first is not given up when it is dropped.)
+        front.spent = true;
+        Front {
+            lists: std::mem::take(&mut front.lists),
+            parts: std::mem::take(&mut front.parts),
+            entry: front.entry,
+            number: front.number,
+            placed: std::mem::take(&mut batch.placed),
+            taken: None,
+            generation: 0,
+            spent: false,
+        }
     }
 }
 
@@ -1168,10 +1274,24 @@ mod tests {
         assert_eq!(look(&[Step::Plane((0, 4), Box::new(|| {}))]).need, relax::PLANES);
     }
 
+    /// (Numbers of the work these tests make are far from the numbers of the host's own, in a process of tests that share them.)
+    const BIG: u64 = 9_000_000_000;
+
+    /// The tests of the parked work share `DONE` and `PARKED`.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn made(entry: u64, lists: Vec<usize>) -> Front {
+        Front { lists, parts: Vec::new(), entry, number: BIG + entry, placed: Vec::new(), taken: None, generation: 0, spent: false }
+    }
+
     /// The lists the thread prepared must be those the thread of submissions runs, in the same order and parts.
     #[test]
     fn what_was_prepared_is_for_the_same_lists_in_the_same_parts() {
-        let front = Front { lists: vec![0x10, 0x20, 0x30], parts: vec![2], number: 5, placed: Vec::new(), taken: None, generation: 0 };
+        let front = Front { lists: vec![0x10, 0x20, 0x30], parts: vec![2], entry: 1, number: BIG + 5, placed: Vec::new(), taken: None, generation: 0, spent: false };
         let (a, b, c) = (0x10usize, 0x20usize, 0x30usize);
         assert!(same(&front, &[a, b, c], &[2]));
         assert!(!same(&front, &[a, c, b], &[2]), "another order");
@@ -1184,16 +1304,92 @@ mod tests {
     /// prepared by the lane (nothing is returned), and the work waits for its own lists, which take it when they come.
     #[test]
     fn prepared_work_that_meets_another_submission_is_kept_for_its_own_and_never_stops() {
-        OFFERED_EVER.store(true, Ordering::Release);
-        let made = |lists: Vec<usize>| Front { lists, parts: Vec::new(), number: 9, placed: Vec::new(), taken: None, generation: 0 };
-        *DONE.lock().unwrap() = Some(made(vec![0x10]));
-        assert!(take_addresses(&[0x20], &[]).is_none(), "another submission goes first: the lane prepares it");
+        let _serial = serial();
+        let in_line = |_: u64| true;
+        *DONE.lock().unwrap() = Some(made(1, vec![0x10]));
+        assert!(take_addresses_with(&[0x20], &[], Some(2), in_line).is_none(), "another submission goes first: the lane prepares it");
         assert!(DONE.lock().unwrap().is_none(), "what was prepared is not left to be taken by the next");
         assert!(mismatches_taken() >= 1);
-        assert!(take_addresses(&[0x30], &[]).is_none(), "nothing is made up for a submission nobody prepared");
-        let own = take_addresses(&[0x10], &[]).expect("the work made for these lists is given to them");
-        assert_eq!((own.number(), own.lists()), (9, &[0x10usize][..]));
-        assert!(take_addresses(&[0x10], &[]).is_none(), "once");
+        assert!(take_addresses_with(&[0x30], &[], Some(3), in_line).is_none(), "nothing is made up for a submission nobody prepared");
+        let own = take_addresses_with(&[0x10], &[], Some(1), in_line).expect("the work made for these lists is given to them");
+        assert_eq!((own.number(), own.lists()), (BIG + 1, &[0x10usize][..]));
+        assert!(take_addresses_with(&[0x10], &[], Some(1), in_line).is_none(), "once");
+    }
+
+    /// Host lists are pooled: the address of a list whose submission ended is reused by a later one, with the same number of parts.
+    /// Work that was parked for the first must not be picked up by the second (its steps were made for other title bytes).
+    #[test]
+    fn parked_work_is_matched_by_the_entry_as_well_as_the_lists() {
+        let _serial = serial();
+        let in_line = |_: u64| true;
+        park(made(21, vec![0x40]));
+        assert!(take_addresses_with(&[0x40], &[], Some(22), in_line).is_none(), "a later submission of the same pooled list is not the entry");
+        assert!(take_addresses_with(&[0x40], &[], None, in_line).is_none(), "off the lane's thread nothing is parked for it");
+        let own = take_addresses_with(&[0x40], &[], Some(21), in_line).expect("its own entry takes it");
+        assert_eq!(own.entry(), 21);
+    }
+
+    /// Work whose entry the line let go of will never be taken: it is dropped, its number given up, so that the mark of finished
+    /// numbers does not stand below it for good.
+    #[test]
+    fn parked_work_whose_entry_left_the_line_is_dropped_and_its_number_given_up() {
+        let _serial = serial();
+        park(made(31, vec![0x50]));
+        park(made(32, vec![0x60]));
+        assert!(!watermark::MARKS.is_finished(BIG + 31));
+        expire_parked(Some(99), |entry| entry == 32);
+        assert!(!parked_has(31, &[0x50], &[]), "entry 31 left the line");
+        assert!(watermark::MARKS.is_finished(BIG + 31), "its number is given up");
+        assert!(parked_has(32, &[0x60], &[]), "entry 32 is in the line");
+        assert!(!watermark::MARKS.is_finished(BIG + 32));
+        // The entry the lane is doing is not in the line, and its work is not dropped.
+        expire_parked(Some(32), |_| false);
+        assert!(parked_has(32, &[0x60], &[]));
+        let own = take_parked(&[0x60], &[], Some(32)).expect("taken by its own turn");
+        assert_eq!(own.number(), BIG + 32);
+        let _ = own.into_placed();
+        assert!(!watermark::MARKS.is_finished(BIG + 32), "what the lane used is the lane's number: its flight finishes it");
+    }
+
+    /// An entry whose work stands parked is not asked of anyone again: its next naming would have `victory-front` do its steps a
+    /// second time.
+    #[test]
+    fn an_entry_whose_work_stands_parked_is_not_prepared_a_second_time() {
+        let _serial = serial();
+        park(made(41, vec![0x70]));
+        assert!(parked_has(41, &[0x70], &[]));
+        assert!(!parked_has(42, &[0x70], &[]), "another entry of the same list");
+        assert!(!parked_has(41, &[0x70], &[1]), "another part");
+        let _ = take_parked(&[0x70], &[], Some(41));
+    }
+
+    /// Too much parked at once: the oldest is let go of with its number.
+    #[test]
+    fn parked_work_beyond_the_most_gives_the_oldest_number_up() {
+        let _serial = serial();
+        for entry in 0..PARKED_MOST as u64 + 1 {
+            park(made(100 + entry, vec![0x1000 + entry as usize]));
+        }
+        assert!(watermark::MARKS.is_finished(BIG + 100), "the oldest was let go of");
+        assert!(!parked_has(100, &[0x1000], &[]));
+        assert!(parked_has(101, &[0x1001], &[]));
+        for entry in 1..PARKED_MOST as u64 + 1 {
+            let _ = take_parked(&[0x1000 + entry as usize], &[], Some(100 + entry));
+        }
+    }
+
+    /// Work dropped unsent gives its number up; work the lane used does not (its flight finishes the number).
+    #[test]
+    fn work_dropped_unsent_gives_its_number_up_and_work_the_lane_used_does_not() {
+        let dropped = made(51, vec![1]);
+        let number = dropped.number();
+        assert!(!watermark::MARKS.is_finished(number));
+        drop(dropped);
+        assert!(watermark::MARKS.is_finished(number), "no flight will ever finish it");
+        let used = made(52, vec![2]);
+        let number = used.number();
+        let _ = used.into_placed();
+        assert!(!watermark::MARKS.is_finished(number));
     }
 
     /// While the first half of a cut submission is sent nothing is offered, and the count nests.

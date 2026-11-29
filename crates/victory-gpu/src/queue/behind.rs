@@ -189,6 +189,22 @@ thread_local! {
 }
 
 thread_local! {
+    /// On our thread, while it does an entry ([`DOING`]): the number the line gave it (what stage A's prepared work is matched by:
+    /// a host list's address is pooled and reused, an entry's number is not).
+    static ENTRY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// On our thread, while it does an entry: the number the line gave that entry.
+pub(super) fn doing_entry() -> Option<u64> {
+    DOING.get().then(|| ENTRY.get())
+}
+
+/// Whether the line still holds an entry with this number (one that is being done now is not in it).
+pub(super) fn in_line(entry: u64) -> bool {
+    LANE.holds(entry)
+}
+
+thread_local! {
     /// On our thread, while it does an entry: the host lists of the entry
     /// that comes next of its queue, as addresses, if it is a submission.
     static AHEAD: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
@@ -416,6 +432,11 @@ impl<W: Work> Lane<W> {
 
     fn lock(&self) -> MutexGuard<'_, State<W>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether an entry with this number stands in the line (one being done is not in it).
+    fn holds(&self, entry: u64) -> bool {
+        self.lock().items.iter().any(|e| e.number == entry)
     }
 
     fn put(state: &mut State<W>, queue: usize, what: W) {
@@ -1123,6 +1144,7 @@ impl<W: Work> Lane<W> {
             None
         };
         AHEAD.with(|a| *a.borrow_mut() = ahead);
+        ENTRY.set(entry.number);
         DOING.set(true);
         entry.what.seen(entry.queue);
         let stamped = crate::crit::lane_job();

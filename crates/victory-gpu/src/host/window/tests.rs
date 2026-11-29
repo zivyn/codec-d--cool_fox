@@ -242,6 +242,11 @@ fn work(world: &World, window: &Window<u64>, items: &[Item], claim: Claim) {
         window.finish_err(claim.entry);
         return;
     }
+    // (Before its number the thread says so: the lane may have taken the entry back from a thread that was slow.)
+    if !window.confirm(claim.entry) {
+        window.finish_err(claim.entry);
+        return;
+    }
     if world
         .counter
         .compare_exchange(claim.after, claim.after + 1, SeqCst, SeqCst)
@@ -271,6 +276,7 @@ struct Seen {
     by_lane: usize,
     redone: usize,
     dirty_kept: usize,
+    lane_numbered: usize,
 }
 
 /// The pipeline: the lane (this thread) goes through the line, naming the chain at each submission, offering it, taking what was
@@ -341,7 +347,7 @@ fn run(seed: u64, flip: bool) -> Seen {
                     .join()
                     .unwrap();
                 }
-                let taken = window.take(&[p], &[]);
+                let taken = window.take(&[p], &[], Some(p as u64));
                 assert!(
                     taken.strays.is_empty(),
                     "seed {seed}: an entry was never taken: the lane keeps the order it named"
@@ -356,6 +362,13 @@ fn run(seed: u64, flip: bool) -> Seen {
                     seen.by_lane += 1;
                     let number = world.counter.fetch_add(1, SeqCst) + 1;
                     world.numbers.lock().unwrap()[p] = Some(number);
+                    // (The entries behind it in the chain go on from its number, beside what the lane does for it.)
+                    if let Item::Sub { foot, .. } = &items[p] {
+                        if window.wants_number(p as u64, &[p], &[]) {
+                            assert!(window.lane_numbered(p as u64, &[p], &[], foot.clone(), number));
+                            seen.lane_numbered += 1;
+                        }
+                    }
                     world.run(p, ops);
                     false
                 };
@@ -381,6 +394,7 @@ fn run(seed: u64, flip: bool) -> Seen {
         0,
         "seed {seed}: every entry that has its number was taken"
     );
+    assert_eq!(window.parked(), 0, "seed {seed}: the lane keeps the order it named: nothing stands parked");
     let (got, want) = (world.state(), reference.state());
     assert_eq!(got.0, want.0, "seed {seed}: title memory");
     assert_eq!(got.1, want.1, "seed {seed}: host copies");
@@ -408,6 +422,7 @@ fn the_window_makes_the_state_of_the_serial_lane_whatever_the_line_the_queues_an
         all.by_lane += seen.by_lane;
         all.redone += seen.redone;
         all.dirty_kept += seen.dirty_kept;
+        all.lane_numbered += seen.lane_numbered;
     }
     assert!(
         all.by_window > 100,
@@ -420,6 +435,10 @@ fn the_window_makes_the_state_of_the_serial_lane_whatever_the_line_the_queues_an
     assert!(
         all.redone > 0,
         "a write of the title into an entry done ahead makes it be done again: {all:?}"
+    );
+    assert!(
+        all.lane_numbered > 0,
+        "entries the lane does itself are numbered in the window, and the chain goes on from them: {all:?}"
     );
 }
 
@@ -522,7 +541,7 @@ fn the_lane_takes_its_own_slot_in_order_and_lets_go_of_what_stands_before_it() {
     assert!(w.finish_ok(three.entry, 13).is_ok());
     let waiter = {
         let w = w.clone();
-        std::thread::spawn(move || w.take(&[102], &[]))
+        std::thread::spawn(move || w.take(&[102], &[], None))
     };
     std::thread::sleep(std::time::Duration::from_millis(30));
     assert!(
@@ -534,7 +553,7 @@ fn the_lane_takes_its_own_slot_in_order_and_lets_go_of_what_stands_before_it() {
     assert_eq!((taken.front, taken.dirty), (Some(12), false));
     // Entry 1 was `victory-front`'s and is released with entry 2's taking; entry 3 stays, done.
     assert_eq!(w.untaken(), 1);
-    let taken = w.take(&[103], &[]);
+    let taken = w.take(&[103], &[], None);
     assert_eq!(taken.front, Some(13));
     assert_eq!(w.untaken(), 0);
     // A given-back entry is the lane's: nothing comes back, and nothing claims it afterwards.
@@ -544,7 +563,7 @@ fn the_lane_takes_its_own_slot_in_order_and_lets_go_of_what_stands_before_it() {
     w.committed(5, &[105], &[], foot(&[]), 21);
     let six = w.claim(2, true).unwrap();
     w.finish_err(six.entry);
-    assert!(w.take(&[106], &[]).front.is_none());
+    assert!(w.take(&[106], &[], None).front.is_none());
     assert!(w.claim(3, true).is_none());
     // Done and never taken: a stray when a later one is taken.
     let w: Window<u64> = Window::new();
@@ -556,7 +575,7 @@ fn the_lane_takes_its_own_slot_in_order_and_lets_go_of_what_stands_before_it() {
     let nine = w.claim(3, true).unwrap();
     w.committed(9, &[109], &[], foot(&[]), 33);
     assert!(w.finish_ok(eight.entry, 32).is_ok() && w.finish_ok(nine.entry, 33).is_ok());
-    let taken = w.take(&[109], &[]);
+    let taken = w.take(&[109], &[], None);
     assert_eq!(
         (taken.front, taken.strays),
         (Some(33), vec![32]),
@@ -600,13 +619,13 @@ fn an_announced_write_marks_the_entries_it_touches_and_only_those() {
     assert_eq!(w.announce(cell(8), 8, None), 1, "entry 2 writes it");
     assert_eq!(w.announce(cell(8), 8, None), 0, "marked once");
     assert!(w.finish_ok(2, 12).is_ok());
-    let taken = w.take(&[102], &[]);
+    let taken = w.take(&[102], &[], None);
     assert!(
         taken.dirty && taken.redoable,
         "it was marked, and its steps can be done again"
     );
     // The one `victory-front` did says so too.
-    let taken = w.take(&[101], &[]);
+    let taken = w.take(&[101], &[], None);
     assert!(taken.front.is_none(), "it is in `front::DONE`");
 }
 
@@ -620,7 +639,7 @@ fn entries_numbered_and_not_taken_are_pending_until_the_lane_takes_them() {
     w.offer_first(1, &[101], &[]);
     w.committed(1, &[101], &[], foot(&[]), 11);
     assert!(w.pending());
-    let _ = w.take(&[101], &[]);
+    let _ = w.take(&[101], &[], None);
     assert!(!w.pending());
 }
 
@@ -654,7 +673,7 @@ fn an_entry_a_thread_of_the_window_has_is_held_whatever_the_depth_says_until_the
     assert!(!w.holds(3, &[103], &[]), "the one after it is named only");
     assert!(w.finish_ok(two.entry, 12).is_ok());
     assert!(w.holds(2, &[102], &[]), "done, waiting for the lane");
-    let _ = w.take(&[102], &[]);
+    let _ = w.take(&[102], &[], None);
     assert!(!w.holds(2, &[102], &[]), "taken: the lane has it");
     // Given back before its number: the lane's (or `victory-front`'s), not the window's.
     let three = w.claim(3, true).expect("entry 3");
@@ -674,4 +693,252 @@ fn an_entry_with_a_plan_for_the_card_is_never_done_again() {
     assert_eq!(repair(true, false, false), Repair::Keep, "its steps read what steps write");
     assert_eq!(repair(true, true, true), Repair::Keep, "planned for the card");
     assert_eq!(repair(true, false, true), Repair::Keep);
+}
+
+/// An entry that was done and not taken because the lane did a later one first keeps its footprint in what later claims are
+/// checked against, and keeps being marked by the title's writes, until its own turn: its stage B has not happened. (Before, the
+/// slot was released with the later one's taking, and an entry could be prepared beside the stray's stage B unchecked.)
+#[test]
+fn a_stray_keeps_its_footprint_and_its_marks_until_the_lane_takes_its_own_lists() {
+    let w: Window<u64> = Window::new();
+    w.name(&chain(&[1, 2, 3, 4]));
+    w.offer_first(1, &[101], &[]);
+    w.committed(1, &[101], &[], foot(&[]), 11);
+    let _two = w.claim(4, true).unwrap();
+    w.committed(2, &[102], &[], foot(&[whole::Access::Write(cell(5), cell(5) + 8)]), 12);
+    let _three = w.claim(4, true).unwrap();
+    w.committed(3, &[103], &[], foot(&[whole::Access::Read(cell(9), cell(9) + 8)]), 13);
+    assert!(w.finish_ok(2, 12).is_ok() && w.finish_ok(3, 13).is_ok());
+    // The lane takes entry 1, then skips entry 2 for entry 3.
+    let _ = w.take(&[101], &[], Some(1));
+    let taken = w.take(&[103], &[], Some(3));
+    assert_eq!((taken.front, taken.strays), (Some(13), vec![12]), "entry 2 comes back as a stray, to be parked");
+    assert_eq!(w.parked(), 1, "its slot stays: the lane has not done its stage B");
+    assert_eq!(w.untaken(), 0, "it does not count against the depth, nor hold back threads that make a number of their own");
+    assert!(!w.pending());
+    // An entry claimed now is checked against the stray's write.
+    let four = w.claim(4, true).expect("entry 4");
+    assert!(
+        four.before.conflicts(&foot(&[whole::Access::Read(cell(5), cell(5) + 8)])).is_some(),
+        "entry 2's write is still in the union: entry 4 is not prepared beside the stray's stage B unchecked"
+    );
+    // The title writes what the stray read or wrote: it is marked, for the lane's turn.
+    assert_eq!(w.announce(cell(5), 8, None), 1);
+    assert!(w.holds(2, &[102], &[]), "it is not offered to anybody again");
+    assert_eq!(w.offer_first(2, &[102], &[]), Offer::Pool);
+    // Its own turn: the work comes from the parked store, the slot says what the title wrote since, and the slot is released later.
+    let own = w.take(&[102], &[], Some(2));
+    assert!(own.front.is_none() && own.dirty && own.redoable, "the parked work is the front's; the slot says it is dirty and can be done again");
+    assert_eq!(w.parked(), 0);
+}
+
+/// What `victory-front` did and the lane skipped is a stray too: its slot stays until its turn or until it is let go of
+/// (its entry left the line, or too much waited).
+#[test]
+fn what_victory_front_did_and_the_lane_skipped_stays_until_its_turn_or_is_let_go_of() {
+    let w: Window<u64> = Window::new();
+    w.name(&chain(&[1, 2, 3]));
+    w.offer_first(1, &[101], &[]);
+    w.committed(1, &[101], &[], foot(&[whole::Access::Write(cell(2), cell(2) + 8)]), 11);
+    let _two = w.claim(3, true).unwrap();
+    w.committed(2, &[102], &[], foot(&[]), 12);
+    assert!(w.finish_ok(2, 12).is_ok());
+    let taken = w.take(&[102], &[], Some(2));
+    assert_eq!(taken.front, Some(12));
+    assert_eq!(w.parked(), 1, "entry 1 was numbered and the lane did not take it first");
+    assert_eq!(w.announce(cell(2), 8, None), 1, "the title's write marks it");
+    assert!(w.holds(1, &[101], &[]));
+    assert_eq!(w.let_go(2), 0, "only parked slots are let go of");
+    assert_eq!(w.let_go(1), 1);
+    assert_eq!(w.parked(), 0);
+    // Reaped: the entries the line does not hold any more.
+    let w: Window<u64> = Window::new();
+    w.name(&chain(&[1, 2]));
+    w.offer_first(1, &[101], &[]);
+    w.committed(1, &[101], &[], foot(&[]), 11);
+    let _two = w.claim(2, true).unwrap();
+    w.committed(2, &[102], &[], foot(&[]), 12);
+    assert!(w.finish_ok(2, 12).is_ok());
+    let _ = w.take(&[102], &[], Some(2));
+    assert_eq!(w.parked(), 1);
+    assert_eq!(w.reap(|_| true), 0, "the line still holds it");
+    assert_eq!(w.reap(|entry| entry != 1), 1, "it does not");
+    assert_eq!(w.parked(), 0);
+}
+
+/// A slot that has the same lists as the lane's entry but is another entry's is a pooled list's address reused: the lane does not
+/// take its work.
+#[test]
+fn the_lane_takes_the_slot_of_its_own_entry_not_one_of_the_same_lists_of_another() {
+    let w: Window<u64> = Window::new();
+    w.name(&chain(&[5, 6]));
+    w.offer_first(5, &[105], &[]);
+    w.committed(5, &[105], &[], foot(&[]), 11);
+    let six = w.claim(2, true).unwrap();
+    w.committed(6, &[106], &[], foot(&[]), 12);
+    assert!(w.finish_ok(six.entry, 12).is_ok());
+    // The submission the lane does is entry 9, which got the pooled list the stale slot of entry 6 stands for.
+    let taken = w.take(&[106], &[], Some(9));
+    assert!(taken.front.is_none() && taken.strays.is_empty(), "no slot of entry 9: nothing is taken, nothing is released");
+    assert_eq!(w.untaken(), 2);
+    assert_eq!(w.take(&[106], &[], Some(6)).front, Some(12));
+}
+
+/// An entry the window did not take (given back, or `victory-front` declined it) is done by the lane, which takes a number of
+/// its own: the entries after it in the chain go on from that number, against the footprint of what the lane does, instead of
+/// waiting for the next offer.
+#[test]
+fn the_chain_goes_on_from_the_number_the_lane_took_for_an_entry_nobody_prepared() {
+    let w: Window<u64> = Window::new();
+    w.name(&chain(&[1, 2, 3, 4]));
+    w.offer_first(1, &[101], &[]);
+    w.committed(1, &[101], &[], foot(&[]), 11);
+    let two = w.claim(4, true).unwrap();
+    w.finish_err(two.entry);
+    assert!(w.claim(4, true).is_none(), "entry 3 follows an entry that has no number");
+    let _ = w.take(&[101], &[], Some(1));
+    // The lane's turn at entry 2: nobody has it.
+    let taken = w.take(&[102], &[], Some(2));
+    assert!(taken.front.is_none());
+    assert!(w.wants_number(2, &[102], &[]));
+    assert!(!w.wants_number(2, &[999], &[]), "other lists");
+    assert!(w.lane_numbered(2, &[102], &[], foot(&[whole::Access::Write(cell(7), cell(7) + 8)]), 12));
+    assert!(!w.wants_number(2, &[102], &[]), "numbered once");
+    let three = w.claim(4, true).expect("entry 3 goes on from the lane's number");
+    assert_eq!((three.entry, three.after), (3, 12));
+    assert!(
+        three.before.conflicts(&foot(&[whole::Access::Read(cell(7), cell(7) + 8)])).is_some(),
+        "it is prepared beside what the lane does for entry 2, against its footprint"
+    );
+    assert_eq!(w.untaken(), 0, "the lane's own entry is taken: it does not hold the depth or the threads that make a number");
+}
+
+/// A number taken by someone else while entries stand numbered and not taken (they will be sent after it) is counted.
+#[test]
+fn a_number_taken_below_entries_numbered_and_not_taken_is_counted_as_a_skew() {
+    let w: Window<u64> = Window::new();
+    assert_eq!(w.skewed_by(5), 0, "nothing stands");
+    w.name(&chain(&[1, 2, 3]));
+    w.offer_first(1, &[101], &[]);
+    w.committed(1, &[101], &[], foot(&[]), 11);
+    let _two = w.claim(3, true).unwrap();
+    w.committed(2, &[102], &[], foot(&[]), 12);
+    assert_eq!(w.skewed_by(13), 2, "numbers 11 and 12 will be sent after 13");
+    assert_eq!(w.skewed_by(12), 1);
+    assert_eq!(w.skewed_by(11), 0);
+    let _ = w.take(&[101], &[], Some(1));
+    assert_eq!(w.skewed_by(13), 1, "the lane took the first");
+}
+
+/// The lane waits for a slot of the window with no bound; it says so, once for each wait, with the entry and its state.
+#[test]
+fn the_lane_says_once_when_it_waits_longer_than_the_limit_for_an_entry_of_the_window() {
+    let slow = |limit_ms: u64, wait_ms: u64| {
+        let w: Arc<Window<u64>> = Arc::new(Window::new());
+        w.name(&chain(&[1, 2]));
+        w.offer_first(1, &[101], &[]);
+        w.committed(1, &[101], &[], foot(&[]), 11);
+        let two = w.claim(2, true).unwrap();
+        w.committed(2, &[102], &[], foot(&[]), 12);
+        let lane = {
+            let w = w.clone();
+            std::thread::spawn(move || w.take_within(&[102], &[], Some(2), std::time::Duration::from_millis(limit_ms), std::time::Duration::from_secs(60)))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        assert!(w.finish_ok(two.entry, 12).is_ok());
+        lane.join().unwrap()
+    };
+    let taken = slow(20, 200);
+    assert_eq!((taken.slow, taken.front), (1, Some(12)), "over the limit: once, however long it goes on");
+    assert!(taken.waited >= 150_000_000);
+    let taken = slow(60_000, 30);
+    assert_eq!((taken.slow, taken.front), (0, Some(12)), "under the limit: nothing is said");
+    // What it says.
+    let slot: Slot<u64> = Slot {
+        entry: 7,
+        lists: vec![1, 2],
+        parts: Vec::new(),
+        follows: None,
+        st: St::Running,
+        by_front: false,
+        number: Some(33),
+        foot: None,
+        done: None,
+        dirty: true,
+        confirmed: false,
+    };
+    let text = describe_wait(std::time::Duration::from_millis(250), &slot);
+    for part in ["250 ms", "entry 7", "2 lists", "Running", "Some(33)", "title wrote into it since: true"] {
+        assert!(text.contains(part), "{text:?} names {part}");
+    }
+}
+
+/// Named, claimed by a thread of the window, given back: the lane that comes to the entry does not wait for anything (the slot
+/// is the lane's, at once). The hang of S8-0 was a lane that stood still with the window doing nothing: every claim was given back.
+#[test]
+fn an_entry_that_was_named_claimed_and_given_back_does_not_make_the_lane_wait() {
+    let w: Arc<Window<u64>> = Arc::new(Window::new());
+    w.name(&chain(&[1, 2, 3]));
+    w.offer_first(1, &[101], &[]);
+    w.committed(1, &[101], &[], foot(&[]), 11);
+    let two = w.claim(3, true).expect("entry 2 is claimed");
+    w.finish_err(two.entry);
+    let (sent, received) = std::sync::mpsc::channel();
+    let lane = {
+        let w = w.clone();
+        std::thread::spawn(move || {
+            let _ = w.take(&[101], &[], Some(1));
+            let taken = w.take(&[102], &[], Some(2));
+            sent.send((taken.front, taken.waited, taken.slow, taken.revoked)).unwrap();
+        })
+    };
+    let got = received.recv_timeout(std::time::Duration::from_secs(10)).expect("the lane did not wait for an entry that was given back");
+    lane.join().unwrap();
+    assert_eq!(got, (None, 0, 0, 0), "nothing taken, no wait, nothing said");
+    assert!(w.wants_number(2, &[102], &[]), "the slot is the lane's");
+    // And a thread that claimed it and gave it back after the lane's turn changes nothing.
+    w.finish_err(two.entry);
+    assert!(w.wants_number(2, &[102], &[]));
+}
+
+/// A thread that claimed an entry and does not say it is about to number it (it is slow, or stuck before its number) does not
+/// hold the lane for more than the limit: the entry is the lane's, and the thread is told no when it asks.
+#[test]
+fn a_claim_that_never_answers_is_taken_back_and_the_thread_may_not_number_the_entry() {
+    let w: Window<u64> = Window::new();
+    w.name(&chain(&[1, 2, 3]));
+    w.offer_first(1, &[101], &[]);
+    w.committed(1, &[101], &[], foot(&[]), 11);
+    let two = w.claim(3, true).expect("entry 2");
+    let _ = w.take(&[101], &[], Some(1));
+    let began = std::time::Instant::now();
+    let taken = w.take_within(&[102], &[], Some(2), std::time::Duration::from_secs(60), std::time::Duration::from_millis(40));
+    assert!(began.elapsed() >= std::time::Duration::from_millis(40) && began.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!((taken.front, taken.revoked), (None, 1));
+    assert!(!w.confirm(two.entry), "the thread is told no: it gives the entry back before its number");
+    assert!(w.wants_number(2, &[102], &[]), "the lane does it, and the chain goes on from its number");
+    assert!(w.lane_numbered(2, &[102], &[], foot(&[]), 12));
+    let three = w.claim(3, true).expect("entry 3");
+    assert_eq!((three.entry, three.after), (3, 12));
+}
+
+/// A thread that has said it is about to number the entry is waited for, however long its steps take (the watchdog says so).
+#[test]
+fn a_thread_that_confirmed_is_waited_for_past_the_claim_limit() {
+    let w: Arc<Window<u64>> = Arc::new(Window::new());
+    w.name(&chain(&[1, 2]));
+    w.offer_first(1, &[101], &[]);
+    w.committed(1, &[101], &[], foot(&[]), 11);
+    let two = w.claim(2, true).expect("entry 2");
+    assert!(w.confirm(two.entry));
+    let lane = {
+        let w = w.clone();
+        std::thread::spawn(move || w.take_within(&[102], &[], Some(2), std::time::Duration::from_secs(60), std::time::Duration::from_millis(10)))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    assert!(!lane.is_finished(), "the thread has its number to take: the lane waits");
+    w.committed(2, &[102], &[], foot(&[]), 12);
+    assert!(w.finish_ok(two.entry, 12).is_ok());
+    let taken = lane.join().unwrap();
+    assert_eq!((taken.front, taken.revoked), (Some(12), 0));
 }

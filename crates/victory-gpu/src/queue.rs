@@ -556,6 +556,19 @@ pub(crate) fn prefold_chain(count: usize) -> Vec<(u64, Vec<usize>, Vec<usize>)> 
     behind::prefold_chain(count)
 }
 
+/// While our thread does an entry: the number the line gave it. What stage A prepared is matched by it as well as by the host
+/// lists, whose addresses are pooled and reused by later submissions.
+#[cfg(windows)]
+pub(crate) fn doing_entry() -> Option<u64> {
+    behind::doing_entry()
+}
+
+/// Whether the line still holds the entry with this number (the one our thread is doing is not in it).
+#[cfg(windows)]
+pub(crate) fn in_line(entry: u64) -> bool {
+    behind::in_line(entry)
+}
+
 /// The host lists (addresses) of the submission that comes next after the one
 /// our thread is preparing, asked once ([`behind`]).
 #[cfg(windows)]

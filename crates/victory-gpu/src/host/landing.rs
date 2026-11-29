@@ -1232,13 +1232,13 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
-        let mut last = 0;
+        let mut finished: Vec<u64> = Vec::new();
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
-                    last = flight.number;
+                    finished.push(flight.number);
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
@@ -1267,9 +1267,10 @@ impl Host {
         // The title is told: what was left owed is landed now, here and by the
         // landing's threads, unless a thread of the title has landed it.
         crate::land::owed::run_pending();
-        if last > 0 {
-            FINISHED.store(last, Ordering::Release);
-            bury(last);
+        if !finished.is_empty() {
+            // (Every number of the batch: the lane may have sent them in another order than they were taken in.)
+            let mark = finish_numbers(&finished);
+            bury(mark);
         }
         stage.next("landing: the rest");
         self.log_messages();

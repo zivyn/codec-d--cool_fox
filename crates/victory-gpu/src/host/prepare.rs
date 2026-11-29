@@ -309,12 +309,12 @@ impl Host {
                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // In the order given: what tells the title the card is done.
-            let mut last = 0;
+            let mut finished: Vec<u64> = Vec::new();
             let mut landed = Vec::new();
             for item in items {
                 match item {
                     Late::Run(mut flight) => {
-                        last = flight.number;
+                        finished.push(flight.number);
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
                         }
@@ -330,9 +330,9 @@ impl Host {
                     Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
                 }
             }
-            if last > 0 {
-                FINISHED.store(last, Ordering::Release);
-                bury(last);
+            if !finished.is_empty() {
+                let mark = finish_numbers(&finished);
+                bury(mark);
             }
             line().landed.extend(landed);
         }
@@ -539,6 +539,8 @@ impl Host {
         } else {
             crate::descriptor::begin_sync_heaps()
         };
+        // (What the title's lists are, before the plan's list goes in front of them: what the window names an entry by.)
+        let (title_runs, title_parts) = (runs, parts);
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
         let runs = match &own {
@@ -584,6 +586,12 @@ impl Host {
         };
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        if staged_number.is_none() {
+            // A number nobody prepared ahead: the window counts the entries numbered below it that the lane has not taken (they
+            // are sent after it: the mark of finished numbers does not mind), and goes on from the entry the lane does itself.
+            window::numbered_aside(this_submission);
+            window::lane_numbered(crate::queue::doing_entry(), title_runs, title_parts, this_submission);
+        }
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         ahead.part(14);
@@ -1107,8 +1115,8 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
-        FINISHED.store(this_submission, Ordering::Release);
-        bury(this_submission);
+        let mark = finish_numbers(&[this_submission]);
+        bury(mark);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);

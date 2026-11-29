@@ -87,6 +87,10 @@ pub(super) enum St {
     Taken,
     /// Given back, or lost its place: nobody does it but the lane (or `victory-front`).
     Gone,
+    /// It has its number and was done (by a thread of the window or by `victory-front`) but the lane did another entry first: its
+    /// work is parked for its own turn ([`front::park`]). Its footprint stands, and the title's writes still mark it, until the
+    /// lane takes its lists or it is let go ([`Window::let_go`]); not before: its stage B has not happened.
+    Parked,
 }
 
 /// One entry of the chain.
@@ -104,6 +108,41 @@ struct Slot<F> {
     done: Option<F>,
     /// Title memory its steps read or write was announced written after its number was taken.
     dirty: bool,
+    /// The thread that claimed it has said it is about to take its number ([`Window::confirm`]): from there the lane waits for it,
+    /// before it the lane may take the entry back ([`CLAIM_LIMIT`]).
+    confirmed: bool,
+}
+
+impl<F> Slot<F> {
+    /// It has its number and the lane has not taken it, and its work is not parked for a later turn: threads that make a number
+    /// of their own stay held back for it, and it counts against the depth.
+    fn is_untaken(&self) -> bool {
+        self.number.is_some() && !matches!(self.st, St::Taken | St::Parked)
+    }
+}
+
+/// What the lane says when it has waited for a slot longer than the watchdog's limit: which entry, in which state, and what the
+/// thread that has it was to do (a hang of the thread's steps is read from this in `HUNG.txt`).
+fn describe_wait<F>(waited: std::time::Duration, s: &Slot<F>) -> String {
+    format!(
+        "the lane has waited {} ms for the window's entry {} ({} lists, state {:?}{}, number {:?}, title wrote into it since: {}); a thread of the window has had it all that time",
+        waited.as_millis(),
+        s.entry,
+        s.lists.len(),
+        s.st,
+        if s.by_front { " by victory-front" } else { "" },
+        s.number,
+        s.dirty
+    )
+}
+
+/// Every slot, for the watchdog's line: entry, state, number.
+fn describe_slots<F>(slots: &[Slot<F>]) -> String {
+    slots
+        .iter()
+        .map(|s| format!("{}:{:?}{}{}{}", s.entry, s.st, if s.by_front { "/front" } else { "" }, s.number.map_or(String::new(), |n| format!("#{n}")), if s.confirmed { "+" } else { "" }))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 struct Win<F> {
@@ -143,7 +182,23 @@ pub(super) struct Taken<F> {
     pub(super) strays: Vec<F>,
     /// Nanoseconds the lane waited for the slot.
     pub(super) waited: u64,
+    /// Times the lane waited longer than the watchdog's limit for the slot (a line is warned once for each wait).
+    pub(super) slow: u64,
+    /// Times the lane took the entry back from a thread that had claimed it and not yet said it would number it.
+    pub(super) revoked: u64,
 }
+
+/// How long the lane waits for a slot of the window before it says so (once for each wait).
+const WATCHDOG: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How long the lane waits for a thread that claimed an entry and has not said it is about to take its number
+/// ([`Window::confirm`]): then the entry is the lane's again and the thread, when it asks, is told no. A thread that has its number
+/// is waited for as long as it takes (its steps are being done), with the watchdog's line. (Nothing a thread of the window does
+/// before its number is worth more to the lane than doing the entry itself: 3.7 ms of stage A.)
+const CLAIM_LIMIT: std::time::Duration = std::time::Duration::from_millis(30);
+
+/// After the first line of the watchdog, another for each of these the wait goes on.
+const WATCHDOG_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(super) struct Window<F> {
     state: Mutex<Win<F>>,
@@ -209,6 +264,7 @@ impl<F> Window<F> {
                         foot: None,
                         done: None,
                         dirty: false,
+                        confirmed: false,
                     });
                     added = true;
                 }
@@ -231,7 +287,8 @@ impl<F> Window<F> {
         let offer = match found {
             Some(at) => {
                 let s = &mut w.slots[at];
-                if matches!(s.st, St::Claimed | St::Running | St::Ready) && !s.by_front {
+                if s.st == St::Parked || (matches!(s.st, St::Claimed | St::Running | St::Ready) && !s.by_front) {
+                    // (Parked: it was done, the lane did another entry first, and its work waits for its own turn.)
                     Offer::Pool
                 } else {
                     s.by_front = true;
@@ -250,6 +307,7 @@ impl<F> Window<F> {
                     foot: None,
                     done: None,
                     dirty: false,
+                    confirmed: false,
                 });
                 w.slots.sort_by_key(|s| s.entry);
                 Offer::Front
@@ -267,8 +325,11 @@ impl<F> Window<F> {
             s.entry == entry
                 && s.lists == lists
                 && s.parts == parts
-                && !s.by_front
-                && matches!(s.st, St::Claimed | St::Running | St::Ready)
+                && match s.st {
+                    St::Parked => true,
+                    St::Claimed | St::Running | St::Ready => !s.by_front,
+                    _ => false,
+                }
         })
     }
 
@@ -283,11 +344,7 @@ impl<F> Window<F> {
         if !may_start {
             return None;
         }
-        let untaken = w
-            .slots
-            .iter()
-            .filter(|s| s.number.is_some() && s.st != St::Taken)
-            .count();
+        let untaken = w.slots.iter().filter(|s| s.is_untaken()).count();
         if untaken >= depth {
             return None;
         }
@@ -315,6 +372,7 @@ impl<F> Window<F> {
         );
         let s = &mut w.slots[at];
         s.st = St::Claimed;
+        s.confirmed = false;
         Some(Claim {
             entry: s.entry,
             lists: s.lists.clone(),
@@ -331,12 +389,14 @@ impl<F> Window<F> {
         depth: impl Fn() -> usize,
         may_start: impl Fn() -> bool,
     ) -> Claim {
-        let mut w = self.lock();
         loop {
-            if let Some(claim) = Self::claim_locked(&mut w, depth(), may_start()) {
+            // (What the switches say is read without the window's lock: the lane and the title's announcements take it.)
+            let (now_depth, now_may_start) = (depth(), may_start());
+            let mut w = self.lock();
+            if let Some(claim) = Self::claim_locked(&mut w, now_depth, now_may_start) {
                 return claim;
             }
-            w = self
+            let _ = self
                 .changed
                 .wait_timeout(w, std::time::Duration::from_millis(2))
                 .unwrap_or_else(|e| e.into_inner())
@@ -375,6 +435,7 @@ impl<F> Window<F> {
                     foot: Some(foot),
                     done: None,
                     dirty: false,
+                    confirmed: true,
                 });
                 w.slots.sort_by_key(|s| s.entry);
             }
@@ -414,11 +475,29 @@ impl<F> Window<F> {
         self.settle(&w);
     }
 
-    /// The lane's turn for the lists `lists` and `parts`: waits for the slot if a thread of the window is doing it (and for no
-    /// other), takes what was done, and releases every slot older than it.
-    pub(super) fn take(&self, lists: &[usize], parts: &[usize]) -> Taken<F> {
+    /// The lane's turn for the lists `lists` and `parts` of the line's entry `entry` (when it is known: a slot of the same lists
+    /// but another entry is a stale one, a pooled list's address reused): waits for the slot if a thread of the window is doing it
+    /// (and for no other), takes what was done, and releases the slots older than it that the lane is done with. What was done and
+    /// not taken before it stays, its footprint with it, until its own turn ([`St::Parked`]).
+    pub(super) fn take(&self, lists: &[usize], parts: &[usize], entry: Option<u64>) -> Taken<F> {
+        self.take_within(lists, parts, entry, WATCHDOG, CLAIM_LIMIT)
+    }
+
+    /// [`Window::take`] that says so, once and then every [`WATCHDOG_AGAIN`], when the wait for a slot is longer than `watchdog`
+    /// (with every slot of the window), and that takes the entry back from a thread that claimed it and has not confirmed
+    /// ([`Window::confirm`]) after `claim_limit`: nothing the lane waits for before a thread has its number is worth the wait,
+    /// and a thread that is slow or stuck there must not stop the lane.
+    pub(super) fn take_within(
+        &self,
+        lists: &[usize],
+        parts: &[usize],
+        entry: Option<u64>,
+        watchdog: std::time::Duration,
+        claim_limit: std::time::Duration,
+    ) -> Taken<F> {
         let began = std::time::Instant::now();
         let mut waited = false;
+        let mut next_say = watchdog;
         let mut w = self.lock();
         let mut out = Taken {
             front: None,
@@ -426,11 +505,13 @@ impl<F> Window<F> {
             redoable: false,
             strays: Vec::new(),
             waited: 0,
+            slow: 0,
+            revoked: 0,
         };
         let Some(entry) = w
             .slots
             .iter()
-            .find(|s| s.lists == lists && s.parts == parts)
+            .find(|s| s.lists == lists && s.parts == parts && entry.is_none_or(|e| e == s.entry))
             .map(|s| s.entry)
         else {
             return out;
@@ -440,15 +521,23 @@ impl<F> Window<F> {
                 break;
             };
             let s = &mut w.slots[at];
+            let mut wait = false;
+            let mut text = None;
             match s.st {
+                // A thread claimed it and has not said it is about to take its number: past the limit it is the lane's.
+                St::Claimed if !s.by_front && !s.confirmed && began.elapsed() >= claim_limit => {
+                    s.st = St::Gone;
+                    out.revoked += 1;
+                    tracing::warn!(
+                        "the lane took entry {entry} back from the thread of the window that claimed it {} ms ago and has not taken its number: the lane prepares it itself",
+                        began.elapsed().as_millis()
+                    );
+                }
                 St::Claimed | St::Running if !s.by_front => {
-                    waited = true;
-                    w = self
-                        .changed
-                        .wait_timeout(w, std::time::Duration::from_millis(1))
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                    continue;
+                    wait = true;
+                    if began.elapsed() >= next_say {
+                        text = Some(describe_wait(began.elapsed(), s));
+                    }
                 }
                 St::Ready => {
                     out.front = s.done.take();
@@ -458,26 +547,53 @@ impl<F> Window<F> {
                 }
                 St::Named | St::Gone => s.st = St::Gone,
                 // (`victory-front`'s: the lane takes what it did from `front::DONE`, the slot is taken for the order of releases, and
-                // says whether the title wrote into it since.)
-                St::Running => {
+                // says whether the title wrote into it since. Parked: the work is `front::PARKED`'s, the lane takes it from there.)
+                St::Running | St::Parked => {
                     out.dirty = s.dirty;
                     out.redoable = s.foot.as_ref().is_some_and(whole::Foot::redoable);
                     s.st = St::Taken;
                 }
                 St::Taken | St::Claimed => {}
             }
-            break;
+            if !wait {
+                break;
+            }
+            waited = true;
+            if let Some(text) = text {
+                if out.slow == 0 {
+                    out.slow = 1;
+                }
+                next_say += WATCHDOG_AGAIN;
+                tracing::warn!("{text}; the window holds: {}", describe_slots(&w.slots));
+            }
+            w = self
+                .changed
+                .wait_timeout(w, std::time::Duration::from_millis(1))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
-        // Everything before it is over: the lane does nothing more for it.
+        // Everything before it is over: the lane does nothing more for it. What has a number and was not taken (the lane did this
+        // entry first) is not over: its stage B has not happened, so its footprint stays in the union of the claims after it, and
+        // the title's writes go on marking it, until its own turn comes.
         let mut i = 0;
         while i < w.slots.len() {
-            let old = w.slots[i].entry < entry
-                && (w.slots[i].by_front || !matches!(w.slots[i].st, St::Claimed | St::Running));
-            if old {
-                let mut gone = w.slots.remove(i);
-                out.strays.extend(gone.done.take());
-            } else {
+            let s = &mut w.slots[i];
+            if s.entry >= entry {
                 i += 1;
+                continue;
+            }
+            match s.st {
+                St::Parked => i += 1,
+                St::Claimed | St::Running if !s.by_front => i += 1,
+                St::Running | St::Ready if s.number.is_some() => {
+                    out.strays.extend(s.done.take());
+                    s.st = St::Parked;
+                    i += 1;
+                }
+                _ => {
+                    let mut gone = w.slots.remove(i);
+                    out.strays.extend(gone.done.take());
+                }
             }
         }
         if waited {
@@ -485,6 +601,85 @@ impl<F> Window<F> {
         }
         self.settle(&w);
         out
+    }
+
+    /// The thread that claimed `entry` is about to take its number: whether it may. Not if the lane took the entry back (it waited
+    /// longer than [`CLAIM_LIMIT`] for the thread): the thread gives it back before any step, and the lane does it. From here the
+    /// lane waits for the thread, whatever it takes.
+    pub(super) fn confirm(&self, entry: u64) -> bool {
+        let mut w = self.lock();
+        match w.slots.iter_mut().find(|s| s.entry == entry && s.st == St::Claimed && !s.by_front) {
+            Some(s) => {
+                s.confirmed = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Entries that were done and not taken and whose lists will not come ([`front`] dropped their work: the line let go of the
+    /// entry, or too many waited): their footprint leaves the union. How many.
+    pub(super) fn let_go(&self, entry: u64) -> usize {
+        let mut w = self.lock();
+        let before = w.slots.len();
+        w.slots.retain(|s| !(s.entry == entry && s.st == St::Parked));
+        let gone = before - w.slots.len();
+        if gone > 0 {
+            self.settle(&w);
+        }
+        gone
+    }
+
+    /// Lets go of every slot that stands parked for an entry `keep` says is not in the line any more. How many.
+    pub(super) fn reap(&self, keep: impl Fn(u64) -> bool) -> usize {
+        let mut w = self.lock();
+        let before = w.slots.len();
+        w.slots.retain(|s| s.st != St::Parked || keep(s.entry));
+        let gone = before - w.slots.len();
+        if gone > 0 {
+            self.settle(&w);
+        }
+        gone
+    }
+
+    /// Whether the entry (these lists) was given back or not claimed and the lane has not numbered it: the lane does it itself,
+    /// and the entries that follow it in the chain wait for its number ([`Window::lane_numbered`]).
+    pub(super) fn wants_number(&self, entry: u64, lists: &[usize], parts: &[usize]) -> bool {
+        self.lock().slots.iter().any(|s| s.entry == entry && s.lists == lists && s.parts == parts && s.st == St::Gone && s.number.is_none())
+    }
+
+    /// The lane took the number of an entry nobody prepared ahead (it is doing its stage A itself, from its take): the entries
+    /// that follow it in the chain are claimable from that number, against its footprint `foot` and everything else that stands,
+    /// as for an entry `victory-front` numbered. The slot is the lane's, taken: its footprint stands until a later entry is taken.
+    pub(super) fn lane_numbered(&self, entry: u64, lists: &[usize], parts: &[usize], foot: whole::Foot, number: u64) -> bool {
+        let mut w = self.lock();
+        let Some(s) = w
+            .slots
+            .iter_mut()
+            .find(|s| s.entry == entry && s.lists == lists && s.parts == parts && s.st == St::Gone && s.number.is_none())
+        else {
+            return false;
+        };
+        s.number = Some(number);
+        s.foot = Some(foot);
+        s.st = St::Taken;
+        s.by_front = true;
+        self.settle(&w);
+        true
+    }
+
+    /// How many entries have a number below `number`, which was just taken by someone else (not by the window, not for an entry the
+    /// lane takes in the line's order) and have not been taken: they will be sent after it, so their numbers and the lane's order
+    /// disagree. (Retiring and the descriptor flips go by the mark of finished numbers, which does not mind.)
+    pub(super) fn skewed_by(&self, number: u64) -> usize {
+        if !self.any.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.lock()
+            .slots
+            .iter()
+            .filter(|s| s.is_untaken() && s.number.is_some_and(|n| n < number))
+            .count()
     }
 
     /// Title memory `[at, at + len)` was written by someone other than the thread doing the entry `except`: the slots that have a
@@ -497,7 +692,7 @@ impl<F> Window<F> {
         let mut marked = 0;
         for s in w.slots.iter_mut() {
             if s.number.is_some()
-                && matches!(s.st, St::Running | St::Ready)
+                && matches!(s.st, St::Running | St::Ready | St::Parked)
                 && Some(s.entry) != except
                 && !s.dirty
             {
@@ -517,17 +712,19 @@ impl<F> Window<F> {
                 .lock()
                 .slots
                 .iter()
-                .any(|s| s.number.is_some() && s.st != St::Taken)
+                .any(Slot::is_untaken)
     }
 
     /// How many entries have a number and are not taken.
     #[cfg(test)]
     fn untaken(&self) -> usize {
-        self.lock()
-            .slots
-            .iter()
-            .filter(|s| s.number.is_some() && s.st != St::Taken)
-            .count()
+        self.lock().slots.iter().filter(|s| s.is_untaken()).count()
+    }
+
+    /// How many slots stand parked (numbered, done, not taken, the lane did another entry first).
+    #[cfg(test)]
+    fn parked(&self) -> usize {
+        self.lock().slots.iter().filter(|s| s.st == St::Parked).count()
     }
 }
 
@@ -600,6 +797,44 @@ pub(super) fn holds(entry: u64, lists: &[usize], parts: &[usize]) -> bool {
     WINDOW.any.load(Ordering::Acquire) && WINDOW.holds(entry, lists, parts)
 }
 
+/// A thread of the window is about to take the number of `entry` it claimed: whether it may (the lane may have taken the entry back).
+pub(super) fn confirm(entry: u64) -> bool {
+    WINDOW.confirm(entry)
+}
+
+/// The lists of an entry that stood parked will not come (its work was let go of): its footprint leaves the union.
+pub(super) fn let_go(entry: u64) {
+    WINDOW.let_go(entry);
+}
+
+/// The lane took the number of the entry it is doing (`runs`, the lists the line gave it) and nobody prepared it ahead: the
+/// entries behind it in the chain become claimable from this number, beside what the lane does for it, against its footprint.
+/// (From the lane's thread, at the number.)
+pub(super) fn lane_numbered(entry: Option<u64>, runs: &[&HostList], parts: &[usize], number: u64) {
+    let Some(entry) = entry else {
+        return;
+    };
+    if !WINDOW.any.load(Ordering::Acquire) {
+        return;
+    }
+    let lists: Vec<usize> = runs.iter().map(|&run| std::ptr::from_ref::<HostList>(run) as usize).collect();
+    if !WINDOW.wants_number(entry, &lists, parts) {
+        return;
+    }
+    if WINDOW.lane_numbered(entry, &lists, parts, whole::Foot::of(runs), number) {
+        STATS[LANE_NUMBERED].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A number was taken by a submission nobody prepared ahead (`number`): counts the entries numbered below it that the lane has
+/// not taken yet, which will be sent after it.
+pub(super) fn numbered_aside(number: u64) {
+    let skewed = WINDOW.skewed_by(number);
+    if skewed != 0 {
+        STATS[SKEWED].fetch_add(skewed as u64, Ordering::Relaxed);
+    }
+}
+
 /// What the lane does with an entry whose steps read or wrote title memory that was announced written since its number.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Repair {
@@ -627,12 +862,21 @@ fn repair(dirty: bool, redoable: bool, planned: bool) -> Repair {
 pub(super) fn take(
     lists: &[usize],
     parts: &[usize],
+    entry: Option<u64>,
     own: Option<front::Front>,
 ) -> Option<front::Front> {
     if !WINDOW.any.load(Ordering::Acquire) {
         return own;
     }
-    let taken = WINDOW.take(lists, parts);
+    // (What stands parked for an entry the line let go of is let go of here too: its lists will not come.)
+    WINDOW.reap(|parked| entry == Some(parked) || crate::queue::in_line(parked));
+    let taken = WINDOW.take(lists, parts, entry);
+    if taken.slow != 0 {
+        STATS[SLOW].fetch_add(taken.slow, Ordering::Relaxed);
+    }
+    if taken.revoked != 0 {
+        STATS[REVOKED].fetch_add(taken.revoked, Ordering::Relaxed);
+    }
     if taken.waited != 0 {
         STATS[WAITED].fetch_add(taken.waited / 1000, Ordering::Relaxed);
         waits::note(waits::Wait::StageA, taken.waited);
@@ -686,8 +930,8 @@ fn redo(front: front::Front) -> front::Front {
 }
 
 /// Entries whose stage A was done by the window's threads since the last frame line, and the rest of the counts.
-static STATS: [std::sync::atomic::AtomicU64; 14] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+static STATS: [std::sync::atomic::AtomicU64; 18] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 const NAMED: usize = 0;
 const POOL_OFFERS: usize = 1;
 const CLAIMED: usize = 2;
@@ -702,6 +946,14 @@ const UNREPAIRED: usize = 10;
 const STRAYS: usize = 11;
 const BEHIND: usize = 12;
 const IDLE: usize = 13;
+/// Numbered entries below a number that someone else took (they will be sent after it).
+const SKEWED: usize = 14;
+/// Times the lane waited longer than the watchdog's limit for an entry of the window.
+const SLOW: usize = 15;
+/// Entries the lane numbered itself that the chain went on from.
+const LANE_NUMBERED: usize = 16;
+/// Entries the lane took back from a thread that had claimed them and did not take their number in time.
+const REVOKED: usize = 17;
 static WHY: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 fn gave_back(why: &str) {
@@ -764,7 +1016,9 @@ pub(super) fn frame_line(frames: f64) {
         .collect();
     let mut why = std::mem::take(&mut *WHY.lock().unwrap_or_else(|e| e.into_inner()));
     let mismatches = front::mismatches_taken();
-    if s.iter().all(|&n| n == 0.0) && why.is_empty() && mismatches == 0 {
+    let marks = watermark::MARKS.counts();
+    let expired = front::expired_taken();
+    if s.iter().all(|&n| n == 0.0) && why.is_empty() && mismatches == 0 && marks.abandoned == 0 && marks.forced == 0 && expired == 0 {
         return;
     }
     why.sort_by_key(|w| std::cmp::Reverse(w.1));
@@ -792,6 +1046,19 @@ pub(super) fn frame_line(frames: f64) {
         mismatches as f64 / frames
     );
     let _ = s[BEHIND];
+    tracing::info!(
+        "stage A, the order of numbers (VICTORY_STAGE_A_DEPTH={}), per frame: {:.2} numbered entries stood below a number that a submission nobody prepared ahead took (sent after it); {:.2} entries the lane numbered itself and the chain went on from; the lane waited over {} ms for an entry of the window {:.2} times and took {:.2} entries back from threads that claimed them and were too slow to number them; the mark of finished numbers: {:.2} numbers given up unsent, {:.2} parked works let go (their entry left the line), {} holes given up (a lost number), at most {} numbers finished above a hole",
+        depth(),
+        s[SKEWED] / frames,
+        s[LANE_NUMBERED] / frames,
+        WATCHDOG.as_millis(),
+        s[SLOW] / frames,
+        s[REVOKED] / frames,
+        marks.abandoned as f64 / frames,
+        expired as f64 / frames,
+        marks.forced,
+        marks.most
+    );
 }
 
 #[cfg(test)]

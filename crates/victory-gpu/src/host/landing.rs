@@ -747,6 +747,8 @@ impl Host {
                     Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
                     ..Default::default()
                 })?;
+                // (It copies from buffers made resident without a thread waiting for them: `resq`.)
+                super::resq::register(&self.device, &queue);
                 Ok(((allocator, list), queue))
             })()
         });

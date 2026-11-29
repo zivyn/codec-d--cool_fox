@@ -118,6 +118,8 @@ fn the_least_level_sampled_is_noted_at_the_slot_of_the_texture_in_the_frames_of_
     };
     for (name, warp) in [("WARP", true), ("hardware", false)] {
         let Ok(host) = Host::new(warp) else {
+            // (The runner of the CI has WARP: there the test must not pass by skipping.)
+            assert!(!(warp && std::env::var_os("CI").is_some()), "no SM 6.6 WARP device on the CI");
             eprintln!("no SM 6.6 {name} device; skipped");
             continue;
         };

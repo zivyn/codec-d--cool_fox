@@ -19,9 +19,10 @@
 //! counted twice here (the number is an upper bound, as every timed run's), and every row carries one stamp's own
 //! cost, which `perfcmd-read.py` takes from the shortest rows.
 //!
-//! One window is written: the frames from the first list after `VICTORY_PERFCMD_SKIP_S` seconds, as many as
-//! `VICTORY_PERFCMD_FRAMES` (4 by default). A list that holds more notes than a list has stamps is cut there: the
-//! rows of the list say so by ending at the number of stamps.
+//! One window is written: the frames from the first list after `VICTORY_PERFCMD_SKIP_S` seconds that hold at least
+//! `VICTORY_PERFCMD_MIN` commands (4,000: a world frame has some 10,000; the menus and the loading have fewer), as many
+//! as `VICTORY_PERFCMD_FRAMES` (4 by default). A frame is written when the next one begins. A list that holds more
+//! notes than a list has stamps is cut there: the rows of the list say so by ending at the number of stamps.
 
 // (Without diagnostics nothing calls it; the pure parts have tests that run in every build.)
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -57,13 +58,14 @@ fn number(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// Seconds to leave out, and frames to write.
-fn window() -> (u64, u64) {
-    static WINDOW: OnceLock<(u64, u64)> = OnceLock::new();
+/// Seconds to leave out, frames to write, and the commands a frame must hold to be one of the title's.
+fn window() -> (u64, u64, u64) {
+    static WINDOW: OnceLock<(u64, u64, u64)> = OnceLock::new();
     *WINDOW.get_or_init(|| {
         (
             number("VICTORY_PERFCMD_SKIP_S", 0),
             number("VICTORY_PERFCMD_FRAMES", 4).max(1),
+            number("VICTORY_PERFCMD_MIN", 4000),
         )
     })
 }
@@ -111,11 +113,45 @@ pub(crate) fn row(
 pub(crate) const HEADER: &str = "frame\tsubmission\tlist\tqueue\tindex\tus\tnote";
 
 struct Sink {
-    out: Option<std::io::BufWriter<std::fs::File>>,
-    /// The frame of the first list written.
-    first: Option<u64>,
+    out: Option<Box<dyn Write + Send>>,
+    /// Frames written so far, and rows.
+    kept: u64,
     rows: u64,
+    /// The rows of the frame being recorded, until the frame is over and its size is known.
+    frame: u64,
+    pending: Vec<String>,
     done: bool,
+}
+
+impl Sink {
+    /// The frame in `pending` is over: written if it is a world's frame (as many rows as `least`), else dropped.
+    fn end_frame(&mut self, least: usize, frames: u64) {
+        let rows = std::mem::take(&mut self.pending);
+        let Some(out) = self.out.as_mut() else {
+            return;
+        };
+        if rows.len() < least {
+            return;
+        }
+        if self.rows == 0 {
+            let _ = writeln!(out, "{HEADER}");
+        }
+        for row in &rows {
+            let _ = writeln!(out, "{row}");
+        }
+        let _ = out.flush();
+        self.rows += rows.len() as u64;
+        self.kept += 1;
+        if self.kept >= frames || self.rows >= MOST_ROWS {
+            self.done = true;
+            CLOSED.store(1, Relaxed);
+            tracing::info!(
+                rows = self.rows,
+                frames = self.kept,
+                "the commands' trace is written (VICTORY_PERFCMD)"
+            );
+        }
+    }
 }
 
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
@@ -123,11 +159,13 @@ static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 /// The seconds since the trace was first asked about.
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
-/// The window's frames written so far are over, or the rows ran out.
+/// The window's frames are written, or the rows ran out.
 static CLOSED: AtomicU64 = AtomicU64::new(0);
 
 /// The commands of one list that ran, in order, as `(milliseconds, note)` (`HostList::ordered`), in `frame`'s
-/// submission `submission`, the list's `place` in it, on a queue of kind `queue`.
+/// submission `submission`, the list's `place` in it, on a queue of kind `queue`. A frame is written when the next
+/// one begins, and only if it holds `VICTORY_PERFCMD_MIN` commands: the frames of the menus and the loading are not
+/// the title's.
 pub(crate) fn list(
     frame: u64,
     submission: u64,
@@ -139,14 +177,14 @@ pub(crate) fn list(
         return;
     };
     let started = STARTED.get_or_init(Instant::now);
-    let (skip_s, frames) = window();
+    let (skip_s, frames, least) = window();
     if CLOSED.load(Relaxed) != 0 || started.elapsed().as_secs() < skip_s {
         return;
     }
     let mut guard = SINK.lock().unwrap_or_else(|e| e.into_inner());
     let sink = guard.get_or_insert_with(|| {
         let out = match std::fs::File::create(path) {
-            Ok(file) => Some(std::io::BufWriter::new(file)),
+            Ok(file) => Some(Box::new(std::io::BufWriter::new(file)) as Box<dyn Write + Send>),
             Err(e) => {
                 tracing::warn!(error = %e, "the file of VICTORY_PERFCMD could not be made");
                 None
@@ -154,41 +192,27 @@ pub(crate) fn list(
         };
         Sink {
             out,
-            first: None,
+            kept: 0,
             rows: 0,
+            frame,
+            pending: Vec::new(),
             done: false,
         }
     });
-    let Some(out) = sink.out.as_mut() else {
-        return;
-    };
-    if sink.done {
+    if sink.done || sink.out.is_none() {
         return;
     }
-    let first = *sink.first.get_or_insert(frame);
-    if frame >= first + frames || sink.rows >= MOST_ROWS {
-        sink.done = true;
-        CLOSED.store(1, Relaxed);
-        let _ = out.flush();
-        tracing::info!(
-            rows = sink.rows,
-            frames,
-            "the commands' trace is written (VICTORY_PERFCMD)"
-        );
-        return;
-    }
-    if sink.rows == 0 {
-        let _ = writeln!(out, "{HEADER}");
+    if sink.frame != frame {
+        sink.end_frame(least as usize, frames);
+        sink.frame = frame;
+        if sink.done {
+            return;
+        }
     }
     for (index, (ms, note)) in commands.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "{}",
-            row(frame, submission, place, queue, index, *ms, note)
-        );
+        sink.pending
+            .push(row(frame, submission, place, queue, index, *ms, note));
     }
-    sink.rows += commands.len() as u64;
-    let _ = out.flush();
 }
 
 #[cfg(test)]
@@ -228,5 +252,63 @@ mod tests {
     fn a_queue_of_no_known_kind_is_named_unknown() {
         assert_eq!(queue_name(u32::MAX), "unknown");
         assert_eq!(queue_name(1), "copy");
+    }
+
+    /// A writer the test can read back.
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn sink(out: &Shared) -> Sink {
+        Sink {
+            out: Some(Box::new(out.clone())),
+            kept: 0,
+            rows: 0,
+            frame: 0,
+            pending: Vec::new(),
+            done: false,
+        }
+    }
+
+    #[test]
+    fn a_small_frame_is_dropped_and_a_big_one_written_with_the_header_once() {
+        let out = Shared::default();
+        let mut s = sink(&out);
+        s.pending = vec!["menu".to_owned(); 3];
+        s.end_frame(5, 2);
+        assert!(out.0.lock().unwrap().is_empty() && s.kept == 0 && s.pending.is_empty());
+        for n in 0..2 {
+            s.pending = (0..5).map(|i| format!("row {n} {i}")).collect();
+            s.end_frame(5, 3);
+        }
+        let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1 + 10);
+        assert_eq!(lines[0], HEADER);
+        assert_eq!(lines[1], "row 0 0");
+        assert_eq!(lines[10], "row 1 4");
+        assert_eq!((s.kept, s.rows, s.done), (2, 10, false));
+    }
+
+    #[test]
+    fn the_window_closes_after_the_frames_asked_for() {
+        let out = Shared::default();
+        let mut s = sink(&out);
+        for _ in 0..2 {
+            s.pending = vec!["x".to_owned(); 4];
+            s.end_frame(4, 2);
+        }
+        assert!(s.done && s.kept == 2);
+        // (a closed window is the caller's to honour: `list` returns before it feeds a done sink)
+        assert_eq!(CLOSED.load(Relaxed), 1);
     }
 }

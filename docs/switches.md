@@ -818,6 +818,7 @@ translation of shaders.
 | `VICTORY_PENDING_FLIGHT` | off | flag |  |  |  | Mark copies as written from the moment a flight is pending. |
 | `VICTORY_PERFCMD` | off | path |  |  | diag | Needs `VICTORY_GPU_TIMING=1`: writes the card's time of every noted command of the title in the order they ran (frame, submission, list, queue, place, microseconds, note) to this file, and notes the title's waits and our clamp passes as commands of their own (`wait ...`, `clamp ...`). Works with `VICTORY_D3D12_DRED=0`: a command is stamped and its text kept without markers, which timing used to need DRED for. Read it with `perfcmd-read.py` (`host/cmdtrace.rs`, perf/card3). |
 | `VICTORY_PERFCMD_FRAMES` | 4 | number |  |  | diag | Frames the `VICTORY_PERFCMD` file holds, from the first list after the skip. |
+| `VICTORY_PERFCMD_MIN` | 4000 | number |  |  | diag | Commands a frame must hold to be written to the `VICTORY_PERFCMD` file: the menus and the loading have fewer than a world's ~10,000. A frame is written when the next one begins. |
 | `VICTORY_PERFCMD_SKIP_S` | 0 | number |  |  | diag | Seconds after the first noted command before the `VICTORY_PERFCMD` window opens. |
 | `VICTORY_PICKED_MB` | 32 | number |  |  |  | MiB of picked buffers looked at in turn per frame. |
 | `VICTORY_PICKED_WRITES` | off | number |  |  |  | Stage 1 declares what is found as written, 2 also lands it. |

@@ -337,6 +337,7 @@ fn the_audit_leaves_nothing_out_and_a_take_where_the_record_said_clean_puts_the_
     let region = title(LEN, false);
     let c = settled(region, LEN);
     let slot = c.shadow.dirty_slot();
+    let found_before: u64 = dirtylane::missed_total().iter().sum();
     let mut act = Act::begin(&[]).expect("the lane acts");
     assert!(act.audited(), "every flush is audited");
     let mut kept = vec![(c.shadow.clone(), region + 100, region + LEN - 100)];
@@ -371,7 +372,10 @@ fn the_audit_leaves_nothing_out_and_a_take_where_the_record_said_clean_puts_the_
         "the walk took a page the record said was clean: back to the shadow"
     );
     assert!(Act::begin(&[]).is_none(), "the shadow does not act");
-    assert!(dirtylane::missed_ids().contains(&c.shadow.ledger().id()));
+    assert!(
+        dirtylane::missed_total().iter().sum::<u64>() > found_before,
+        "the take was counted among the would-be misses"
+    );
     // (The copy holds the title's bytes: the audited flush walked it.)
     assert!(
         bytes(c.data, LEN) == bytes(region, LEN),

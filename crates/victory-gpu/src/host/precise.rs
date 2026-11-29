@@ -159,7 +159,8 @@ pub(crate) fn enter(stage: &Stage, compute: bool, constants: &dyn Fn(u8, u32) ->
     if !t.stores {
         return None;
     }
-    let footprint = stage.shader.footprint()?;
+    // (Not waited for: a program whose analysis takes long is declared whole until it is done.)
+    let footprint = stage.shader.footprint_ready()?;
     // (A compute program's threads in a group are not known for a few: then nothing is bounded.)
     // (A draw's stages have no thread ids the code could name: if it did, they would be anything.)
     let threads = if compute { t.threads? } else { [u32::MAX; 3] };

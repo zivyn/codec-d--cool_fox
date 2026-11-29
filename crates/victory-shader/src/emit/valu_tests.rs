@@ -2301,6 +2301,86 @@ fn a_legacy_product_without_a_fixup_gives_what_the_spelled_out_one_gives() {
     }
 }
 
+/// `VICTORY_ALU_DIET`: the legacy products and the maxima and minima it writes as one host
+/// operation give the bits of the spelled out forms, on every pair of the awkward numbers (the
+/// zeros of both signs, infinities, a NaN), where the operands rule the edge cases out.
+#[test]
+fn the_alu_diet_gives_the_bits_of_the_spelled_out_forms() {
+    const ZERO: u16 = 128;
+    const HALF: u16 = 240;
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    const TWO: u16 = 244;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let saturate = |dst: u8, src: u16| vop3_mod(0x110, dst, src, src, 0, 0, 0, 0, true);
+    let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
+    let three = |x: [u32; 2], y: [u32; 2], z: [u32; 2]| [x, y, z].concat();
+    // (name, body, the spelled out form is not the one written)
+    let bodies: [(&str, Vec<u32>); 15] = [
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec()),
+        ("mul_legacy by -1", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec()),
+        ("mul_legacy by 0.5", vop3(0x107, 0, HALF, b, 0).to_vec()),
+        ("mul_legacy by 2", vop3(0x107, 0, a, TWO, 0).to_vec()),
+        ("mul_legacy of two saturated", three(saturate(5, a), saturate(6, b), vop3(0x107, 0, vgpr(5), vgpr(6), 0))),
+        ("mul_legacy of a saturated and a constant", two(saturate(5, a), vop3(0x107, 0, vgpr(5), ONE, 0))),
+        ("mad_legacy by a constant", vop3(0x140, 0, a, MINUS_ONE, c).to_vec()),
+        ("max by itself", vop3(0x110, 0, a, a, 0).to_vec()),
+        ("min by itself", vop3(0x10F, 0, a, a, 0).to_vec()),
+        ("max with 1", vop3(0x110, 0, a, ONE, 0).to_vec()),
+        ("min with -1", vop3(0x10F, 0, MINUS_ONE, b, 0).to_vec()),
+        ("max with 0", vop3(0x110, 0, a, ZERO, 0).to_vec()),
+        ("max with 0 first", vop3(0x110, 0, ZERO, b, 0).to_vec()),
+        ("max3 with 0 and 1", vop3(0x154, 0, a, ZERO, ONE).to_vec()),
+        ("min3 of a, -1 and b", vop3(0x151, 0, a, MINUS_ONE, b).to_vec()),
+    ];
+    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    for (name, body) in bodies {
+        let was = lower::TEST_ALU_DIET.replace(None);
+        let shaders = [0, super::alu_diet_bits::ALL].map(|bits| {
+            lower::TEST_ALU_DIET.set(Some(bits));
+            let shader = build_valu_cs(&body);
+            lower::TEST_ALU_DIET.set(None);
+            shader
+        });
+        lower::TEST_ALU_DIET.set(was);
+        // (the maximum and the minimum with 3 operands, and with a constant that is not 0,
+        // are written fewer operations too; only the minimum with 0 is not touched)
+        assert_ne!(shaders[0].dxil, shaders[1].dxil, "{name}: written alike");
+        for device in [("hardware", false), ("WARP", true)] {
+            let mut got: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+            for (shader, all) in shaders.iter().zip(&mut got) {
+                run_cases_on(shader, &cases, &[device], |_, _, _, r| all.push(r));
+            }
+            if got[0].is_empty() {
+                continue;
+            }
+            for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
+                // (the software device's maximum of a NaN is not the card's, and the
+                // spelled out form leaves it to the device's: the card decides)
+                let extremum = name.contains("max") || name.contains("min");
+                if device.1 && extremum && case[..3].iter().any(|&b| f32::from_bits(b).is_nan()) {
+                    continue;
+                }
+                let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+                let same = was == is || x.is_nan() && y.is_nan();
+                assert!(
+                    same,
+                    "{name} of {:?} on {}: {x} ({was:#x}), now {y} ({is:#x})",
+                    case.map(f32::from_bits),
+                    device.0
+                );
+            }
+        }
+    }
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
 const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
     [

@@ -1437,6 +1437,8 @@ thread_local! {
     pub(super) static TEST_NAN_SAFE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`super::legacy_assume`], for its thread only.
     pub(super) static TEST_LEGACY_ASSUME: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`super::alu_diet`], for its thread only.
+    pub(super) static TEST_ALU_DIET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -4395,6 +4397,30 @@ impl<'a> Lower<'a> {
         if host_rdna() & super::rdna::MAX_MIN != 0 {
             return r;
         }
+        if super::alu_diet() & super::alu_diet_bits::MAX_MIN != 0 {
+            // -0 below +0 only tells where both are zeros: never with an operand that is a
+            // constant other than 0, and the same operand twice is itself.
+            let known = |l: &Self, x: V| l.s.m.float_k(x);
+            let nonzero = |l: &Self, x: V| known(l, x).is_some_and(|k| !k.is_nan() && k != 0.0);
+            if a == b || nonzero(self, a) || nonzero(self, b) {
+                return r;
+            }
+            // The maximum of +0 and x: x where it is above 0 (a NaN and the zeros are not),
+            // else +0.
+            let plus_zero = |l: &Self, x: V| known(l, x).is_some_and(|k| k.to_bits() == 0);
+            let other = if plus_zero(self, a) {
+                Some(b)
+            } else if plus_zero(self, b) {
+                Some(a)
+            } else {
+                None
+            };
+            if let (true, Some(x)) = (max, other) {
+                let zero = self.s.m.f32(0);
+                let above = self.s.m.cmp(c, pred::OGT, x, zero);
+                return self.s.m.select(c, above, x, zero);
+            }
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -4725,6 +4751,21 @@ impl<'a> Lower<'a> {
             };
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             return self.s.m.select(c, z, zero, m);
+        }
+        if super::alu_diet() & super::alu_diet_bits::LEGACY != 0 {
+            // The operands rule the edge cases out: where a zero meets an infinity or a NaN (a
+            // product of a number by itself, a constant number, factors the program keeps
+            // finite: nothing is left of it), the host's product is the console's but for the
+            // sign of a zero, which the multiply-add with +0 makes +0 as the console does.
+            let number = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            if a == b {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
+            let finite = |l: &Self, x: V| l.s.m.bounded(x, 12).is_some();
+            if number(self, a) || number(self, b) || finite(self, a) && finite(self, b) {
+                let plus_zero = self.s.m.f32(0);
+                return self.fmad(a, b, plus_zero);
+            }
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);

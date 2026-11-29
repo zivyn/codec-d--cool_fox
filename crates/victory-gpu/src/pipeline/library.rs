@@ -72,6 +72,19 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
+
+/// Where the workers' time in pipelines went since the start, in microseconds summed over threads: translating
+/// (or reading the translation from the shader cache), the library's load calls (every pipeline asks first; one it
+/// does not hold is a miss), and the driver's compile (`Create...PipelineState`). The rest of a pipeline's time is
+/// the root signature, the library's store and waiting for the CPU. Said with the batch line.
+pub(crate) static TRANSLATE_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LOAD_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DRIVER_US: AtomicU64 = AtomicU64::new(0);
+
+/// Adds the time since `began` to `counter`.
+pub(crate) fn spent(counter: &AtomicU64, began: std::time::Instant) {
+    counter.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
 /// that size is made, filled and written every time pipelines were added,
@@ -674,7 +687,10 @@ fn pipeline_made(
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         COMPILED.with(|c| c.set(true));
-        return create();
+        let began = std::time::Instant::now();
+        let made = create();
+        spent(&DRIVER_US, began);
+        return made;
     };
     let began = std::time::Instant::now();
     // (For the pipelines line: what compiling and loading took.)
@@ -699,6 +715,7 @@ fn pipeline_made(
         let _call = call("load", name);
         load(&library.library, PCWSTR(wide.as_ptr()))
     };
+    spent(&LOAD_US, began);
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
     TRIMMED.store(false, Ordering::Relaxed);
@@ -732,7 +749,10 @@ fn pipeline_made(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        create()?
+        let began = std::time::Instant::now();
+        let made = create();
+        spent(&DRIVER_US, began);
+        made?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     COMPILED.with(|c| c.set(true));

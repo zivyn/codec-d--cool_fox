@@ -663,6 +663,10 @@ fn ready_with<'a>(
     }
     if p.made.get().is_none() {
         watch_stall();
+        if !p.background {
+            // (The title is stalled on pipelines: [`cold::title_stalled`].)
+            LAST_UNMADE_MS.store(now_ms(), Ordering::Relaxed);
+        }
         start(p, REQUESTED);
         p.asked_frame.store(frame + 1, Ordering::Relaxed);
         if p.background {
@@ -1088,17 +1092,45 @@ fn wide_on() -> bool {
 /// the processors have (at most 16, the most a default makes) beyond them,
 /// none with the number of workers asked for by name or in a machine short of
 /// memory (each compile holds hundreds of MB).
-fn extra_workers(wide: bool, asked: Option<usize>, processors: usize, general: usize, limited_ram: bool) -> usize {
-    if !wide || asked.is_some() || limited_ram {
+fn extra_workers(
+    wide: bool,
+    asked: Option<usize>,
+    processors: usize,
+    general: usize,
+    limited_ram: bool,
+    cold_workers: bool,
+) -> usize {
+    // (A machine with little memory has them only for a cold start, and each takes a compile only with memory to
+    // spare: [`has_ram`].)
+    if !wide || asked.is_some() || (limited_ram && !cold_workers) {
         return 0;
     }
     processors.min(16).saturating_sub(general)
 }
 
+/// Whether the extra workers also exist on a machine with little memory and rest while the title does not stall
+/// (`VICTORY_COLD_WORKERS`, [`cold::cold_workers_wanted`]).
+fn cold_workers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cold::cold_workers_wanted(cold::forced_by("VICTORY_COLD_WORKERS")))
+}
+
+/// Whether this machine has little memory (the workers were counted for it, [`workers`]).
+static LIMITED_RAM: AtomicBool = AtomicBool::new(false);
+
+/// When (ms since [`epoch`], plus one; 0: never) a draw or dispatch last asked for a pipeline that was not made:
+/// the title is stalled on pipelines for [`cold::STALL_HOLD_MS`] after.
+static LAST_UNMADE_MS: AtomicU64 = AtomicU64::new(0);
+
 /// Whether an extra worker takes the next pipeline: while a thread waits for a compute pipeline, or the start
 /// is cold and more pipelines are queued than the general workers can take ([`cold::extra_may_take`]).
 fn extra_may_take(waiters: u64) -> bool {
-    cold::extra_may_take(waiters, cold::cold(), WAITING.load(Ordering::Relaxed), WORKERS.load(Ordering::Relaxed))
+    let (cold, queued, general) = (cold::cold(), WAITING.load(Ordering::Relaxed), WORKERS.load(Ordering::Relaxed));
+    if !cold_workers() {
+        return cold::extra_may_take(waiters, cold, queued, general);
+    }
+    let stalled = cold::title_stalled(waiters, LAST_UNMADE_MS.load(Ordering::Relaxed), now_ms());
+    cold::extra_may_take_scaled(waiters, cold, queued, general, stalled, LIMITED_RAM.load(Ordering::Relaxed))
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -1160,8 +1192,16 @@ fn ram_floor() -> u64 {
     })
 }
 
+/// The floor an extra worker or a resolve starts a compile above: [`ram_floor`], and on a machine with little memory
+/// (where the extras exist for the cold start only) 3 GB, unless the variable names it.
+fn start_floor(floor: u64, named: bool, limited: bool) -> u64 {
+    const LIMITED_FLOOR: u64 = 3072 << 20;
+    if floor == 0 || named || !limited { floor } else { floor.max(LIMITED_FLOOR) }
+}
+
 fn has_ram() -> bool {
-    let floor = ram_floor();
+    let named = std::env::var_os("VICTORY_PIPELINE_RAM_FREE_MB").is_some();
+    let floor = start_floor(ram_floor(), named, LIMITED_RAM.load(Ordering::Relaxed) && cold_workers());
     floor == 0 || ram_room(crate::host::available_physical_ram(), floor)
 }
 
@@ -1423,8 +1463,9 @@ fn workers() -> bool {
         let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
         let limited_ram = crate::residency::limited_host_ram();
         let workers = worker_count_for(asked, processors, limited_ram);
-        let extra = extra_workers(wide_on(), asked, processors, workers, limited_ram);
-        tracing::info!(workers, extra, "pipeline workers");
+        let extra = extra_workers(wide_on(), asked, processors, workers, limited_ram, cold_workers());
+        LIMITED_RAM.store(limited_ram, Ordering::Relaxed);
+        tracing::info!(workers, extra, processors, limited_ram, "pipeline workers");
         WORKERS.store(workers as u64, Ordering::Relaxed);
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + extra + screens {
@@ -1567,6 +1608,17 @@ fn drained() {
             longest_ms = BATCH_LONGEST_US.load(Ordering::Relaxed) / 1000,
             workers_busy_on_average = (parallelism(work_us, wall_ms) * 10.0).round() / 10.0,
             "the batch of host pipelines: how parallel it was"
+        );
+        // Where the workers' time went since the start (the batch's is a part of it): the driver's compiles, the
+        // translations (read from the shader cache or made), the library's loads; the shader cache's hits and misses.
+        let (hits, misses) = crate::shader_cache::counts();
+        tracing::info!(
+            driver_cpu_s = super::library::DRIVER_US.load(Ordering::Relaxed) / 1_000_000,
+            translate_cpu_s = super::library::TRANSLATE_US.load(Ordering::Relaxed) / 1_000_000,
+            library_load_cpu_s = super::library::LOAD_US.load(Ordering::Relaxed) / 1_000_000,
+            shader_cache_hits = hits,
+            shader_cache_misses = misses,
+            "where the pipeline workers' time has gone since the start"
         );
     }
     super::library::save(false);
@@ -2251,13 +2303,19 @@ mod tests {
     /// with the switch, and none when the number of workers was named or memory is short.
     #[test]
     fn the_extra_workers_fill_the_processors_when_asked() {
-        assert_eq!(extra_workers(true, None, 12, 8, false), 4);
-        assert_eq!(extra_workers(true, None, 24, 16, false), 0);
-        assert_eq!(extra_workers(true, None, 32, 16, false), 0);
-        assert_eq!(extra_workers(true, None, 2, 2, false), 0);
-        assert_eq!(extra_workers(false, None, 12, 8, false), 0);
-        assert_eq!(extra_workers(true, Some(8), 12, 8, false), 0);
-        assert_eq!(extra_workers(true, None, 12, 8, true), 0);
+        assert_eq!(extra_workers(true, None, 12, 8, false, true), 4);
+        assert_eq!(extra_workers(true, None, 12, 8, false, false), 4);
+        assert_eq!(extra_workers(true, None, 24, 16, false, true), 0);
+        assert_eq!(extra_workers(true, None, 32, 16, false, true), 0);
+        assert_eq!(extra_workers(true, None, 2, 2, false, true), 0);
+        assert_eq!(extra_workers(false, None, 12, 8, false, true), 0);
+        assert_eq!(extra_workers(true, Some(8), 12, 8, false, true), 0);
+        // Little memory: none, as before, unless the cold start's workers are on (`VICTORY_COLD_WORKERS`): then as many
+        // as the processors beyond the general ones (an 8-processor box with 31 GB: 6 general, 2 extra).
+        assert_eq!(extra_workers(true, None, 12, 8, true, false), 0);
+        assert_eq!(extra_workers(true, None, 8, 6, true, true), 2);
+        assert_eq!(extra_workers(true, None, 12, 8, true, true), 4);
+        assert_eq!(extra_workers(true, Some(6), 8, 6, true, true), 0);
         // They are woken by a thread that waits for a compute pipeline, or by a cold start with a deep queue
         // (`cold::tests`), and sleep without either.
         assert!(!cold::extra_may_take(0, false, 0, 8));
@@ -2273,6 +2331,20 @@ mod tests {
         let held = Waiting::begin();
         assert!(COMPUTE_WAITERS.load(Ordering::Relaxed) >= 1);
         drop(held);
+    }
+
+    /// A machine with little memory starts a background compile only above 3 GB free (the extras are new there), unless
+    /// the variable names a floor or none; the others keep the floor they had.
+    #[test]
+    fn a_small_machine_starts_background_compiles_only_with_memory_to_spare() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(start_floor(mb(1536), false, false), mb(1536));
+        assert_eq!(start_floor(mb(1536), false, true), mb(3072));
+        assert_eq!(start_floor(mb(4096), false, true), mb(4096));
+        assert_eq!(start_floor(mb(1536), true, true), mb(1536));
+        assert_eq!(start_floor(0, false, true), 0);
+        assert!(!ram_room(Some(mb(2000)), start_floor(mb(1536), false, true)));
+        assert!(ram_room(Some(mb(3500)), start_floor(mb(1536), false, true)));
     }
 
     #[test]

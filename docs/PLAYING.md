@@ -291,4 +291,5 @@ in the console wins over the built-in default. It lasts only as long as that con
 | `VICTORY_DSP_CONVOLVE` | `1` computes the TV, phone and reverb audio that is silent by default (experimental). |
 | `VICTORY_SKIP_BINK` | `1` skips the game's intro movies (from another fork; **unverified** here). |
 | `VICTORY_COLD_START` | `0` turns off the first-start speed-ups and the title bar's compile progress. |
+| `VICTORY_COLD_WORKERS` | `0` keeps the compile workers as they were before a first start used all the processors on a PC with 32 GB or less (and rested them when the game no longer waits). |
 | `VICTORY_WER` | `1` lets Windows write its own crash dump after a crash (large, on `C:` if it is configured so). |

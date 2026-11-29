@@ -6895,9 +6895,9 @@ mod tests {
 pub(crate) struct Listed {
     pub(crate) kind: Option<victory_shader::native::ResourceType>,
     pub(crate) texture: bool,
-    /// Read at this epoch of the list ([`crate::host::HostList::epoch`]) with
+    /// Read with the list's clocks at this stamp ([`crate::host::gens`]) and
     /// this depth target tested: up to date; and whether it is that target's.
-    pub(crate) ready: (u64, usize, bool),
+    pub(crate) ready: (crate::host::gens::Stamp, usize, bool),
     /// The title's slot last noted for it, and whether the draw read it.
     pub(crate) tabled: Option<(u32, bool)>,
 }
@@ -6980,7 +6980,7 @@ struct ListView {
 
 impl ListView {
     fn of(made: std::rc::Rc<ListMade>) -> ListView {
-        let listed = Listed { kind: made.kind, texture: made.texture, ready: (0, 0, false), tabled: None };
+        let listed = Listed { kind: made.kind, texture: made.texture, ready: (crate::host::gens::Stamp::NEVER, 0, false), tabled: None };
         ListView { made, listed }
     }
 }

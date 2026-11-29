@@ -186,3 +186,73 @@ impl Lower<'_> {
         Some(self.s.m.select(c, in_delta, at, plain))
     }
 }
+
+impl Lower<'_> {
+    /// The root parameters (by their root slot) whose tables the program reads only at constant entries its
+    /// resource list names: every `s_load` from the table's address is at a constant offset (no dynamic index, no
+    /// scalar offset register, no waterfall loop) in a named entry, and every descriptor read from it is a scalar
+    /// load (no per-lane fetch) of a named entry. The host then makes only the named entries of the table it makes
+    /// afresh for a call (`VICTORY_SPARSE_TABLES`, `draw::sparse`): no other entry can be read. Metadata only, it
+    /// does not change the code emitted. A program with a spilled user-data table has none.
+    pub(super) fn sparse_find(&self) -> Vec<u8> {
+        let native = self.x.native;
+        let layout = &native.layout;
+        if crate::spill::is_spilled(native) {
+            return Vec::new();
+        }
+        let named = |p: usize, k: u32| {
+            native
+                .used
+                .iter()
+                .any(|u| u.root == RootType::Table && u.user_data == layout[p].user_data && u.table_offset_dwords / 8 == k)
+        };
+        let mut ok: Vec<bool> = layout
+            .iter()
+            .map(|rp| rp.root == RootType::Table && native.used.iter().any(|u| u.root == RootType::Table && u.user_data == rp.user_data))
+            .collect();
+        for (site, a) in &self.x.res.scalar {
+            if !ok.get(a.param).copied().unwrap_or(false) {
+                continue;
+            }
+            let inst: &Inst = &self.x.p.blocks[site.0].insts[site.1];
+            let fine = a.dynamic.is_none()
+                && !self.x.res.waterfall.loads.contains(site)
+                && inst.name().starts_with("s_load_dword")
+                && matches!(&inst.fields, Fields::Smem { soffset: Operand::Scalar { code: NULL, .. }, .. })
+                && named(a.param, a.offset >> 5);
+            if !fine {
+                ok[a.param] = false;
+            }
+        }
+        for d in &self.x.res.descriptors {
+            for leaf in d.source.leaves() {
+                match leaf {
+                    Source::Loaded { load, first } => {
+                        let Some(a) = self.scalar.get(load) else { continue };
+                        let Some(good) = ok.get_mut(a.param) else { continue };
+                        let k = a.offset.wrapping_add(4 * u32::from(*first)) >> 5;
+                        if !named(a.param, k) {
+                            *good = false;
+                        }
+                    }
+                    Source::Fetched { load, .. } => {
+                        if let Some(a) = self.scalar.get(load)
+                            && let Some(good) = ok.get_mut(a.param)
+                        {
+                            *good = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // (A root slot two parameters share is sparse only if both are.)
+        let mut slots: Vec<u8> = (0..layout.len())
+            .filter(|&p| ok[p] && (0..layout.len()).all(|q| q == p || layout[q].slot != layout[p].slot || ok[q]))
+            .map(|p| layout[p].slot)
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+}

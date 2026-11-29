@@ -313,7 +313,7 @@ impl HostList {
         }));
         deferred.title_written();
         self.has_placed.store(true, Ordering::Relaxed);
-        self.changed_something();
+        self.changed(super::gens::Cause::PlaceCopy);
         true
     }
 

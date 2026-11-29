@@ -159,6 +159,8 @@ mod bindless_tests;
 #[cfg(all(test, windows))]
 mod overlay_tests;
 #[cfg(all(test, windows))]
+mod sparse_tests;
+#[cfg(all(test, windows))]
 mod fuse_tests;
 #[cfg(all(test, windows))]
 mod loop_limit_tests;
@@ -747,6 +749,10 @@ pub struct HostShader {
     /// The table entries (root parameter, offset in dwords) the shader reads through the host's windows
     /// alone (`VICTORY_BINDLESS_BUFFERS`): their views need not be made for it.
     pub bindless: Vec<(u8, u32)>,
+    /// The root slots whose tables the program reads only at constant entries its resource list names: the host
+    /// makes only those entries of a table it makes afresh (`VICTORY_SPARSE_TABLES`). Metadata: the code emitted is
+    /// the same; not in the `Debug` text (which `translate --list` hashes).
+    pub sparse: Vec<u8>,
 }
 
 /// As the derive wrote it, but for `bindless`, which is named only when it holds something: `translate --list`
@@ -1734,6 +1740,7 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         bindless: l.bindless,
+        sparse: l.sparse,
     };
     Ok((shader, wave_size))
 }
@@ -2563,6 +2570,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             bindless: Vec::new(),
+            sparse: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2576,6 +2584,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 bindless: Vec::new(),
+                sparse: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3245,6 +3254,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             bindless: Vec::new(),
+            sparse: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3400,6 +3410,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 bindless: Vec::new(),
+                sparse: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3817,6 +3828,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             bindless: Vec::new(),
+            sparse: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

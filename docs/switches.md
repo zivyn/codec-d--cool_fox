@@ -194,6 +194,7 @@ switch is read.
 | `VICTORY_DSP_CONVOLVE` | off | no | Computes the audio DSP's mono 1024-frame convolutions (TVs, phone calls, reverb) from the title's own impulse responses; those streams were silence (`VICTORY_DSP_REVERB` stands in only where this does not apply). From VIctory-NVIDIA#77 (Yve), with a faster convolver. |
 | `VICTORY_DSP_REVERB` | off | no | Runs convolution audio streams through a stand-in algorithmic reverb. |
 | `VICTORY_DSP_REVERB_LEVEL` | 1.0 | no | Output level of the stand-in reverb. |
+| `VICTORY_EPOCH_TARGETED` | off | yes | A note a list keeps of what it brought up to date for a view (the `VICTORY_TABLE_READY` memo, the records of the list's tables, overlay entries, tables found again) holds while no global change moved (the list's reset, a deferred step or copy of title memory) and no texture it depends on changed (its own host copy, the one it aliases): the first use of another texture or a change of its state no longer ends it. Off: any change in the list ends every note, as before. |
 | `VICTORY_FAULT_AROUND` | 0 (off) | yes | A write fault opens, with its block, up to n-1 hot blocks beside it (opened by a fault this frame or the last) in one change of protection; 1 only batches the blocks an opening has. |
 | `VICTORY_FAULT_SPIN` | 0 (off) | yes | Microseconds a title thread in the write-fault handler looks for a busy guard stripe before it sleeps on it. |
 | `VICTORY_FOLD_VIEWS` | off | yes | Folds view heap indexing into raw user data in draws and shaders. |
@@ -275,6 +276,7 @@ switch is read.
 | `VICTORY_SHAPE_CACHE` | off | yes | A thread keeps the numbers of the shapes of placed views it asked for (128 places), so a view of placed memory is named without the table's lock and its tree (perf/hle1). Off: asked of the table each time. |
 | `VICTORY_SNAP_ASIDE` | on (=0 turns off) | yes | Gives snapshots to kept threads and waits for them before sending, saving about 3.5 ms. |
 | `VICTORY_SPANS_RUN` | off | yes | The heap pass joins runs of slots that show one host copy before it makes the copies' spans, one table lookup a run instead of one a slot; same spans (perf/bg1). |
+| `VICTORY_SPARSE_TABLES` | off | no | A table the host makes afresh for a call holds only the entries the program reads (`HostShader::sparse`, which the translator always notes: every load from the table is at a constant offset in an entry the resource list names); the tables are known by those entries' records alone. |
 | `VICTORY_STAGE_A` | off | yes | Offers the next submission's refreshes before the steps of the one being prepared. |
 | `VICTORY_STAGE_A_DEEP` | off | yes | (integ/validation-23) Also refreshes the copies of the entry after the next while the next is prepared. |
 | `VICTORY_STAGE_A_LOOKAHEAD` (with `VICTORY_STAGE_A_STEPS`) | off | yes | (integ/validation-27) Stage A prepares the oldest submission of the line whatever its queue, past the signals and met waits that stand before it on its own queue (it used to look only at the first of the line). |
@@ -494,6 +496,7 @@ translation of shaders.
 | `VICTORY_F32_FTZ` | on since integ/validation-24 (off before; `=0` off) | flag | yes |  |  | Asks the driver for the console float mode: 32-bit denormals flushed to zero (shader model 6.2). |
 | `VICTORY_FAIL_DUMP` | n/a | path |  |  |  | Directory where the first containers of each failure reason are dumped. |
 | `VICTORY_FAST_CORES` | 2 | number |  |  |  | Stage of asking the system to put threads on fast cores; 0 none, 1, 2. |
+| `VICTORY_EPOCH_TARGETED` | off | flag |  | live |  | The readiness notes of a list hold by the textures they depend on and a global epoch (`host/gens.rs`) instead of one epoch every change moves. |
 | `VICTORY_FAULT_AROUND` | 0 (off) | number |  | live |  | A write fault opens, with its block, up to n-1 hot blocks beside it (opened by a fault this frame or the last) in one change of protection; 1 only batches the blocks an opening has; at most 64. |
 | `VICTORY_FAULT_BOOK` | off | path |  |  | diag | File that receives the fault book's report of blocks and timing. |
 | `VICTORY_FAULT_BOOK_AT` | 150,210,270 | list |  |  | diag | Seconds after start at which the fault book is written. |
@@ -842,6 +845,7 @@ translation of shaders.
 | `VICTORY_SNAPSHOT_POOL` | 1024 | number |  |  |  | How many snapshot buffers are kept for reuse. |
 | `VICTORY_SNAP_ASIDE` | on (=0 turns off) | flag |  | live |  | Gives snapshots to kept threads and waits for them before sending, saving about 3.5 ms. |
 | `VICTORY_SPANS_RUN` | off | flag |  | live |  | The heap pass joins runs of slots that show one host copy before making the copies' spans. |
+| `VICTORY_SPARSE_TABLES` | off | flag |  | live |  | The host side of `HostShader::sparse`: of a table made afresh for a program that reads it only at the entries it names, only those entries are made (an indirect dispatch's fresh tables span 62.9 slots for 19.8 entries it names). |
 | `VICTORY_SPLIT_BLOCKED` | off | number |  |  |  | Sends the parts before the first part that waits on flights first (1); 2 only counts. |
 | `VICTORY_SPLIT_LISTS` | off | flag |  |  |  | Lets a split cut also fall inside lists, with at least VICTORY_SPLIT_MIN of them. |
 | `VICTORY_SPLIT_MIN` | 2 | number |  |  |  | Least number of lists the second part must have for VICTORY_SPLIT_LISTS to cut. |

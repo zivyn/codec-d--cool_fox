@@ -1399,9 +1399,9 @@ pub(crate) struct HostList {
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
     /// Another number each time something changes that what a draw reads
-    /// depends on ([`HostList::changed_something`]); no two lists have the
+    /// depends on ([`HostList::changed`]); no two lists have the
     /// same.
-    epoch: std::sync::atomic::AtomicU64,
+    gens: gens::Gens,
     /// The upscaling (`crate::streamline`) recorded in the list, noted for
     /// the present after its submission; 0 for none.
     upscale: std::sync::atomic::AtomicU64,
@@ -3936,6 +3936,7 @@ pub(crate) fn settle_for_fence() {
 }
 
 pub(crate) mod aside;
+pub(crate) mod gens;
 mod askaside;
 pub(crate) mod waits;
 mod bounded;
@@ -4145,7 +4146,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
-                epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                gens: gens::Gens::new(),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
@@ -4490,7 +4491,9 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
-        self.changed_something();
+        self.gens.bump(gens::Cause::Reset);
+        // (The census of the list's epochs goes to the frame's with each use of the list.)
+        self.gens.flush();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -4532,13 +4535,25 @@ impl HostList {
     /// Something changed in this list that bringing a draw's textures and
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
-    pub(crate) fn changed_something(&self) {
-        self.epoch.store(next_epoch(), Ordering::Relaxed);
+    pub(crate) fn changed(&self, cause: gens::Cause) {
+        self.gens.bump(cause);
     }
 
-    /// See [`HostList::changed_something`].
+    /// Something that concerns one texture (its host copy) changed in this list: what a draw's reading of any other
+    /// texture or of a buffer depends on did not ([`gens`]).
+    pub(crate) fn texture_changed(&self, cause: gens::Cause, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        self.gens.bump_texture(cause, std::sync::Arc::as_ptr(copy) as usize);
+    }
+
+    /// The number that moves for every change of any kind ([`HostList::changed`] and
+    /// [`HostList::texture_changed`]).
     pub(crate) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Relaxed)
+        self.gens.all()
+    }
+
+    /// The clocks the readiness notes of the list are stamped with.
+    pub(crate) fn gens(&self) -> &gens::Gens {
+        &self.gens
     }
 
     /// Whether any deferred steps or texture state transitions have been
@@ -4566,14 +4581,14 @@ impl HostList {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
+                self.gens.bump_texture(gens::Cause::TextureFirstUse, *v.key());
                 v.insert((wanted, wanted, copy));
-                self.changed_something();
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
-                    self.changed_something();
+                    self.gens.bump_texture(gens::Cause::TextureState, *o.key());
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -4587,7 +4602,7 @@ impl HostList {
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         let wanted = if self.compute { compute_legal(wanted) } else { wanted };
-        self.changed_something();
+        self.texture_changed(gens::Cause::Settle, copy);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -4669,7 +4684,8 @@ impl HostList {
             (false, _) => {}
         }
         if was != (u.needs, u.behind, u.writing) || copy || colour {
-            self.changed_something();
+            // (A twin is of one depth texture: only what reads that one depends on it.)
+            self.texture_changed(gens::Cause::TwinUse, &depth);
         }
         // shortcut: the depth plane's twin is not drawn into the plane
         // here: the pass sets a pipeline and a target of ours, which a list
@@ -4707,6 +4723,7 @@ impl HostList {
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let Some(plane) = &twin.plane else { return };
+        self.texture_changed(gens::Cause::TwinUse, depth);
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
         record_plane_pass(&self.list, &depth.texture, &plane.texture);
@@ -4730,6 +4747,7 @@ impl HostList {
         } else {
             (&twin.colour, depth)
         };
+        self.texture_changed(gens::Cause::TwinUse, depth);
         self.settle(from, COPY_SOURCE);
         self.settle(to, COPY_DEST);
         record_twin_copy(&self.list, &depth.texture, twin, colour);
@@ -4804,7 +4822,7 @@ impl HostList {
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
-            self.changed_something();
+            self.texture_changed(gens::Cause::TwinsWritten, &u.depth);
         }
     }
 
@@ -5097,7 +5115,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
-        self.changed_something();
+        self.changed(gens::Cause::CopyDeferred);
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -5608,7 +5626,7 @@ impl HostList {
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
         drop(deferred);
-        self.changed_something();
+        self.changed(gens::Cause::Defer);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.

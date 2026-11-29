@@ -516,6 +516,7 @@ pub(crate) fn line(frames: f64) {
     super::replay::line(frames);
     crate::draw::state_filter_line(frames);
     crate::draw::ready::line(frames);
+    crate::host::gens::line(frames);
     crate::shadow::world_line(frames);
 }
 
@@ -1052,6 +1053,7 @@ pub(crate) fn runs_line(frames: f64) {
         crate::draw::fold::line(frames);
         crate::draw::fuse::line(frames);
         crate::draw::overlay::line(frames);
+        crate::draw::sparse::line(frames);
     }
     let r: Vec<u64> = RUNS.iter().map(|r| r.swap(0, Relaxed)).collect();
     let between = held(&BETWEEN).take();

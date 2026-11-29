@@ -880,13 +880,21 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let mut stamped = false;
             #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists().filter(|_| !on_compute) {
+            // (A compute-lane submission is stamped by lists of the compute type on the compute queue, in a ring of its own:
+            // the two queues' stamps are read together for the overlap line; the drawing queue's are the card's working time.)
+            let stamps = if on_compute {
+                route.as_ref().and_then(|r| self.span_lists_compute(r.queue(self)))
+            } else {
+                self.span_lists()
+            };
+            #[cfg(feature = "diagnostics")]
+            if let Some([front, behind]) = stamps {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 kinds.insert(0, spans::lap::FRONT);
                 kinds.push(spans::lap::BEHIND);
                 firsts.iter_mut().for_each(|first| *first += 1);
-                stamped = true;
+                stamped = !on_compute;
             }
             // A stamp behind each list (`VICTORY_CARD_SPANS=2`).
             #[cfg(feature = "diagnostics")]

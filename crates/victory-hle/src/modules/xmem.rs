@@ -1552,30 +1552,24 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 /// report, not to skip.
 fn shows_already(physical: &Physical, to: usize, slice: Option<&Option<Slice>>) -> bool {
     match slice {
-        None => !physical.covers(to),
+        None => !physical.covers(to) && !private::holds(to, PAGE),
         Some(Some(wanted)) => physical.shows(to, wanted),
         Some(None) => false,
     }
 }
 
-/// Whether some of title memory that is not a view of ours stands where a view was (WATCH2's private runs). A change that
-/// sees no view of ours there would take such memory for nothing (an unmapping where no view is, over a page of a run, would
-/// be answered as nothing and the page stay mapped), so while any run is private [`map_noop`] answers nothing as nothing.
-/// Runs are made and put back only under [`PHYSICAL`], which every caller holds when it asks, so the answer cannot change
-/// during a call.
-fn private_runs() -> bool {
-    private::any()
-}
-
-/// Whether a change is to be answered as nothing: `VICTORY_MAP_NOOP`, and no memory of ours that is not a view.
+/// Whether a change is to be answered as nothing (`VICTORY_MAP_NOOP`). Where the call would unmap, "no view of ours is
+/// here" is not "nothing is mapped here": a run WATCH2 made private memory is not a view, and the call must put it back
+/// and unmap it (`private::holds`, in [`leaves_alone`], [`alias_leaves_alone`] and [`shows_already`]; runs are made and put
+/// back only under [`PHYSICAL`], which every caller holds when it asks, so the answer cannot change during a call).
 fn noop_ok() -> bool {
-    map_noop() && !private_runs()
+    map_noop()
 }
 
 /// Whether `XMemMapPhysicalPages(base, n, pages)` (`None`: unmap) leaves the views as they are.
 fn leaves_alone(physical: &Physical, base: usize, n: usize, pages: Option<&[usize]>) -> bool {
     let Some(pages) = pages else {
-        return no_view(physical, base, n * PAGE);
+        return no_view(physical, base, n * PAGE) && !private::holds(base, n * PAGE);
     };
     let table = page_table();
     pages.iter().enumerate().all(|(i, page)| table.pages.get(page).is_some_and(|slice| physical.shows(base + i * PAGE, slice)))
@@ -1584,7 +1578,7 @@ fn leaves_alone(physical: &Physical, base: usize, n: usize, pages: Option<&[usiz
 /// Whether `map_alias(to, from, len)` leaves the views as they are.
 fn alias_leaves_alone(physical: &Physical, to: usize, from: usize, len: usize) -> bool {
     if from == 0 {
-        return no_view(physical, to, len);
+        return no_view(physical, to, len) && !private::holds(to, len);
     }
     (0..len).step_by(PAGE).all(|k| physical.slice_at(from + k).is_some_and(|slice| physical.shows(to + k, &slice)))
 }
@@ -3385,7 +3379,7 @@ mod tests {
 
     /// WATCH2 x MAP1: with `VICTORY_MAP_NOOP` on, an unmapping where no view of ours is, because a run is private memory
     /// there, is a real unmapping at each of the four entry points: the run is put back to views, the page is unmapped and
-    /// the rest of the run keeps its bytes. (The no-op rule takes "no view here" for "nothing mapped here".)
+    /// the rest of the run keeps its bytes. (The no-op rule would take "no view here" for "nothing mapped here".)
     #[test]
     fn an_unmapping_over_a_private_run_is_not_answered_as_nothing() {
         let set = AliasSet::take();

@@ -97,6 +97,16 @@ pub(super) fn any() -> bool {
     ALIVE.load(Ordering::Acquire) != 0
 }
 
+/// Whether a run stands on any byte of `[at, at + len)`: memory there that is not a view of ours (an unmapping of it is
+/// not "nothing mapped here"). To be asked with [`PHYSICAL`] held, as runs are made and put back under it.
+pub(super) fn holds(at: usize, len: usize) -> bool {
+    if !any() {
+        return false;
+    }
+    let end = at.saturating_add(len);
+    privs().runs.range(..end).next_back().is_some_and(|(start, run)| start + run.len > at)
+}
+
 /// Whether the runtime may make runs at all in this process.
 fn allowed() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {

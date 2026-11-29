@@ -271,6 +271,9 @@ impl Real {
 /// the order of them (the sliced path once left out `heat::poke` and `sweep_dead`, which `sweep()` calls between its parts).
 pub(super) trait World {
     fn census(&mut self);
+    /// What `sweep()` does for the room governor right before the pool: the back-off gives back with the calm, and the
+    /// heaps of tiles get their priority again when it began or ended (`crate::room`).
+    fn room(&mut self);
     fn pool(&mut self);
     fn library(&mut self);
     /// A part of the windows of title memory, after the cursor; true when the end of the table was reached.
@@ -292,6 +295,7 @@ pub(super) fn run_step(world: &mut impl World, step: usize) -> bool {
             true
         }
         1 => {
+            world.room();
             world.pool();
             true
         }
@@ -322,6 +326,13 @@ impl World for Real {
         #[cfg(feature = "diagnostics")]
         crate::book::check();
         crate::residency::refresh();
+    }
+
+    fn room(&mut self) {
+        crate::room::tick();
+        if let Some(lowered) = crate::room::take_priority_change() {
+            crate::tiles::set_priority(lowered);
+        }
     }
 
     fn pool(&mut self) {
@@ -392,6 +403,8 @@ impl Parts for Real {
 pub(super) fn step() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    // The system's budget notifications and the memory `VICTORY_VRAM_HOG_MB` holds, once (as `sweep()` starts them).
+    crate::room::start();
     static OFF: OnceLock<bool> = OnceLock::new();
     if *OFF.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_some_and(|v| v == "0")) {
         return;
@@ -463,6 +476,9 @@ mod tests {
         fn census(&mut self) {
             self.calls.push("census");
         }
+        fn room(&mut self) {
+            self.calls.push("room");
+        }
         fn pool(&mut self) {
             self.calls.push("pool");
         }
@@ -520,6 +536,7 @@ mod tests {
             world.calls,
             [
                 "census",
+                "room",
                 "pool",
                 "library",
                 "shadow",

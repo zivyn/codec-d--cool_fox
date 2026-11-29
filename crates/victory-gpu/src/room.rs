@@ -179,6 +179,15 @@ impl Governor {
         Some(Change { from, to })
     }
 
+    /// Trouble that was not taken as the card's (it had room) at `now`, while the budget is lowered: the calm is not
+    /// the card's while the trouble goes on, so the budget is not given back into it (a sawtooth of steps down and
+    /// back on a small card that stays full). With no back-off there is nothing to hold and nothing is recorded.
+    pub(crate) fn trouble_goes_on(&mut self, now: u64) {
+        if self.backoff != 0 {
+            self.last_distress = Some(now);
+        }
+    }
+
     /// Time passes: a step back after [`CALM_MS`] without distress, then one every [`DECAY_MS`].
     pub(crate) fn tick(&mut self, now: u64) -> Option<Change> {
         if self.backoff == 0 {
@@ -231,8 +240,8 @@ static BUDGET: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 /// Trouble not taken as the card's (it had room).
 static IGNORED: AtomicU64 = AtomicU64::new(0);
-/// Room that the free-room figure of the last budget notification left, to see it grow.
-static FREE: AtomicU64 = AtomicU64::new(0);
+/// Room that the free-room figure of the last budget notification left, to see it grow ([`UNSEEN`] before the first).
+static FREE: AtomicU64 = AtomicU64::new(UNSEEN);
 /// The back-off went from none to some or the other way: the priorities of the heaps are to be set again.
 static PRIORITY_CHANGED: AtomicBool = AtomicBool::new(false);
 /// A step down was taken: the sweep of what nothing needs runs at once, not at its second.
@@ -250,6 +259,15 @@ static NONE_MADE: AtomicU64 = AtomicU64::new(0);
 fn now_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// [`FREE`] before any notification came: the first one only says how much room there is, not that it came back.
+const UNSEEN: u64 = u64::MAX;
+
+/// Whether a notification that says `free` bytes of room, after one that said `before`, is room that came back (64 MB
+/// more). The first notification (`before` [`UNSEEN`]) is not.
+fn room_came_back(before: u64, free: u64) -> bool {
+    before != UNSEEN && free >= before.saturating_add(64 * MB)
 }
 
 /// The back-off now, in bytes.
@@ -284,6 +302,11 @@ pub(crate) fn distress(cause: Cause) {
     // (With room on the card the trouble is not its: nothing is lowered.)
     if !card_is_tight(budget, USED.load(Relaxed)) {
         IGNORED.fetch_add(1, Relaxed);
+        if distressed() {
+            GOV.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .trouble_goes_on(now_ms());
+        }
         return;
     }
     let change = GOV
@@ -383,7 +406,7 @@ pub(crate) fn budget_event(budget: u64, used: u64) {
     EVENTS[0].fetch_add(1, Relaxed);
     let free = budget.saturating_sub(used);
     let before = FREE.swap(free, Relaxed);
-    if free >= before.saturating_add(64 * MB) {
+    if room_came_back(before, free) {
         EVENTS[1].fetch_add(1, Relaxed);
         crate::degrade::room_arrived();
     }
@@ -701,6 +724,49 @@ mod tests {
         assert_eq!(clamp_with(7094 * MB, Some(6144 * MB)), 6144 * MB);
         assert_eq!(clamp_with(5000 * MB, Some(6144 * MB)), 5000 * MB);
         assert_eq!(clamp_with(7094 * MB, None), 7094 * MB);
+    }
+
+    #[test]
+    fn the_first_notification_is_not_room_that_came_back() {
+        assert!(!room_came_back(UNSEEN, 5000 * MB));
+        assert!(!room_came_back(UNSEEN, 0));
+        assert!(!room_came_back(100 * MB, 163 * MB));
+        assert!(room_came_back(100 * MB, 164 * MB));
+        assert!(!room_came_back(400 * MB, 100 * MB));
+    }
+
+    #[test]
+    fn trouble_that_goes_on_under_a_card_with_room_holds_the_back_off() {
+        let mut g = Governor::new();
+        // No back-off: nothing to hold, nothing recorded (the calm is counted from real distress only).
+        g.trouble_goes_on(500);
+        assert!(g.last_distress.is_none());
+        assert!(g.distress(1_000, BUDGET_7G).is_some());
+        // Trouble goes on at every 5 s while the card is under the line: with it the budget is not given back ...
+        let mut held = Governor::new();
+        held.distress(1_000, BUDGET_7G);
+        let mut now = 1_000;
+        while now < 120_000 {
+            now += 5_000;
+            held.trouble_goes_on(now);
+            assert!(
+                held.tick(now).is_none(),
+                "given back at {now} ms with the trouble going on"
+            );
+        }
+        assert!(held.backoff() > 0);
+        // ... and without it (the old behaviour) the calm runs out and the first step back is made.
+        let mut now = 1_000;
+        let mut back = None;
+        while back.is_none() && now < 120_000 {
+            now += 5_000;
+            back = g.tick(now);
+        }
+        assert!(back.is_some());
+        // The trouble stops: 20 s later the first step back comes.
+        let stopped = now;
+        assert!(held.tick(stopped + CALM_MS - 1).is_none());
+        assert!(held.tick(stopped + CALM_MS).is_some());
     }
 
     #[test]

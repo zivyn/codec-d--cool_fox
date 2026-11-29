@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::budget;
+use super::cold;
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -88,8 +89,11 @@ pub(crate) struct Pending {
     said_proceeded: AtomicBool,
 }
 
-/// Whether the ray-tracing resolves are made in the background
-/// (`VICTORY_RESOLVE_ASYNC=1`; off until a cold start has been measured with it).
+/// Whether the ray-tracing resolves are made in the background (on; `VICTORY_RESOLVE_ASYNC=0` turns it off,
+/// and so does `VICTORY_COLD_START=0`). They are made at all only with `VICTORY_RT_RESOLVE=1` and no structure
+/// builder ([`resolve_runs`]): without structures every ray misses and a dispatch of one writes nothing, so a
+/// dispatch dropped while its pipeline is made is what it is when they are left out, and there is nothing to
+/// lose by not waiting.
 ///
 /// The ~1,000 programs that shade the hits of the title's rays (`CS_RaytracingResolve`) are
 /// 60 KB each and cost the driver seconds apiece: on a cold cache the title's first world
@@ -111,7 +115,7 @@ fn resolve_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         resolve_async_for(
-            crate::switch::on("VICTORY_RESOLVE_ASYNC"),
+            cold::forced_by("VICTORY_RESOLVE_ASYNC").unwrap_or_else(cold::enabled),
             std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
         )
     })
@@ -142,25 +146,48 @@ pub(super) fn shaders_are_resolve(shaders: &[Arc<Shader>]) -> bool {
     named(shaders, b"CS_RaytracingResolve")
 }
 
+/// Whether the programs that shade ray-tracing hits (the ~1,000 `CS_RaytracingResolve` pipelines, 60 KB and
+/// seconds of driver compile each: 13 to 15 minutes of a cold start) run: with the structure builder
+/// (`VICTORY_BVH_BUILDER=1`), whose structures the hits are real in; without it only when
+/// `VICTORY_RT_RESOLVE=1` says so (`choice`: [`cold::forced`] of the variable). Without structures every ray
+/// misses, the programs find no hit to shade and write nothing, so the default follows the builder: off
+/// while it is off (`tasks/rtcost1.md`; they ran by default from integ17 to integ35).
+pub(super) fn hits_run(builder: bool, choice: Option<bool>) -> bool {
+    builder || choice == Some(true)
+}
+
+/// [`hits_run`] without the builder, as `VICTORY_RT_RESOLVE`'s text says it (a `VICTORY_AB` phase's value too).
+pub(super) fn resolve_runs(text: Option<&str>) -> bool {
+    hits_run(false, cold::forced(text))
+}
+
 /// Which of the title's ray-tracing passes are left out, as `(the shading of
 /// hits, the activation of probe rays)`, by what the switches say.
 ///
-/// Both run unless their switch says `0`: the ~1,000 programs that shade hits
-/// (`VICTORY_RT_RESOLVE=0` leaves them out, which saves their compile time:
-/// without the structure builder every ray misses), and the one that activates
-/// probe rays (`VICTORY_ACTIVATE_RAYS=0` leaves it out: the tiles of the screen
+/// The hits are left out unless the builder is on or `VICTORY_RT_RESOLVE=1` ([`hits_run`]): that
+/// saves their compile time, and with no structures built changes nothing the picture reads. The one that
+/// activates probe rays runs unless `VICTORY_ACTIVATE_RAYS=0` (the tiles of the screen
 /// probes are then never marked and keep what they held, in blocks of the
-/// picture's tiles, and runs with it left out showed the white-out). With the
-/// builder (`VICTORY_BVH_BUILDER=1`) the hits always run, and only
-/// `VICTORY_ACTIVATE_RAYS=0` takes the activation out.
+/// picture's tiles, and runs with it left out showed the white-out), builder or not.
 fn passes_left_out(
     builder: bool,
     rt_resolve: Option<&str>,
     activate_rays: Option<&str>,
 ) -> (bool, bool) {
-    let hits = !builder && rt_resolve == Some("0");
+    let hits = !hits_run(builder, cold::forced(rt_resolve));
     let activation = activate_rays == Some("0");
     (hits, activation)
+}
+
+/// Whether this run's switches leave the ray-tracing hit shading out (no host pipeline is made for it).
+pub(super) fn hits_left_out() -> bool {
+    left_out_passes().0
+}
+
+/// Whether `VICTORY_AB` names `VICTORY_RT_RESOLVE` (diagnostics builds): the hit shading is then flipped
+/// at the dispatch, so its pipelines are made in both arms.
+fn ab_flips_the_hits() -> bool {
+    crate::ab::bit("VICTORY_RT_RESOLVE").is_some()
 }
 
 /// `(hits, activation)` as [`passes_left_out`] says for this run's switches.
@@ -168,9 +195,10 @@ fn left_out_passes() -> (bool, bool) {
     static LEFT_OUT: OnceLock<(bool, bool)> = OnceLock::new();
     *LEFT_OUT.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
+        let rt_resolve = if ab_flips_the_hits() { Some("1".to_owned()) } else { var("VICTORY_RT_RESOLVE") };
         passes_left_out(
             std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
-            var("VICTORY_RT_RESOLVE").as_deref(),
+            rt_resolve.as_deref(),
             var("VICTORY_ACTIVATE_RAYS").as_deref(),
         )
     })
@@ -498,6 +526,12 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// While a batch of pipelines is being made, what the user is told (the window's caption, the panel's line):
+/// how many of the known ones are ready and how long the rest will take; `None` when little is queued.
+pub(crate) fn progress() -> Option<String> {
+    cold::shown(WAITING.load(Ordering::Relaxed))
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -667,8 +701,8 @@ pub(crate) fn early(p: &Arc<Pending>) {
 }
 
 /// Whether a pipeline is asked for when the title binds it, not when the
-/// thread that translates its list reaches the draw (`VICTORY_PIPELINE_AHEAD=1`;
-/// off until a cold start has been measured with it).
+/// thread that translates its list reaches the draw: while the start is cold
+/// ([`cold::cold`]; `VICTORY_PIPELINE_AHEAD=1` always, `=0` never).
 ///
 /// A cold cache cannot start anything early (nothing says what the title will
 /// draw with), and the title's first world frame binds hundreds of compute
@@ -680,8 +714,8 @@ pub(crate) fn early(p: &Arc<Pending>) {
 /// writes the whole list down before any of it is translated, so what it binds is
 /// known long before the dispatch is reached: [`ahead`] queues it at the bind.
 fn ahead_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PIPELINE_AHEAD"))
+    static FORCED: OnceLock<Option<bool>> = OnceLock::new();
+    cold::asks_at_the_bind(*FORCED.get_or_init(|| cold::forced_by("VICTORY_PIPELINE_AHEAD")), cold::cold())
 }
 
 /// Pipelines [`ahead`] queued.
@@ -967,15 +1001,15 @@ enum Role {
 }
 
 /// Whether the title's threads leave the logical processors to the pipelines
-/// while one waits for its compute pipeline (`VICTORY_PIPELINE_WIDE=1`; off
-/// until measured): the general workers are two thirds of the processors so that
+/// while one waits for its compute pipeline, or the start is cold and the queue is deeper than the general
+/// workers (on; `VICTORY_PIPELINE_WIDE=0` none, [`cold`]): the general workers are two thirds of the processors so that
 /// the title's frames keep theirs (a worker on the sibling of a busy thread slows
 /// it even at the lowest priority), but a title that is stopped on a compile has
 /// no frame to keep them for, and the last third was idle for the whole of a cold
 /// start's first world frame.
 fn wide_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PIPELINE_WIDE"))
+    *ON.get_or_init(|| cold::extra_workers_wanted(cold::forced_by("VICTORY_PIPELINE_WIDE")))
 }
 
 /// How many workers beyond the `general` ones the switch adds: as many as
@@ -989,10 +1023,10 @@ fn extra_workers(wide: bool, asked: Option<usize>, processors: usize, general: u
     processors.min(16).saturating_sub(general)
 }
 
-/// Whether an extra worker takes the next pipeline: only while a thread waits
-/// for a compute pipeline.
+/// Whether an extra worker takes the next pipeline: while a thread waits for a compute pipeline, or the start
+/// is cold and more pipelines are queued than the general workers can take ([`cold::extra_may_take`]).
 fn extra_may_take(waiters: u64) -> bool {
-    waiters > 0
+    cold::extra_may_take(waiters, cold::cold(), WAITING.load(Ordering::Relaxed), WORKERS.load(Ordering::Relaxed))
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -1060,7 +1094,8 @@ fn has_ram() -> bool {
 }
 
 /// Whether a worker takes, of the requested pipelines, one a draw of this frame or the one before
-/// asked for before the older requests (`VICTORY_PIPELINE_NOW_FIRST=1`; off).
+/// asked for before the older requests (on; `VICTORY_PIPELINE_NOW_FIRST=0` turns it off, and so does
+/// `VICTORY_COLD_START=0`). It changes the order only: the same pipelines are made.
 ///
 /// In the order asked alone, a cold library had the world's requests waiting 10 to 175 s behind
 /// requests of scenes the title had already left, and the frame on screen got none of its own
@@ -1071,7 +1106,7 @@ fn has_ram() -> bool {
 /// Ported from `trustno1-coder/VIctory-NVIDIA` #1125 (101Leafy).
 fn now_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PIPELINE_NOW_FIRST"))
+    *ON.get_or_init(|| cold::forced_by("VICTORY_PIPELINE_NOW_FIRST").unwrap_or_else(cold::enabled))
 }
 
 /// The first of `list` still waiting that was asked for in a title frame from `since` on (as
@@ -1368,11 +1403,13 @@ fn workers() -> bool {
                             queue.resolves_now -= 1;
                             AVAILABLE.notify_all();
                         }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                        let left = WAITING.fetch_sub(1, Ordering::Relaxed) - 1;
+                        if left == 0 {
                             drained();
                         } else {
                             super::library::save(false);
                         }
+                        cold::note_progress(now_ms(), left);
                     }
                 });
             if let Err(e) = spawned {
@@ -1469,17 +1506,34 @@ mod tests {
     #[test]
     fn the_ray_tracing_passes_follow_the_builder_and_their_switches() {
         // (hits left out, activation left out)
-        // Default, without the builder: both run.
-        assert_eq!(passes_left_out(false, None, None), (false, false));
+        // Default, without the builder: the hit shading follows it (off), the activation runs.
+        assert_eq!(passes_left_out(false, None, None), (true, false));
+        assert_eq!(passes_left_out(false, Some(""), None), (true, false));
+        // `VICTORY_RT_RESOLVE=1` keeps the hit shading for an A/B; `0` is the default said aloud.
         assert_eq!(passes_left_out(false, Some("1"), Some("1")), (false, false));
-        // Each has its own switch, `0` takes it out.
         assert_eq!(passes_left_out(false, Some("0"), None), (true, false));
-        assert_eq!(passes_left_out(false, None, Some("0")), (false, true));
-        assert_eq!(passes_left_out(false, Some("0"), Some("0")), (true, true));
-        // The builder: the hits always run, and only the activation has a switch that takes it out.
+        // The activation has its own switch, `0` takes it out.
+        assert_eq!(passes_left_out(false, None, Some("0")), (true, true));
+        assert_eq!(passes_left_out(false, Some("1"), Some("0")), (false, true));
+        // The builder: the hits always run (the structures are real), whatever `VICTORY_RT_RESOLVE` says,
+        // and only the activation has a switch that takes it out.
         assert_eq!(passes_left_out(true, None, None), (false, false));
         assert_eq!(passes_left_out(true, Some("0"), Some("1")), (false, false));
         assert_eq!(passes_left_out(true, None, Some("0")), (false, true));
+    }
+
+    #[test]
+    fn the_hit_shading_follows_the_builder_and_an_explicit_switch_overrides_it_without_one() {
+        assert!(!hits_run(false, None));
+        assert!(hits_run(true, None));
+        assert!(hits_run(true, Some(false)));
+        assert!(hits_run(false, Some(true)));
+        assert!(!hits_run(false, Some(false)));
+        // The text of the variable (and of an A/B phase's value): unset is the default, so it is off.
+        assert!(!resolve_runs(None));
+        assert!(!resolve_runs(Some("0")));
+        assert!(resolve_runs(Some("1")));
+        assert!(resolve_runs(Some("on")));
     }
 
     #[test]
@@ -2005,6 +2059,44 @@ mod tests {
         assert!(began.elapsed() < Duration::from_millis(100));
     }
 
+    /// No serial chain: a frame whose window is over still asks for every pipeline it meets, so that all of
+    /// them are in the workers' queue by the end of that frame and none is asked for only when the one before it
+    /// was made; and none of them is waited for.
+    #[test]
+    fn a_frame_asks_for_all_it_meets_and_waits_for_none_past_its_window() {
+        let window = budget::Window::new();
+        let frame = 9_100_010;
+        // The first wait opens the window and uses all of it.
+        let first = stuck("compute", b"cs chain first", Some(Duration::from_secs(60)));
+        assert!(ready_with(&first, frame, &window, Some(Duration::from_millis(120))).is_none());
+        // The window is over: the rest are dropped at once, each after being asked for.
+        let rest: Vec<_> = (0..12u8)
+            .map(|n| if n % 2 == 0 { of_stage("compute", &[b'c', b'h', n]) } else { of_stage("pixel", &[b'c', b'h', n]) })
+            .collect();
+        let began = Instant::now();
+        for p in &rest {
+            assert!(!p.made.get().is_some_and(|m| m.is_some()));
+            let _ = ready_with(p, frame, &window, Some(Duration::from_millis(120)));
+        }
+        assert!(began.elapsed() < Duration::from_millis(400), "waited past the window: {:?}", began.elapsed());
+        for p in &rest {
+            assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "a pipeline of the frame was not asked for");
+        }
+    }
+
+    /// With every worker busy a pipeline the frame asks for is behind what is queued: the time it takes to be
+    /// made is more than a wait is given, so a draw is dropped at once to be drawn again (`wait`), and one a worker
+    /// has nearly made is waited for.
+    #[test]
+    fn a_deep_queue_is_not_worth_waiting_for() {
+        // 200 ahead of it at 400 ms each on 8 workers: ten seconds.
+        let wait = until_made(Duration::from_millis(400), None, 200, 0, 8);
+        assert!(wait > Duration::from_secs(5), "{wait:?}");
+        assert!(wait > wait_budget());
+        // (One a worker has been at for a second is nearly made: it is waited for.)
+        assert!(until_made(Duration::from_millis(400), Some(Duration::from_millis(300)), 0, 0, 8) < wait_budget());
+    }
+
     /// A pipeline asked for at the bind is queued as requested, once, without being made
     /// by the caller, and goes behind what draws have asked for this frame.
     #[test]
@@ -2032,12 +2124,10 @@ mod tests {
         let cs = of_stage("compute", b"cs asked at the bind");
         assert!(asks_ahead(true, &cs));
         assert!(!asks_ahead(false, &cs));
-        // Nothing is made on the title's thread, whatever the switch says: with it off the bind does nothing.
-        if !ahead_on() {
-            ahead(&cs);
-            assert_eq!(cs.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-            assert!(cs.made.get().is_none());
-        }
+        // Nothing is made on the title's thread, whatever the switch says: a bind that does not ask does nothing.
+        assert!(!asks_ahead(false, &cs));
+        assert_eq!(cs.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(cs.made.get().is_none());
         let mut out = Pending::new(vec![super::super::shader("compute", b"cs left out at the bind")], None);
         out.left_out = Some("test");
         assert!(!asks_ahead(true, &out));
@@ -2057,9 +2147,11 @@ mod tests {
         assert_eq!(extra_workers(false, None, 12, 8, false), 0);
         assert_eq!(extra_workers(true, Some(8), 12, 8, false), 0);
         assert_eq!(extra_workers(true, None, 12, 8, true), 0);
-        // They are woken by a thread that waits for a compute pipeline and sleep without one.
-        assert!(!extra_may_take(0));
-        assert!(extra_may_take(1));
+        // They are woken by a thread that waits for a compute pipeline, or by a cold start with a deep queue
+        // (`cold::tests`), and sleep without either.
+        assert!(!cold::extra_may_take(0, false, 0, 8));
+        assert!(cold::extra_may_take(1, false, 0, 8));
+        assert!(cold::extra_may_take(0, true, 9, 8));
         // (Other tests wait for compute pipelines meanwhile: only the guard's own count is exact.)
         static COUNT: AtomicU64 = AtomicU64::new(0);
         COUNT.fetch_add(1, Ordering::Relaxed);

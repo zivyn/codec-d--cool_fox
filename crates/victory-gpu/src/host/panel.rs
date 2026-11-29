@@ -27,7 +27,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 9;
+const LINES: u32 = 10;
 const RIM: u32 = 3;
 
 /// The texts are put into one of these in turn: the card reads the others,
@@ -224,6 +224,9 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
         // With DLSS or frame generation in the run: what they are doing (Ctrl+Shift+F5 to F7, `crate::hotkeys`);
         // else what the panel itself takes.
         crate::streamline::panel_line(1e3 / ms.max(0.001)).unwrap_or_else(|| format!("THIS PANEL {:.0} US A FRAME", cost)),
+        // While the game's shaders are being compiled (a first start, a new driver): how far it is and how long it
+        // takes; empty otherwise.
+        crate::pipeline::compile_progress().unwrap_or_default(),
     ]
 }
 

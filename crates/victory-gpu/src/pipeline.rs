@@ -494,7 +494,7 @@ pub(crate) fn skipped_line(frames: f64) {
 }
 
 /// Whether the title's programs that shade ray-tracing hits are idle:
-/// `VICTORY_RT_RESOLVE=0`, with no structure builder. Without structures every ray misses,
+/// no structure builder and `VICTORY_RT_RESOLVE` not `1` (the default: it follows the builder). Without structures every ray misses,
 /// the programs find nothing to shade (each begins by comparing its thread's number with the
 /// count of hits of its material, which is 0, and ends), and what they write is only for hits:
 /// leaving the dispatch out changes no byte of the picture's inputs. Read at every dispatch, so
@@ -503,7 +503,7 @@ pub(crate) fn skipped_line(frames: f64) {
 /// compile too: that is what the variable does when it is set before the start).
 #[cfg(windows)]
 pub(crate) fn resolves_idle() -> bool {
-    resolves_are_idle(builder_asked(), crate::ab::live_value!("VICTORY_RT_RESOLVE", bool, crate::ab::unless_zero))
+    resolves_are_idle(builder_asked(), crate::ab::live_value!("VICTORY_RT_RESOLVE", bool, make::resolve_runs))
 }
 
 /// [`resolves_idle`] from its parts: the builder is asked for, and the hit shading is to run.
@@ -539,7 +539,7 @@ pub(crate) fn idle_line(frames: f64) {
     let n = RESOLVES_IDLE.swap(0, std::sync::atomic::Ordering::Relaxed);
     if n > 0 && frames > 0.0 {
         tracing::info!(
-            "dispatches of the ray-tracing hit shading left out per frame (VICTORY_RT_RESOLVE=0, no structures built): {:.1}",
+            "dispatches of the ray-tracing hit shading left out per frame (no structures built, VICTORY_RT_RESOLVE is not 1): {:.1}",
             n as f64 / frames
         );
     }
@@ -775,6 +775,13 @@ pub(crate) fn ahead(_: This) {}
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// While a batch of pipelines is being compiled (a first start, a new driver), a short text for the user:
+/// `SHADERS 412/1130 - ABOUT 4 MIN` (the window's caption, the panel's last line); `None` when little is queued.
+#[cfg(windows)]
+pub(crate) fn compile_progress() -> Option<String> {
+    make::progress()
 }
 
 /// What share of its budget (parts of a thousand) the wait of a frame for the
@@ -1175,6 +1182,8 @@ pub(crate) mod host;
 pub mod known;
 #[cfg(windows)]
 mod budget;
+#[cfg(windows)]
+mod cold;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]

@@ -121,6 +121,12 @@ pub(crate) struct Config {
     pub(crate) again: u64,
     /// Dumps of one stand.
     pub(crate) most: u32,
+    /// A dump of a stand that has lasted less than this (ms) is a routine one: the title stalls that long in a healthy run (a
+    /// compile, a load: 21 stalls of 8 s or more in one healthy 15 minute run), and they must not spend the dumps a hang needs.
+    pub(crate) routine_below: u64,
+    /// Routine dumps in the process (the rest of the dumps are for stands of [`Config::routine_below`] or more, a `Present` in its
+    /// call and Streamline's timeouts).
+    pub(crate) routine_most: u32,
 }
 
 impl Config {
@@ -142,6 +148,8 @@ impl Config {
             rescue: seconds("VICTORY_PRESENT_RESCUE_S", 8) * 1000,
             again: 10_000,
             most: 3,
+            routine_below: 20_000,
+            routine_most: 4,
         })
     }
 }
@@ -162,6 +170,8 @@ pub(crate) struct Watch {
     frame: u64,
     frame_at: u64,
     title_dumps: u32,
+    /// Dumps made so far of stands that had lasted less than [`Config::routine_below`] (all stands of the process).
+    routine_dumps: u32,
     /// Streamline's timeouts counted when the stand of the frame began.
     troubles_then: u64,
     rescued_frame: bool,
@@ -180,6 +190,7 @@ impl Watch {
             frame,
             frame_at: now,
             title_dumps: 0,
+            routine_dumps: 0,
             troubles_then: troubles,
             rescued_frame: false,
             present_no: 0,
@@ -216,10 +227,18 @@ impl Watch {
                 && stood >= cfg.title + u64::from(self.title_dumps) * cfg.again
             {
                 self.title_dumps += 1;
-                out.push(Action::Dump(format!(
-                    "the title has not begun a frame for {} s",
-                    stood / 1000
-                )));
+                // A stand shorter than `routine_below` has its own small budget; a hang that comes after it is spent still gets the
+                // dump of its 26th second (and a `Present` or Streamline timeout is never routine).
+                let routine = stood < cfg.routine_below;
+                if routine {
+                    self.routine_dumps += 1;
+                }
+                if !routine || self.routine_dumps <= cfg.routine_most {
+                    out.push(Action::Dump(format!(
+                        "the title has not begun a frame for {} s",
+                        stood / 1000
+                    )));
+                }
             }
             // A worker of Streamline's timed out since the frame was last begun, and the title still stands: frame generation goes off
             // from here, the way a `Present` that does not come back is helped (once a stand).
@@ -549,6 +568,8 @@ mod tests {
             rescue: 8000,
             again: 10_000,
             most: 3,
+            routine_below: 20_000,
+            routine_most: 4,
         }
     }
 
@@ -589,6 +610,39 @@ mod tests {
         assert_eq!(said[1].0, 16_000);
         assert_eq!(said[2].0, 26_000);
         assert!(matches!(&said[0].1, Action::Dump(w) if w.contains("6 s")));
+    }
+
+    #[test]
+    fn stalls_of_a_healthy_run_do_not_spend_the_dumps_a_hang_needs() {
+        // Ten stands of 8 s (a frame begins after each), then a title that never begins another frame.
+        let mut watch = Watch::new(config(), 0, 0, 0);
+        let (mut now, mut frame, mut routine, mut real) = (0u64, 0u64, 0usize, Vec::new());
+        for _ in 0..10 {
+            for _ in 0..32 {
+                now += 250;
+                routine += dumps(&watch.poll(now, frame, None, 0)).len();
+            }
+            frame += 1;
+            assert!(watch.poll(now + 250, frame, None, 0).is_empty());
+            now += 250;
+        }
+        assert_eq!(routine, 4, "ten routine stands get four dumps");
+        let began = now;
+        for _ in 0..200 {
+            now += 250;
+            for a in watch.poll(now, frame, None, 0) {
+                if let Action::Dump(w) = a {
+                    real.push((now - began, w));
+                }
+            }
+        }
+        // The 6 s and 16 s dumps of the stand that does not end are routine (budget spent): the 26 s one is made.
+        assert_eq!(real.len(), 1, "{real:?}");
+        assert!(real[0].0 >= 26_000 && real[0].1.contains("26 s"), "{real:?}");
+        // A Present in its call and a Streamline timeout are not routine.
+        assert_eq!(dumps(&watch.poll(now + 250, frame + 1, Some((9, 4000)), 0)).len(), 1);
+        assert_eq!(dumps(&watch.poll(now + 500, frame + 1, Some((9, 4250)), 1)).len(), 0);
+        assert_eq!(dumps(&watch.poll(now + 1600, frame + 1, Some((9, 5350)), 1)).len(), 1);
     }
 
     #[test]

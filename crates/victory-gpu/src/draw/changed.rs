@@ -57,16 +57,37 @@ fn late_every_of(text: Option<&str>) -> Option<u64> {
         .map(|n| if n == 1 { 120 } else { n })
 }
 
+/// Whether the bookkeeping of the texture pass that only feeds counters is done (TEXIDX1/TEXUP2): the windows' baseline of each
+/// slot (which windows of the fingerprint changed), and the cause of each upload. Off by default: a lock of the map on every upload
+/// with memory and every look, and two locks of the texture queue per due slot, were paid by every run for numbers nobody read.
+/// On with the levels (`VICTORY_UPLOAD_LEVELS=1`) or with `VICTORY_RECHECK_REPORT=all`; the counts of findings by look stay on.
+pub(super) fn tracked() -> bool {
+    crate::texture::levels::on() || report_all()
+}
+
 /// The fingerprint's windows when the slot was last uploaded or found changed.
 static BASELINE: Mutex<Option<HashMap<u32, [u64; 3]>>> = Mutex::new(None);
 
 /// Slot `index`'s windows now are `parts`, as of its upload (or of the finding that uploaded it again).
 pub(super) fn baseline(index: u32, parts: [u64; 3]) {
+    if tracked() {
+        set_baseline(index, parts);
+    }
+}
+
+fn set_baseline(index: u32, parts: [u64; 3]) {
     BASELINE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(index, parts);
 }
 
 /// The windows of slot `index` as they were taken last, and that is replaced by `now`.
 pub(super) fn swap_baseline(index: u32, now: [u64; 3]) -> Option<[u64; 3]> {
+    if !tracked() {
+        return None;
+    }
+    swap_at(index, now)
+}
+
+fn swap_at(index: u32, now: [u64; 3]) -> Option<[u64; 3]> {
     BASELINE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(index, now)
 }
 
@@ -160,10 +181,19 @@ mod tests {
 
     #[test]
     fn the_baseline_of_a_slot_is_what_was_taken_last() {
-        assert_eq!(swap_baseline(0xdead_0001, [1, 2, 3]), None);
-        assert_eq!(swap_baseline(0xdead_0001, [4, 5, 6]), Some([1, 2, 3]));
-        baseline(0xdead_0001, [7, 8, 9]);
-        assert_eq!(swap_baseline(0xdead_0001, [0, 0, 0]), Some([7, 8, 9]));
+        assert_eq!(swap_at(0xdead_0001, [1, 2, 3]), None);
+        assert_eq!(swap_at(0xdead_0001, [4, 5, 6]), Some([1, 2, 3]));
+        set_baseline(0xdead_0001, [7, 8, 9]);
+        assert_eq!(swap_at(0xdead_0001, [0, 0, 0]), Some([7, 8, 9]));
+    }
+
+    #[test]
+    fn nothing_is_kept_while_the_counters_of_the_windows_are_off() {
+        // (The test process sets neither `VICTORY_UPLOAD_LEVELS` nor `VICTORY_RECHECK_REPORT`.)
+        assert!(!tracked());
+        baseline(0xdead_0002, [1, 2, 3]);
+        assert_eq!(swap_baseline(0xdead_0002, [4, 5, 6]), None);
+        assert_eq!(swap_at(0xdead_0002, [4, 5, 6]), None);
     }
 
     #[test]

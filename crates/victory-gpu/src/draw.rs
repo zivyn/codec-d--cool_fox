@@ -3821,8 +3821,10 @@ impl State {
             // the new one shows has run.
             let sync_bake = sync.is_some();
             // (For the breakdown of the uploads: asked before the slot is made from this view.)
-            let was_made = heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-            let prior_mapped = host.texture_slot_mapped(index);
+            // (Only for the counters of the causes, which are kept with `changed::tracked`: two locks of the queue a due slot.)
+            let tracked = changed::tracked();
+            let was_made = tracked && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+            let prior_mapped = if tracked { host.texture_slot_mapped(index) } else { 0 };
             let shows_other = !baking
                 && !sync_bake
                 && crate::resource::held_only()
@@ -4070,7 +4072,9 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            crate::texture::levels::count_cause(cause, bytes);
+            if tracked {
+                crate::texture::levels::count_cause(cause, bytes);
+            }
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {

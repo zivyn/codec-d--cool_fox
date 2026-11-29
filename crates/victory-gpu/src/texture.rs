@@ -1014,7 +1014,8 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.untouched.store(0, Relaxed);
         staging.levels_on.store(false, Relaxed);
         // What this upload writes is not noted level by level: what the card held is no longer known.
-        if staging.on_demand {
+        // (No table is noted while the levels are off, so there is nothing to forget.)
+        if staging.on_demand && levels::on() {
             levels::clear(&staging.levels);
         }
     }
@@ -1785,7 +1786,7 @@ impl Staging {
         };
         let recorded = if plan.is_some() { self.rec_mask.load(std::sync::atomic::Ordering::Relaxed) } else { u32::MAX };
         // TEXUP2: the digest of the bytes about to be detiled, by unit of levels, for the table the upload notes.
-        {
+        if levels::on() {
             let mut digests = self.level_digests.lock().unwrap_or_else(|e| e.into_inner());
             digests.clear();
             if let Some(plan) = plan

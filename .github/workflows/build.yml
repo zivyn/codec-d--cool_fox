@@ -311,7 +311,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: ["1", "2"]
+        mode: ["1", "2", "2f"]
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
@@ -320,7 +320,8 @@ jobs:
           save-if: ${{ env.SAVE_CACHE }}
       - name: Tests
         env:
-          VICTORY_PAGE_REFRESH: ${{ matrix.mode }}
+          VICTORY_PAGE_REFRESH: ${{ matrix.mode == '1' && '1' || '2' }}
+          VICTORY_REFRESH_FASTGATE: ${{ matrix.mode == '2f' && '1' || '0' }}
         run: |
           set -o pipefail
           cargo test -p victory-gpu --lib --locked --no-fail-fast -- --skip pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws 2>&1 | tee "$RUNNER_TEMP/test.log"

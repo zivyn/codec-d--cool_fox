@@ -42,17 +42,20 @@ struct Copy {
     shadow: Arc<Shadow>,
     side: Vec<u8>,
     mode: u8,
+    /// With `VICTORY_REFRESH_FASTGATE` (mode 2).
+    fast: bool,
     start: usize,
     len: usize,
 }
 
-fn copy_of(start: usize, len: usize, mode: u8) -> Copy {
+fn copy_of(start: usize, len: usize, mode: u8, fast: bool) -> Copy {
     let mut side = vec![0u8; len];
     let shadow = Shadow::unbacked(start as u64, side.as_mut_ptr(), len as u64, false);
     Copy {
         shadow,
         side,
         mode,
+        fast,
         start,
         len,
     }
@@ -62,6 +65,7 @@ fn copy_of(start: usize, len: usize, mode: u8) -> Copy {
 /// look, the look, the refresh. Returns the bytes copied. (The copy's mode is the thread's: set here.)
 fn refresh_span(c: &Copy, from: usize, to: usize) -> usize {
     crate::pagedrive::force_mode(Some(c.mode));
+    crate::refresh1::force_fast_gate(Some(c.fast));
     let len = to - from;
     let copied = if c.shadow.nothing_new_noted(from, len) || c.shadow.nothing_new(from, len) {
         0
@@ -69,6 +73,7 @@ fn refresh_span(c: &Copy, from: usize, to: usize) -> usize {
         c.shadow.update(from, len)
     };
     crate::pagedrive::force_mode(None);
+    crate::refresh1::force_fast_gate(None);
     copied
 }
 
@@ -150,9 +155,9 @@ fn no_write_is_missed(seconds: u64) {
         (PAGE / 2, 12 * PAGE),
     ];
     let mut copies: Vec<Copy> = Vec::new();
-    for mode in [0u8, 1, 2] {
+    for (mode, fast) in [(0u8, false), (1, false), (2, false), (2, true)] {
         for &(from, len) in &shape {
-            copies.push(copy_of(at + from, len, mode));
+            copies.push(copy_of(at + from, len, mode, fast));
         }
     }
     let missed_before = crate::pagedrive::missed_total();
@@ -272,6 +277,85 @@ fn refresh_stress_no_write_is_missed() {
     println!("refresh_bench stress: {seconds} s, no write missed");
 }
 
+/// What the fast gate says yes to the gate says yes to: copies of one history of writes, askings and refreshes in ranges
+/// that cut pages, the spans asked at random with the asking standing: whenever `fast_gate` is true so is `page_gate`,
+/// and the fast one is true often enough that the test is not empty. (Single thread: the two are asked one after the
+/// other, with nothing noted between.)
+#[test]
+fn the_fast_gate_says_yes_only_where_the_gate_does() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    const N: usize = 24;
+    let at = region(N);
+    let write = |page: usize, offset: usize, byte: u8| {
+        // SAFETY: inside the region.
+        unsafe { ((at + page * PAGE + offset) as *mut u8).write_volatile(byte) }
+    };
+    let shapes = [
+        (0, N * PAGE),
+        (0, 4 * PAGE),
+        (3 * PAGE + 777, 6 * PAGE),
+        (PAGE / 2, 12 * PAGE),
+        (8 * PAGE, 3 * PAGE),
+    ];
+    let copies: Vec<Copy> = shapes
+        .iter()
+        .map(|&(from, len)| copy_of(at + from, len, 2, false))
+        .collect();
+    let mut random = Random(0xFA57_6A7E_0123_4567);
+    let (mut fast_yes, mut slow_yes) = (0usize, 0usize);
+    let mut byte = 0u8;
+    for round in 0..600 {
+        for _ in 0..random.below(4) {
+            byte = byte.wrapping_add(1).max(1);
+            write(random.below(N), 5 + random.below(4000), byte);
+        }
+        // The asking of a submission, over everything, standing; some of the copies refreshed whole, some in a range.
+        crate::watch::ask_once(&[(at, at + N * PAGE)]);
+        crate::pagedrive::force_mode(Some(2));
+        for c in &copies {
+            match random.below(4) {
+                0 => {
+                    c.shadow.update(c.start, c.len);
+                }
+                1 => {
+                    let a = c.start + random.below(c.len);
+                    c.shadow.update(a, 1 + random.below(3 * PAGE));
+                }
+                _ => {}
+            }
+        }
+        for c in &copies {
+            for _ in 0..4 {
+                let a = c.start + random.below(c.len);
+                let b = (a + 1 + random.below(5 * PAGE)).min(c.start + c.len);
+                let (fast, slow) = (c.shadow.fast_gate(a, b), c.shadow.page_gate(a, b));
+                fast_yes += usize::from(fast);
+                slow_yes += usize::from(slow);
+                assert!(
+                    !fast || slow,
+                    "round {round}: the fast gate says yes to {a:#x}..{b:#x} of {:#x}+{:#x} and the gate says no",
+                    c.start,
+                    c.len
+                );
+            }
+        }
+        crate::pagedrive::force_mode(None);
+        crate::watch::ask_once_end();
+    }
+    assert!(
+        fast_yes > 50,
+        "the fast gate said yes {fast_yes} times (the gate {slow_yes})"
+    );
+    for c in &copies {
+        crate::pagedrive::retire(c.shadow.ledger());
+    }
+    // SAFETY: the region made above.
+    unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+}
+
 /// The spans of one submission as a frame has them (a frame's 6,200 spans cover some 5 GB of range, 350 MB a submission):
 /// on the big view a few short ones, some of tens of pages and a few of hundreds, and whole small copies.
 fn bench_spans(
@@ -325,6 +409,7 @@ fn bench_flush(
             scope.spawn(|| {
                 let mine = std::time::Instant::now();
                 crate::pagedrive::force_mode(Some(copies[0].mode));
+                crate::refresh1::force_fast_gate(Some(copies[0].fast));
                 loop {
                     let g = next.fetch_add(1, Ordering::Relaxed);
                     let Some(group) = groups.get(g) else { break };
@@ -343,6 +428,7 @@ fn bench_flush(
                     }
                 }
                 crate::pagedrive::force_mode(None);
+                crate::refresh1::force_fast_gate(None);
                 busy.fetch_add(mine.elapsed().as_nanos() as u64, Ordering::Relaxed);
             });
         }
@@ -368,8 +454,8 @@ fn refresh_bench_walk_by_mode() {
         .unwrap_or_else(|e| e.into_inner());
     assert!(crate::safecopy::on());
     const BIG: usize = 2900;
-    const SMALL: usize = 300;
-    const SMALL_PAGES: usize = 8;
+    const SMALL: usize = 4000;
+    const SMALL_PAGES: usize = 1;
     const PAGES: usize = BIG + SMALL * SMALL_PAGES;
     const SUBS: usize = 14;
     const FRAMES: usize = 30;
@@ -380,13 +466,15 @@ fn refresh_bench_walk_by_mode() {
         // SAFETY: inside the region.
         unsafe { ((at + page * PAGE + offset) as *mut u8).write_volatile(byte) }
     };
-    for mode in [0u8, 2] {
-        let mut copies = vec![copy_of(at, BIG * PAGE, mode)];
+    for (mode, fast) in [(0u8, false), (2, false), (2, true)] {
+        let label = format!("{mode}{}", if fast { " with the fast gate" } else { "" });
+        let mut copies = vec![copy_of(at, BIG * PAGE, mode, fast)];
         for i in 0..SMALL {
             copies.push(copy_of(
                 at + (BIG + i * SMALL_PAGES) * PAGE,
                 SMALL_PAGES * PAGE,
                 mode,
+                fast,
             ));
         }
         // Every page written once, asked about, and every copy takes everything: the journal holds all of it.
@@ -422,6 +510,7 @@ fn refresh_bench_walk_by_mode() {
                     let asked = t.elapsed();
                     if pass == 0 {
                         crate::pagedrive::force_mode(Some(mode));
+                        crate::refresh1::force_fast_gate(Some(fast));
                         let t = std::time::Instant::now();
                         let left: Vec<usize> = (0..spans.len())
                             .filter(|&i| {
@@ -448,6 +537,7 @@ fn refresh_bench_walk_by_mode() {
                         }
                         let updated = t.elapsed();
                         crate::pagedrive::force_mode(None);
+                        crate::refresh1::force_fast_gate(None);
                         if measured {
                             ms[0] += asked.as_nanos() as f64 / 1e6;
                             ms[1] += gated.as_nanos() as f64 / 1e6;
@@ -475,7 +565,7 @@ fn refresh_bench_walk_by_mode() {
         }
         let (f, g) = (frames_done[0] as f64, frames_done[1] as f64);
         println!(
-            "refresh_bench mode {mode}, one thread, per frame: {:.0} spans, {:.0} left after the gate, {:.0} stale after the look, {:.2} MB copied; ms: asking {:.3}, gate {:.3}, look {:.3}, refresh {:.3} (without the asking {:.3}); ns a span: gate {:.0}, look {:.0} (of those left), refresh {:.0} (of those stale)",
+            "refresh_bench mode {label}, one thread, per frame: {:.0} spans, {:.0} left after the gate, {:.0} stale after the look, {:.2} MB copied; ms: asking {:.3}, gate {:.3}, look {:.3}, refresh {:.3} (without the asking {:.3}); ns a span: gate {:.0}, look {:.0} (of those left), refresh {:.0} (of those stale)",
             counts[0] as f64 / f,
             counts[1] as f64 / f,
             counts[2] as f64 / f,
@@ -490,7 +580,7 @@ fn refresh_bench_walk_by_mode() {
             ms[3] * 1e6 / counts[2].max(1) as f64,
         );
         println!(
-            "refresh_bench mode {mode}, four threads, per frame: the flushes' wall {:.3} ms, the threads busy {:.3} ms in all ({:.0} spans stale)",
+            "refresh_bench mode {label}, four threads, per frame: the flushes' wall {:.3} ms, the threads busy {:.3} ms in all ({:.0} spans stale)",
             ms[4] / g,
             ms[5] / g,
             counts[4] as f64 / g,
@@ -506,7 +596,7 @@ fn refresh_bench_walk_by_mode() {
             let title = unsafe { std::slice::from_raw_parts(c.start as *const u8, c.len) };
             assert!(
                 c.side == title,
-                "copy {i} (mode {mode}) does not end as the title's memory is"
+                "copy {i} (mode {label}) does not end as the title's memory is"
             );
         }
         for c in &copies {

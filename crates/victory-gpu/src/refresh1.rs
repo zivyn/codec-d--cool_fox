@@ -33,6 +33,18 @@ pub(crate) fn inline_us() -> u64 {
     crate::ab::live_value!("VICTORY_REFRESH_INLINE", u64, of_text)
 }
 
+/// Whether the gate of the driven mode (`VICTORY_PAGE_REFRESH=2`) is first asked of the copy's own atomics
+/// ([`crate::shadow::Shadow::fast_gate`]). May change while the title runs (`VICTORY_AB`).
+pub(crate) fn fast_gate_on() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(forced) = FAST.with(|f| f.get()) {
+            return forced;
+        }
+    }
+    crate::ab::live_flag!("VICTORY_REFRESH_FASTGATE")
+}
+
 const FLUSHES: usize = 0;
 const INLINED: usize = 1;
 const SPANS: usize = 2;
@@ -122,4 +134,15 @@ pub(crate) fn force_inline(us: Option<u64>) {
 #[cfg(test)]
 pub(crate) fn inlined_total() -> u64 {
     STATS[INLINED].load(Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A test's value of `VICTORY_REFRESH_FASTGATE`, for its thread.
+#[cfg(test)]
+pub(crate) fn force_fast_gate(on: Option<bool>) {
+    FAST.with(|f| f.set(on));
 }

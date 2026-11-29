@@ -25,7 +25,7 @@ use super::{Digest, Staging, digest};
 /// Whether the uploads of textures with levels on demand go by the levels the title holds
 /// (`VICTORY_UPLOAD_RANGES=1`; off by default; live in the A/B).
 pub(crate) fn on() -> bool {
-    crate::ab::live_flag!("VICTORY_UPLOAD_RANGES")
+    crate::ab::live_flag!("VICTORY_UPLOAD_RANGES") || super::levels::on()
 }
 
 /// Since the last frame-rate line: refreshes that read by ranges, the bytes they read, the bytes of the

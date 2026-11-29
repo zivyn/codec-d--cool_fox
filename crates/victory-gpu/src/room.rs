@@ -755,6 +755,7 @@ mod tests {
             );
         }
         assert!(held.backoff() > 0);
+        let stopped = now;
         // ... and without it (the old behaviour) the calm runs out and the first step back is made.
         let mut now = 1_000;
         let mut back = None;
@@ -764,7 +765,6 @@ mod tests {
         }
         assert!(back.is_some());
         // The trouble stops: 20 s later the first step back comes.
-        let stopped = now;
         assert!(held.tick(stopped + CALM_MS - 1).is_none());
         assert!(held.tick(stopped + CALM_MS).is_some());
     }

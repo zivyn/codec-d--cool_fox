@@ -49,6 +49,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_ASK_MERGE", Kind::OnByDefault),
     ("VICTORY_ASYNC_COMPUTE", Kind::Modes(&["1", "2"])),
     ("VICTORY_ASYNC_SUBMIT", Kind::Flag),
+    ("VICTORY_BATCH_STORES", Kind::Flag),
     ("VICTORY_BINDLESS_HOST", Kind::Modes(&["1", "2"])),
     ("VICTORY_BUFFER_SNAP", Kind::OnByDefault),
     ("VICTORY_BVH_LAZY", Kind::Flag),

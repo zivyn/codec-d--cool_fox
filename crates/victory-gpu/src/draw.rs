@@ -492,6 +492,55 @@ fn batches() -> u8 {
     })
 }
 
+/// Whether a dispatch that stores to no buffer leaves the open batch alone (`VICTORY_BATCH_STORES`; off by default).
+/// Arguments live in buffers: a dispatch whose program has no store, atomic or scalar-memory write to buffer memory (it
+/// writes textures only, or nothing) cannot have changed a record the batch clamped, so the title's wait for it has
+/// nothing to wait for on the batch's account and the batch goes on past the wait, where the pass of a new one (two
+/// waits of ours, two state changes, a dispatch, the root signature and pipeline set again after it) is saved.
+/// Read at each dispatch, so that the A/B can flip it at any instant: a batch is valid in both arms, the switch only
+/// decides how soon one is given up.
+fn batch_stores() -> bool {
+    crate::ab::live_flag!("VICTORY_BATCH_STORES")
+}
+
+/// What a recorded dispatch (`stores`: its program can store to buffer memory) does to the batch `open` (`Some(wrote)`
+/// when there is one: whether dispatches since it may have written arguments): the batch after it. `mode` is
+/// [`batches`], `on` is [`batch_stores`].
+fn after_dispatch(mode: u8, on: bool, stores: bool, open: Option<bool>) -> Option<bool> {
+    match open {
+        None => None,
+        Some(_) if on && !stores => open,
+        Some(_) if mode == 2 => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// What a wait of the title (a barrier, a pipeline sync) does to the batch `open`: one that dispatches may have
+/// written arguments for is given up, the others stand.
+fn after_wait(open: Option<bool>) -> Option<bool> {
+    open.filter(|wrote| !wrote)
+}
+
+/// Since the last frame-rate line: batches opened, dispatches that left the batch alone because their program stores
+/// to no buffer, dispatches that marked it written (or ended it), batches given up at a wait of the title for those.
+static BATCH_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// For the frame-rate line: what became of the clamp batches (`VICTORY_BATCH_STORES`).
+pub(crate) fn batch_line(frames: f64) {
+    let c: Vec<f64> = BATCH_COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if c.iter().sum::<f64>() == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "clamp batches per frame (VICTORY_BATCH_STORES={}): {:.1} opened; with one open, {:.1} dispatches that store to no buffer left it alone, {:.1} that may store marked it written; {:.1} given up at a wait of the title",
+        u8::from(batch_stores()),
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+    );
+}
+
 /// What `first_use` is asked about a list's batch: once per recording.
 const BATCH_USE: usize = usize::MAX - 0x78;
 
@@ -4362,7 +4411,7 @@ impl State {
             unsafe { list.list.Dispatch(x, y, z) };
             list.drew();
         }
-        self.buffers_written();
+        self.dispatched(p);
         // What it wrote, scanned for NaN and infinities (`VICTORY_BUFFER_NAN`); that replaces the
         // list's compute root signature and pipeline.
         #[cfg(feature = "diagnostics")]
@@ -5610,16 +5659,23 @@ impl State {
 }
 
 impl State {
-    /// Shaders that can write buffers were recorded: arguments may be others
-    /// from here on.
-    fn buffers_written(&mut self) {
-        match &mut self.batch {
-            Some(batch) if batches() == 2 => batch.wrote = true,
-            batch => *batch = None,
+    /// A dispatch with the pipeline `p` was recorded: if its shaders can write buffers, arguments may be others from
+    /// here on ([`after_dispatch`]).
+    fn dispatched(&mut self, p: &HostPipeline) {
+        let stores = p.stages.iter().any(|stage| stage.translated().stores);
+        let open = self.batch.as_ref().map(|b| b.wrote);
+        let on = batch_stores();
+        let after = after_dispatch(batches(), on, stores, open);
+        if open.is_some() {
+            BATCH_COUNTS[if on && !stores { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+        }
+        match (&mut self.batch, after) {
+            (Some(batch), Some(wrote)) => batch.wrote = wrote,
+            (batch, _) => *batch = None,
         }
     }
 
-    /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
+    /// A draw with the pipeline `p` was recorded (as [`State::dispatched`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
@@ -5635,7 +5691,9 @@ impl State {
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
-        if self.batch.as_ref().is_some_and(|b| b.wrote) {
+        let open = self.batch.as_ref().map(|b| b.wrote);
+        if after_wait(open).is_none() && open.is_some() {
+            BATCH_COUNTS[3].fetch_add(1, Ordering::Relaxed);
             self.batch = None;
         }
     }
@@ -5670,6 +5728,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
+        BATCH_COUNTS[0].fetch_add(1, Ordering::Relaxed);
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at))
     }
@@ -5700,6 +5759,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place_unique(id, offset, kind)?;
+        BATCH_COUNTS[0].fetch_add(1, Ordering::Relaxed);
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at))
     }
@@ -5967,7 +6027,7 @@ impl State {
             self.mesh_scissor(list, false);
         }
         if kind == DISPATCH {
-            self.buffers_written();
+            self.dispatched(p);
         } else {
             self.drew(Some(p));
         }
@@ -7215,6 +7275,74 @@ mod state_filter_tests {
         assert!(state.root_changed(false, 3, 1, 10));
         TEST_STATE_FILTER.store(u8::MAX, Ordering::Relaxed);
         assert_eq!((state.calls[0], state.calls[1]), (4, 1));
+    }
+
+    /// What a dispatch did to the open batch before `VICTORY_BATCH_STORES`: every dispatch marked it written (mode 2) or
+    /// ended it.
+    fn old_after_dispatch(mode: u8, open: Option<bool>) -> Option<bool> {
+        match open {
+            Some(_) if mode == 2 => Some(true),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn with_the_switch_off_a_dispatch_does_to_the_batch_what_it_always_did() {
+        for mode in 0..=2u8 {
+            for stores in [false, true] {
+                for open in [None, Some(false), Some(true)] {
+                    assert_eq!(
+                        after_dispatch(mode, false, stores, open),
+                        old_after_dispatch(mode, open),
+                        "mode {mode}, stores {stores}, open {open:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dispatch_that_can_store_to_buffers_does_the_same_with_the_switch_on() {
+        for mode in 0..=2u8 {
+            for open in [None, Some(false), Some(true)] {
+                assert_eq!(after_dispatch(mode, true, true, open), old_after_dispatch(mode, open), "mode {mode}, open {open:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dispatch_that_stores_to_no_buffer_leaves_the_batch_as_it_is_with_the_switch_on() {
+        for mode in 0..=2u8 {
+            for open in [None, Some(false), Some(true)] {
+                assert_eq!(after_dispatch(mode, true, false, open), open, "mode {mode}, open {open:?}");
+            }
+        }
+    }
+
+    /// The title's order of work, by what the batch is after each step: a pass that writes textures, then a wait, then
+    /// the draws that read arguments.
+    #[test]
+    fn a_batch_goes_past_the_wait_for_dispatches_that_write_textures_only() {
+        let run = |on: bool, dispatches: &[bool]| {
+            // The batch opens at the first execution, and the title's dispatches come before the wait.
+            let mut batch = Some(false);
+            for &stores in dispatches {
+                batch = after_dispatch(2, on, stores, batch);
+            }
+            after_wait(batch)
+        };
+        // Off: any dispatch, whatever it writes, and the wait ends the batch.
+        assert_eq!(run(false, &[false, false]), None);
+        // On: texture passes only: it stands.
+        assert_eq!(run(true, &[false, false, false]), Some(false));
+        // On: one that can store to a buffer among them: the wait ends it, wherever it is.
+        assert_eq!(run(true, &[false, true, false]), None);
+        assert_eq!(run(true, &[true]), None);
+        // No dispatch: no change either way (a wait alone never ended a batch).
+        assert_eq!(run(false, &[]), Some(false));
+        assert_eq!(run(true, &[]), Some(false));
+        // A wait with no batch open leaves none.
+        assert_eq!(after_wait(None), None);
     }
 
     #[test]

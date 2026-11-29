@@ -515,6 +515,7 @@ pub(crate) fn line(frames: f64) {
     crate::descriptor::window::line(frames);
     super::replay::line(frames);
     crate::draw::state_filter_line(frames);
+    crate::draw::batch_line(frames);
     crate::draw::ready::line(frames);
     crate::host::gens::line(frames);
     crate::shadow::world_line(frames);

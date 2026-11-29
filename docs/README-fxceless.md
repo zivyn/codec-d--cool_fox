@@ -353,6 +353,10 @@ This table is a selection: every `VICTORY_*` variable, with its default, is in [
 Every build appends crashes and host GPU failures to `crashes.log` in the
 title's data folder.
 
+After writing the report a crashed process ends itself, so Windows Error Reporting writes no dump
+(`%LOCALAPPDATA%\CrashDumps` on C: where `LocalDumps` is set up). `VICTORY_WER=1` lets WER run for debugging.
+A fail-fast (`__fastfail`) cannot be caught by any filter; see `victory_loader::keep_wer_out`.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](../LICENSE).

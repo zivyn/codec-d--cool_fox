@@ -3655,7 +3655,9 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        use super::shader::{
+            MEMORY_FAULTS, MEMORY_PAGES, MEMORY_PROBE, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE,
+        };
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -3685,13 +3687,21 @@ impl<'a> Lower<'a> {
         );
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
-        let mask = k(self, !MEMORY_READ_ONLY);
+        let probe = intersect::bvh_probe();
+        let mask = k(self, if probe { !(MEMORY_READ_ONLY | MEMORY_PROBE) } else { !MEMORY_READ_ONLY });
         let copy = self.s.m.bin(c, Bin::And, number, mask);
         // A page without a copy: its number, at a place by the number. In a
         // branch: the notes lie in the PC's memory, and a store there with
         // every node of every ray would be most of what a trace does.
         let zero = k(self, 0);
         let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
+        if probe {
+            // (`VICTORY_BVH_PROBE`: a page the host is watching is read as any other and noted too.)
+            let flag = k(self, MEMORY_PROBE);
+            let bit = self.s.m.bin(c, Bin::And, number, flag);
+            let watched = self.s.m.cmp(c, pred::NE, bit, zero);
+            missing = self.s.m.bin(c, Bin::Or, missing, watched);
+        }
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }

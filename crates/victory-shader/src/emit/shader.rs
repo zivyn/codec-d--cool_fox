@@ -89,6 +89,13 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
 /// (a title buffer the structure builder has not been given to write).
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
+/// In a directory entry's first dword, with `VICTORY_BVH_PROBE=1` at translation: the page is
+/// there and read as usual, and an access to it notes its number in the faults list all the
+/// same. The host puts the flag on the pages it wants to know the use of (a reference bit that
+/// loses no access, `bvhres.rs`), and takes it off again once they were seen or a few frames have
+/// passed. Without the switch the flag is not looked at, so a page that carries it is read as
+/// any other and nothing is noted.
+pub const MEMORY_PROBE: u32 = 1 << 30;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
 /// `RootType::Other` code of a user-data dword the host computes: the view

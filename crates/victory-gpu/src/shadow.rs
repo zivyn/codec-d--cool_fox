@@ -8239,6 +8239,23 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    by_address_in(start, len, Placement::Auto).map(|(shadow, _)| shadow)
+}
+
+/// Where a copy by address's card side is to be made ([`by_address_in`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Placement {
+    /// On the card while it has room and the layer's own share is not used up, else in the PC's memory.
+    Auto,
+    /// On the card whatever the budget says (the caller keeps its own: `crate::bvhres`); in the PC's
+    /// memory only if the card cannot make it.
+    Card,
+    /// In the PC's memory, read over the bus: the cold tier.
+    Host,
+}
+
+/// [`by_address`] with a placement, and whether the card side came out in the card's own memory.
+pub(crate) fn by_address_in(start: u64, len: u64, placement: Placement) -> Option<(Arc<Shadow>, bool)> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -8260,14 +8277,19 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     static OVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let over = *OVER.get_or_init(|| std::env::var_os("VICTORY_MEMORY_CARD_OVER").is_some_and(|v| v == "1"));
     let video = host.video_memory();
-    let room = over || video.is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = match placement {
+        Placement::Card => true,
+        Placement::Host => false,
+        Placement::Auto => over || video.is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97),
+    };
     let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)
     } else {
         None
     };
-    if on_card.is_none() {
+    let in_card = on_card.is_some();
+    if on_card.is_none() && placement != Placement::Host {
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::warn!(
@@ -8305,7 +8327,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     });
     let shadow = Arc::new(shadow);
     carded_note(&shadow);
-    Some(shadow)
+    Some((shadow, in_card))
 }
 
 /// Copies of title memory outside buffers, by (start, length).

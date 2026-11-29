@@ -46,6 +46,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_ASYNC_SUBMIT", Kind::Flag),
     ("VICTORY_BINDLESS_HOST", Kind::Modes(&["1", "2"])),
     ("VICTORY_BUFFER_SNAP", Kind::OnByDefault),
+    ("VICTORY_BVH_LAZY", Kind::Flag),
     ("VICTORY_CARD_AWAKE", Kind::Flag),
     ("VICTORY_CARD_AWAKE_IDLE", Kind::Flag),
     ("VICTORY_CARD_AWAKE_ITERS", Kind::Count),

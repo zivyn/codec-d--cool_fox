@@ -197,6 +197,68 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
     }
 }
 
+/// Whether the device orders buffer accesses with enhanced barriers (the one kind of barrier
+/// [`copy_ordered`] uses).
+pub(crate) fn enhanced_barriers(host: &Host) -> bool {
+    static ENHANCED: OnceLock<bool> = OnceLock::new();
+    *ENHANCED.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+    })
+}
+
+/// Copies `len` bytes of `src` at `src_at` to `dst` at `dst_at` at this place of an open `list`, after
+/// everything the list recorded before and before everything it records next (a barrier on all of the
+/// device's work on both sides), for the move of a page of an arena between its tiers
+/// (`crate::bvhres`). `false`, with nothing recorded, if the device has no enhanced barriers or the
+/// list cannot take them.
+///
+/// # Safety
+/// An open list; live buffers (the caller keeps them until the list has run), ranges inside them.
+pub(crate) unsafe fn copy_ordered(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    dst: &ID3D12Resource,
+    dst_at: u64,
+    src: &ID3D12Resource,
+    src_at: u64,
+    len: u64,
+) -> bool {
+    if !enhanced_barriers(host) {
+        return false;
+    }
+    let Ok(l7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+        return false;
+    };
+    let all = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    }];
+    let group = [D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+    }];
+    crate::host::ours::drain(crate::host::ours::Site::Place);
+    // SAFETY: the caller's; the barrier groups live through the calls.
+    unsafe {
+        l7.Barrier(&group);
+        list.CopyBufferRegion(dst, dst_at, src, src_at, len);
+        l7.Barrier(&group);
+    }
+    true
+}
+
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {

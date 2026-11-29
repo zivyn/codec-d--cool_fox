@@ -233,7 +233,7 @@ switch is read.
 | `VICTORY_LIST_VIEWS` | on (=0 turns off) | no | Makes a view its tables hold once per list instead of once per table. |
 | `VICTORY_LOCK_ASIDE` | off | yes | The tables the recording threads read all at once (loose windows of shadow memory, staging buffers of textures, placed textures) are made to grow with their lock let go, a claim on the key in its place; the queue of retired host resources is one per thread. Off: made under the lock, one queue. |
 | `VICTORY_LOCK_STATS` | off | no | Counts how often each global lock was taken and waited for, and for how long, in a line every 5 s (with the memory calls'). |
-| `VICTORY_MAPPING_STRIPES` | off | no | The readers' lock of title memory in stripes by address: a read in place and a change of mapping wait for each other only where their bytes can meet. Read once (process pairs, not the A/B). |
+| `VICTORY_MAPPING_STRIPES` | off | no | The readers' lock of title memory in stripes by address: a read in place and a change of mapping wait for each other only where their bytes can meet. Live in the A/B (perf/map1: while it is named, a change holds both locks). |
 | `VICTORY_LUX` | unset (the title's own) | no | A value from 1 to 1024 forced as the target of the title's lux block (its luminance passes and its composite's bloom scale read it); unset leaves the title's own range. |
 | `VICTORY_MAKE_ASIDE` | on (=0 turns off) | yes | Makes a buffer's copy aside from its lock; =0 makes it under the lock. |
 | `VICTORY_METER_ASIDE` | on (=0 turns off) | yes | The frame meter's lines (every second and every fifth, ~14 and ~25 ms of the thread that presents, 1.4 ms a frame of the lane's critical path in CRIT-D1) are said by a thread of ours, not by the lane (perf/crit2). On since integ/validation-37 (rule 14): CRIT2-M1 on the game, display -2.31 +-0.86 ms/frame, 95th percentile -12 ms. |
@@ -356,7 +356,7 @@ translation of shaders.
 | `VICTORY_ACTIVATE_RAYS` | on (=0 turns off) | flag |  |  |  | Runs the title's probe-ray activation compute program; 0 leaves that program out. |
 | `VICTORY_ALIAS_BATCH` | off | flag |  | live |  | The other views of a run of blocks the write guards make read-only are guarded by one change of protection for each run of them side by side. |
 | `VICTORY_ALIAS_COPY` | on (=0 turns off) | number |  |  |  | Finds the texture aliasing a title resource's memory; 0 none, 1 only single-level single-layer textures. |
-| `VICTORY_ALIAS_FAST` | off | flag |  |  |  | Lets page-by-page remapping skip pages that already show the wanted page and do small groups itself. |
+| `VICTORY_ALIAS_FAST` | off | flag |  | live |  | Lets page-by-page remapping skip pages that already show the wanted page and do small groups itself (live since perf/map1). |
 | `VICTORY_AMBIENT` | on, 0.8 (0/off turns off) | text |  |  |  | Stand-in for the title's missing indirect light: share of the estimate, optional floor or constant. |
 | `VICTORY_AMBIENT_AIR` | 1.5 | text |  | live |  | Multiple of the air's scattering for the stand-in light, with optional max:level cap; the multiple is live in the A/B (`=0`: the title's own air, no bound). |
 | `VICTORY_AMBIENT_DIRECTION` | 1.2 | number |  | live |  | Weight of the directional (first-order) term of the stand-in's estimate; 0 leaves the mean alone. |
@@ -671,7 +671,7 @@ translation of shaders.
 | `VICTORY_LIST_VIEWS` | on (=0 turns off) | flag |  | live |  | Makes a view its tables hold once per list instead of once per table. |
 | `VICTORY_LOCK_ASIDE` | off | flag |  | live |  | Tables grown by one thread are made with their lock let go (claims); retired host resources queue per thread. |
 | `VICTORY_LOCK_STATS` | off | flag |  |  |  | Per global lock: taken, waited for, ms waited, in a line every 5 s. |
-| `VICTORY_MAPPING_STRIPES` | off | flag |  |  |  | The readers' lock of title memory in stripes by address. |
+| `VICTORY_MAPPING_STRIPES` | off | flag |  | live |  | The readers' lock of title memory in stripes by address (live since perf/map1: while the A/B names it a change holds both locks). |
 | `VICTORY_LIVE_FILE` | off | path |  |  | diag | (integ/validation-23, diag) File read once a second; its `skip=<hash>,...` lines add programs to the skipped list while the title runs. |
 | `VICTORY_LOCAL_EXIT` | off | flag | yes |  |  | Translates console wave64 loops as two host waves of 32 that leave together (=1 screen programs, =2 broader). |
 | `VICTORY_LOG` | n/a | text |  |  |  | Log filter for the tracing output; falls back to RUST_LOG, for example crate=trace,info. |
@@ -686,7 +686,9 @@ translation of shaders.
 | `VICTORY_MAKE_ASIDE` | on (=0 turns off) | flag |  | live |  | Makes a buffer's copy aside from its lock; =0 makes it under the lock. |
 | `VICTORY_MAPPED_BY_PAGE` | off | flag |  |  |  | Reads which pages of a texture are mapped by page, without the walk. |
 | `VICTORY_MAPPED_BY_VIEWS` | on (=0 turns off) | flag |  |  |  | Finds which pages of a texture are mapped from the views, not by asking the host. |
-| `VICTORY_MAP_FRESH` | off | flag |  |  |  | Gives pages the guest commits one at a time their own mapping, not a shared one. |
+| `VICTORY_MAP_FRESH` | off | flag |  | live |  | Gives pages the guest commits one at a time their own mapping, not a shared one (live since perf/map1). |
+| `VICTORY_MAP_NOOP` | off | flag |  | live |  | New (perf/map1): a mapping call that changes nothing (unmapping where no view is, pages shown as asked) is answered under the views' lock alone: no readers' lock, no host call, nothing told. |
+| `VICTORY_MAP_TELL` | off | flag |  | live |  | New (perf/map1): the runtime looks for the views a change takes away under the shared lock of the views and takes the write lock only when there is one. |
 | `VICTORY_MAP_LEAN` | on (=0 turns off) | flag |  |  |  | When a page is both committed and mapped to the GPU, do each step once instead of twice. |
 | `VICTORY_MAP_THREADS` | on, 1 | number |  |  |  | Threads that map a group of pages side by side; auto picks 1 or 16 by load. |
 | `VICTORY_METER_ASIDE` | on (=0 turns off) | flag |  | live |  | The frame meter's lines are said by a thread of ours and not by the thread that presents (perf/crit2; on since integ/validation-37, CRIT2-M1: display -2.31 +-0.86 ms/frame). |
@@ -823,7 +825,7 @@ translation of shaders.
 | `VICTORY_RELAY_COPY` | on (=0 turns off) | flag |  |  |  | Lands the relay's fetches over the card's copy queue instead of the drawing queue. |
 | `VICTORY_REMAKE_NAMED` | off (0) | number |  | live |  | A table made afresh for a program that reads it by the descriptors it names alone (no computed index, no overlay) makes only those (1: the tables that reach past the host's slots; 2: all); the key says which were named. |
 | `VICTORY_REMAKE_PROFILE` | off | flag |  |  |  | Times the tables the draws read in place too (entries and ns), so the `title view heap remakes` line prices a remake against them. Read once. |
-| `VICTORY_REMAP_BATCH` | off | flag |  |  |  | Does the title's page-mapping calls by groups of 64 pages (whatever `VICTORY_MAP_THREADS` is) and tells the GPU side of each group by runs of pages, its views at once, not page by page. |
+| `VICTORY_REMAP_BATCH` | off | flag |  | live |  | (live since perf/map1) Does the title's page-mapping calls by groups of 64 pages (whatever `VICTORY_MAP_THREADS` is) and tells the GPU side of each group by runs of pages, its views at once, not page by page. |
 | `VICTORY_REPLAY_COUNT` | off | flag |  |  |  | Counts what reusing recorded lists could save, without reusing anything. |
 | `VICTORY_REPLAY_GBV` | off | flag |  |  | diag | Replay tool: also turns on GPU-based validation of every shader access under the debug layer. |
 | `VICTORY_REPLAY_PEEK` | off | flag |  |  | diag | Replay tool: peeks at the state at every diverging command, not only when several kinds differ. |

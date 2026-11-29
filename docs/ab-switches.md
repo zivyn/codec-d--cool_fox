@@ -312,8 +312,10 @@ Every other `VICTORY_*` name the translator's code holds is in the key by the te
 
 ## Not converted, and why
 
-- `VICTORY_ALIAS_FAST` (off): page-by-page remapping skips the pages that already show the wanted page; read once.
-- `VICTORY_REMAP_BATCH` (off): the title's page-mapping calls go by groups and what is told of their pages goes by runs; read once.
+- (`VICTORY_ALIAS_FAST`, `VICTORY_REMAP_BATCH`, `VICTORY_MAP_FRESH` and `VICTORY_MAPPING_STRIPES` were here: live since perf/map1, section below.)
+- `VICTORY_SECTION_MB`: the sections are made when the title asks for its physical pages (6.1 GiB in a few calls at the start), and
+  a page's bytes live in its section: a call that maps from a flipped switch cannot move a page to another section. A flip would
+  only act on allocations made while the arm is on, and the title makes none after the start: compared in pairs of processes.
 - `VICTORY_TEXTURE_RECLAIM`: with it off the texture pass returns before it finishes the retirements it began (`tiles::finish_retired`)
   and before it trims the tile heaps, so a flip to off leaves levels retired (not shown) with their tiles still mapped for as long as
   it stays off, while a cold texture asked for again may be given new tiles for the same levels, and the later `finish_retired` unmaps by
@@ -501,3 +503,27 @@ Semantic merges: `host.rs` x `host/meter.rs` (crit2 moved the frame meter out of
 | `VICTORY_RAM_GOVERN` | ram2 | off | `ram::on` | live; the placed-view shapes kept once (`descriptor/shapes.rs`) are always on |
 | `VICTORY_PIPELINE_WAIT_FRESH` | hitch1 | off | `pipeline::make::wait` | live |
 | `VICTORY_TEXTURE_DEAD_SWEEP`, `VICTORY_LOD_FEEDBACK`, `VICTORY_TEXTURE_MINLOD`, `_MINLOD_EVERY`, `_MINLOD_MARGIN` | vram4 | off | read once | `VICTORY_LOD_FEEDBACK` is a translation switch: in the shader cache key by the text of its variable |
+
+## What perf/map1 adds to the A/B (2026-11-29, tasks\map1.md)
+
+The title's map/unmap/alias calls (9.6 ms of title-thread time a frame in the dayroom, 3-5 times that while loading) had five levers read once from
+the environment and so compared only between processes. Four are live now and two are new (`ab/registry.rs`: 6 names more; `VICTORY_MAP_THREADS`
+already was). All of them are decided call by call, under `PHYSICAL` (the lock of the views) or inside the call that reads them, so a flip lands
+between two calls and leaves nothing half done.
+
+| switch | read by | what a flip changes | why a flip is safe |
+|---|---|---|---|
+| `VICTORY_ALIAS_FAST` (`=1`) | `xmem::alias_fast`, per page of a group (`map_aliases`) and once per `pool::all` | a page that shows what it is to show is left alone (grouped path only: `VICTORY_MAP_THREADS` > 1 or `VICTORY_REMAP_BATCH`) | the decision is per page under `PHYSICAL`; a page left alone and a page done again end in the same bytes and addresses |
+| `VICTORY_REMAP_BATCH` (`=1`) | `remap_batch::on`, at `map_aliases` (which path) and once at the top of `change` | the pages of a group are told to the GPU side by runs and under one lock, not one by one | `change` reads it once and keeps the answer; both forms leave the same views and the same notes (test `a_change_told_by_runs_leaves_the_heap_as_one_told_page_by_page`) |
+| `VICTORY_MAP_FRESH` (`=1`) | `xmem::fresh_maps`, at each change | a change of pages where no view of ours is takes no readers' lock | decided per change with `no_view` under `PHYSICAL`; the lock is only a guard for readers of a gap that does not exist where no view is |
+| `VICTORY_MAPPING_STRIPES` (`=1`) | `watch::reads_striped` (each read of title memory in place), `watch::remapping` (each change) | the readers' lock is one lock (off) or 256 stripes by address (on) | while the A/B names it, **a change holds both locks** (the one lock, then the stripes of its ranges), so it waits for a read of either kind that began before the flip; a read takes the kind of the phase, and a read inside another read the kind of the outer one (thread-local depth), so no thread waits for the lock it does not hold while holding the other. Test `a_change_waits_for_a_read_of_either_kind_while_the_switch_flips` |
+| `VICTORY_MAP_NOOP` (`=1`, new) | `xmem::noop_ok`, in `XMemMapPhysicalPages`, `map_alias`, the scatter and the grouped alias path | a call that changes nothing (unmapping where no view is; pages that the addresses show already) is answered under `PHYSICAL` alone | it leaves the views as they are, which is what the full call would have left in bytes and addresses (a view of four pages of which two are asked as they are stays one view: the shape differs, no page does). Tests `calls_that_change_nothing_wait_for_no_reader_and_leave_the_views`, `random_calls_never_lose_or_overlap_a_mapping`, `calls_from_many_threads_never_lose_or_overlap_a_mapping` |
+| `VICTORY_MAP_TELL` (`=1`, new) | `inplace::views_gone` | looks at the views a change takes away under the shared lock and takes the write lock only when there is one | only the runtime changes the views, under `PHYSICAL`; this is called under it, so nothing comes between the look and the return |
+
+**Not live: `VICTORY_SECTION_MB`** (above): compared in pairs of processes.
+
+Measured, in each 5 s `title memory calls` line (new in perf/map1): `title thread by phase, ms: map pages (N ms): physical wait, readers' wait, host, told, noted, own work; ...`,
+`answered as nothing (VICTORY_MAP_NOOP) N calls M pages`, and `single pages mapped N, back where and as they were unmapped M (within 50 ms, within 1 s)`.
+
+When perf/watch2 is merged: its `private::prepare` calls come first in the calls above, and `xmem::private_runs()` (false here) becomes `private::any()`,
+so that an unmapping where no view of ours is but a run made private is, is not taken for nothing.

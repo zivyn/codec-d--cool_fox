@@ -1,5 +1,5 @@
-//! What the title's calls into memory cost, in a line every 5 s
-//! (`VICTORY_MEMORY_STATS=0`: not said): by call, how many, the pages in them
+//! What the title's calls into memory cost, in a line every 5 s (every second while
+//! an A/B runs: `VICTORY_MEMORY_STATS=0`: not said): by call, how many, the pages in them
 //! and the time (in all and the longest); how long they waited for the lock of
 //! the views, and for the readers of title memory in place that the other
 //! lock keeps them from; the host's own calls under them; and who those
@@ -48,6 +48,89 @@ static HOST: [AtomicU64; 12] = zeros();
 static PHASES: [AtomicU64; 4] = zeros();
 static LAST: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+/// Of the title thread's time in each kind of call, by what it was spent on ([`Phase`]): ns.
+static PHASE: [AtomicU64; KINDS.len() * PH] = zeros();
+/// Calls and pages answered as nothing (`VICTORY_MAP_NOOP`).
+static SKIPPED: [AtomicU64; 2] = zeros();
+/// Single pages mapped, of them mapped where and as one was unmapped a moment before, and of those within 50 ms, 1 s.
+static BACK: [AtomicU64; 4] = zeros();
+
+/// What a call's time goes into besides what is left over (our own work around them).
+#[derive(Clone, Copy)]
+pub(super) enum Phase {
+    /// Waiting for the lock of the views ([`PHYSICAL`]).
+    Physical,
+    /// Waiting for the readers of title memory in place, to hold their lock alone.
+    Readers,
+    /// The host's calls (unmap, split, map, commit).
+    Host,
+    /// Telling the GPU side what changed (`victory_gpu::title_memory_unmapping`, `_splitting`, `_remapped`).
+    Told,
+    /// Telling the GPU side what a view shows now (`victory_gpu::title_memory_view`, which opens the guards of the same
+    /// bytes at other views).
+    Viewed,
+    /// Noting what the title sees ([`Shown`]), the lock of it included.
+    Noted,
+}
+
+const PH: usize = 6;
+
+thread_local! {
+    /// The kind of call this thread is in (`Kind as u8`), 255 for none.
+    static IN: std::cell::Cell<u8> = const { std::cell::Cell::new(255) };
+}
+
+/// `ns` of the current call of this thread went into `phase`.
+pub(super) fn phase(phase: Phase, ns: u64) {
+    let kind = IN.get();
+    if (kind as usize) < KINDS.len() {
+        PHASE[kind as usize * PH + phase as usize].fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// Runs `f` and counts its time into `p`.
+pub(super) fn timed<T>(p: Phase, f: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let done = f();
+    phase(p, started.elapsed().as_nanos() as u64);
+    done
+}
+
+/// A call (pages) was answered as nothing.
+pub(super) fn skipped(pages: u64) {
+    SKIPPED[0].fetch_add(1, Ordering::Relaxed);
+    SKIPPED[1].fetch_add(pages, Ordering::Relaxed);
+    #[cfg(test)]
+    SKIPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Calls answered as nothing, since the start (for the tests).
+#[cfg(test)]
+pub(super) fn skipped_so_far() -> u64 {
+    SKIPPED_TOTAL.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+static SKIPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds since the first call of the runtime's, for stamps.
+pub(super) fn now_ms() -> u32 {
+    START.elapsed().as_millis() as u32
+}
+
+/// A single page was mapped; `back`: the milliseconds since the same page was unmapped from that address, if it was.
+pub(super) fn mapped_page(back: Option<u32>) {
+    BACK[0].fetch_add(1, Ordering::Relaxed);
+    if let Some(ms) = back {
+        BACK[1].fetch_add(1, Ordering::Relaxed);
+        if ms < 50 {
+            BACK[2].fetch_add(1, Ordering::Relaxed);
+        }
+        if ms < 1000 {
+            BACK[3].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 fn on() -> bool {
     static ON: LazyLock<bool> =
@@ -61,6 +144,7 @@ pub(super) fn waited_for_views(d: std::time::Duration) {
     VIEWS[0].fetch_add(1, Ordering::Relaxed);
     VIEWS[1].fetch_add(ns, Ordering::Relaxed);
     VIEWS[2].fetch_max(ns, Ordering::Relaxed);
+    phase(Phase::Physical, ns);
 }
 
 /// A change of mapping took the readers' lock (`true`) or went without.
@@ -79,6 +163,7 @@ pub(super) fn host(call: Call, ns: u64) {
     HOST[i].fetch_add(1, Ordering::Relaxed);
     HOST[i + 1].fetch_add(ns, Ordering::Relaxed);
     HOST[i + 2].fetch_max(ns, Ordering::Relaxed);
+    phase(Phase::Host, ns);
 }
 
 /// A call of the title's, counted when it ends.
@@ -86,20 +171,25 @@ pub(super) struct Timed {
     kind: Kind,
     pages: usize,
     started: std::time::Instant,
+    /// The kind this thread was in (a scatter that maps page by page is in a map call).
+    outer: u8,
 }
 
 impl Timed {
     pub(super) fn begin(kind: Kind, pages: usize) -> Timed {
+        let outer = IN.replace(kind as u8);
         Timed {
             kind,
             pages,
             started: std::time::Instant::now(),
+            outer,
         }
     }
 }
 
 impl Drop for Timed {
     fn drop(&mut self) {
+        IN.set(self.outer);
         let (i, ns) = (self.kind as usize, self.started.elapsed().as_nanos() as u64);
         CALLS[i].fetch_add(1, Ordering::Relaxed);
         PAGES[i].fetch_add(self.pages as u64, Ordering::Relaxed);
@@ -121,6 +211,9 @@ struct Window {
     locked: Vec<u64>,
     host: Vec<u64>,
     phases: Vec<u64>,
+    by_phase: Vec<u64>,
+    skipped: Vec<u64>,
+    back: Vec<u64>,
 }
 
 fn take(of: &[AtomicU64]) -> Vec<u64> {
@@ -131,10 +224,19 @@ fn ms(ns: u64) -> f64 {
     ns as f64 / 1e6
 }
 
+/// How long a window of the line is: 5 s, 1 s while an A/B runs (each line is then of one phase).
+fn window_ms() -> u64 {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if victory_gpu::ab::running() {
+        return 1000;
+    }
+    5000
+}
+
 fn report_if_due() {
     let now = START.elapsed().as_millis() as u64;
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 5000
+    if now < last + window_ms()
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -156,16 +258,20 @@ fn report_if_due() {
         locked: take(&LOCKED),
         host: take(&HOST),
         phases: take(&PHASES),
+        by_phase: take(&PHASE),
+        skipped: take(&SKIPPED),
+        back: take(&BACK),
     };
     if on() && window.calls.iter().any(|&n| n > 0) {
         let (calls, host) = (by_call(&window), host_calls(&window));
         tracing::info!(
-            "title memory calls, last {seconds:.1} s (VICTORY_MEMORY_STATS){calls}; waited for the views' lock {} times {:.0} ms (longest {:.1}); {}; host calls under them: {host}; page by page: {}",
+            "title memory calls, last {seconds:.1} s (VICTORY_MEMORY_STATS){calls}; waited for the views' lock {} times {:.0} ms (longest {:.1}); {}; host calls under them: {host}; page by page: {}; {}",
             window.views[0],
             ms(window.views[1]),
             ms(window.views[2]),
             readers_line(&window, &readers),
             phases_line(&window),
+            by_phase_line(&window),
         );
     }
     if let Some(line) = victory_gpu::lockstat::take_line(seconds) {
@@ -209,6 +315,32 @@ fn phases_line(w: &Window) -> String {
         ms(w.phases[1]),
         ms(w.phases[2]),
         w.phases[3]
+    )
+}
+
+/// Where the title thread's time in each kind of call went (ms), and what was answered as nothing and what came back.
+fn by_phase_line(w: &Window) -> String {
+    let names = ["physical wait", "readers' wait", "host", "told", "viewed", "noted"];
+    let kinds: Vec<String> = KINDS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| w.calls[*i] > 0)
+        .map(|(i, name)| {
+            let row = &w.by_phase[i * PH..(i + 1) * PH];
+            let rest = w.ns[i].saturating_sub(row.iter().sum());
+            let parts: Vec<String> = names.iter().zip(row).map(|(n, ns)| format!("{n} {:.1}", ms(*ns))).collect();
+            format!("{name} ({:.1} ms): {}, own work {:.1}", ms(w.ns[i]), parts.join(", "), ms(rest))
+        })
+        .collect();
+    format!(
+        "title thread by phase, ms: {}; answered as nothing (VICTORY_MAP_NOOP) {} calls {} pages; single pages mapped {}, back where and as they were unmapped {} (within 50 ms {}, within 1 s {})",
+        kinds.join("; "),
+        w.skipped[0],
+        w.skipped[1],
+        w.back[0],
+        w.back[1],
+        w.back[2],
+        w.back[3]
     )
 }
 
@@ -278,6 +410,9 @@ pub(super) fn describe(calls: u64, pages: u64, ns: u64, longest: u64) -> String 
         locked: vec![0; 2],
         host: vec![0; 12],
         phases: vec![0; 4],
+        by_phase: vec![0; KINDS.len() * PH],
+        skipped: vec![0; 2],
+        back: vec![0; 4],
     };
     (w.calls[0], w.pages[0], w.ns[0], w.longest[0]) = (calls, pages, ns, longest);
     by_call(&w)

@@ -3475,19 +3475,89 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// wait for each other only where their bytes can meet (`watch/stripes.rs`). Then [`MAPPING`] is not taken at all.
 static STRIPED: stripes::Lock = stripes::Lock::new();
 
-/// Whether the readers' lock of title memory is in stripes by address (`VICTORY_MAPPING_STRIPES=1`; read once: it
-/// is not a switch of `VICTORY_AB`, a read that holds one lock is not kept from a change that holds the other). The
-/// tests run with it on.
+/// Whether the runtime should name the ranges of a change of mapping ([`title_memory_remapping_of`]): the readers' lock
+/// of title memory is in stripes by address (`VICTORY_MAPPING_STRIPES=1`), or may be at any instant (`VICTORY_AB` names
+/// it, diagnostics builds: [`stripes_live`]). The tests run with it on.
 pub fn title_memory_striped() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_MAPPING_STRIPES").is_some_and(|v| v == "1"));
-    cfg!(test) || *ON
+    cfg!(test) || stripes_now() || stripes_live()
+}
+
+/// Whether the reads of title memory take the stripes now (the switch is on; in the A/B, the phase says).
+fn stripes_now() -> bool {
+    #[cfg(test)]
+    match LIVE_IN_TEST.get() {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    crate::ab::live_flag!("VICTORY_MAPPING_STRIPES")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread's reads and changes take as the A/B would: 0 as every test does (the stripes, the switch fixed),
+    /// 1 the switch is being flipped and this phase is off (reads take the one lock), 2 the same and this phase is on.
+    static LIVE_IN_TEST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `VICTORY_AB` names `VICTORY_MAPPING_STRIPES`: the one lock and the stripes are in use by turns, and a change
+/// of mapping holds both (the one lock, then the stripes of its ranges), so that it waits for a read of either kind that
+/// began before a flip; a read holds the kind of the phase, and a read inside another read the kind of the outer
+/// ([`Reading`]), so that no thread waits for the lock it does not hold while holding the other. Always false in tests
+/// and in builds without diagnostics, where the switch is read once.
+fn stripes_live() -> bool {
+    #[cfg(test)]
+    if LIVE_IN_TEST.get() != 0 {
+        return true;
+    }
+    #[cfg(all(not(test), feature = "diagnostics"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::ab::bit("VICTORY_MAPPING_STRIPES").is_some())
+    }
+    #[cfg(not(all(not(test), feature = "diagnostics")))]
+    {
+        false
+    }
+}
+
+thread_local! {
+    /// The reads of title memory this thread holds now, and whether they are in the stripes (only while
+    /// [`stripes_live`]: a read inside another takes the kind of lock the outer one did).
+    static HOLDING: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, false)) };
+}
+
+/// Whether a read that begins now takes the stripes.
+fn reads_striped() -> bool {
+    if !stripes_live() {
+        return title_memory_striped();
+    }
+    let (depth, outer) = HOLDING.get();
+    if depth > 0 { outer } else { stripes_now() }
+}
+
+/// A read took the lock of kind `striped` (only while [`stripes_live`]).
+fn holding_begins(striped: bool) {
+    if stripes_live() {
+        let (depth, outer) = HOLDING.get();
+        HOLDING.set((depth + 1, if depth > 0 { outer } else { striped }));
+    }
+}
+
+/// A read let go (only while [`stripes_live`]).
+fn holding_ends() {
+    if stripes_live() {
+        let (depth, outer) = HOLDING.get();
+        HOLDING.set((depth.saturating_sub(1), outer));
+    }
 }
 
 /// What a change of mapping holds, by the lock it is in.
 enum Writing {
     One(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>),
     Striped(#[allow(dead_code)] stripes::HeldAlone<'static>),
+    /// Both, while the A/B flips the switch ([`stripes_live`]): the one lock first, then the stripes.
+    Both(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>, #[allow(dead_code)] stripes::HeldAlone<'static>),
 }
 
 /// What the runtime holds while it changes what title memory shows
@@ -3672,7 +3742,12 @@ fn remapping(ranges: Option<&[(usize, usize)]>) -> Remapping {
     let held = if title_memory_striped() {
         let mask = ranges.map_or(stripes::Mask::ALL, |r| r.iter().fold(stripes::Mask::NONE, |m, &(at, len)| m.with(at, len)));
         mapping_stats::striped_change(mask.count());
-        Writing::Striped(STRIPED.write(&mask))
+        if stripes_live() {
+            let one = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+            Writing::Both(one, STRIPED.write(&mask))
+        } else {
+            Writing::Striped(STRIPED.write(&mask))
+        }
     } else {
         Writing::One(MAPPING.write().unwrap_or_else(|e| e.into_inner()))
     };
@@ -3698,9 +3773,18 @@ enum Reads {
     Striped(#[allow(dead_code)] stripes::Held<'static>),
 }
 
+impl Reading {
+    /// Whether the read holds stripes (and not the one lock).
+    #[cfg(test)]
+    fn in_stripes(&self) -> bool {
+        matches!(self.held, Reads::Striped(_))
+    }
+}
+
 impl Drop for Reading {
     fn drop(&mut self) {
         mapping_stats::read(self.site, self.since.elapsed());
+        holding_ends();
     }
 }
 
@@ -3723,7 +3807,8 @@ pub fn title_memory_reading_of(at: usize, len: usize) -> Reading {
 
 fn reading(range: Option<(usize, usize)>, site: &'static std::panic::Location<'static>) -> Reading {
     let asked = std::time::Instant::now();
-    let held = if title_memory_striped() {
+    let striped = reads_striped();
+    let held = if striped {
         let held = match range {
             Some((at, len)) => STRIPED.read(&stripes::Mask::of(at, len)),
             None => STRIPED.read_all(),
@@ -3736,6 +3821,7 @@ fn reading(range: Option<(usize, usize)>, site: &'static std::panic::Location<'s
     let waited = asked.elapsed();
     mapping_stats::read_waited(waited);
     crate::lockstat::note(crate::lockstat::id::MAPPING_READ, (waited.as_micros() > 20).then_some(waited));
+    holding_begins(striped);
     Reading { held, since: std::time::Instant::now(), site }
 }
 
@@ -3754,8 +3840,12 @@ pub fn title_memory_reading_now_of(at: usize, len: usize) -> Option<Reading> {
 }
 
 fn reading_now(range: Option<(usize, usize)>, site: &'static std::panic::Location<'static>) -> Option<Reading> {
-    let held = |held| Some(Reading { held, since: std::time::Instant::now(), site });
-    if title_memory_striped() {
+    let striped = reads_striped();
+    let held = |held| {
+        holding_begins(striped);
+        Some(Reading { held, since: std::time::Instant::now(), site })
+    };
+    if striped {
         let got = match range {
             Some((at, len)) => STRIPED.try_read(&stripes::Mask::of(at, len)),
             None => STRIPED.try_read_all(),
@@ -6005,6 +6095,53 @@ mod mapping_tests {
         assert!(taken.change_holds[0] >= 1, "{taken:?}");
         // Taken: counted from nothing again.
         assert!(mapping_stats::take().readers.iter().all(|r| r.0 != site));
+    }
+
+    /// `VICTORY_MAPPING_STRIPES` flipped by the A/B while reads are under way (the thread's `LIVE_IN_TEST` stands for the
+    /// phase): a change holds both locks, so it waits for a read of either kind that began before the flip, and not for a
+    /// read of the stripes of other bytes; a read inside another takes the outer one's kind whatever the phase says now.
+    #[test]
+    fn a_change_waits_for_a_read_of_either_kind_while_the_switch_flips() {
+        use super::{LIVE_IN_TEST, stripes::Mask, title_memory_reading_of, title_memory_remapping_of};
+        const AT: usize = 0x7000_0000_0000;
+        const MB: usize = 1 << 20;
+        for phase in [1u8, 2] {
+            LIVE_IN_TEST.set(phase);
+            let reading = title_memory_reading_of(AT, 4 * MB);
+            assert_eq!(reading.in_stripes(), phase == 2);
+            // The phase flips; a read inside takes the kind of the outer one.
+            LIVE_IN_TEST.set(3 - phase);
+            let inner = title_memory_reading_of(AT + 8 * MB, MB);
+            assert_eq!(inner.in_stripes(), phase == 2, "the inner read follows the outer one");
+            drop(inner);
+            let done = Arc::new(AtomicBool::new(false));
+            let change = |at: usize, len: usize, flag: Arc<AtomicBool>| {
+                std::thread::spawn(move || {
+                    // Whichever phase this thread is in, a change holds both.
+                    LIVE_IN_TEST.set(1 + (at as u8 & 1));
+                    let _changing = title_memory_remapping_of(&[(at, len)]);
+                    flag.store(true, Ordering::SeqCst);
+                })
+            };
+            let waiting = change(AT + MB, MB, done.clone());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!done.load(Ordering::SeqCst), "a change went past a read of its bytes (phase {phase})");
+            // A read of bytes of other stripes goes in while the change waits (in the phase of the stripes; in the one
+            // lock's, every read waits behind a change that waits).
+            let far = AT + 1024 * MB;
+            if phase == 2 && !Mask::of(far, MB).intersects(&Mask::of(AT + MB, MB)) {
+                std::thread::spawn(move || {
+                    LIVE_IN_TEST.set(2);
+                    let _other = title_memory_reading_of(far, MB);
+                })
+                .join()
+                .unwrap();
+            }
+            drop(reading);
+            waiting.join().unwrap();
+            assert!(done.load(Ordering::SeqCst));
+        }
+        LIVE_IN_TEST.set(0);
     }
 
     /// Reads that name their bytes and changes that name theirs, over a few hundred megabytes of addresses (the

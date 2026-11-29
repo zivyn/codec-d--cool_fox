@@ -295,17 +295,10 @@ fn make(physical: &mut Physical, start: usize, n: usize) -> bool {
     physical
         .holes
         .retain(|&at, _| !(start..start + len).contains(&at));
-    // SAFETY: placeholders of ours, which the views were unmapped into.
-    let joined = unsafe {
-        VirtualFree(
-            start as *mut c_void,
-            len,
-            MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
-        )
-    } != 0;
-    // SAFETY: the placeholder is the range, whole; write-watched memory in its place.
-    let got = joined
-        && unsafe {
+    // The range is one placeholder when one view was the whole of it, or several side by side that are joined first.
+    let replace = || {
+        // SAFETY: the placeholder is the range, whole; write-watched memory in its place.
+        let at = unsafe {
             VirtualAlloc2(
                 GetCurrentProcess(),
                 start as *const c_void,
@@ -315,8 +308,22 @@ fn make(physical: &mut Physical, start: usize, n: usize) -> bool {
                 std::ptr::null_mut(),
                 0,
             )
-        } as usize
-            == start;
+        };
+        at as usize == start
+    };
+    let mut joined = true;
+    let mut got = replace();
+    if !got {
+        // SAFETY: placeholders of ours, which the views were unmapped into.
+        joined = unsafe {
+            VirtualFree(
+                start as *mut c_void,
+                len,
+                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+            )
+        } != 0;
+        got = joined && replace();
+    }
     let mut filled = got;
     if got {
         for (i, slice) in slices.iter().enumerate() {
@@ -750,7 +757,7 @@ mod tests {
         const HEAP: usize = 12;
         const PHYS: usize = 12;
         for seed in 1..=6u64 {
-            let mut state = seed * 0x9e37_79b9_7f4a_7c15;
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut next = |n: usize| {
                 state = state
                     .wrapping_mul(6364136223846793005)
@@ -917,6 +924,13 @@ mod tests {
         let heap = reserve(N);
         map_at(heap, &pages);
         let stop = std::sync::atomic::AtomicBool::new(false);
+        // (The writers stop when the test fails, too.)
+        struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let last: Vec<std::sync::atomic::AtomicU32> = (0..THREADS * N)
             .map(|_| std::sync::atomic::AtomicU32::new(0))
             .collect();
@@ -926,7 +940,7 @@ mod tests {
                 s.spawn(move || {
                     let mut round = 0u32;
                     while !stop.load(Ordering::Relaxed) {
-                        round += 1;
+                        round = round.wrapping_add(1);
                         for p in 0..N {
                             // SAFETY: the heap's memory, which is a view or a run, there for a title thread.
                             unsafe {
@@ -945,6 +959,7 @@ mod tests {
                     }
                 });
             }
+            let _stop = Stop(&stop);
             for _ in 0..60 {
                 assert!(make_now(heap, N));
                 std::thread::sleep(std::time::Duration::from_millis(2));

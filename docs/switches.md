@@ -434,6 +434,7 @@ translation of shaders.
 | `VICTORY_COPY_MODE` | guarded copies | text |  |  |  | How title copies run: guarded (default), plain, or none. |
 | `VICTORY_COPY_OVER_TITLE` | on (=0 turns off) | text |  |  |  | First copy into a title texture zeroes or uploads what unwritten parts hold. |
 | `VICTORY_CRASH_SAVE` | n/a | list |  |  |  | Hex rva:len ranges of title memory written to files on a crash. |
+| `VICTORY_CRIT` | off | text |  |  |  | The critical path of each frame, stamped: the title's present and submissions, the translators, the lane, the card's completions and the host's present, per frame in a ring (a few atomic stores each); a summary line every 5 s (which side bound the frames, what their period is made of, the slack of the others) and, when the value is a path, `<path>.frames.csv` and `<path>.events.csv` for `crit-read.py`. `=1` the lines only. Turns the lane's wait counters and the title's import wrappers on. |
 | `VICTORY_CUT_WAITS` | on (=0 turns off) | flag |  |  |  | Cuts lists into host lists at their waits for memory values. |
 | `VICTORY_CUT_WRITES` | off | flag |  |  |  | =1 also cuts lists at writes of query results and the like. |
 | `VICTORY_D3D12_BACKGROUND` | off | flag |  |  |  | =0 switches off the D3D12 runtime's background shader work. |

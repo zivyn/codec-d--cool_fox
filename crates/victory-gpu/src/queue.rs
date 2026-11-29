@@ -1025,6 +1025,9 @@ extern "system" fn present(
     // The title's frame as the thread that presents it sees it (`VICTORY_TITLE_STATS`).
     #[cfg(windows)]
     let _title_frame = crate::titlestat::present();
+    // The thread that presents is one of the title-first placement's critical threads (`VICTORY_PLACE=7`).
+    #[cfg(windows)]
+    crate::place::note_present();
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();

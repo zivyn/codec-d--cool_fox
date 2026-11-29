@@ -3361,6 +3361,10 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
         }
+        // RED1: the pass ahead of a decoration bake (the bake keeps what it draws, so a texture it reads
+        // must be made now, with levels) has the line of the texture room `VICTORY_BAKE_ROOM_PERCENT`
+        // says, not the one the other passes have.
+        let _bake_room = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake).then(crate::resource::bake_room);
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.

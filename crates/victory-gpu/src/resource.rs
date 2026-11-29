@@ -1988,6 +1988,12 @@ pub(crate) fn level_cap_lately() -> u64 {
     static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     let tenth = crate::host::now_ms() / 100 + 1;
+    // The line of a decoration bake's pass is not the others' (RED1): not
+    // taken from, nor left in, what they asked.
+    if BAKE_ROOM.get() {
+        let memory = crate::host::host().and_then(|h| h.video_memory());
+        return cap_at(headroom(memory), memory);
+    }
     if AT.load(Relaxed) == tenth {
         return CAP.load(Relaxed);
     }
@@ -2078,7 +2084,73 @@ fn room_percent() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(0, |percent| percent.clamp(50, 97))
     });
-    if entry > base && ENTRY_BACKLOG.load(std::sync::atomic::Ordering::Relaxed) { entry } else { base }
+    let bake = if BAKE_ROOM.get() { bake_percent() } else { 0 };
+    room_share(base, entry, ENTRY_BACKLOG.load(std::sync::atomic::Ordering::Relaxed), bake)
+}
+
+/// The share of the budget that is the line of the texture room: `base`
+/// ([`room_percent`]), `entry` while the queue has a backlog and it is
+/// above, and `bake` (0: none) for the pass ahead of a decoration bake
+/// ([`bake_room`]) when that is above both.
+#[cfg(any(windows, test))]
+fn room_share(base: u64, entry: u64, backlog: bool, bake: u64) -> u64 {
+    let share = if entry > base && backlog { entry } else { base };
+    share.max(bake)
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// The thread runs the pass ahead of a decoration bake ([`bake_room`]).
+    static BAKE_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RED1: the share of the budget that is the line of the texture room for
+/// the textures a decoration bake reads, `VICTORY_BAKE_ROOM_PERCENT` (50 to
+/// 97, default 97: the line of a run without the fluid mode's 80; 0: the
+/// bake's pass has the same line as any other).
+///
+/// A decoration bake (the title's one-shot draws of posters, tints and
+/// tattoos into textures of its own) samples the textures it picks by
+/// index at that very draw and keeps what it drew for the scene: a texture
+/// that had no host copy then, or no level (the card past its line, which
+/// the fluid mode's 80 makes the card's state for the world's first
+/// minutes), was drawn as nothing: the poster missing from the wall and
+/// the jumpsuit without its tint (deep red) for the whole run, in some
+/// processes and not in others, with the textures themselves complete a
+/// minute later.
+#[cfg(windows)]
+fn bake_percent() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_BAKE_ROOM_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(97, |percent| if percent == 0 { 0 } else { percent.clamp(50, 97) })
+    })
+}
+
+/// Until the guard drops, on this thread the line of the texture room is
+/// the bake's ([`bake_percent`]).
+#[cfg(windows)]
+pub(crate) struct BakeRoom(bool);
+
+#[cfg(windows)]
+impl Drop for BakeRoom {
+    fn drop(&mut self) {
+        BAKE_ROOM.set(self.0);
+    }
+}
+
+/// See [`BakeRoom`].
+#[cfg(windows)]
+pub(crate) fn bake_room() -> BakeRoom {
+    BakeRoom(BAKE_ROOM.replace(true))
+}
+
+/// Whether this thread runs under [`bake_room`].
+#[cfg(windows)]
+pub(crate) fn in_bake_room() -> bool {
+    BAKE_ROOM.get()
 }
 
 /// Whether the texture queue has a backlog of a scene's first minutes
@@ -3068,8 +3140,11 @@ impl OnDemand {
     /// Returns, if a level is still without its tiles, the cap it was
     /// uploaded under: the caller records the upload again later, when
     /// [`may_retry`] says the card takes more.
-    pub(crate) fn uploaded(&self, held: u32, memory: u64) -> Option<u64> {
+    pub(crate) fn uploaded(&self, held: u32, memory: u64, bake: bool) -> Option<u64> {
         let tiled = self.0.tiled.as_ref()?;
+        // An upload recorded for a decoration bake's pass gives its levels
+        // by the bake's line (RED1), wherever this step runs.
+        let _room = bake.then(bake_room);
         let (mut cap, hot) = hot_level_cap(crate::host::host().and_then(|h| h.video_memory()));
         // A texture draws read through a table is given levels as if the
         // card had more room (`crate::priority`).
@@ -5192,6 +5267,38 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    #[test]
+    fn a_bake_pass_has_the_line_of_a_card_without_the_fluid_mode() {
+        // RED1: the fluid mode's 80 stays the line of every other pass; the bake's is 97 (or none: 0).
+        assert_eq!(room_share(80, 0, false, 0), 80);
+        assert_eq!(room_share(80, 0, false, 97), 97);
+        // The backlog's share (ROOM_ENTRY_PERCENT) stays while it is above the bake's.
+        assert_eq!(room_share(80, 90, true, 0), 90);
+        assert_eq!(room_share(80, 90, false, 0), 80);
+        assert_eq!(room_share(80, 90, true, 97), 97);
+        // A line above the bake's is never lowered by it.
+        assert_eq!(room_share(97, 0, false, 90), 97);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_bake_line_holds_only_under_its_guard_and_nests() {
+        assert!(!in_bake_room());
+        {
+            let _outer = bake_room();
+            assert!(in_bake_room());
+            {
+                let _inner = bake_room();
+                assert!(in_bake_room());
+            }
+            assert!(in_bake_room(), "the inner guard puts back what it found");
+        }
+        assert!(!in_bake_room());
+        // Another thread is not under it.
+        let _guard = bake_room();
+        assert!(!std::thread::spawn(in_bake_room).join().unwrap());
     }
 
     #[test]

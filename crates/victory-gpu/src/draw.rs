@@ -560,6 +560,9 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// The dispatches since the title last waited for shader writes, for the draws after them
+    /// (`VICTORY_GEOM_LOOK`, `VICTORY_GEOM_BARRIER`: [`crate::geom`]).
+    geom: crate::geom::Pending,
     /// The run of executions being made one (`VICTORY_INDIRECT_FOLD`).
     fold: fold::Mode,
     /// The dispatches being made one (`VICTORY_FUSE_RUNS`).
@@ -2050,6 +2053,7 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        self.geom_draw(list);
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -2063,8 +2067,14 @@ impl State {
                 continue;
             }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                if crate::geom::look() {
+                    crate::geom::add(crate::geom::C::NoCopy, 1);
+                }
                 continue;
             };
+            if crate::geom::look() {
+                crate::geom::view(false, u64::from(v.size), shadow.geom_look(v.address, u64::from(v.size)));
+            }
             shadow.refresh(list, v.address, u64::from(v.size));
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -2079,8 +2089,14 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                if crate::geom::look() && v.address != 0 {
+                    crate::geom::add(crate::geom::C::NoCopy, 1);
+                }
                 return false;
             };
+            if crate::geom::look() {
+                crate::geom::view(true, u64::from(v.size), shadow.geom_look(v.address, u64::from(v.size)));
+            }
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -5619,6 +5635,9 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        if crate::geom::active() {
+            self.geom.dispatched(self.pipeline);
+        }
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -5637,6 +5656,47 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+    }
+
+    /// The title itself waits for earlier work (a barrier, a barrier group, a pipeline sync or a wait of the list):
+    /// [`State::synced`], and the dispatches before it are no longer waiting for a wait ([`crate::geom`]).
+    pub(crate) fn title_synced(&mut self) {
+        self.geom.waited();
+        self.synced();
+    }
+
+    /// A draw is about to be recorded (`VICTORY_GEOM_LOOK`, `VICTORY_GEOM_BARRIER`): counted when it follows a
+    /// dispatch of the list with no wait of the title between, and with the barrier switch on, a wait for every
+    /// earlier shader write goes in front of it.
+    fn geom_draw(&mut self, list: &HostList) {
+        use crate::geom::{C, Verdict};
+        if !crate::geom::active() {
+            return;
+        }
+        self.geom.begin(crate::geom::barrier_mode());
+        let by = self.geom.by();
+        let verdict = self.geom.draw(crate::geom::barrier_on());
+        let (first, wait) = match verdict {
+            Verdict::Ordered => return,
+            Verdict::First { wait } => (true, wait),
+            Verdict::Again { wait } => (false, wait),
+        };
+        crate::geom::add(C::Unsynced, 1);
+        if first {
+            crate::geom::add(C::Runs, 1);
+            if crate::geom::new_pair(by, self.pipeline) {
+                tracing::info!(
+                    dispatch = %crate::geom::name(by),
+                    draw = %crate::geom::name(self.pipeline),
+                    "geometry: a draw follows a dispatch with no wait of the title between (VICTORY_GEOM_LOOK, VICTORY_GEOM_BARRIER)"
+                );
+            }
+        }
+        if wait {
+            crate::geom::add(C::Barriers, 1);
+            // SAFETY: an open list; a UAV barrier names no resource.
+            unsafe { list.list.ResourceBarrier(&[crate::geom::uav_barrier()]) };
+        }
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).

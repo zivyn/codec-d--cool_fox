@@ -524,9 +524,14 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
         SAID.store(n / 1000, Ordering::Relaxed);
         tracing::info!(
-            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms \
+             (of them for the PC's side of a title buffer's copy made as an allocation of its own: {} times {:.1} ms; for a buffer of the card's: {} times {:.1} ms)",
             RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0
+            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0,
+            RESIDENT_BY[0].load(Ordering::Relaxed),
+            RESIDENT_BY[1].load(Ordering::Relaxed) as f64 / 1000.0,
+            RESIDENT_BY[2].load(Ordering::Relaxed),
+            RESIDENT_BY[3].load(Ordering::Relaxed) as f64 / 1000.0
         );
     }
     made
@@ -559,6 +564,22 @@ pub(crate) fn resq_catch_up(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
 
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Of those, the calls for the PC-side buffer of a copy of a title buffer made as an allocation of its own
+/// ([`Host::shared_buffer`]) and for a buffer in the card's memory ([`Host::uav_buffer`]): times and microseconds each
+/// (the line of [`resident`] says them, so that a row says which of the calls the `VICTORY_SHARED_POOL` takes away).
+static RESIDENT_BY: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`resident`] for the object a buffer is, counted in `RESIDENT_BY[2 * kind ..]`.
+/// With `VICTORY_RESIDENT_ASYNC=1` the answer is [`resident_buffer`]'s: `true` says the memory is on its way and the caller
+/// does not wait for the mapping either.
+fn resident_counted(device: &ID3D12Device, object: &impl Interface, kind: usize) -> windows::core::Result<bool> {
+    let began = std::time::Instant::now();
+    let made = resident_buffer(device, object);
+    RESIDENT_BY[2 * kind].fetch_add(1, Ordering::Relaxed);
+    RESIDENT_BY[2 * kind + 1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    made
+}
 
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader
@@ -7332,24 +7353,32 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    not_resident(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    if !resident_buffer(&self.device, b)? {
-                        mapped(&self.device)?;
-                    }
-                    b.Map(0, None, Some(&mut data))
-                })
+        // Cut from a block of memory made once (`VICTORY_SHARED_POOL=1`): no allocation, no wait for it to be resident.
+        let made = match crate::pool::shared(self, size) {
+            Some((pooled, mapping)) => {
+                buffer = Some(pooled);
+                data = mapping.cast();
+                Ok(())
+            }
+            // SAFETY: plain creation and mapping of a CPU-visible buffer.
+            None => unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        not_resident(),
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        if !resident_counted(&self.device, b, 0)? {
+                            mapped(&self.device)?;
+                        }
+                        b.Map(0, None, Some(&mut data))
+                    })
+            },
         };
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
@@ -7512,7 +7541,7 @@ impl Host {
             crate::book::made(b, || "an unordered access buffer".into());
         }
         let made = made
-            .and_then(|()| buffer.as_ref().map_or(Ok(false), |b| resident_buffer(&self.device, b)))
+            .and_then(|()| buffer.as_ref().map_or(Ok(false), |b| resident_counted(&self.device, b, 1)))
             .and_then(|deferred| if deferred { Ok(()) } else { mapped(&self.device) });
         match made {
             Ok(()) => {

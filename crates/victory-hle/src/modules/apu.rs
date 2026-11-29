@@ -498,6 +498,10 @@ fn execute(decoders: &mut Decoders, options: u32, id: CommandId, command: &Comma
         } => {
             let (channels, start_pitch) = (*channels, *start_pitch);
             tracing::debug!(stream, channels, "Opus stream activated");
+            static ACTIVATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if ACTIVATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                tracing::info!(start_pitch, "audio decoder: the start pitch of a stream");
+            }
             result.error = if decoder.is_some() {
                 ALREADY_ACTIVE
             } else if !(1..=2).contains(&channels) {
@@ -646,8 +650,10 @@ fn process(
     // The pitch (the console's rate conversion) is counted, and without
     // `VICTORY_OPUS_PITCH` (not applied) the first few are logged, to see
     // whether a title uses it.
+    // The title's unity is a target of 48000.0 (Hz) or 1.0: only a target
+    // that is neither is a pitch (this counted every packet before).
     let (ramp, target) = (command.pitch_ramp, command.target_pitch);
-    let pitched = ramp != 0.0 || target != 1.0;
+    let pitched = !pitch::is_unity(target);
     COUNTERS.opus_packet(result.error != S_OK, pitched);
     static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if pitched && !applied && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -697,12 +703,16 @@ fn decode_packet(
     let (target, ramp) = (command.target_pitch, command.pitch_ramp);
     // The packet's frames, resampled when the title's pitch is not 1.
     let resampled;
+    let mut pitcher = pitcher;
+    if let Some(p) = pitcher.as_deref_mut() {
+        p.observe(target);
+    }
     let (frames, kept) = match pitcher {
         Some(p) if p.needed(target, ramp) => {
             let all = &pcm[first * channels..decoded * channels];
             let limit = (command.frame_count as usize).min(room);
             resampled = p.process(all, target, ramp, limit);
-            result.pitch = p.pitch;
+            result.pitch = p.echoed();
             (resampled.len() / channels, &resampled[..])
         }
         other => {
@@ -710,7 +720,7 @@ fn decode_packet(
                 // At pitch 1 the packet goes through as it is; the stream's
                 // state is kept up to date for a later change.
                 p.pass(&pcm[first * channels..decoded * channels]);
-                result.pitch = p.pitch;
+                result.pitch = p.echoed();
             }
             let frames = (decoded - first)
                 .min(command.frame_count as usize)

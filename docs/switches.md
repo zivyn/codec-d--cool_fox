@@ -227,7 +227,7 @@ switch is read.
 | `VICTORY_ONE_CALL` | off | yes | A submission joined of several parts is given to the queue in one `ExecuteCommandLists` call (integ/validation-26). |
 | `VICTORY_ONE_PASS` | off | yes | Prepare a submission from one pass over the steps instead of four walks. |
 | `VICTORY_OPEN_ONE_VIEW` | on (=0 turns off) | no | Open only the guarded block a write faults on instead of all views of it. |
-| `VICTORY_OPUS_PITCH` | off | no | Resample audio packets to the pitch the title asks for. |
+| `VICTORY_OPUS_PITCH` | off | no | Resample audio packets to the pitch the title asks for. The title sends its pitch as a rate (48000.0 is unity; a value above 64 is Hz over 48000, a smaller one a ratio). |
 | `VICTORY_OVERLAY_HOST` | off | no | The host serves overlay tables: a base table for each group of a list and, for each call, only the entries whose record differs, in a delta table (the programs must have been translated with `VICTORY_TABLE_OVERLAY=1`). |
 | `VICTORY_PAGE_REFRESH` | off | yes | Refreshes driven by pages the title wrote: 1 shadow mode, 2 driven mode. |
 | `VICTORY_PIPELINE_BOOST` | off | yes | Raise the level of pipelines being made, per pipeline at its time. |
@@ -639,7 +639,7 @@ translation of shaders.
 | `VICTORY_ONE_CALL` | off | flag |  | live |  | A submission joined of several parts is given to the queue in one call of `ExecuteCommandLists`, not one for each part. |
 | `VICTORY_ONE_PASS` | off | flag |  | live |  | Prepare a submission from one pass over the steps instead of four walks. |
 | `VICTORY_OPEN_ONE_VIEW` | on (=0 turns off) | flag |  | live |  | Open only the guarded block a write faults on instead of all views of it. |
-| `VICTORY_OPUS_PITCH` | off | flag |  | live |  | Resample audio packets to the pitch the title asks for. |
+| `VICTORY_OPUS_PITCH` | off | flag |  | live |  | Resample audio packets to the pitch the title asks for (48000.0 is unity; above 64 is Hz over 48000). |
 | `VICTORY_OVERLAY_HOST` | off | flag |  | live |  | The host side of `VICTORY_TABLE_OVERLAY`: the list keeps a base table for each overlaid group and a call makes only the entries that differ from it. |
 | `VICTORY_OWED_CHECK` | off | flag |  |  |  | Compare what a lazy landing wrote with what was fetched. |
 | `VICTORY_PAGE_PARTS` | on (=0 turns off) | flag |  |  |  | Check written pages in smaller parts than the 64 KiB page. |

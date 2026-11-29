@@ -2082,6 +2082,16 @@ fn changing_add(first: usize, last: usize) {
     ranges_counted(&r);
 }
 
+/// Whether the runtime is changing what `block` shows right now: it is in the ranges of the change (`title_memory_unmapping`).
+/// A title thread that faults there waits for the change to be over, not for the memory to be there: private memory that
+/// replaces a placeholder is there, writable and empty, before the bytes of the views are copied into it (WATCH2).
+fn being_changed(block: usize) -> bool {
+    if RANGES_HELD.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return false;
+    }
+    ranges().changing.iter().any(|&(first, last)| (first..last).contains(&block))
+}
+
 fn changing_clear() {
     let mut r = ranges();
     r.changing.clear();
@@ -3625,6 +3635,9 @@ static MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// forgetting a guarded block and its unmapping). It waits here instead.
 /// Memory that is not there with no change under way is not waited for.
 fn came_back(at: usize, write: bool) -> bool {
+    if being_changed(at / BLOCK) {
+        change_done();
+    }
     let there = || {
         if !write {
             return readable_view(at);
@@ -4167,6 +4180,10 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // (Memory the runtime is changing may be there before it is what the title left in it: after the change.)
+        if ours.is_none() && being_changed(block) {
+            change_done();
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.

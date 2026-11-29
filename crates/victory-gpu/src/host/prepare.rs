@@ -867,7 +867,11 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
-        let picked = crate::picked::declare(runs);
+        let mut picked = crate::picked::declare(runs);
+        if precise::views() && precise::check() {
+            // (What `VICTORY_PRECISE_VIEWS` left undeclared is only looked at: nothing lands, a change found is said.)
+            picked.looked.extend(precise::dropped_of(runs));
+        }
         if !picked.written.is_empty() {
             crate::shadow::snapshots_wait();
         }

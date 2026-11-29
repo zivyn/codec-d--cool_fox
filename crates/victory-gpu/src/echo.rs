@@ -50,15 +50,96 @@ pub(crate) fn skip_refused(why: usize) {
 static PIECES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// A submission's compare passes: (copy, first piece, pieces) of each. A piece two passes of one copy hold is read twice.
-pub(crate) fn pieces(spans: impl Iterator<Item = (u64, u32, u32)>) {
-    let all: Vec<(u64, u32, u32)> = spans.collect();
+/// A submission's compare passes: (copy, first piece, pieces, bytes of the copy) of each. A piece two passes of one
+/// copy hold is read twice.
+pub(crate) fn pieces(spans: impl Iterator<Item = (u64, u32, u32, u64)>) {
+    let all: Vec<(u64, u32, u32, u64)> = spans.collect();
     if all.is_empty() {
         return;
     }
-    let (given, unique) = given_and_unique(all);
+    TRACK.lock().unwrap_or_else(|e| e.into_inner()).submission(&all);
+    let (given, unique) = given_and_unique(all.iter().map(|&(copy, first, n, _)| (copy, first, n)).collect());
     PIECES[0].fetch_add(given, std::sync::atomic::Ordering::Relaxed);
     PIECES[1].fetch_add(unique, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many submissions back a compare of the same piece still counts as a repeat: a frame has some 15 of them.
+const NEAR: u32 = 16;
+/// The same, over about four frames.
+const FAR: u32 = 64;
+
+/// What the compares of the submissions of a window were given, across submissions. The declared ranges of the title's
+/// heap come back in most of a frame's submissions; a compare of a piece that was compared in the submissions just
+/// before is what a dedupe across submissions would leave out. Whether one may be left out is the landing's order (a
+/// compare is what makes a submission's shader writes visible at its landing), so this only counts: it makes no
+/// decision.
+#[derive(Default)]
+struct Track {
+    /// Submissions seen.
+    seq: u32,
+    /// Copies by their number.
+    copies: std::collections::HashMap<u64, Seen>,
+    /// Since the last line: pieces given, of them compared within [`NEAR`] submissions before, within [`FAR`].
+    totals: [u64; 3],
+}
+
+#[derive(Default)]
+struct Seen {
+    /// For each piece, the submission that last compared it (0: none).
+    last: Vec<u32>,
+    /// The copy's bytes.
+    bytes: u64,
+    /// Since the last line: pieces given, repeats within [`NEAR`], passes.
+    window: [u64; 3],
+}
+
+static TRACK: std::sync::LazyLock<std::sync::Mutex<Track>> = std::sync::LazyLock::new(Default::default);
+
+impl Track {
+    /// A submission whose compare passes are `spans` (copy, first piece, pieces, bytes of the copy).
+    fn submission(&mut self, spans: &[(u64, u32, u32, u64)]) {
+        self.seq += 1;
+        let seq = self.seq;
+        for &(copy, first, n, bytes) in spans {
+            let seen = self.copies.entry(copy).or_default();
+            seen.bytes = bytes;
+            let end = first as usize + n as usize;
+            if seen.last.len() < end {
+                seen.last.resize(end, 0);
+            }
+            seen.window[2] += 1;
+            for last in &mut seen.last[first as usize..end] {
+                seen.window[0] += 1;
+                self.totals[0] += 1;
+                // (A piece two passes of this submission hold has `last == seq` after the first: not a repeat.)
+                if *last != 0 && *last != seq {
+                    let age = seq - *last;
+                    if age <= NEAR {
+                        seen.window[1] += 1;
+                        self.totals[1] += 1;
+                    }
+                    if age <= FAR {
+                        self.totals[2] += 1;
+                    }
+                }
+                *last = seq;
+            }
+        }
+    }
+
+    /// The window's totals, and the `most` copies given the most pieces; the window starts again.
+    fn take(&mut self, most: usize) -> ([u64; 3], Vec<(u64, u64, [u64; 3])>) {
+        let totals = std::mem::take(&mut self.totals);
+        let mut rows: Vec<(u64, u64, [u64; 3])> = self
+            .copies
+            .iter_mut()
+            .filter(|(_, s)| s.window[0] > 0)
+            .map(|(&copy, s)| (copy, s.bytes, std::mem::take(&mut s.window)))
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.2[0]));
+        rows.truncate(most);
+        (totals, rows)
+    }
 }
 
 /// Pieces `all` (copy, first piece, pieces) hold, counted with their repeats and without.
@@ -101,6 +182,28 @@ pub(crate) fn line(frames: f64) {
             given as f64 / frames,
             unique as f64 / frames,
             (given - unique) as f64 / frames
+        );
+    }
+    let (totals, rows) = TRACK.lock().unwrap_or_else(|e| e.into_inner()).take(5);
+    if totals[0] > 0 {
+        let by_copy: Vec<String> = rows
+            .iter()
+            .map(|&(_, bytes, w)| {
+                format!(
+                    "{:.0} MB: {:.0} pieces in {:.1} passes, {:.0} again",
+                    bytes as f64 / 1e6,
+                    w[0] as f64 / frames,
+                    w[2] as f64 / frames,
+                    w[1] as f64 / frames
+                )
+            })
+            .collect();
+        tracing::info!(
+            "compare across submissions per frame: {:.0} pieces given in all, {:.0} of them compared already in the {NEAR} submissions before (about a frame), {:.0} in the {FAR} before; the copies given the most: {}",
+            totals[0] as f64 / frames,
+            totals[1] as f64 / frames,
+            totals[2] as f64 / frames,
+            by_copy.join("; ")
         );
     }
     let [looked, taken] = [0, 1].map(|i| BYTES[i].swap(0, std::sync::atomic::Ordering::Relaxed));
@@ -337,6 +440,69 @@ mod tests {
             given_and_unique(vec![(7, 0, 10), (7, 3, 2), (7, 0, 10)]),
             (22, 10)
         );
+    }
+
+    /// The tracker against a model that keeps, for every (copy, piece), the list of the submissions that compared it.
+    #[test]
+    fn the_tracker_counts_repeats_across_submissions_as_a_model_does() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % n
+        };
+        for _ in 0..40 {
+            let mut track = Track::default();
+            let mut model: std::collections::HashMap<(u64, u32), Vec<u32>> = Default::default();
+            let (mut want, mut got_given) = ([0u64; 3], 0u64);
+            for submission in 1..=150u32 {
+                let spans: Vec<(u64, u32, u32, u64)> = (0..random(5))
+                    .map(|_| (random(3), random(40) as u32, 1 + random(12) as u32, 64 << 20))
+                    .collect();
+                track.submission(&spans);
+                for &(copy, first, n, _) in &spans {
+                    for piece in first..first + n {
+                        let seen = model.entry((copy, piece)).or_default();
+                        got_given += 1;
+                        // The model: the last submission before this one that compared the piece (a second pass of
+                        // this submission over it is no repeat).
+                        if seen.last() != Some(&submission) {
+                            if let Some(&last) = seen.last() {
+                                let age = submission - last;
+                                want[1] += u64::from(age <= NEAR);
+                                want[2] += u64::from(age <= FAR);
+                            }
+                            seen.push(submission);
+                        }
+                    }
+                }
+            }
+            want[0] = got_given;
+            let (totals, rows) = track.take(10);
+            assert_eq!(totals, want);
+            // The rows hold the same pieces, the most given first, and the window starts again.
+            assert_eq!(rows.iter().map(|r| r.2[0]).sum::<u64>(), got_given);
+            assert!(rows.windows(2).all(|w| w[0].2[0] >= w[1].2[0]));
+            assert_eq!(track.take(10).0, [0; 3]);
+        }
+    }
+
+    #[test]
+    fn a_piece_two_passes_of_one_submission_hold_is_not_a_repeat() {
+        let mut track = Track::default();
+        track.submission(&[(1, 0, 4, 1 << 20), (1, 2, 4, 1 << 20)]);
+        assert_eq!(track.take(3).0, [8, 0, 0]);
+        // The next submission repeats pieces 2..4 (and every other).
+        track.submission(&[(1, 0, 6, 1 << 20)]);
+        assert_eq!(track.take(3).0, [6, 6, 6]);
+        // A piece last compared more than NEAR submissions before is far, not near.
+        for _ in 0..NEAR + 1 {
+            track.submission(&[(2, 0, 1, 1 << 20)]);
+        }
+        track.take(3);
+        track.submission(&[(1, 0, 1, 1 << 20)]);
+        assert_eq!(track.take(3).0, [1, 0, 1]);
     }
 
     #[test]

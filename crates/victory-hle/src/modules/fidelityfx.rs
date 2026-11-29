@@ -40,6 +40,9 @@ const PARAMETER: u32 = 6;
 // Description types.
 const CREATE_UPSCALE: u64 = 0x1_0000;
 const DISPATCH_UPSCALE: u64 = 0x1_0001;
+/// The query for the number of jitter offsets in one cycle (the title's own logs show it asking
+/// this kind and no other of the upscaler's).
+const GET_JITTER_PHASE_COUNT: u64 = 0x1_0004;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +61,16 @@ struct CreateUpscale {
     max_render: [u32; 2],
     max_output: [u32; 2],
     message: usize,
+}
+
+/// The jitter phase count query: the sizes it is asked for, and where the count goes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct GetJitterPhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    out_phase_count: *mut i32,
 }
 
 /// A resource, its description (type, format, sizes, mips, flags, usage)
@@ -277,11 +290,30 @@ extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 
     unsafe { std::mem::transmute::<*const (), Call>(configure)(context, desc) }
 }
 
+/// After the title's own DLL answered a jitter phase count query: a count that is not above 0
+/// becomes 1. The title takes the frame index modulo the count, and a 0 is its divide error
+/// (0xc0000094); a DLL that has no upscaler to ask (no host FSR) answers 0. Whether it changed it.
+///
+/// # Safety
+/// `desc` points to a description of the jitter phase count query ([`GET_JITTER_PHASE_COUNT`]).
+unsafe fn at_least_one_phase(desc: *mut Header) -> bool {
+    // SAFETY: by the contract.
+    let out = unsafe { (*desc.cast::<GetJitterPhaseCount>()).out_phase_count };
+    // SAFETY: the title's pointer for the count, as the SDK's callers give it: null or an `i32`.
+    if out.is_null() || unsafe { out.read() } > 0 {
+        return false;
+    }
+    // SAFETY: as above.
+    unsafe { out.write(1) };
+    true
+}
+
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(query) = original(3) else { return PARAMETER };
+    let mut kind = 0;
     if !desc.is_null() {
         // SAFETY: the title passes a description.
-        let kind = unsafe { (*desc).kind };
+        kind = unsafe { (*desc).kind };
         static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if !seen.contains(&kind) && seen.len() < 32 {
@@ -290,7 +322,12 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         }
     }
     // SAFETY: the title's own function, with its arguments.
-    unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) }
+    let code = unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) };
+    // SAFETY: a jitter phase count query, by its type.
+    if kind == GET_JITTER_PHASE_COUNT && unsafe { at_least_one_phase(desc) } {
+        once!(warn, "FidelityFX: the title's query for the jitter phase count answered 0 or less: 1 is given (the title divides by it)");
+    }
+    code
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -421,6 +458,36 @@ mod tests {
         assert_eq!(offset_of!(DispatchUpscale, reset), 0x198);
         assert_eq!(offset_of!(DispatchUpscale, camera_near), 0x19c);
         assert_eq!(offset_of!(DispatchUpscale, flags), 0x1ac);
+    }
+
+    /// The jitter phase count query lays out as the SDK's, and a count that is not above 0 is made 1
+    /// (the title divides by it) while a count above it is left alone.
+    #[test]
+    fn a_jitter_phase_count_of_zero_or_less_becomes_one() {
+        assert_eq!(offset_of!(GetJitterPhaseCount, render_width), 0x10);
+        assert_eq!(offset_of!(GetJitterPhaseCount, display_width), 0x14);
+        assert_eq!(offset_of!(GetJitterPhaseCount, out_phase_count), 0x18);
+        for (given, want, changed) in [(0, 1, true), (-5, 1, true), (1, 1, false), (18, 18, false), (i32::MAX, i32::MAX, false)] {
+            let mut count = given;
+            let mut query = GetJitterPhaseCount {
+                header: Header { kind: GET_JITTER_PHASE_COUNT, next: null_mut() },
+                render_width: 1706,
+                display_width: 2560,
+                out_phase_count: &mut count,
+            };
+            // SAFETY: a query of that type, with a pointer to a live count.
+            assert_eq!(unsafe { at_least_one_phase(std::ptr::from_mut(&mut query).cast()) }, changed, "{given}");
+            assert_eq!(count, want, "{given}");
+        }
+        // No place for the count: nothing to do (and nothing read).
+        let mut query = GetJitterPhaseCount {
+            header: Header { kind: GET_JITTER_PHASE_COUNT, next: null_mut() },
+            render_width: 0,
+            display_width: 0,
+            out_phase_count: null_mut(),
+        };
+        // SAFETY: a query of that type.
+        assert!(!unsafe { at_least_one_phase(std::ptr::from_mut(&mut query).cast()) });
     }
 
     fn resource(at: usize, state: u32) -> Resource {

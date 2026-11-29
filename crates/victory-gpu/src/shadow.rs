@@ -30,6 +30,8 @@ mod overlap;
 mod own;
 mod snap;
 pub(crate) mod zero;
+#[cfg(test)]
+mod refresh1_tests;
 pub(crate) use overlap::{OverlapIndex, overlap_index};
 pub(crate) use own::{CLASSES, OwnClass};
 
@@ -3516,7 +3518,7 @@ mod narrow_tests {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
     /// The tests ask ahead, which is the process's one.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Refreshing two spans apart, not the range between, loses no write: the
     /// title's write outside them is told by the next refresh that refers to

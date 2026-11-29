@@ -760,3 +760,58 @@ fn frame_of_refreshes() {
     #[cfg(feature = "diagnostics")]
     println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
 }
+
+/// A flush of refreshes done by the submitting thread alone (`VICTORY_REFRESH_INLINE`) leaves each copy as the one done by
+/// the kept threads does: both hold what title memory holds in every span, whichever flushes ran where.
+#[test]
+fn a_flush_done_by_one_thread_leaves_what_the_pool_leaves() {
+    const LEN: usize = 12 * PAGE;
+    let region = title(LEN, false);
+    let shapes = [(0, LEN), (100, LEN - 5000), (3 * PAGE + 777, 9 * PAGE + 10), (8 * PAGE, 8 * PAGE + 300), (PAGE, 10 * PAGE), (5 * PAGE + 5, 7 * PAGE)];
+    // Two sets of copies of the same memory: one refreshed by the pool, one by this thread.
+    let sets: Vec<Vec<(Arc<Shadow>, *mut u8, usize, usize)>> = (0..2)
+        .map(|_| {
+            shapes
+                .iter()
+                .map(|&(from, to)| {
+                    let data = memory(to - from);
+                    (Shadow::unbacked((region + from) as u64, data, (to - from) as u64, false), data, region + from, to - from)
+                })
+                .collect()
+        })
+        .collect();
+    let mut random = Random(0xFEED_5EED_0BAD_CAFE);
+    let inlined_before = crate::refresh1::inlined_total();
+    for round in 0..300 {
+        for _ in 0..1 + random.below(6) {
+            // SAFETY: title memory of the test's own.
+            unsafe { ((region + random.below(LEN)) as *mut u8).write_volatile(1 + random.below(250) as u8) };
+        }
+        // A few spans inside the copies.
+        let spans: Vec<(usize, usize, usize)> = (0..3 + random.below(6))
+            .map(|_| {
+                let copy = random.below(shapes.len());
+                let (start, len) = (sets[0][copy].2, sets[0][copy].3);
+                let from = start + random.below(len);
+                (copy, from, (from + 1 + random.below(3 * PAGE)).min(start + len))
+            })
+            .collect();
+        for (set, limit) in sets.iter().zip([0u64, u64::MAX]) {
+            crate::refresh1::force_inline(Some(limit));
+            let list = spans.iter().map(|&(copy, from, to)| (set[copy].0.clone(), from, to)).collect();
+            Batch::default().front_go(list, Vec::new(), None, false);
+            crate::refresh1::force_inline(None);
+        }
+        for (which, set) in sets.iter().enumerate() {
+            for &(copy, from, to) in &spans {
+                let (data, start) = (set[copy].1, set[copy].2);
+                // SAFETY: the copy's own bytes and title memory, which nobody writes now.
+                let (held, title) = unsafe {
+                    (std::slice::from_raw_parts(data.add(from - start), to - from), std::slice::from_raw_parts(from as *const u8, to - from))
+                };
+                assert!(held == title, "round {round}: set {which} (inline {}) does not hold what the title holds at {from:#x}..{to:#x}", which == 1);
+            }
+        }
+    }
+    assert!(crate::refresh1::inlined_total() > inlined_before, "no flush was done by one thread");
+}

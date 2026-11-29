@@ -89,6 +89,14 @@ on:
         description: Measure the list translators' hot paths in release (victory-gpu, ignored tests list2_bench_*), in the job summary
         type: boolean
         default: false
+      bench_refresh:
+        description: Measure the refresh walk by mode of VICTORY_PAGE_REFRESH on write-watched memory, and stress that no write is missed (victory-gpu, ignored tests refresh_bench_*, refresh_stress_*), in the job summary
+        type: boolean
+        default: false
+      test_page_refresh:
+        description: The whole victory-gpu lib test suite with VICTORY_PAGE_REFRESH=1 and with =2 (every test of the refreshes, the landings and the guards runs with the ledgers deciding)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -258,6 +266,67 @@ jobs:
       - name: Summary
         if: ${{ !cancelled() }}
         run: bash .github/scripts/test-summary.sh "workspace except victory-shader" "$RUNNER_TEMP/test.log"
+
+  # The refresh walk's cost by mode (what a frame's flushes cost on the runner's CPU, by VICTORY_PAGE_REFRESH 0 and 2: the
+  # asking, the gate, the look, the refresh, in ms a frame and ns a span) and the long no-write-is-missed stress with the
+  # title writing while copies in the three modes are refreshed.
+  bench-refresh:
+    if: ${{ inputs.bench_refresh }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
+      - name: Bench
+        run: |
+          set -o pipefail
+          cargo test --release -p victory-gpu --lib --locked -- --ignored --nocapture --test-threads=1 refresh_bench 2>&1 | tee "$RUNNER_TEMP/bench.log"
+      - name: Stress
+        env:
+          VICTORY_STRESS_SECS: "90"
+        run: |
+          set -o pipefail
+          cargo test --release -p victory-gpu --lib --locked -- --ignored --nocapture --test-threads=1 refresh_stress 2>&1 | tee "$RUNNER_TEMP/stress.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## Refresh walk by mode (release, $(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" 2>/dev/null || echo "runner CPU"), $(nproc) logical CPUs)"
+            echo '```'
+            grep -h "refresh_bench" "$RUNNER_TEMP/bench.log" "$RUNNER_TEMP/stress.log" || true
+            grep -h "test result\|panicked" "$RUNNER_TEMP/bench.log" "$RUNNER_TEMP/stress.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The whole lib test suite of victory-gpu with the ledgers kept and deciding (the shadow check of mode 1 counts what the
+  # ledger would have missed, mode 2 lets it decide the looks and the refreshes): the tests of the refreshes, of the
+  # landings and of the guards' views all run through it.
+  test-page-refresh:
+    if: ${{ inputs.test_page_refresh }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ["1", "2"]
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
+      - name: Tests
+        env:
+          VICTORY_PAGE_REFRESH: ${{ matrix.mode }}
+        run: |
+          set -o pipefail
+          cargo test -p victory-gpu --lib --locked --no-fail-fast -- --skip pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/test-summary.sh "victory-gpu lib with VICTORY_PAGE_REFRESH=${{ matrix.mode }}" "$RUNNER_TEMP/test.log"
 
   # The guards' no-lost-write stress (watch::many_askers_tests::stress_guard_modes): the test program is built once, and
   # each case of the matrix runs it on a runner of its own; the counts of runs that lost a write are in each job's summary.

@@ -287,6 +287,7 @@ fn a_title_copy_flushes_only_the_refreshes_of_its_pages() {
             for (c, at, n) in waiting.drain(..) {
                 want.push((c, at, n, (0..n).map(|i| byte(at + i)).collect()));
             }
+            let want_log = want.clone();
             // Each byte holds what the last add that covered it read, in the order of the whole flush.
             let mut expected: Vec<Vec<Option<u8>>> = copies.iter().map(|c| vec![None; c.0.span().1 as usize]).collect();
             for (c, at, n, bytes) in &want {
@@ -301,7 +302,25 @@ fn a_title_copy_flushes_only_the_refreshes_of_its_pages() {
                     if let Some(want) = want {
                         // SAFETY: the copy's memory, `bytes.len()` long; the refreshes are done.
                         let got = unsafe { copies[c].1.add(i).read_volatile() };
-                        assert_eq!(got, *want, "round {round}, partial {partial}: copy {c} at {:#x}", start + i);
+                        if got != *want {
+                            let trace: Vec<String> = ops
+                                .iter()
+                                .map(|op| match *op {
+                                    Op::Add(c, at, n) => format!("add {c} {:#x}+{n:#x}", at - region),
+                                    Op::Copy(dst, n) => format!("copy {:#x}+{n:#x}", dst - region),
+                                })
+                                .collect();
+                            let seen: Vec<String> = want_log
+                                .iter()
+                                .filter(|(wc, at, n, _)| *wc == c && (*at..at + n).contains(&(start + i)))
+                                .map(|(_, at, n, bytes)| format!("{:#x}+{n:#x} read {}", at - region, bytes[start + i - at]))
+                                .collect();
+                            panic!(
+                                "round {round}, partial {partial}: copy {c} at {:#x} holds {got}, want {want}, title now {}; read by {seen:?}; ops {trace:?}",
+                                start + i - region,
+                                byte(start + i)
+                            );
+                        }
                     }
                 }
             }

@@ -1903,6 +1903,10 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        if kind == victory_shader::emit::USER_LOD_WINDOW {
+            // 1 in the frames the shaders that note the levels they sample at do (`crate::lodfeed`).
+            return crate::lodfeed::window_word();
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -2560,6 +2564,23 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_LOD_FEEDBACK {
+                    // Ours: where shaders note the levels of detail they sample at (`crate::lodfeed`). Until the
+                    // buffer is made no window is open and no shader writes it.
+                    if let Some(gpu) = crate::lodfeed::buffer_address()
+                        && self.root_changed(compute, param, 2, gpu)
+                    {
+                        // SAFETY: an open list; the buffer lives as long as the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty. A shader that leaves
                     // only the notes of a diagnostic (a loop cut, a meeting given up, values it
@@ -3446,6 +3467,8 @@ impl State {
         // Tiles taken back from levels the title let go and from cold
         // textures, for the hot ones that wait (`crate::priority`).
         crate::tiles::pass(crate::resource::headroom_lately());
+        // The window of the levels the shaders sample at moves along (`crate::lodfeed`).
+        crate::lodfeed::tick();
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some

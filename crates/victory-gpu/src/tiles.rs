@@ -392,6 +392,9 @@ pub(crate) struct Tiled {
     /// ([`Tiled::retry_hot`]).
     short: AtomicU64,
     short_at: AtomicU64,
+    /// The first level the texture may be given tiles for (`crate::lodfeed`: the levels below it are not sampled
+    /// at; 0: all). The levels below it are not held as far as the tiles go.
+    floor: AtomicU32,
 }
 
 impl Tiled {
@@ -464,6 +467,7 @@ impl Tiled {
             given_at: AtomicU64::new(0),
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
+            floor: AtomicU32::new(0),
         })
     }
 
@@ -521,7 +525,7 @@ impl Tiled {
         held: u32,
         cap: u64,
     ) -> (bool, bool) {
-        let held = held & self.every_level();
+        let held = held & self.every_level() & !self.floor_mask();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         self.held.store(held, Ordering::Relaxed);
         self.touched.store(stamp_now(), Ordering::Relaxed);
@@ -993,6 +997,56 @@ impl Tiled {
         freed
     }
 
+    /// The levels below the floor ([`Tiled::set_floor`]), a bit each.
+    pub(crate) fn floor_mask(&self) -> u32 {
+        let floor = self.floor.load(Ordering::Relaxed);
+        if floor >= 32 { u32::MAX } else { (1u32 << floor) - 1 }
+    }
+
+    /// The first level the texture is given tiles for now.
+    pub(crate) fn floor(&self) -> u32 {
+        self.floor.load(Ordering::Relaxed)
+    }
+
+    /// How many levels have tiles of their own (the others are the packed tail): the most a floor can be.
+    pub(crate) fn standard_levels(&self) -> u32 {
+        self.standard.len() as u32
+    }
+
+    /// The bytes of tiles the levels below `floor` take when they have them, whether they do now or not: what a
+    /// floor of that level gives back or keeps off.
+    pub(crate) fn bytes_below(&self, floor: u32) -> u64 {
+        self.standard.iter().take(floor as usize).map(|&n| u64::from(n) * TILE).sum()
+    }
+
+    /// The bytes of tiles the levels below `floor` have now.
+    pub(crate) fn given_below(&self, floor: u32) -> u64 {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        self.standard
+            .iter()
+            .zip(&given.levels)
+            .take(floor as usize)
+            .filter(|(_, has)| **has)
+            .map(|(&n, _)| u64::from(n) * TILE)
+            .sum()
+    }
+
+    /// Sets the first level the texture is given tiles for (`crate::lodfeed`: nothing samples it from a level
+    /// above), at most the last level with tiles of its own. The levels below it are no longer the title's to give
+    /// as far as the texture goes (`held`), so what an upload gives or [`Tiled::dead`] takes back follows. Returns
+    /// the levels below the new floor (to take back: [`begin_retire`]), or `None` if the card itself wrote
+    /// one of the texture's levels (its contents are on the card alone: nothing is given up).
+    pub(crate) fn set_floor(&self, floor: u32) -> Option<u32> {
+        let floor = floor.min(self.standard.len().saturating_sub(1) as u32);
+        if self.card.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        self.floor.store(floor, Ordering::Relaxed);
+        let below = self.floor_mask();
+        self.held.fetch_and(!below, Ordering::Relaxed);
+        Some(below)
+    }
+
     /// Marks the texture short of levels under `cap` (a cold texture whose
     /// large levels were taken back).
     fn set_short(&self, cap: u64) {
@@ -1162,6 +1216,9 @@ pub(crate) fn pass(headroom: i64) {
                 begin_retire(*start, texture, dead, false);
             }
         }
+        if crate::lodfeed::acting() {
+            lod_floor(*start, texture, tiled);
+        }
         if need > 0 {
             let (big, bytes) = tiled.big_given(KEEP_BYTES);
             if big != 0 {
@@ -1189,6 +1246,44 @@ pub(crate) fn pass(headroom: i64) {
             begin_retire(id, texture, big, true);
         }
     }
+}
+
+/// `VICTORY_TEXTURE_MINLOD=1` (`crate::lodfeed`): moves the floor of a texture the shaders were seen to sample
+/// only from a lower level up (the levels below it go back to the pool, as those the title let go do), or
+/// down again when a window saw a sample reach the floor (the levels are uploaded again, whole: the staging state
+/// and what the host copy holds are forgotten, the slots made due).
+fn lod_floor(start: u64, texture: &std::sync::Arc<HostTexture>, tiled: &Tiled) {
+    use crate::lodfeed::{self, Verdict};
+    let floor = tiled.floor();
+    let most = tiled.standard_levels().saturating_sub(1).min(lodfeed::MAX_FLOOR);
+    let gain = |target: u32| tiled.given_below(target).saturating_sub(tiled.given_below(floor));
+    match lodfeed::decide(start, floor, most, gain) {
+        Verdict::Keep => {}
+        Verdict::Demote(target) => {
+            if let Some(below) = tiled.set_floor(target) {
+                crate::resource::note_floor(start, tiled.floor());
+                begin_retire(start, texture, below, false);
+                lodfeed::STATS[1].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Verdict::Promote(target) => {
+            if tiled.set_floor(target).is_some() {
+                crate::resource::note_floor(start, tiled.floor());
+                *texture.holds.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                crate::resource::restage_at(start);
+                lodfeed::STATS[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The level the host's view of the placed texture at `start` begins at, for a slot whose title view begins at
+/// `title_first` (`crate::lodfeed`): the title's, or the first level with memory if that is above. `None`: no
+/// such texture made level by level.
+pub(crate) fn view_first(start: u64, title_first: u32) -> Option<u32> {
+    let texture = TRACK.lock().unwrap_or_else(|e| e.into_inner()).get(&start)?.upgrade()?;
+    let tiled = texture.tiled.as_ref()?;
+    Some(title_first.max(tiled.first_shown().unwrap_or(0)))
 }
 
 /// Begins taking back `levels` of `texture` (title memory at `start`): not
@@ -1275,12 +1370,16 @@ fn census() -> [(u64, u64, u64); 3] {
 /// shows: the tail), those with no level shown yet, and the bytes the short ones lack (all their tiles less the
 /// ones given). Nothing is counted twice a pass; unlike the cumulative "uploads held levels back" counters it falls
 /// when room comes back.
-pub(crate) fn tail_now() -> [u64; 5] {
+///
+/// Also (VRAM4): the textures that show only the packed tail (no level of their own; what the card holds of them is
+/// one tile or two), the bytes of tiles they hold, the textures with a floor above level 0 from `crate::lodfeed`,
+/// and the bytes of tiles those floors keep off (what the levels below them would take).
+pub(crate) fn tail_now() -> [u64; 9] {
     let all: Vec<_> = {
         let track = TRACK.lock().unwrap_or_else(|e| e.into_inner());
         track.values().filter_map(std::sync::Weak::upgrade).collect()
     };
-    let mut out = [0u64; 5];
+    let mut out = [0u64; 9];
     for texture in all {
         let Some(tiled) = texture.tiled.as_ref() else {
             continue;
@@ -1292,8 +1391,19 @@ pub(crate) fn tail_now() -> [u64; 5] {
         }
         match tiled.first_shown() {
             Some(0) => {}
-            Some(_) => out[2] += 1,
+            Some(level) => {
+                out[2] += 1;
+                if level >= tiled.standard_levels() {
+                    out[5] += 1;
+                    out[6] += tiled.given_bytes();
+                }
+            }
             None => out[3] += 1,
+        }
+        let floor = tiled.floor();
+        if floor > 0 {
+            out[7] += 1;
+            out[8] += tiled.bytes_below(floor);
         }
     }
     out
@@ -2253,6 +2363,7 @@ void look() {
             given_at: AtomicU64::new(0),
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
+            floor: AtomicU32::new(0),
         }
     }
 
@@ -2482,6 +2593,7 @@ void look() {
             given_at: AtomicU64::new(0),
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
+            floor: AtomicU32::new(0),
         };
         assert_eq!(tiled.claim(1 << 0), 1 << 0);
         let changed = tiled.card_wrote_on(host.queue(), &host.device, &tex, 1 << 0);
@@ -2496,5 +2608,29 @@ void look() {
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
+    }
+    /// The floor of `crate::lodfeed`: the levels below it are no longer held, it is never the last level with
+    /// tiles of its own or past it, and a texture the card wrote keeps every level.
+    #[test]
+    fn a_floor_takes_the_levels_below_it_out_of_the_held_ones() {
+        let t = four_levels_given();
+        assert_eq!((t.floor(), t.floor_mask()), (0, 0));
+        t.held.store(0b111_1111, Ordering::Relaxed);
+        assert_eq!(t.set_floor(2), Some(0b11));
+        assert_eq!((t.floor(), t.floor_mask()), (2, 0b11));
+        assert_eq!(t.held.load(Ordering::Relaxed), 0b111_1100);
+        assert_eq!(t.bytes_below(2), (64 + 16) * TILE);
+        assert_eq!(t.given_below(2), (64 + 16) * TILE);
+        assert_eq!(t.bytes_below(0), 0);
+        // Not past the last level that has tiles of its own (the fourth, number 3).
+        assert_eq!(t.set_floor(9), Some(0b111));
+        assert_eq!(t.floor(), 3);
+        // Down again: the mask follows, the held levels are the next upload's to say.
+        assert_eq!(t.set_floor(0), Some(0));
+        assert_eq!(t.floor_mask(), 0);
+        // A level the card wrote is not given up.
+        t.card.store(1, Ordering::Relaxed);
+        assert_eq!(t.set_floor(1), None);
+        assert_eq!(t.floor(), 0);
     }
 }

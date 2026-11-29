@@ -310,6 +310,22 @@ pub(crate) fn first_viewed(start: u64) -> Option<u32> {
         .min()
 }
 
+/// For view heap slots (`crate::lodfeed`): the start of the placed texture each views, and the level its title
+/// view starts at: `(slot, start, first level)`, for those that view one.
+pub(crate) fn placed_slots(slots: &[u32]) -> Vec<(u32, u64, u32)> {
+    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(slots.len());
+    for spans in heaps.iter().filter_map(std::sync::Weak::upgrade) {
+        let spans = spans.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in slots {
+            if let Some(&start) = spans.by_slot.get(&slot) {
+                out.push((slot, start, spans.first.get(&slot).map_or(0, |f| f.0)));
+            }
+        }
+    }
+    out
+}
+
 /// Levels on demand (`crate::tiles`): where the placed textures start
 /// whose first level with memory changed since a texture pass last took
 /// them ([`HostHeap::texture_views_remade`]).

@@ -657,6 +657,10 @@ pub enum Root {
     /// A root UAV over a buffer of this many dwords, zeroed ([`Host::dispatch`] only): what a
     /// shader that leaves notes in the faults buffer (`SLOT_FAULTS`) is given.
     Uav(u32),
+    /// A root UAV as [`Root::Uav`], whose dwords come back (after the outputs of the views, in the order of the
+    /// roots) once the dispatch has run, with every dword before it set to `fill`. For a shader that writes the
+    /// host a note it can be asked for.
+    UavRead(u32, u32),
     /// A root CBV (or with `srv`, a root SRV) over a buffer of these
     /// dwords ([`Host::dispatch`] only).
     View {
@@ -900,7 +904,7 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } | Root::Uav(_) => return Err("root views in a draw".into()),
+                    Root::View { .. } | Root::Uav(_) | Root::UavRead(..) => return Err("root views in a draw".into()),
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -1757,6 +1761,7 @@ impl Host {
             }
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(root);
+            let mut root_uavs = Vec::new();
             for (param, arg) in &d.roots {
                 match arg {
                     Root::Constants(data) => list.SetComputeRoot32BitConstants(
@@ -1784,6 +1789,28 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
                         keep.push(b);
                     }
+                    Root::UavRead(dwords, fill) => {
+                        let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                        let b = make(D3D12_HEAP_TYPE_DEFAULT, &buffer(u64::from(*dwords) * 4, flags), D3D12_RESOURCE_STATE_COMMON)?;
+                        // Filled by a copy from an upload buffer (a buffer in the common state is promoted to
+                        // the copy destination state by it, and to the unordered access state by the dispatch).
+                        let from = upload(&vec![*fill; *dwords as usize])?;
+                        list.CopyBufferRegion(&b, 0, &from, 0, u64::from(*dwords) * 4);
+                        list.ResourceBarrier(&[transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(u64::from(*dwords) * 4, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        root_uavs.push((b.clone(), None, *dwords, rb));
+                        keep.push(b);
+                        keep.push(from);
+                    }
                     Root::View { srv, data } => {
                         let b = upload(data)?;
                         let va = b.GetGPUVirtualAddress();
@@ -1796,6 +1823,7 @@ impl Host {
                     }
                 }
             }
+            uavs.extend(root_uavs);
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);
             for (r, size, n, rb) in &uavs {

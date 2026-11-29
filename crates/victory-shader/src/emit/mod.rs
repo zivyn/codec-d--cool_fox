@@ -161,6 +161,8 @@ mod overlay_tests;
 #[cfg(all(test, windows))]
 mod sparse_tests;
 #[cfg(all(test, windows))]
+mod lod_feedback_tests;
+#[cfg(all(test, windows))]
 mod fuse_tests;
 #[cfg(all(test, windows))]
 mod loop_limit_tests;
@@ -196,8 +198,14 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_PROBE, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     FUSE_MEMBERS, FUSE_ROWS, FUSE_WIDTH, SLOT_FUSE, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, SLOT_VIEW_WINDOWS,
     SLOT_WINDOWS_COUNT, USER_WINDOW_BASE, WINDOW_COPIES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_ROOT_VIEW_INDEX, USER_TABLE_OVERLAY, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit, LOD_FEEDBACK_COUNT, SLOT_LOD_FEEDBACK, USER_LOD_WINDOW,
 };
+
+/// Whether the samples of the shaders translated now note the level of detail they ask for (`VICTORY_LOD_FEEDBACK=1`,
+/// `lod_feedback.rs`): the host binds the buffer they write and reads it ([`SLOT_LOD_FEEDBACK`]).
+pub fn lod_feedback() -> bool {
+    lower::lod_feedback::on()
+}
 
 /// Whether table buffers are read through windows (`VICTORY_BINDLESS_BUFFERS=1`): the host makes the table of
 /// windows for the shaders translated so.

@@ -624,6 +624,7 @@ fn sweep() {
     crate::heat::poke();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::resource::sweep_dead();
     crate::resource::compact_pool();
 }
 

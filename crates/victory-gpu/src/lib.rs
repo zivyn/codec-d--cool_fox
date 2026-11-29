@@ -92,6 +92,8 @@ mod lazy_wait;
 #[cfg(windows)]
 mod priority;
 #[cfg(windows)]
+mod lodfeed;
+#[cfg(windows)]
 mod vram;
 pub mod query;
 pub mod queue;

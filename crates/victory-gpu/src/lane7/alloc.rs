@@ -11,22 +11,22 @@
 //! What it is, exactly:
 //!
 //! - **Size classes.** A block of 4,096 bytes or less, with an alignment of 16 or less, is made by the heap in the
-//!   size of its class (48 classes: steps of 16 bytes to 256, 32 to 512, 64 to 1,024, 128 to 2,048, 256 to 4,096; the
-//!   most a block wastes is an eighth, and under 256 the heap's own 16-byte grain). This is **always** so, on every
+//!   size of its class (80 classes: steps of 16 bytes to 1,024, which is the heap's own grain, 128 to 2,048, 256 to
+//!   4,096; above a kilobyte a block wastes at most an eighth). This is **always** so, on every
 //!   thread, switch on or off, so that a block made by any thread may be kept by any other: what is kept is a block
 //!   of the class, whose size the class says whatever the layout of the one that lets it go. Anything else (bigger,
 //!   or over-aligned) goes to the heap untouched, with its own layout.
 //! - **The lists.** Only threads that adopted the cache ([`adopt_this_thread`]: the lane and the helpers it works
 //!   with) keep blocks, and only while the cache is on ([`Cached::set_on`]). A block let go of goes to the head of its
 //!   class's list in the thread's own table (a word of the block itself says the next one: no memory beside it) while
-//!   the list is under its limit (64 blocks, fewer for the big classes: 64 KiB of a class at most). Past it half the
-//!   list, a *batch*, goes to the depot of the class (a stack of batches behind a mutex, taken once for 8 to 32
+//!   the list is under its limit (64 blocks, fewer for the big classes: 32 KiB of a class at most). Past it half the
+//!   list, a *batch*, goes to the depot of the class (a stack of batches behind a mutex, taken once for 4 to 32
 //!   blocks) or, when the depot is full (256 KiB of a class), to the heap.
 //! - **Both directions of a flow.** A block made on the lane and dropped on a helper (the `Arc` of a closure given to
 //!   a pool) does not stay in the helper's list for ever: the helper's full list goes to the depot, and the lane's
 //!   empty one is filled from it, a batch at a time.
 //! - **Nothing is lost, nothing is read.** A block in a list is the heap's own block, whole; the heap does not know.
-//!   A thread keeps at most about 3 MiB in its lists (48 classes of 64 KiB); a switch turned off flushes the lane's
+//!   A thread keeps at most about 2 MiB in its lists; a switch turned off flushes the lane's
 //!   lists ([`Cached::flush_this_thread`]) and the rest wait for the next time the switch is on. A zeroed block from
 //!   a list is zeroed again before it is handed out.
 //!
@@ -41,7 +41,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Size classes.
-pub(crate) const CLASSES: usize = 48;
+pub(crate) const CLASSES: usize = 80;
 /// The biggest block the cache keeps.
 pub(crate) const MAX_SMALL: usize = 4096;
 /// The alignment of every block of a class (the heap's own on this platform).
@@ -51,16 +51,12 @@ const ALIGN: usize = 16;
 /// alone.
 pub(crate) const fn class_of(size: usize) -> Option<(usize, usize)> {
     let size = if size == 0 { 1 } else { size };
-    let (first, base, step) = if size <= 256 {
+    let (first, base, step) = if size <= 1024 {
         (0, 0, 16)
-    } else if size <= 512 {
-        (16, 256, 32)
-    } else if size <= 1024 {
-        (24, 512, 64)
     } else if size <= 2048 {
-        (32, 1024, 128)
+        (64, 1024, 128)
     } else if size <= MAX_SMALL {
-        (40, 2048, 256)
+        (72, 2048, 256)
     } else {
         return None;
     };
@@ -70,22 +66,18 @@ pub(crate) const fn class_of(size: usize) -> Option<(usize, usize)> {
 
 /// The size of the blocks of class `class`.
 pub(crate) const fn class_size(class: usize) -> usize {
-    if class < 16 {
+    if class < 64 {
         16 * (class + 1)
-    } else if class < 24 {
-        256 + 32 * (class - 15)
-    } else if class < 32 {
-        512 + 64 * (class - 23)
-    } else if class < 40 {
-        1024 + 128 * (class - 31)
+    } else if class < 72 {
+        1024 + 128 * (class - 63)
     } else {
-        2048 + 256 * (class - 39)
+        2048 + 256 * (class - 71)
     }
 }
 
-/// How many blocks of the class a thread keeps (at most 64 KiB of them).
+/// How many blocks of the class a thread keeps (at most 32 KiB of them, 64 blocks of the small ones).
 const fn limit(class: usize) -> u32 {
-    let n = 65536 / class_size(class);
+    let n = 32768 / class_size(class);
     if n < 8 {
         8
     } else if n > 64 {
@@ -537,6 +529,8 @@ mod tests {
                 made - size < 16 || (made - size) * 8 <= size,
                 "{size} in {made} wastes more than an eighth"
             );
+            // Up to a kilobyte the heap's own grain.
+            assert!(size > 1024 || made - size < 16, "{size} in {made}");
             // The class is the first one that holds the size.
             if class > 0 {
                 assert!(class_size(class - 1) < size, "{size}");
@@ -556,7 +550,7 @@ mod tests {
         let most: usize = (0..CLASSES)
             .map(|c| limit(c) as usize * class_size(c))
             .sum();
-        assert!(most <= 4 << 20, "{most}");
+        assert!(most <= (5 << 20) / 2, "{most}");
         for c in 0..CLASSES {
             assert!(batch(c) >= 4 && batch(c) < limit(c), "{c}");
             assert!(

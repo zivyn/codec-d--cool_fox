@@ -163,6 +163,7 @@ fn next_pressure(was: bool, physical: u64, commit: u64, (enter, leave): (u64, u6
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     crate::ram::ensure_started();
+    start_hog();
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
@@ -187,6 +188,61 @@ pub(crate) fn refresh() {
             tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
         }
     }
+}
+
+/// `VICTORY_PRESSURE_HOG=<free MiB>,<start s>,<hold s>`, for the pilot: from `start` seconds after the first sweep this
+/// process commits and touches memory, 256 MiB at a time, until the PC's free physical memory is at most `free` MiB
+/// (and never past 2 GiB of commit left), holds it for `hold` seconds and gives it all back. The pressure state is
+/// entered while it holds and must be left, with the frame back at its own, a few seconds after it is given back
+/// (`tasks\press1.md`).
+fn parse_hog(text: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = text.split(',').map(|p| p.trim().parse::<u64>().ok());
+    let (free, start, hold) = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some((free, start, hold))
+}
+
+/// Whether the hog takes another block: the free memory is over its aim, the commit left over the floor it keeps and the
+/// hog under its limit.
+fn hog_wants_more(free: u64, commit_left: u64, aim: u64, held: u64) -> bool {
+    free > aim && commit_left > 2 * GIB + 256 * MIB && held < 24 * GIB
+}
+
+fn start_hog() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let Some((free, start, hold)) = std::env::var("VICTORY_PRESSURE_HOG").ok().and_then(|v| parse_hog(&v)) else {
+            return;
+        };
+        let _ = std::thread::Builder::new().name("victory-hog".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(start));
+            let mut blocks: Vec<usize> = Vec::new();
+            let step = 256 * MIB;
+            while let Some(status) = memory_status() {
+                if !hog_wants_more(status.ullAvailPhys, status.ullAvailPageFile, free * MIB, blocks.len() as u64 * step) {
+                    break;
+                }
+                // SAFETY: memory of ours, touched below and released at the end.
+                let at = unsafe { VirtualAlloc(std::ptr::null(), step as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+                if at == 0 {
+                    break;
+                }
+                for page in (0..step as usize).step_by(4096) {
+                    // SAFETY: inside the block.
+                    unsafe { ((at + page) as *mut u8).write_volatile(1) };
+                }
+                blocks.push(at);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            tracing::warn!(held_mib = blocks.len() as u64 * 256, hold_s = hold, aim_free_mib = free, "VICTORY_PRESSURE_HOG: holding memory on purpose");
+            std::thread::sleep(std::time::Duration::from_secs(hold));
+            for at in &blocks {
+                // SAFETY: the blocks made above.
+                unsafe { VirtualFree(*at as *mut _, 0, MEM_RELEASE) };
+            }
+            tracing::warn!(released_mib = blocks.len() as u64 * 256, "VICTORY_PRESSURE_HOG: memory given back");
+        });
+    });
 }
 
 pub(crate) fn headroom() -> Option<u64> {
@@ -291,6 +347,79 @@ mod tests {
             state = next_pressure(state, free, 13 * GIB, old);
         }
         assert!(state);
+    }
+
+    /// One sample a second of a pressure event, as TITLE4-A1 (14:28:59, 40 GiB PC: 1,596 MiB free, 7,450 MiB of commit
+    /// left, cleared 5 s later) and VR2-0b-1 (4 events, the first at 1,928 MiB free and 4,497 MiB of commit left) saw it:
+    /// the state is entered by the physical bound while the commit is above its own, it is left at the first sample over
+    /// both leaving bounds, and everything the state held back is back at that sample (the prefetch limit and the
+    /// spare blocks): nothing here is kept for later.
+    #[test]
+    fn a_pressure_event_ends_at_the_first_sample_over_both_leaving_bounds_and_the_admission_is_whole_again() {
+        let bounds = physical_bounds(40 * GIB, false);
+        // (free physical MiB, commit left MiB) per second.
+        let samples: [(u64, u64); 14] = [
+            (7_500, 13_500),
+            (4_700, 10_500),
+            (2_033, 8_293),
+            (1_596, 7_450),
+            (1_491, 7_582),
+            (2_900, 9_000),
+            (3_369, 10_251),
+            (7_000, 13_000),
+            (1_581, 7_707),
+            (3_000, 8_000),
+            (3_072, 6_143),
+            (3_072, 6_144),
+            (7_000, 13_000),
+            (7_000, 13_000),
+        ];
+        let mut state = false;
+        let mut states = Vec::new();
+        for (free, commit) in samples {
+            state = next_pressure(state, free * MIB, commit * MIB, bounds);
+            states.push(state);
+            // The admission follows the state and nothing else.
+            let limit = prefetch_limit(512 << 20, state, false, true, 0);
+            assert_eq!(limit, if state { 64 << 20 } else { 512 << 20 });
+        }
+        assert_eq!(
+            states,
+            // 2,033 MiB is under 2 GiB: entered; 3,369 left; 1,581 entered again; 3,000 is under 3 GiB: stays; 3,072 MiB
+            // free with 6,143 MiB of commit is under 6 GiB: stays; 6,144: left.
+            [false, false, true, true, true, true, false, false, true, true, true, false, false, false]
+        );
+        // From the sample that clears the memory to the sample that ends the state: at most one second.
+        let began = states.iter().position(|&s| s).expect("entered");
+        let cleared = began + samples[began..].iter().position(|&(f, c)| f >= 3_072 && c >= 6_144).expect("cleared");
+        assert_eq!(states[cleared..].iter().position(|&s| !s), Some(0));
+    }
+
+    /// The PC runs near its commit limit in the dayroom (the title at 22 GB private, 7.5 GB of commit left with 7 GB of
+    /// memory free): that alone is not pressure, a fall of 3.5 GB of commit is, and it is left at 6 GiB, which the
+    /// steady state is above.
+    #[test]
+    fn a_pc_near_its_commit_limit_is_not_under_pressure_until_the_commit_falls_to_four_gib() {
+        let bounds = physical_bounds(40 * GIB, false);
+        assert!(!next_pressure(false, 7 * GIB, 7_500 * MIB, bounds));
+        assert!(!next_pressure(false, 7 * GIB, 4 * GIB + MIB, bounds));
+        assert!(next_pressure(false, 7 * GIB, 4 * GIB, bounds));
+        assert!(next_pressure(true, 7 * GIB, 6 * GIB - MIB, bounds));
+        assert!(!next_pressure(true, 7 * GIB, 7_500 * MIB, bounds));
+    }
+
+    #[test]
+    fn the_pilots_memory_hog_reads_its_text_and_stops_at_its_aim_and_its_floor() {
+        assert_eq!(parse_hog("1500,60,30"), Some((1500, 60, 30)));
+        assert_eq!(parse_hog(" 1500 , 60 , 30 "), Some((1500, 60, 30)));
+        for bad in ["", "1500", "1500,60", "1500,60,30,1", "a,b,c", "1500,60,-1"] {
+            assert_eq!(parse_hog(bad), None, "{bad}");
+        }
+        assert!(hog_wants_more(8 * GIB, 13 * GIB, 1500 * MIB, 0));
+        assert!(!hog_wants_more(1500 * MIB, 13 * GIB, 1500 * MIB, 6 * GIB));
+        // Never past the commit floor, nor the limit.
+        assert!(!hog_wants_more(8 * GIB, 2 * GIB + 256 * MIB, 1500 * MIB, GIB));
+        assert!(!hog_wants_more(30 * GIB, 60 * GIB, 1500 * MIB, 24 * GIB));
     }
 
     #[test]

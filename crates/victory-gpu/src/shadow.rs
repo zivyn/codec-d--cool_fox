@@ -31,6 +31,7 @@ mod overlap;
 mod own;
 pub(crate) mod patch;
 mod promote;
+mod rearm;
 mod small;
 mod snap;
 pub(crate) mod zero;
@@ -74,6 +75,8 @@ pub(crate) struct Shadow {
     pending_n: std::sync::atomic::AtomicUsize,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// When a copy marked "no" is asked about again ([`rearm`]).
+    rearm: rearm::Rearm,
     /// Ranges a look found nothing new in, and still holds
     /// ([`Shadow::nothing_new`]).
     settled: Settled,
@@ -3638,6 +3641,84 @@ mod landing_tests {
 }
 
 #[cfg(test)]
+mod rearm_tests {
+    use super::{NOT_WATCHED, PAGE, Shadow};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, ResetWriteWatch, VirtualAlloc, VirtualFree};
+
+    /// A copy marked not watched is asked about again, and when the watch answers it forgets what it took before: a
+    /// page the title wrote while the copy was marked, which no journal holds, is taken at the first refresh after, and
+    /// the copy goes on by what the watch says (a write after it is seen, and not the whole range is taken).
+    #[test]
+    fn a_copy_marked_not_watched_is_watched_again_and_loses_no_write_made_meanwhile() {
+        let _one = super::narrow_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(crate::safecopy::on());
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const N: usize = 8;
+        // SAFETY: memory of ours, released at the end.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), N * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let write = |page: usize, byte: u8| {
+            // SAFETY: inside the allocation.
+            unsafe { ((at + page * PAGE + 5) as *mut u8).write_volatile(byte) }
+        };
+        let mut side = vec![0u8; N * PAGE];
+        let copy = Shadow::unbacked(at as u64, side.as_mut_ptr(), (N * PAGE) as u64, false);
+        // Taken once, by the watch.
+        write(2, 5);
+        copy.update(at, N * PAGE);
+        assert!(!copy.unwatched());
+        assert_eq!(side[2 * PAGE + 5], 5);
+        // The asking has no answer for a while (marked as an asking that failed marks it): whole copies, no probe yet.
+        copy.watched.store(NOT_WATCHED, std::sync::atomic::Ordering::Relaxed);
+        copy.rearm.mark(crate::host::coarse_ms());
+        assert!(copy.unwatched());
+        let whole = copy.update(at, N * PAGE);
+        assert_eq!(whole, N * PAGE, "a marked copy is taken whole");
+        assert!(copy.unwatched(), "and is not asked about before its wait is over");
+        // The title writes page 2 and no journal holds it (the kernel's bits are reset, as a lost asking would).
+        write(2, 6);
+        // SAFETY: the allocation.
+        assert_eq!(unsafe { ResetWriteWatch(at as *const _, N * PAGE) }, 0);
+        // The wait is over, and the watch answers.
+        copy.rearm.due_now();
+        copy.update(at, N * PAGE);
+        assert!(!copy.unwatched(), "the mark comes off when the asking has an answer");
+        assert_eq!(side[2 * PAGE + 5], 6, "a write made while the copy was marked is taken");
+        // From here on by what the watch says: one page written, one page taken.
+        write(4, 8);
+        let taken = copy.update(at, N * PAGE);
+        assert_eq!(side[4 * PAGE + 5], 8);
+        assert!(taken <= 2 * PAGE, "{taken} bytes taken after one write");
+        // SAFETY: ours.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Memory the watch never answers for stays marked, and is asked about again only after the waits (1, 2, 4.. s), not
+    /// at every refresh.
+    #[test]
+    fn memory_that_is_never_watched_stays_marked_and_is_not_asked_about_at_every_refresh() {
+        let _one = super::narrow_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        const N: usize = 4;
+        // SAFETY: memory of ours, released at the end (no write watch).
+        let at = unsafe { VirtualAlloc(std::ptr::null(), N * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let mut side = vec![0u8; N * PAGE];
+        let copy = Shadow::unbacked(at as u64, side.as_mut_ptr(), (N * PAGE) as u64, false);
+        for _ in 0..3 {
+            assert_eq!(copy.update(at, N * PAGE), N * PAGE);
+            assert!(copy.unwatched());
+        }
+        // The wait is over: asked, no answer, marked again with a longer wait.
+        copy.rearm.due_now();
+        assert_eq!(copy.update(at, N * PAGE), N * PAGE);
+        assert!(copy.unwatched());
+        assert!(!copy.rearm.due(crate::host::coarse_ms()));
+        // SAFETY: ours.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
 mod narrow_tests {
     use super::{PAGE, Shadow};
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
@@ -4875,6 +4956,7 @@ impl Shadow {
             whole: AtomicU64::new(0),
             pending_n: std::sync::atomic::AtomicUsize::new(0),
             watched: AtomicU8::new(0),
+            rearm: rearm::Rearm::default(),
             settled: Settled::default(),
             quiet: Mutex::default(),
             gpu_only: Default::default(),
@@ -6063,6 +6145,30 @@ impl Shadow {
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
 
+    /// The write watch answers again for a copy that was marked not watched: what it took before is forgotten, every
+    /// range is taken whole once more at its next refresh, and the mark comes off ([`rearm`]).
+    fn rearm_now(&self) {
+        {
+            // (Under `copied`'s lock, which `ranged` is locked inside of: a refresh that holds it finishes first.)
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            rearm::forget_taken(&mut copied);
+            *self.ranged.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+            self.whole.store(0, Ordering::Release);
+        }
+        self.settled.void();
+        *self.quiet.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.watched.store(0, Ordering::Relaxed);
+        let now = crate::host::coarse_ms();
+        self.rearm.rearmed(now);
+        if self.len >= (1 << 20) {
+            tracing::info!(
+                start = format_args!("{:#x}", self.start),
+                len = self.len,
+                "a copy of title memory is write-watched again: its ranges are taken whole once and then by what the watch says"
+            );
+        }
+    }
+
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
@@ -6071,10 +6177,19 @@ impl Shadow {
         if buffer_listed(&BUFFER_WHOLE, self.start, self.len) {
             return self.copy(from, to);
         }
-        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+        // A copy marked not watched is asked about again once in a while ([`rearm`]): an asking has no answer for reasons
+        // that pass as well as for memory that is never watched.
+        let probing = self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+            && self.place.is_none()
+            && rearm::on()
+            && self.rearm.due(crate::host::coarse_ms());
+        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED || probing {
             // (Read once: the switch may change while the title runs.)
             let mode = crate::pagedrive::mode();
             if let Some((now, written)) = crate::watch::writes_with(from, to, true, mode != 2) {
+                if probing {
+                    self.rearm_now();
+                }
                 // Driven: the pages are the ledger's, not a walk of the journal's entries in the range.
                 let written = if mode == 2 { crate::pagedrive::written(&self.ledger, from, to) } else { written };
                 // (A range whose blocks rest after a write has no guard now.)
@@ -6090,7 +6205,18 @@ impl Shadow {
                 }
                 return copied;
             }
-            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            let before = self.watched.swap(NOT_WATCHED, Ordering::Relaxed);
+            if self.place.is_none() {
+                let wait = self.rearm.mark(crate::host::coarse_ms());
+                if before != NOT_WATCHED && self.len >= (1 << 20) {
+                    tracing::warn!(
+                        start = format_args!("{:#x}", self.start),
+                        len = self.len,
+                        retry_ms = wait,
+                        "a copy of title memory has no answer from the write watch: its ranges are taken whole until it has one"
+                    );
+                }
+            }
         }
         if self.quiet_skip(from, to) {
             return 0;

@@ -226,6 +226,7 @@ switch is read.
 | `VICTORY_LAND_ECHO` | on (=0 turns off) | no | Compares pages 4 KiB at a time and sends up only those that differ from what landed. |
 | `VICTORY_LAND_OWN` | off | yes | Leaves the pieces of shader-written copies that nothing but the title's CPU can read on the card: guarded, landed only when something reads or writes them (integ card propagation, perf/card-propagate). |
 | `VICTORY_LAND_OWN_UNTAKEN` | off | yes | With VICTORY_LAND_OWN, also keeps pieces that other copies lie over when none of those copies ever took their bytes. |
+| `VICTORY_LAND_PATCH` | off | yes | The landing threads take landed pages into the other copies over them (`=2` counts only). |
 | `VICTORY_LAND_TAIL_THREADS` | off | yes | Threads for the tail of a landing; 0 uses the ordinary landing threads (max 16). |
 | `VICTORY_LANE_ALLOC` | off | yes | (perf/lane7) A thread cache in front of the process heap for the lane and its helper threads: a block under 4 KiB that one lets go of is the next of its size it asks for (the heap was 10 % of the lane's CPU). Blocks of every thread are made in the size of their class whether it is on or not. |
 | `VICTORY_LANE_CORE` | off | yes | Pins the lane thread to one logical processor of one core and moves others off it. |
@@ -659,6 +660,7 @@ translation of shaders.
 | `VICTORY_LAND_OWN_FORCED` | 8 | number |  |  |  | How many landings of a copy's kept pieces our own readers may force before the copy lands eagerly for good. |
 | `VICTORY_LAND_OWN_MB` | 384 | number |  |  |  | Megabytes of kept pieces' bytes; over it, pieces land as before. |
 | `VICTORY_LAND_OWN_UNTAKEN` | off | flag |  | live |  | With VICTORY_LAND_OWN, also keeps pieces that other copies lie over when none of those copies ever took their bytes. |
+| `VICTORY_LAND_PATCH` | off | 1, 2 |  | live |  | The thread that landed pages beside the guards takes them into the other copies over them (copies shaders never write, seen to take landed pages), while the pages are in the cache, and stamps them; `=2` only counts. |
 | `VICTORY_LAND_QUIET` | off | flag |  |  |  | Leaves large copies out of landings. |
 | `VICTORY_LAND_QUIET_MIN_KB` | 1024 | number |  |  |  | Smallest copy in KiB that quiet landing leaves out. |
 | `VICTORY_LAND_SKIP` | off | flag |  |  |  | Skips landing blocks the guest already had (counted either way). |

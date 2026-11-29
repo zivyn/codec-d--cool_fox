@@ -28,12 +28,13 @@ mod current;
 use current::Current;
 mod overlap;
 mod own;
+pub(crate) mod patch;
 mod promote;
 mod snap;
 pub(crate) mod zero;
 #[cfg(test)]
 mod refresh1_tests;
-pub(crate) use overlap::{OverlapIndex, overlap_index};
+pub(crate) use overlap::{OverlapIndex, overlap_index, overlap_index_if};
 pub(crate) use promote::heat_pass;
 pub(crate) use own::{CLASSES, OwnClass};
 
@@ -164,6 +165,10 @@ pub(crate) struct Shadow {
     /// A pass of the heat thread replaced this copy in the tables: no list recorded from now on binds it. A write declared
     /// to it then is a coherence incident ([`crate::heat::incident`]).
     superseded: std::sync::atomic::AtomicBool,
+    /// With `VICTORY_LAND_PATCH` ([`patch`]): whether a refresh of this copy ever took pages a landing wrote (0: never),
+    /// and the frame (plus one) a refresh was last asked about it.
+    landed_taken: AtomicU64,
+    looked: AtomicU64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4785,6 +4790,8 @@ impl Shadow {
             heat: crate::heat::Cell::new(),
             promoted: false,
             superseded: std::sync::atomic::AtomicBool::new(false),
+            landed_taken: AtomicU64::new(0),
+            looked: AtomicU64::new(0),
         }
     }
 
@@ -5655,6 +5662,7 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        self.looked.store(crate::frame::current() + 1, Ordering::Relaxed);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5708,6 +5716,7 @@ impl Shadow {
         if self.place.is_some() {
             return true;
         }
+        self.looked.store(crate::frame::current() + 1, Ordering::Relaxed);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -6452,6 +6461,9 @@ impl Shadow {
             if n > 0 {
                 counted.fetch_add(n, Ordering::Relaxed);
             }
+        }
+        if cause[1] > 0 {
+            self.learn_landed();
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);

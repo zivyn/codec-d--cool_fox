@@ -338,6 +338,61 @@ fn a_title_copy_flushes_only_the_refreshes_of_its_pages() {
     assert!(copies_done > 0 && left_pending > 0, "{copies_done} copies, {left_pending} refreshes left pending");
 }
 
+/// What a landing's patch does, in order ([`crate::shadow::patch`]): the copies over the block that were current for it
+/// and were seen to take landed pages take the landed pages and are stamped with the note's number, so that their next
+/// refresh reads nothing; a copy that was not seen to is left as it was; and a write of the title's after the note is
+/// above the stamps and is taken as any other.
+#[test]
+fn a_landing_patches_the_copies_current_for_its_block_and_leaves_the_others() {
+    use crate::land::{BLOCK, Notes, piece};
+    assert!(crate::safecopy::on());
+    const LEN: usize = 4 * PAGE;
+    let region = title(LEN, true);
+    let make = |from: usize, len: usize| {
+        let data = memory(len);
+        (Shadow::unbacked((region + from) as u64, data, len as u64, false), region + from, len, data as usize)
+    };
+    let copies = [make(0, LEN), make(PAGE / 2, 2 * PAGE + 100), make(0, LEN)];
+    copies.iter().for_each(|c| crate::shadow::patch::register(&c.0));
+    let ranges: Vec<_> = copies.iter().map(|c| (c.0.clone(), c.1, c.2)).collect();
+    submission(&ranges, 1);
+    copies[0].0.learn_now();
+    copies[1].0.learn_now();
+    let block = (region + PAGE) / BLOCK;
+    // SAFETY (all blocks): the test's own memory.
+    let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+    let same = |c: &(Arc<Shadow>, usize, usize, usize), from: usize, len: usize| bytes(c.3 + from - c.1, len) == bytes(from, len);
+    // The card holds new dwords in the third 4 KiB page of the second block; the landing puts them in beside the guards.
+    let mut held = vec![0u8; BLOCK];
+    let mut now = held.clone();
+    for i in (2 * 1024 + 3..3 * 1024).step_by(4) {
+        now[i * 4..i * 4 + 4].copy_from_slice(&(0x1000 + i as u32).to_le_bytes());
+    }
+    let mut notes = Notes::default();
+    unsafe { piece(region + PAGE, now.as_ptr(), held.as_mut_ptr(), &[(0, BLOCK)], true, &mut notes, std::ptr::null()) };
+    notes.flush_with(true, 1);
+    let (_, written) = crate::watch::writes(region, region + LEN, true).expect("a view");
+    let write = written.iter().find(|w| w.0 == block).map_or(0, |w| w.1);
+    assert!(write > 0, "the landing was noted ({written:?})");
+    assert!(bytes(region + PAGE + 2 * 4096, 4096) == &now[2 * 4096..3 * 4096], "the landing put the bytes in");
+    assert!(same(&copies[0], region + PAGE, PAGE), "the copy over all of it holds the block");
+    assert!(same(&copies[1], region + PAGE, PAGE), "the copy over the middle holds the block");
+    assert!(copies[0].0.stamp_of(block) >= write && copies[1].0.stamp_of(block) >= write, "stamped with the note: {write}");
+    assert!(copies[2].0.stamp_of(block) < write, "a copy that was not seen to take landed pages is left for its refresh");
+    assert!(!same(&copies[2], region + PAGE, PAGE), "and does not hold the bytes");
+    // The title writes a dword after the note: above the stamps, taken as any write.
+    // SAFETY: a dword of the view.
+    unsafe { ((region + PAGE + 12) as *mut u32).write_volatile(0xFEED) };
+    let (_, written) = crate::watch::writes(region, region + LEN, true).expect("a view");
+    let after = written.iter().find(|w| w.0 == block).map_or(0, |w| w.1);
+    assert!(after > copies[0].0.stamp_of(block), "the title's write is above the stamp ({after} against {})", copies[0].0.stamp_of(block));
+    submission(&ranges, 1);
+    for (i, c) in copies.iter().enumerate() {
+        assert!(same(c, c.1, c.2), "copy {i} holds title memory after one more refresh");
+    }
+    assert_eq!(bytes(region + PAGE + 12, 4), 0xFEEDu32.to_le_bytes());
+}
+
 /// A copy in the card's memory, with the card's side and the sends to it
 /// played by the test.
 struct Carded {
@@ -401,6 +456,19 @@ impl Carded {
 /// `VICTORY_TEST_ROUNDS`, if what is landed is noted before it is in.)
 #[test]
 fn landings_title_writes_and_light_refreshes_at_once() {
+    at_once(false);
+}
+
+/// The same with the thread that lands also taking the landed pages into the copies shaders never write
+/// (`VICTORY_LAND_PATCH=1`, [`crate::shadow::patch`]): three of them over the memory, two more than the other test
+/// has, which a refresh takes the pages into as well. Their bytes at the end are title memory's, and the landing
+/// threads did patch.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once() {
+    at_once(true);
+}
+
+fn at_once(patch: bool) {
     use super::merge_under_try_first;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     assert!(crate::safecopy::on());
@@ -409,11 +477,16 @@ fn landings_title_writes_and_light_refreshes_at_once() {
     let region = title(LEN, true);
     let dword = |at: usize| unsafe { &*((region + at) as *const AtomicU32) };
     let carded = [Carded::new(region, LEN, 3), Carded::new(region + 4 * PAGE + 1000, LEN - 6 * PAGE - 4, 5)];
-    let plain = {
-        let (start, len) = (region + 700, LEN - 9000);
-        let data = memory(len);
-        (Shadow::unbacked(start as u64, data, len as u64, false), start, len, data as usize)
-    };
+    let plains: Vec<(Arc<Shadow>, usize, usize, usize)> = [(700, LEN - 9000), (3 * PAGE + 17, LEN / 2), (PAGE / 2, 6 * PAGE + 3)]
+        .into_iter()
+        .map(|(from, len)| {
+            let (start, len) = (region + from, len);
+            let data = memory(len);
+            (Shadow::unbacked(start as u64, data, len as u64, false), start, len, data as usize)
+        })
+        .collect();
+    plains.iter().for_each(|p| crate::shadow::patch::register(&p.0));
+    let patched_before = crate::shadow::patch::COUNT[crate::shadow::patch::PATCHED].load(Ordering::Relaxed);
     // What was last written so, by offset.
     let mut undeclared = std::collections::HashMap::new();
     let exact = std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0");
@@ -475,7 +548,7 @@ fn landings_title_writes_and_light_refreshes_at_once() {
                         let mut notes = crate::land::Notes::default();
                         // SAFETY: the bytes of `now`; each piece once.
                         unsafe { c.shadow.land_card(parts[i], after, &mut notes) };
-                        notes.flush();
+                        notes.flush_with(true, u8::from(patch));
                     });
                     for &(from, to) in &ranges {
                         for at in (from..to).filter(|at| (c.start - region + at) % 32 == 4 * c.class) {
@@ -509,7 +582,7 @@ fn landings_title_writes_and_light_refreshes_at_once() {
             }
             let mut ranges = Vec::new();
             for (shadow, start, len) in
-                carded.iter().map(|c| (&c.shadow, c.start, c.len)).chain([(&plain.0, plain.1, plain.2)])
+                carded.iter().map(|c| (&c.shadow, c.start, c.len)).chain(plains.iter().map(|p| (&p.0, p.1, p.2)))
             {
                 // All of it, or a part; often the same part.
                 let (from, n) = match random.below(3) {
@@ -528,6 +601,10 @@ fn landings_title_writes_and_light_refreshes_at_once() {
         };
         let mut value = 1u32;
         for round in 0..rounds {
+            if patch {
+                // (What a refresh that took landed pages teaches a copy, as often as the test's rounds need.)
+                plains.iter().for_each(|p| p.0.learn_now());
+            }
             check(round, &mut random, false);
             if exact {
                 let c = &carded[0];
@@ -596,10 +673,19 @@ fn landings_title_writes_and_light_refreshes_at_once() {
                 }
                 assert_eq!(first(&side, there), None, "round {round}: a card copy's card side (class {})", c.class);
             }
-            assert_eq!(first(bytes(plain.3, plain.2), bytes(plain.1, plain.2)), None, "round {round}: the other copy");
+            for (i, plain) in plains.iter().enumerate() {
+                assert_eq!(first(bytes(plain.3, plain.2), bytes(plain.1, plain.2)), None, "round {round}: the other copy {i}");
+            }
         }
         drop(fly);
     });
+    if patch {
+        use crate::shadow::patch::{COUNT, OVER, PATCHED};
+        let (over, patched) = (COUNT[OVER].load(Ordering::Relaxed), COUNT[PATCHED].load(Ordering::Relaxed));
+        eprintln!("patch: {over} copies over landed blocks, {} patched", patched - patched_before.min(patched));
+        assert!(over > 0, "the landing threads never looked for a copy to patch");
+        assert!(patched > patched_before, "no landing thread ever took pages into a copy ({over} looked at, {patched} patched in all)");
+    }
 }
 
 /// A copy in the card's memory with shaders writing all of it, and a title that writes one dword of it between two

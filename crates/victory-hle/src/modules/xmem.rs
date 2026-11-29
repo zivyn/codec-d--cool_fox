@@ -3363,6 +3363,10 @@ mod tests {
         pool: usize,
         heap: usize,
         shows: Vec<Option<usize>>,
+        /// Addresses no call has touched: still part of the one placeholder the title reserved. A run of several pages is
+        /// mapped only over those (as the title does: a view over placeholders of single pages, left by earlier
+        /// unmapping, is one the host refuses and the title never asks for).
+        virgin: Vec<bool>,
     }
 
     impl World {
@@ -3376,7 +3380,7 @@ mod tests {
             assert!(pool != 0 && heap != 0);
             assert_eq!(XMemMapPhysicalPages(pool as *mut c_void, WORLD_POOL, pages.as_ptr()), pool as *mut c_void);
             let first = page_table().pages.get(&pages[0]).expect("known page").index;
-            World { pages, first, pool, heap, shows: vec![None; WORLD_HEAP] }
+            World { pages, first, pool, heap, shows: vec![None; WORLD_HEAP], virgin: vec![true; WORLD_HEAP] }
         }
 
         /// One call, chosen by `rng`, and what it does to `shows`.
@@ -3387,8 +3391,11 @@ mod tests {
             match rng.below(7) {
                 // The title maps a few pages at addresses one after the other: a run of the pool, or any.
                 0 | 1 => {
-                    let n = 1 + rng.below(4);
+                    let mut n = 1 + rng.below(4);
                     let a = rng.below(WORLD_HEAP - n + 1);
+                    if !self.virgin[a..a + n].iter().all(|&v| v) {
+                        n = 1;
+                    }
                     let sel: Vec<usize> = if rng.below(2) == 0 {
                         let s = rng.below(WORLD_POOL - n + 1);
                         (s..s + n).collect()
@@ -3400,6 +3407,7 @@ mod tests {
                     for (i, &k) in sel.iter().enumerate() {
                         self.shows[a + i] = Some(k);
                     }
+                    self.virgin[a..a + n].fill(false);
                 }
                 // Unmaps some.
                 2 => {
@@ -3407,6 +3415,7 @@ mod tests {
                     let a = rng.below(WORLD_HEAP - n + 1);
                     assert_eq!(XMemMapPhysicalPages(ptr(at(a)), n, std::ptr::null()), ptr(at(a)));
                     self.shows[a..a + n].fill(None);
+                    self.virgin[a..a + n].fill(false);
                 }
                 // A scatter: a page at each of a few addresses, 0 to unmap.
                 3 => {
@@ -3424,6 +3433,7 @@ mod tests {
                     assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), n, numbers.as_ptr()), 1);
                     for (&k, w) in spots.iter().zip(&which) {
                         self.shows[k] = *w;
+                        self.virgin[k] = false;
                     }
                 }
                 // The GPU's page mappings: what a run of the pool shows, at a run of the heap, or nothing.
@@ -3435,12 +3445,14 @@ mod tests {
                         if rng.below(4) == 0 {
                             ranges.push((at(a) as u64, 0, (m * PAGE) as u64));
                             self.shows[a..a + m].fill(None);
+                            self.virgin[a..a + m].fill(false);
                         } else {
                             let k = rng.below(WORLD_POOL - m + 1);
                             ranges.push((at(a) as u64, (pool + k * PAGE) as u64, (m * PAGE) as u64));
                             for i in 0..m {
                                 self.shows[a + i] = Some(k + i);
                             }
+                            self.virgin[a..a + m].fill(false);
                         }
                     }
                     assert!(map_aliases(&ranges), "{ranges:x?}");
@@ -3454,6 +3466,7 @@ mod tests {
                     for i in 0..m {
                         self.shows[a + i] = Some(k + i);
                     }
+                    self.virgin[a..a + m].fill(false);
                 }
             }
         }

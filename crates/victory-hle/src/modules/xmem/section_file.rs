@@ -202,9 +202,17 @@ mod tests {
         );
     }
 
-    /// The commit the PC has charged, in bytes.
+    /// The commit the PC has charged, in bytes: the median of five looks, so that a burst of the runner's own does not
+    /// move it.
     fn committed() -> u64 {
-        victory_gpu::commit::system().0
+        let mut looks: Vec<u64> = (0..5)
+            .map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                victory_gpu::commit::system().0
+            })
+            .collect();
+        looks.sort_unstable();
+        looks[2]
     }
 
     const MB: u64 = 1 << 20;
@@ -219,88 +227,34 @@ mod tests {
         dir
     }
 
-    /// Runs `body` (the test `name` of this module) alone in a process of its own, as `xmem::tests::alone` does for
-    /// the tests that need the process to themselves: here the PC's commit is measured, and the tests of the suite
-    /// that run beside this one allocate.
-    fn alone(name: &str, body: fn()) {
-        use std::io::Read;
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-        const KEY: &str = "VICTORY_TEST_ALONE_SECTION_FILE";
-        if std::env::var_os(KEY).is_some_and(|v| v == name) {
-            return body();
-        }
-        let path = module_path!()
-            .split_once("::")
-            .map_or(module_path!(), |(_, rest)| rest);
-        let mut child = Command::new(std::env::current_exe().expect("the test program's path"))
-            .args([
-                format!("{path}::{name}").as_str(),
-                "--exact",
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .env(KEY, name)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the test program starts again");
-        fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_end(&mut bytes);
-                }
-                String::from_utf8_lossy(&bytes).into_owned()
-            })
-        }
-        let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
-        let limit = Instant::now() + Duration::from_secs(300);
-        let status = loop {
-            match child.try_wait().expect("the test program is waited for") {
-                Some(status) => break Some(status),
-                None if Instant::now() > limit => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                None => std::thread::sleep(Duration::from_millis(20)),
-            }
-        };
-        let (out, err) = (
-            out.join().unwrap_or_default(),
-            err.join().unwrap_or_default(),
-        );
-        let passed = status.is_some_and(|s| s.success()) && out.contains("1 passed");
-        let how = if status.is_none() {
-            String::from("killed after 300 s")
-        } else {
-            format!("{status:?}")
-        };
-        assert!(passed, "{name} alone: {how}\n{out}\n{err}");
-    }
-
     /// The pattern of a page of a title buffer.
     fn fill(page: usize, k: usize) -> u8 {
         (page.wrapping_mul(31) ^ k.wrapping_mul(7) ^ 0x5a) as u8
     }
 
-    /// What a title does with its pool, in small: a section of `total` pages, its pages mapped over a reservation in
-    /// runs scattered all through it (a quarter of the pages in all), each written through the view, read back through a
-    /// second address of the same pages (the GPU's page mappings) and through a view of our own, unmapped and mapped
-    /// again at another address. Returns what the PC's commit rose by when the section was made and when the pages
-    /// were mapped and written, in bytes, and the pages touched.
-    fn pattern(backing: Backing<'_>, total: usize) -> (u64, u64, usize) {
-        let before = committed();
+    /// What a title does with its pool, in small: a section of `total` pages (a multiple of 16), its pages mapped over a
+    /// reservation in runs of four, one in every sixteen (a quarter of the pool), each written through the view, read
+    /// back through a second address of the same pages (the GPU's page mappings) and through a view of our own, unmapped
+    /// and mapped again at another address, written beside the view (DirectStorage's way) and read through it. When the
+    /// pages go the section must close. Returns what `measure` said (the PC's commit, if it is asked for) after the
+    /// section was made and after the pages were mapped and written, and the pages touched.
+    fn pattern(backing: Backing<'_>, total: usize, measure: fn() -> u64) -> (u64, u64, usize) {
+        let before = measure();
         let first =
             section_mb::allocate_physical_with(total, usize::MAX, backing).expect("a section");
         let pages: Vec<usize> = (0..total).map(|k| first + k * FRAMES).collect();
-        let made = committed().saturating_sub(before);
-        let kind = {
+        let made = measure().saturating_sub(before);
+        let (weak, kind) = {
             let table = page_table();
-            table.pages[&pages[0]].section.kind()
+            let section = &table.pages[&pages[0]].section;
+            (Arc::downgrade(section), section.kind())
         };
+        let want = match backing {
+            Backing::Reserved => victory_gpu::commit::RESERVED,
+            Backing::Whole => victory_gpu::commit::WHOLE,
+            Backing::File(_) => victory_gpu::commit::FILE,
+        };
+        assert_eq!(kind, want, "the section is made as asked");
 
         let at = XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -317,7 +271,6 @@ mod tests {
             PAGE_READWRITE,
         );
         assert!(!at.is_null() && !alias.is_null());
-        // Runs of 4 pages every 16: a quarter of the pool.
         let runs: Vec<usize> = (0..total / 16).map(|r| r * 16).collect();
         let touched = runs.len() * 4;
         for &run in &runs {
@@ -336,9 +289,9 @@ mod tests {
                 }
             }
         }
-        let after = committed().saturating_sub(before);
+        let after = measure().saturating_sub(before);
         // The same pages at another address: what was written is there.
-        for &run in runs.iter().step_by(37) {
+        for &run in runs.iter().step_by(7) {
             let to = alias.wrapping_byte_add(run * PAGE);
             assert_eq!(XMemMapPhysicalPages(to, 4, pages[run..].as_ptr()), to);
             for k in 0..4 {
@@ -354,7 +307,7 @@ mod tests {
                 }
             }
         }
-        // Written beside the title's mapping (DirectStorage's way), then read through the title's view.
+        // Written beside the title's mapping, then read through the title's view.
         let direct = runs[runs.len() / 2] + 1;
         assert!(write_physical(&pages[direct..direct + 1], 5, &[0xc3, 0x3c]));
         // SAFETY: mapped above.
@@ -362,258 +315,218 @@ mod tests {
             let page = at.cast::<u8>().add(direct * PAGE);
             assert_eq!((page.add(5).read(), page.add(6).read()), (0xc3, 0x3c));
         }
-        // Unmapped, nothing is lost: another address shows the same bytes.
-        let moved = alias.wrapping_byte_add(runs[3] * PAGE);
+        // Unmapped, nothing is lost: another address shows the same bytes (a run the alias did not map above).
+        let one = runs
+            .iter()
+            .position(|r| r % (7 * 16) != 0 && *r != direct - 1)
+            .expect("a run");
+        let from = at.wrapping_byte_add(runs[one] * PAGE);
+        let moved = alias.wrapping_byte_add(runs[one] * PAGE);
+        assert_eq!(XMemMapPhysicalPages(from, 4, std::ptr::null()), from);
         assert_eq!(
-            XMemMapPhysicalPages(at.wrapping_byte_add(runs[3] * PAGE), 4, std::ptr::null()),
-            at.wrapping_byte_add(runs[3] * PAGE)
-        );
-        assert_eq!(
-            XMemMapPhysicalPages(moved, 4, pages[runs[3]..].as_ptr()),
+            XMemMapPhysicalPages(moved, 4, pages[runs[one]..].as_ptr()),
             moved
         );
         // SAFETY: mapped read-write.
-        unsafe { assert_eq!(moved.cast::<u8>().read(), fill(runs[3], 1)) };
+        unsafe { assert_eq!(moved.cast::<u8>().read(), fill(runs[one], 1)) };
         // A page of the section not mapped anywhere, never written: zeros, as the title is promised.
-        let untouched = pages[5];
         {
-            let slice = page_table().pages[&untouched].clone();
-            assert!(
-                View::map(&slice, 1)
-                    .expect("a view")
-                    .bytes()
-                    .iter()
-                    .all(|&b| b == 0)
-            );
+            let slice = page_table().pages[&pages[5]].clone();
+            let mut view = View::map(&slice, 1).expect("a view");
+            assert!(view.bytes().iter().all(|&b| b == 0));
         }
 
         for p in [at, alias] {
             assert_eq!(XMemMapPhysicalPages(p, total, std::ptr::null()), p);
         }
         assert_eq!(XMemFreePhysicalPages(total, pages.as_ptr()), 1);
-        // Counted as asked, and gone when the pages went.
-        let counted = victory_gpu::commit::charged();
-        assert_eq!(
-            counted, 0,
-            "nothing of this section is charged any more (kind {kind})"
+        assert!(
+            weak.upgrade().is_none(),
+            "the section closed with its last page"
         );
         (made, after, touched)
     }
 
-    /// The commit the three kinds of section charge for the same pattern. In a process of its own (the PC's commit is
-    /// system-wide). The reserved section charges what the title touched (the pages its views show) and not its size;
-    /// the whole one its size; the one over a file nothing. A request of 2 GiB, a quarter of it touched.
+    /// Reserved, whole and over a file, the same mapping pattern: every byte is where it was put, in each, and the
+    /// files go with their sections.
     #[test]
-    fn a_section_over_a_file_is_charged_no_commit_and_holds_the_same_bytes() {
-        alone(
-            "a_section_over_a_file_is_charged_no_commit_and_holds_the_same_bytes",
-            || {
-                const TOTAL: usize = 32 * 1024; // 2 GiB of 64 KiB pages
-                const TOLERANCE: u64 = 300 * MB;
-                let size = (TOTAL * PAGE) as u64;
-                let dir = scratch("pattern");
-                // (The first section of a process makes the tables of the runtime and the GPU side: not counted.)
-                pattern(Backing::Reserved, 64);
-                let (reserved_made, reserved_touched, pages) = pattern(Backing::Reserved, TOTAL);
-                let touched = (pages * PAGE) as u64;
-                let (file_made, file_touched, _) = pattern(Backing::File(&dir), TOTAL);
-                let (whole_made, ..) = pattern(Backing::Whole, TOTAL);
-                eprintln!(
-                    "commit charged (MB): reserved made {} touched {}; file made {} touched {}; whole made {}; touched bytes {}",
-                    reserved_made / MB,
-                    reserved_touched / MB,
-                    file_made / MB,
-                    file_touched / MB,
-                    whole_made / MB,
-                    touched / MB
-                );
-                assert!(
-                    reserved_made < TOLERANCE,
-                    "a reserved section charges nothing when made"
-                );
-                assert!(
-                    reserved_touched.abs_diff(touched) < TOLERANCE,
-                    "it charges what is touched: {} MB against {} MB",
-                    reserved_touched / MB,
-                    touched / MB
-                );
-                assert!(
-                    file_made < TOLERANCE && file_touched < TOLERANCE,
-                    "a section over a file charges nothing: {} MB",
-                    file_touched / MB
-                );
-                assert!(
-                    file_touched + touched / 2 < reserved_touched + TOLERANCE,
-                    "and less than the reserved one for the same pages"
-                );
-                assert!(
-                    whole_made + TOLERANCE > size,
-                    "a whole section charges its size when made: {} MB",
-                    whole_made / MB
-                );
-                let left = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
-                assert_eq!(left, 0, "the files went with their sections");
-                let _ = std::fs::remove_dir_all(&dir);
-            },
+    fn a_section_over_a_file_holds_the_bytes_a_reserved_one_does() {
+        let dir = scratch("bytes");
+        for backing in [Backing::Reserved, Backing::Whole, Backing::File(&dir)] {
+            pattern(backing, 512, || 0);
+        }
+        let left = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(left, 0, "the files went with their sections");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pool made over a file is cleaned of what a process left, and not of a file in use.
+    #[test]
+    fn the_files_of_a_process_that_is_gone_are_cleaned_and_those_in_use_stay() {
+        let dir = scratch("clean");
+        let stale = dir.join(format!("{PREFIX}0-9.tmp"));
+        std::fs::write(&stale, b"left behind").expect("a stale file");
+        let other = dir.join("notes.txt");
+        std::fs::write(&other, b"not ours").expect("another file");
+        let (section, file) = make(&dir, 4 * PAGE).expect("a section over a file");
+        assert_eq!(clean(&dir), 1, "only the stale file went");
+        assert!(!stale.exists() && other.exists());
+        assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 2);
+        // SAFETY: our handles.
+        unsafe {
+            CloseHandle(section);
+            CloseHandle(file);
+        }
+        assert_eq!(
+            std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0),
+            1,
+            "the file went with its section"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The commit the three kinds of section charge for the same pattern. Run alone and one at a time (the PC's commit
+    /// is system-wide: the suite's other tests allocate beside any test that measures it): the job `commit-charge` of
+    /// the workflow runs it with `--ignored --nocapture --test-threads=1`. The reserved section charges what is
+    /// committed in it and not its size; the whole one its size; the one over a file nothing. A request of 2 GiB, a
+    /// quarter of it mapped and written.
+    #[test]
+    #[ignore = "measures the PC's commit: run alone (job commit-charge)"]
+    fn commit_charge_of_a_reserved_a_whole_and_a_file_section_for_one_mapping_pattern() {
+        const TOTAL: usize = 32 * 1024; // 2 GiB of 64 KiB pages
+        const TOLERANCE: u64 = 300 * MB;
+        let size = (TOTAL * PAGE) as u64;
+        let dir = scratch("pattern");
+        // (The first section of a process makes the tables of the runtime and the GPU side: not counted.)
+        pattern(Backing::Reserved, 64, committed);
+        let (reserved_made, reserved_after, pages) = pattern(Backing::Reserved, TOTAL, committed);
+        let touched = (pages * PAGE) as u64;
+        let (file_made, file_after, _) = pattern(Backing::File(&dir), TOTAL, committed);
+        let (whole_made, ..) = pattern(Backing::Whole, TOTAL, committed);
+        eprintln!(
+            "commit charged (MB), 2048 MB of pages, {} MB mapped and written: reserved made {} then {}; file made {} then {}; whole made {}",
+            touched / MB,
+            reserved_made / MB,
+            reserved_after / MB,
+            file_made / MB,
+            file_after / MB,
+            whole_made / MB
+        );
+        assert_eq!(
+            victory_gpu::commit::charged(),
+            0,
+            "the sections' own count is back to nothing"
+        );
+        assert!(
+            reserved_made < TOLERANCE,
+            "a reserved section charges nothing when made: {} MB",
+            reserved_made / MB
+        );
+        assert!(
+            reserved_after.abs_diff(touched) < TOLERANCE,
+            "it charges what is mapped and written: {} MB against {} MB",
+            reserved_after / MB,
+            touched / MB
+        );
+        assert!(
+            file_made < TOLERANCE && file_after < TOLERANCE,
+            "a section over a file charges nothing: {} MB",
+            file_after / MB
+        );
+        assert!(
+            whole_made + TOLERANCE > size,
+            "a whole section charges its size when made: {} MB",
+            whole_made / MB
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What can give commit back, measured: a private block's decommit does; resetting or discarding its pages does
     /// not; and no page of a section can be decommitted through a view of it (a section keeps what it was charged
     /// until it goes). This is why the cuts are file-backed sections and smaller sections, not a reset or a decommit.
+    /// Alone, as the test above.
     #[test]
-    fn only_a_decommit_of_private_memory_gives_commit_back_and_a_section_view_cannot_be_decommitted()
-     {
+    #[ignore = "measures the PC's commit: run alone (job commit-charge)"]
+    fn commit_charge_is_given_back_by_a_decommit_of_private_memory_and_not_by_a_section_view() {
         use windows_sys::Win32::System::Memory::DiscardVirtualMemory;
-        alone(
-            "only_a_decommit_of_private_memory_gives_commit_back_and_a_section_view_cannot_be_decommitted",
-            || {
-                const BLOCK: usize = 512 << 20;
-                const TOLERANCE: u64 = 200 * MB;
-                let before = committed();
-                // SAFETY: a fresh block of our own.
-                let block = unsafe {
-                    VirtualAlloc(
-                        std::ptr::null(),
-                        BLOCK,
-                        MEM_RESERVE | MEM_COMMIT,
-                        PAGE_READWRITE,
-                    )
-                };
-                assert!(!block.is_null());
-                // SAFETY: committed read-write.
-                unsafe { block.cast::<u8>().write_bytes(1, BLOCK) };
-                let charged = committed().saturating_sub(before);
-                eprintln!(
-                    "commit probe: before {} MB, after {} MB; process private {} MB",
-                    before / MB,
-                    committed() / MB,
-                    victory_gpu::commit::process().0 / MB
-                );
-                assert!(
-                    charged + TOLERANCE > BLOCK as u64,
-                    "committed: {} MB",
-                    charged / MB
-                );
-                // SAFETY: our block.
-                unsafe {
-                    assert!(!VirtualAlloc(block, BLOCK, MEM_RESET, PAGE_READWRITE).is_null());
-                    assert_eq!(DiscardVirtualMemory(block, BLOCK), 0);
-                }
-                let after_reset = committed().saturating_sub(before);
-                assert!(
-                    after_reset + TOLERANCE > BLOCK as u64,
-                    "reset and discarded, still charged: {} MB",
-                    after_reset / MB
-                );
-                // SAFETY: our block.
-                assert_ne!(unsafe { VirtualFree(block, BLOCK, MEM_DECOMMIT) }, 0);
-                let after_decommit = committed().saturating_sub(before);
-                assert!(
-                    after_decommit < TOLERANCE,
-                    "decommitted, given back: {} MB",
-                    after_decommit / MB
-                );
-                // SAFETY: our block.
-                unsafe { VirtualFree(block, 0, MEM_RELEASE) };
-
-                // A reserved section, a view of it committed: the pages cannot be decommitted.
-                let pages = section_mb::allocate_physical_with(1024, usize::MAX, Backing::Reserved)
-                    .expect("a section");
-                let slice = page_table().pages[&pages].clone();
-                let before = committed();
-                let mut view = View::map(&slice, 512).expect("a view, committed");
-                view.bytes().fill(2);
-                let charged = committed().saturating_sub(before);
-                assert!(
-                    charged + TOLERANCE > 32 * MB && charged < 32 * MB + TOLERANCE,
-                    "512 pages committed: {} MB",
-                    charged / MB
-                );
-                // SAFETY: a view of ours.
-                let refused = unsafe { VirtualFree(view.at.Value, 64 << 10, MEM_DECOMMIT) } == 0;
-                let kept = committed().saturating_sub(before);
-                assert!(
-                    refused && kept + TOLERANCE > 32 * MB,
-                    "a section's page stays charged: refused {refused}, {} MB",
-                    kept / MB
-                );
-                drop(view);
-                assert_eq!(
-                    XMemFreePhysicalPages(
-                        1024,
-                        (0..1024)
-                            .map(|k| pages + k * FRAMES)
-                            .collect::<Vec<_>>()
-                            .as_ptr()
-                    ),
-                    1
-                );
-            },
+        const BLOCK: usize = 512 << 20;
+        const TOLERANCE: u64 = 200 * MB;
+        let before = committed();
+        // SAFETY: a fresh block of our own.
+        let block = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                BLOCK,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!block.is_null());
+        // SAFETY: committed read-write.
+        unsafe { block.cast::<u8>().write_bytes(1, BLOCK) };
+        let charged = committed().saturating_sub(before);
+        assert!(
+            charged + TOLERANCE > BLOCK as u64,
+            "committed: {} MB",
+            charged / MB
         );
-    }
+        // SAFETY: our block.
+        unsafe {
+            assert!(!VirtualAlloc(block, BLOCK, MEM_RESET, PAGE_READWRITE).is_null());
+            assert_eq!(DiscardVirtualMemory(block, BLOCK), 0);
+        }
+        let after_reset = committed().saturating_sub(before);
+        assert!(
+            after_reset + TOLERANCE > BLOCK as u64,
+            "reset and discarded, still charged: {} MB",
+            after_reset / MB
+        );
+        // SAFETY: our block.
+        assert_ne!(unsafe { VirtualFree(block, BLOCK, MEM_DECOMMIT) }, 0);
+        let after_decommit = committed().saturating_sub(before);
+        assert!(
+            after_decommit < TOLERANCE,
+            "decommitted, given back: {} MB",
+            after_decommit / MB
+        );
+        // SAFETY: our block.
+        unsafe { VirtualFree(block, 0, MEM_RELEASE) };
+        eprintln!(
+            "commit charged (MB), a private block of 512 MB: committed {}, reset and discarded {}, decommitted {}",
+            charged / MB,
+            after_reset / MB,
+            after_decommit / MB
+        );
 
-    /// TEMPORARY probe: what the PC's commit does when a section of the page file is made, mapped and committed.
-    #[test]
-    fn commit_probe_temporary() {
-        alone("commit_probe_temporary", || {
-            use windows_sys::Win32::System::Memory::{
-                FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
-            };
-            let mut report = String::new();
-            let at = |what: &str, since: u64, report: &mut String| {
-                let a = committed().saturating_sub(since) / MB;
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                let b = committed().saturating_sub(since) / MB;
-                report.push_str(&format!(
-                    "{what}: {a} MB, after 300 ms {b} MB
-"
-                ));
-            };
-            for size_mb in [256usize, 1024, 2048] {
-                for kind in [SEC_RESERVE, SEC_COMMIT] {
-                    let size = size_mb << 20;
-                    let before = committed();
-                    // SAFETY: plain sections of our own.
-                    let section = unsafe {
-                        CreateFileMappingW(
-                            INVALID_HANDLE_VALUE,
-                            std::ptr::null(),
-                            PAGE_READWRITE | kind,
-                            (size as u64 >> 32) as u32,
-                            size as u32,
-                            std::ptr::null(),
-                        )
-                    };
-                    assert!(!section.is_null());
-                    let name = if kind == SEC_RESERVE {
-                        "reserve"
-                    } else {
-                        "commit"
-                    };
-                    at(&format!("{size_mb} MB {name} made"), before, &mut report);
-                    // SAFETY: a view of the section, committed in part, unmapped.
-                    unsafe {
-                        let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, size).Value;
-                        at(&format!("{size_mb} MB {name} mapped"), before, &mut report);
-                        if kind == SEC_RESERVE {
-                            VirtualAlloc(view, size / 4, MEM_COMMIT, PAGE_READWRITE);
-                            at(
-                                &format!("{size_mb} MB {name} a quarter committed"),
-                                before,
-                                &mut report,
-                            );
-                        }
-                        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
-                        CloseHandle(section);
-                    }
-                    at(&format!("{size_mb} MB {name} closed"), before, &mut report);
-                }
-            }
-            panic!(
-                "PROBE
-{report}"
-            );
-        });
+        // A reserved section, a view of it committed: the pages cannot be decommitted.
+        let pages = section_mb::allocate_physical_with(1024, usize::MAX, Backing::Reserved)
+            .expect("a section");
+        let slice = page_table().pages[&pages].clone();
+        let before = committed();
+        let mut view = View::map(&slice, 512).expect("a view, committed");
+        view.bytes().fill(2);
+        let charged = committed().saturating_sub(before);
+        assert!(
+            charged + TOLERANCE > 32 * MB && charged < 32 * MB + TOLERANCE,
+            "512 pages committed: {} MB",
+            charged / MB
+        );
+        // SAFETY: a view of ours.
+        let refused = unsafe { VirtualFree(view.at.Value, 64 << 10, MEM_DECOMMIT) } == 0;
+        let kept = committed().saturating_sub(before);
+        eprintln!(
+            "commit charged (MB), 32 MB of a reserved section committed through a view: {}, a decommit of one page of the view refused {refused}, charged after it {}",
+            charged / MB,
+            kept / MB
+        );
+        assert!(
+            refused && kept + TOLERANCE > 32 * MB,
+            "a section's page stays charged: refused {refused}, {} MB",
+            kept / MB
+        );
+        drop(view);
+        drop(slice);
+        let all: Vec<usize> = (0..1024).map(|k| pages + k * FRAMES).collect();
+        assert_eq!(XMemFreePhysicalPages(1024, all.as_ptr()), 1);
     }
 }

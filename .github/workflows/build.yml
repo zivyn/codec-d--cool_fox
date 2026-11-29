@@ -105,6 +105,10 @@ on:
         description: Measure what the kernel's write-watch asking costs in release (victory-gpu, ignored test wwatch1_bench_*), in the job summary
         type: boolean
         default: false
+      commit_charge:
+        description: Measure what the page-file, whole and file-backed sections of the title's pages charge to the PC's commit, and what a reset, a discard and a decommit give back (victory-hle, ignored tests commit_charge_*, run alone), in the job summary
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -527,6 +531,33 @@ jobs:
             echo "## Landing merge kernels (release, $(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" 2>/dev/null || echo "runner CPU"), $(nproc) logical CPUs)"
             echo '```'
             grep -h "land_merge_bench" "$RUNNER_TEMP/bench.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The commit charge of the title's page sections by kind (page file reserved, page file whole, a file) for one mapping
+  # pattern, and what a reset, a discard and a decommit give back. The PC's commit is system-wide, so the tests run one
+  # at a time in a process of their own, with nothing else of ours running.
+  commit-charge:
+    if: ${{ inputs.commit_charge }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
+      - name: Measure
+        run: |
+          set -o pipefail
+          cargo test -p victory-hle --lib --locked -- --ignored --nocapture --test-threads=1 commit_charge 2>&1 | tee "$RUNNER_TEMP/commit.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## Commit charged to the PC by the title's page sections ($(nproc) logical CPUs)"
+            echo '```'
+            grep -h "commit charged\|test result\|panicked\|^test " "$RUNNER_TEMP/commit.log" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 pub(crate) mod census;
+pub(crate) mod kern;
 pub(crate) mod switches;
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
@@ -107,6 +108,7 @@ fn per_frame() -> Option<(Vec<(&'static str, usize, f64)>, u64, f64)> {
 /// time it ran in.
 pub(crate) fn line() {
     crate::place::start();
+    kern::start();
     census::line();
     crate::syncshim::line();
     let Some((roles, frames, wall)) = per_frame() else {

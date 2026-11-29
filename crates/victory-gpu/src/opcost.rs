@@ -468,7 +468,8 @@ mod tests {
 
     #[test]
     fn a_site_is_a_line_of_code_and_where_the_memory_is() {
-        let (a, b) = (here(), here());
+        let a = here();
+        let b = here();
         assert_ne!(a.line(), b.line());
         let mut sites = Vec::new();
         tally_site(&mut sites, a, Home::Pc, 1 << 20, 4_000_000);
@@ -486,7 +487,9 @@ mod tests {
 
     #[test]
     fn the_sites_line_names_the_slowest_first_and_per_frame() {
-        let (a, b, c) = (here(), here(), here());
+        let a = here();
+        let b = here();
+        let c = here();
         let mut sites = Vec::new();
         // Over two frames: a, 4 calls of 1 ms; b, 2 calls of 5 ms; c, 1 call of 0.4 ms.
         for _ in 0..4 {

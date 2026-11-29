@@ -71,6 +71,9 @@ pub(crate) struct Shader {
     /// Whether it is the title's exposure pass (`crate::exposure`).
     #[cfg(windows)]
     pub(crate) exposure: bool,
+    /// Which pass of the title's exposure chain it is, if any (`VICTORY_EXPOSURE_TRACE`).
+    #[cfg(windows)]
+    pub(crate) exposure_pass: Option<crate::exposure::Pass>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// What its code stores to buffers, by descriptor ([`Shader::footprint`]), made when first asked.
@@ -136,6 +139,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 lux: stage == "compute" && crate::lux::program(bytes),
                 #[cfg(windows)]
                 exposure: stage == "pixel" && crate::exposure::program(bytes),
+                #[cfg(windows)]
+                exposure_pass: if stage == "pixel" { crate::exposure::pass(bytes) } else { None },
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]

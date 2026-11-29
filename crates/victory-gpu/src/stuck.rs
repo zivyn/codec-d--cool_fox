@@ -19,11 +19,18 @@
 //! `VICTORY_STUCK_S` (6): seconds without a frame (and without a return from a `Present`: 4 at most) before the first dump; `0`:
 //! no thread at all. `VICTORY_PRESENT_RESCUE_S` (8): seconds in a `Present` before the rescue; `0`: no rescue.
 //!
-//! How a thread is read without stopping the process: each thread is suspended only for `GetThreadContext` (microseconds, no
-//! allocation, no lock of ours while it is suspended), resumed, and its stack walked after, from the saved context, over its own
-//! stack memory (bounded by its stack base). A thread that waits does not change its frames while it is read; one that runs
-//! gives a stack that may be made of two moments, which is said by being a different stack the next time.
+//! How a thread is read without stopping the process (DUMP1, REVIEW46 S1b: the first version walked the live stack after the
+//! resume, and a thread that exited at that moment freed it under the unwinder: an access violation of the whole process, which
+//! killed a test process once and could have killed the title while it reported a hang). The thread is opened (the handle keeps
+//! its object alive) and suspended; a thread that cannot be suspended or whose context cannot be taken is listed without frames (it
+//! is gone or going). While it is suspended it cannot exit, and the one thing done is `GetThreadContext` and a `ReadProcessMemory` of its
+//! own stack (a system call: memory that is not there is an error, not a fault) into a buffer made before the first suspend; no
+//! allocation, no log, no lock of ours and no unwinder (which takes the loader's function-table lock) runs while any thread is
+//! suspended. Then the thread is resumed, and its stack is walked over the copy, with the registers moved into it. The dump is
+//! bounded in threads and in time, skips the calling thread, and a thread that exits at any point costs a line without frames.
+//! A thread that waits does not change its frames while it is read; one that runs gives a stack of one moment.
 
+use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
@@ -32,7 +39,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Wdk::System::Threading::NtQueryInformationThread;
 use windows_sys::Win32::Foundation::{CloseHandle, HMODULE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext,
+    CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext, ReadProcessMemory,
     RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -43,8 +50,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
-    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread,
+    ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+    THREAD_SUSPEND_RESUME,
 };
 
 /// Frames listed for a thread.
@@ -355,14 +363,21 @@ pub(crate) fn start() {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
+/// Words of a thread's stack copied while it is suspended (256 KB: forty frames of ordinary code are a few KB; a thread whose top
+/// frames are larger is listed as far as the copy goes).
+const COPY_WORDS: usize = 32 * 1024;
+/// The most threads read in a dump, and the most time a dump takes (a process with thousands of threads, or one that does not let a
+/// thread be read, is not worth stopping the watch for).
+const MOST_THREADS: usize = 2048;
+const WALL: Duration = Duration::from_secs(5);
+
 /// What the threads were doing, said once in a while: `why` is what is waited for and for how long. The calling thread's own stack is
 /// not listed (it is the one that looks).
 pub(crate) fn dump(why: &str) {
     dump_of(why, |_| true);
 }
 
-/// [`dump`] of the threads `keep` says yes to (a test reads only its own: reading every thread of a test process walks the
-/// stacks of threads that exit at that moment, which is the nit S1b of REVIEW46 and crashed `test-page-refresh (1)` once).
+/// [`dump`] of the threads `keep` says yes to.
 fn dump_of(why: &str, keep: impl Fn(u32) -> bool) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -374,15 +389,34 @@ fn dump_of(why: &str, keep: impl Fn(u32) -> bool) {
         *last = Some(Instant::now());
     }
     let number = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    dump_numbered(number, why, keep);
+}
+
+/// The dump itself, without the budget of [`dump_of`] (the tests make many). Returns the threads read and the threads left out.
+///
+/// Nothing allocates, logs or takes a lock of ours while a thread is suspended: the copy buffer is made here, before the first
+/// suspend, and [`read_with`] only calls `GetThreadContext` and `ReadProcessMemory` (a system call that reads the thread's stack
+/// into the buffer and answers an error, not a fault, for memory that is gone) in between. The walk and the log are after the
+/// resume, over the copy.
+fn dump_numbered(number: u64, why: &str, keep: impl Fn(u32) -> bool) -> (usize, usize) {
     let began = Instant::now();
-    let threads = thread_ids();
-    // (Everything that allocates or takes a lock is done with the threads running: contexts are taken one at a time, each thread
-    // suspended for a call or two.)
+    let mut buf = vec![0u64; COPY_WORDS];
+    let mut threads = thread_ids();
+    let listed = threads.len();
+    threads.truncate(MOST_THREADS);
     // SAFETY: a plain query.
     let me = unsafe { GetCurrentThreadId() };
-    let mut seen = 0usize;
+    let (mut seen, mut skipped) = (0usize, listed.saturating_sub(MOST_THREADS));
+    let mut late = false;
     for tid in threads.into_iter().filter(|&t| t != me && keep(t)) {
-        let Some((name, stack)) = read(tid) else {
+        if began.elapsed() > WALL {
+            late = true;
+            skipped += 1;
+            continue;
+        }
+        let Some((name, stack)) = read_with(tid, &mut buf) else {
+            // (Gone, or not to be opened: a thread that exits while the list is read is the usual case.)
+            skipped += 1;
             continue;
         };
         seen += 1;
@@ -396,10 +430,19 @@ fn dump_of(why: &str, keep: impl Fn(u32) -> bool) {
             frames.join(" ")
         );
     }
+    let said = if skipped == 0 {
+        String::new()
+    } else {
+        format!(
+            ", {skipped} not read{}",
+            if late { " (out of time)" } else { "" }
+        )
+    };
     tracing::warn!(
-        "STUCK {number} ({why}): {seen} threads read in {} ms",
+        "STUCK {number} ({why}): {seen} threads read in {} ms{said}",
         began.elapsed().as_millis()
     );
+    (seen, skipped)
 }
 
 /// The ids of the threads of this process.
@@ -432,8 +475,39 @@ fn thread_ids() -> Vec<u32> {
     out
 }
 
+/// Bytes at `from` in this process copied to `to`, by the system call that reads another process's memory: memory that is not
+/// there is a short count, never a fault. Returns the bytes copied.
+///
+/// # Safety
+/// `to` is valid for writes of `n` bytes.
+unsafe fn read_mem(from: usize, to: *mut u8, n: usize) -> usize {
+    let mut got = 0usize;
+    // SAFETY: `to` is valid for `n` bytes (the caller); `from` is only read by the system, which checks it.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            from as *const c_void,
+            to.cast(),
+            n,
+            &mut got,
+        )
+    };
+    if ok != 0 { n } else { got.min(n) }
+}
+
 /// The name and the stack (instruction first, then the callers' return addresses) of thread `tid`, if it can be read.
+#[cfg(test)]
 fn read(tid: u32) -> Option<(String, Vec<u64>)> {
+    read_with(tid, &mut vec![0u64; COPY_WORDS])
+}
+
+/// [`read`] with the buffer the stack is copied into.
+///
+/// The thread is held by a handle (the thread object stays whatever happens to the thread), and it is read only if it was suspended
+/// and its context was taken: a thread that exited since the list was made cannot be suspended and is listed without frames. While
+/// it is suspended it cannot exit, so its TEB and its stack stand; the part of the stack in use is copied then, and everything
+/// after the resume is done over the copy, never over the live stack.
+fn read_with(tid: u32, buf: &mut [u64]) -> Option<(String, Vec<u64>)> {
     // SAFETY: a thread of this process, opened for what is done with it and closed below.
     let thread = unsafe {
         OpenThread(
@@ -455,7 +529,8 @@ fn read(tid: u32) -> Option<(String, Vec<u64>)> {
             LocalFree(text.cast());
         }
     }
-    // The end of its stack: the stack base of its thread block (`ThreadBasicInformation`: status, TEB address, ...).
+    // The address of its thread block (`ThreadBasicInformation`: status, TEB address, ...). Only a number here: the block is read
+    // below, while the thread is suspended and by a call that does not fault.
     let mut basic = [0usize; 6];
     // SAFETY: writes at most the six words of the structure.
     let status = unsafe {
@@ -467,57 +542,99 @@ fn read(tid: u32) -> Option<(String, Vec<u64>)> {
             null_mut(),
         )
     };
-    let high = if status >= 0 && basic[1] != 0 {
-        // SAFETY: the thread block of a thread of this process: `StackBase` is the second word of its first structure.
-        unsafe { ((basic[1] + size_of::<usize>()) as *const usize).read_volatile() }
-    } else {
-        0
-    };
+    let teb = if status >= 0 { basic[1] } else { 0 };
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
-    // SAFETY: the thread is suspended for the one call that reads its registers, and resumed at once; nothing here allocates or
-    // locks in between.
-    let known = unsafe {
+    // SAFETY: the thread is suspended for the context and the copy of its stack, and resumed at once; nothing in between
+    // allocates, logs or takes a lock (`GetThreadContext`, `ReadProcessMemory` and the arithmetic of `freeze_stack`).
+    let frozen = unsafe {
         if SuspendThread(thread) == u32::MAX {
-            false
+            None
         } else {
             let known = GetThreadContext(thread, &mut context.0) != 0;
-            ResumeThread(thread);
-            known
+            let window = if known {
+                freeze_stack(teb, &context.0, buf)
+            } else {
+                None
+            };
+            // (A thread left suspended would be the worst outcome of a dump: try again if the resume fails.)
+            for _ in 0..3 {
+                if ResumeThread(thread) != u32::MAX {
+                    break;
+                }
+            }
+            known.then_some(window)
         }
     };
     // SAFETY: opened above.
     unsafe { CloseHandle(thread) };
-    if !known || high == 0 {
-        return Some((name, Vec::new()));
+    match frozen {
+        None => Some((name, Vec::new())),
+        Some(window) => Some((name, walk(context, window, buf))),
     }
-    Some((name, walk(context, high)))
+}
+
+/// With the thread suspended: copies the used part of its stack (from its stack pointer up, to its stack base or the buffer's end)
+/// into `buf`. Returns the bytes copied and the stack base, or `None` if the thread is on a stack that is not its own (or a
+/// copy that could not be made): then only its instruction is listed.
+fn freeze_stack(teb: usize, context: &CONTEXT, buf: &mut [u64]) -> Option<(usize, usize)> {
+    if teb == 0 {
+        return None;
+    }
+    let mut high = 0usize;
+    // SAFETY: writes the one word of `high`; the TEB's stack base is its second word.
+    let got = unsafe {
+        read_mem(
+            teb + size_of::<usize>(),
+            (&raw mut high).cast(),
+            size_of::<usize>(),
+        )
+    };
+    let rsp = context.Rsp as usize;
+    if got != size_of::<usize>() || rsp & 7 != 0 || rsp >= high {
+        return None;
+    }
+    let want = (high - rsp).min(size_of_val(buf));
+    // SAFETY: `buf` is valid for `want` bytes.
+    let copied = unsafe { read_mem(rsp, buf.as_mut_ptr().cast(), want) } & !7;
+    (copied >= 16).then_some((copied, high))
 }
 
 /// The return addresses of the frames of a thread that stood at `context`, by the unwind data of each image (code without it is
-/// taken to have its return address at the stack pointer), over the stack up to `high` only.
-fn walk(mut context: Aligned, high: usize) -> Vec<u64> {
-    let low = context.0.Rsp as usize;
+/// taken to have its return address at the stack pointer), over the copy of its stack (`window`: the bytes copied and the base of
+/// the real stack; none: the instruction alone). The unwinder reads the copy only: the registers that point into the real stack
+/// are moved into the copy before each step and after it, and a walk that would need more of the stack than was copied ends.
+fn walk(mut context: Aligned, window: Option<(usize, usize)>, buf: &[u64]) -> Vec<u64> {
     let mut out = Vec::with_capacity(FRAMES);
     out.push(context.0.Rip);
+    let Some((len, high)) = window else {
+        return out;
+    };
+    let orig = context.0.Rsp as usize;
+    let copy = buf.as_ptr() as usize;
+    let end = copy + len;
     let context = &mut context.0;
+    if !into_copy(context, orig, len, copy, high) {
+        return out;
+    }
     while out.len() < FRAMES {
         let rsp = context.Rsp as usize;
-        // (A margin below the base: the unwinder reads a frame's saved registers, and the last frames of a thread are not worth a fault.)
-        if rsp < low || rsp & 7 != 0 || rsp + 0x200 > high {
+        // (A margin below the end of the copy: the unwinder reads a frame's saved registers, and the last frames are not worth it.)
+        if rsp < copy || rsp & 7 != 0 || rsp + 0x200 > end {
             break;
         }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
-            // SAFETY: `rsp` is inside the thread's stack (checked above).
+            // SAFETY: `rsp` is inside the copy (checked above).
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
             let (mut data, mut frame) = (null_mut(), 0);
-            // SAFETY: `entry` belongs to `image`; the context is our copy; the stack it reads lies between `rsp` and `high`.
+            // SAFETY: `entry` belongs to `image`; the context is our copy and so is the stack it reads (its stack pointer and its
+            // frame registers are inside the buffer, which stays alive through the walk).
             unsafe {
                 RtlVirtualUnwind(
                     UNW_FLAG_NHANDLER,
@@ -531,12 +648,33 @@ fn walk(mut context: Aligned, high: usize) -> Vec<u64> {
                 )
             };
         }
-        if context.Rip == 0 {
+        // What the unwinder restored from the copy is an address of the real stack: into the copy it goes.
+        if !into_copy(context, orig, len, copy, high) || context.Rip == 0 {
             break;
         }
         out.push(context.Rip);
     }
     out
+}
+
+/// Moves every register that holds an address of the stack bytes that were copied (`orig`, `len`) to the same place in the copy
+/// (`copy`). False if one points into the rest of the real stack (`orig + len` up to `high`): the walk would have to read it.
+fn into_copy(context: &mut CONTEXT, orig: usize, len: usize, copy: usize, high: usize) -> bool {
+    let c = context;
+    let regs = [
+        &mut c.Rax, &mut c.Rcx, &mut c.Rdx, &mut c.Rbx, &mut c.Rsp, &mut c.Rbp, &mut c.Rsi,
+        &mut c.Rdi, &mut c.R8, &mut c.R9, &mut c.R10, &mut c.R11, &mut c.R12, &mut c.R13,
+        &mut c.R14, &mut c.R15,
+    ];
+    for reg in regs {
+        let v = *reg as usize;
+        if (orig..orig + len).contains(&v) {
+            *reg = (v - orig + copy) as u64;
+        } else if (orig + len..high).contains(&v) {
+            return false;
+        }
+    }
+    true
 }
 
 /// `module+rva`, or the bare address.
@@ -868,5 +1006,114 @@ mod tests {
         dump_of("a test", |t| t == tid);
         tx.send(()).unwrap();
         waiter.join().unwrap();
+    }
+
+    /// A frame of about 16 KB that calls itself `depth` times and then waits: a stack whose top frames are larger than the copy
+    /// of a thread's stack lets the walk see (it ends at the end of the copy, it does not read past it).
+    #[inline(never)]
+    fn deep(depth: u32, rx: &std::sync::mpsc::Receiver<()>) -> u8 {
+        let mut pad = [0u8; 16 * 1024];
+        pad[(depth as usize * 7) % pad.len()] = depth as u8;
+        let pad = std::hint::black_box(pad);
+        if depth == 0 {
+            let _ = rx.recv();
+        } else {
+            deep(depth - 1, rx);
+        }
+        pad[depth as usize % pad.len()]
+    }
+
+    /// A thread with a stack deeper than the copy is read as far as the copy goes, and without a fault.
+    #[test]
+    fn a_thread_with_a_stack_larger_than_the_copy_is_read_as_far_as_it_goes() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u32>();
+        let waiter = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || {
+                // SAFETY: a plain query.
+                ready_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+                deep(120, &rx);
+            })
+            .unwrap();
+        let tid = ready_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let (_, stack) = read(tid).expect("a thread of this process");
+        assert!(!stack.is_empty() && stack.len() <= FRAMES, "{stack:x?}");
+        assert!(stack.iter().all(|&at| at != 0));
+        tx.send(()).unwrap();
+        waiter.join().unwrap();
+    }
+
+    /// The race of REVIEW46 S1b: every thread of the process is read while threads start and exit all the time (the crash of
+    /// `test-page-refresh (1)`: the walk was over the stack of a thread that had exited). Several spawners churn threads of all
+    /// sorts (an empty one, one that uses some stack, one that names itself and waits a moment) while the dump of every thread is
+    /// made fifty times. Nothing may fault, and nothing may be left suspended: the spawners go on making threads during the dumps.
+    #[test]
+    fn dumping_every_thread_while_threads_start_and_exit_does_not_fault_or_leave_one_stopped() {
+        fn churn(kind: u32, made: &AtomicU64, stop: &AtomicBool) {
+            let mut n = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                n = n.wrapping_add(1);
+                let h = match (kind + n) % 3 {
+                    0 => std::thread::spawn(|| {}),
+                    1 => std::thread::spawn(|| {
+                        std::hint::black_box(deep_for_churn(6));
+                    }),
+                    _ => std::thread::Builder::new()
+                        .name("victory-churn".into())
+                        .spawn(|| std::thread::sleep(Duration::from_micros(300)))
+                        .unwrap(),
+                };
+                h.join().unwrap();
+                made.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[inline(never)]
+        fn deep_for_churn(depth: u32) -> u8 {
+            let mut pad = [0u8; 2048];
+            pad[depth as usize] = depth as u8;
+            let pad = std::hint::black_box(pad);
+            if depth == 0 {
+                pad[0]
+            } else {
+                deep_for_churn(depth - 1).wrapping_add(pad[1])
+            }
+        }
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let made: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let spawners: Vec<_> = (0..3)
+            .map(|k| std::thread::spawn(move || churn(k, made, stop)))
+            .collect();
+        std::thread::sleep(Duration::from_millis(50));
+        let (mut read_total, mut gone_total) = (0usize, 0usize);
+        for round in 0..50u64 {
+            let before = made.load(Ordering::Relaxed);
+            let (seen, gone) = dump_numbered(1000 + round, "the churn test", |_| true);
+            read_total += seen;
+            gone_total += gone;
+            assert!(
+                seen >= 3,
+                "the spawners and the test's own threads are read: {seen}"
+            );
+            // The spawners are not left stopped by a dump: they make more threads within a moment.
+            let mut tries = 0;
+            while made.load(Ordering::Relaxed) == before {
+                tries += 1;
+                assert!(
+                    tries < 500,
+                    "no thread was made for 5 s after dump {round}: a thread was left suspended"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for s in spawners {
+            s.join().unwrap();
+        }
+        assert!(
+            read_total >= 150,
+            "{read_total} threads read, {gone_total} gone"
+        );
     }
 }

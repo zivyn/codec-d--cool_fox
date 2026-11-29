@@ -695,6 +695,14 @@ pub fn title_memory_views(views: &[(usize, usize, usize, u64)]) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    // `VICTORY_MAP_TELL`: most calls find nothing there (the pages the runtime maps were unmapped before), and the
+    // write lock that finds that out waits for every reader of the views (each write fault of the title reads them)
+    // and keeps the next ones behind it. A look under the shared lock says the same. Only the runtime changes the
+    // views, one call at a time under its own lock, and this is called under it: nothing comes between the look and
+    // the return.
+    if crate::ab::live_flag!("VICTORY_MAP_TELL") && !views_touch(&views(), at, len) {
+        return;
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -720,6 +728,13 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             }
         }
     }
+}
+
+/// Whether a view of `v` touches `[at, at + len)`.
+fn views_touch(v: &Views, at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len);
+    v.views.range(..=at).next_back().is_some_and(|(base, view)| *base + view.0 > at)
+        || (end > at.saturating_add(1) && v.views.range(at + 1..end).next().is_some())
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other

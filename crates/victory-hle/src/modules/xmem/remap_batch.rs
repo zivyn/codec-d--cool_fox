@@ -41,15 +41,13 @@
 
 use super::*;
 
-/// Whether the switch is on (read once).
+/// Whether the switch is on (live in the A/B: each call asks once).
 pub(super) fn on() -> bool {
-    static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("VICTORY_REMAP_BATCH").is_some_and(|v| v == "1"));
     #[cfg(test)]
     if BATCH.load(Ordering::Relaxed) == 2 {
         return true;
     }
-    *ON
+    live_flag!("VICTORY_REMAP_BATCH")
 }
 
 /// Tests turn it on for a while (2).

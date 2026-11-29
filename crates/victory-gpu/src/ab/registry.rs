@@ -33,6 +33,7 @@ pub(crate) enum Check {
 /// Every switch that may be named, sorted by name.
 pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_ALIAS_BATCH", Kind::Flag),
+    ("VICTORY_ALIAS_FAST", Kind::Flag),
     ("VICTORY_AMBIENT_AIR", Kind::Float),
     ("VICTORY_AMBIENT_DIRECTION", Kind::Float),
     ("VICTORY_AMBIENT_GAIN", Kind::Float),
@@ -97,6 +98,10 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_LOCK_ASIDE", Kind::Flag),
     ("VICTORY_LUX", Kind::Float),
     ("VICTORY_MAKE_ASIDE", Kind::OnByDefault),
+    ("VICTORY_MAPPING_STRIPES", Kind::Flag),
+    ("VICTORY_MAP_FRESH", Kind::Flag),
+    ("VICTORY_MAP_NOOP", Kind::Flag),
+    ("VICTORY_MAP_TELL", Kind::Flag),
     ("VICTORY_MAP_THREADS", Kind::Flag),
     ("VICTORY_METER_ASIDE", Kind::Flag),
     ("VICTORY_MIRROR_FAST", Kind::Flag),
@@ -126,6 +131,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_READY_ONCE", Kind::Flag),
     ("VICTORY_REFRESH_NARROW", Kind::Count),
     ("VICTORY_REFRESH_NOTES", Kind::Flag),
+    ("VICTORY_REMAP_BATCH", Kind::Flag),
     ("VICTORY_RESIDENT_BATCH", Kind::OnByDefault),
     ("VICTORY_RETIRE_BATCH", Kind::OnByDefault),
     ("VICTORY_RT_RESOLVE", Kind::OnByDefault),

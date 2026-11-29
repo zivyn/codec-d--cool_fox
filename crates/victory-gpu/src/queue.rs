@@ -496,6 +496,13 @@ pub(crate) fn lookahead() -> bool {
     behind::lookahead()
 }
 
+/// Whether the one named, when the oldest submission is held, is the submission the lane does next, pinned
+/// (`VICTORY_STAGE_A_PICK=1`, with the look ahead).
+#[cfg(windows)]
+pub(crate) fn pick() -> bool {
+    behind::pick()
+}
+
 /// The submission that is done after the one being done now: its number, its host lists in the order they
 /// run and where its parts begin, after it took along what it can ([`behind`]). The first of the line, if it is of the queue
 /// being done; with `VICTORY_STAGE_A_LOOKAHEAD` the oldest submission of the line, past what stands before it that
@@ -514,7 +521,7 @@ pub(crate) fn no_next_taken() -> Vec<(&'static str, u64)> {
 /// Since the last call: the submissions [`prefold_next`] named, those not the first of the line, those of another queue than
 /// the one being done, and those with signals or met waits of their own queue before them (`VICTORY_STAGE_A_LOOKAHEAD`).
 #[cfg(windows)]
-pub(crate) fn named_taken() -> [u64; 4] {
+pub(crate) fn named_taken() -> [u64; 7] {
     behind::named_taken()
 }
 

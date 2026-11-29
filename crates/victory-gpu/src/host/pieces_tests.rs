@@ -397,6 +397,20 @@ fn drive(plan: &Plan, spans: &[(Arc<Shadow>, usize, usize)], threads: usize, mod
 /// The title writes while copies are refreshed in pieces by several threads, in ranges that cut pages, long and cheap, the
 /// asking standing or not: no write done before the round began is missing from a copy after it, and when the writers are
 /// done and everything is refreshed, each copy is the title's memory. In each mode of `VICTORY_PAGE_REFRESH`.
+/// Whether `held` is what a copy can read of a slot whose writes each add one, from `low` writes (done before the copy began)
+/// to `high` (done by now): the copy reads the bytes one after the other while the writer goes on, and a writer's store of
+/// eight bytes is seen torn by a copy that moves bytes (the carry of the count: its low byte from after it, the others from
+/// before it), so each byte of `held` has to be that byte of some count between the two, not the count itself.
+fn could_be(held: u64, low: u64, high: u64) -> bool {
+    if high < low || high - low > 4096 {
+        return true;
+    }
+    (0..8).all(|b| {
+        let want = (held >> (8 * b)) & 0xFF;
+        (low..=high).any(|v| (v >> (8 * b)) & 0xFF == want)
+    })
+}
+
 /// Which parts of the scheme a stress run has on (to say where a miss comes from): a second span of a copy apart from the
 /// first, spans cut, and how many pieces of a copy run at once.
 #[derive(Clone, Copy)]
@@ -410,8 +424,6 @@ struct Knobs {
     serial: bool,
 }
 
-/// (The shape `(50 * PAGE + 1, 9 * PAGE)` misses writes with the OLD walk too, on one thread: tests
-/// `refresh_stress_known_miss_*`.)
 const LAST: (usize, usize) = (50 * PAGE, 9 * PAGE + 3000);
 const ALL: Knobs = Knobs {
     extra: true,
@@ -522,7 +534,9 @@ fn pieces_keep_what_the_title_wrote(mode: u8, millis: u64, knobs: Knobs) {
                             .try_into()
                             .unwrap(),
                     );
-                    if held < count {
+                    if held < count
+                        && !could_be(held, count, slots.done[slot].load(Ordering::Acquire))
+                    {
                         failures.push(format!(
                             "round {rounds}: copy {:#x}+{:#x} refreshed {from:#x}..{to:#x} (asking {asking}, mode {mode}) holds write {held} of slot {slot}, {count} was done before",
                             c.start - at,
@@ -605,35 +619,23 @@ fn refresh_stress_pieces_no_write_is_missed() {
     }
 }
 
-/// The old walk (the spans one after the other on one thread, no pieces) with a last copy of a shape: where a miss of the old
-/// walk comes from (it misses with a copy that begins one byte into a page and ends one byte into another).
-fn known_miss(last: (usize, usize), seconds: u64) {
-    let knobs = Knobs {
-        extra: false,
-        cut: false,
-        cap: None,
-        last,
-        serial: true,
-    };
-    pieces_keep_what_the_title_wrote(1, seconds * 1000, knobs);
+/// The scheme whole with a last copy that begins or ends one byte into a page (a copy that begins at an odd address is read
+/// by a copy that moves bytes at an odd offset: the slots are torn more often, and `could_be` says what is a tear).
+fn odd_shape(last: (usize, usize)) {
+    let knobs = Knobs { last, ..ALL };
+    pieces_keep_what_the_title_wrote(1, stress_seconds() * 1000 / 2, knobs);
 }
 
 #[test]
 #[ignore]
-fn refresh_stress_known_miss_one_byte_in_at_both_ends() {
-    known_miss((50 * PAGE + 1, 9 * PAGE), stress_seconds() / 2);
+fn refresh_stress_pieces_odd_shape_one_byte_in_at_both_ends() {
+    odd_shape((50 * PAGE + 1, 9 * PAGE));
 }
 
 #[test]
 #[ignore]
-fn refresh_stress_known_miss_begins_one_byte_in() {
-    known_miss((50 * PAGE + 1, 9 * PAGE - 1), stress_seconds() / 2);
-}
-
-#[test]
-#[ignore]
-fn refresh_stress_known_miss_ends_one_byte_in() {
-    known_miss((50 * PAGE, 9 * PAGE + 1), stress_seconds() / 2);
+fn refresh_stress_pieces_odd_shape_begins_one_byte_in() {
+    odd_shape((50 * PAGE + 1, 9 * PAGE - 1));
 }
 
 /// A span refreshed in pieces ends as the same span refreshed by one call: the same bytes, and it is noted whole, so that

@@ -481,13 +481,45 @@ fn map_round_trip(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Where `object` (a resource or a heap) lies and how many bytes it is, for the sites of [`resident`]
+/// (`VICTORY_LIST_OPS`): the card's own memory or the PC's.
+fn resident_home(object: &impl Interface) -> (crate::opcost::Home, u64) {
+    if let Ok(resource) = object.cast::<ID3D12Resource>() {
+        let mut properties = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: a live resource and an out structure of the right type; committed and placed resources have heap
+        // properties, a reserved one has none (the call fails and the home is not known).
+        let known = unsafe { resource.GetHeapProperties(Some(&mut properties), None) }.is_ok();
+        // SAFETY: a plain query of a live resource.
+        let bytes = unsafe { resource.GetDesc() }.Width;
+        let home = if known {
+            crate::opcost::home_of(properties.Type, properties.MemoryPoolPreference == D3D12_MEMORY_POOL_L1)
+        } else {
+            crate::opcost::Home::Unknown
+        };
+        return (home, bytes);
+    }
+    if let Ok(heap) = object.cast::<ID3D12Heap>() {
+        // SAFETY: a plain query of a live heap.
+        let desc = unsafe { heap.GetDesc() };
+        let home = crate::opcost::home_of(
+            desc.Properties.Type,
+            desc.Properties.MemoryPoolPreference == D3D12_MEMORY_POOL_L1,
+        );
+        return (home, desc.SizeInBytes);
+    }
+    (crate::opcost::Home::Unknown, 0)
+}
+
 /// New memory (made with [`not_resident`]) is resident when this returns.
+#[track_caller]
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
     let _time = crate::opcost::time(crate::opcost::Op::Resident);
     let started = std::time::Instant::now();
+    // (`VICTORY_LIST_OPS`: which line of the code asked, and where the memory is.)
+    let site = crate::opcost::sites_on().then(|| (std::panic::Location::caller(), resident_home(object)));
     let object: ID3D12Pageable = object.cast()?;
     let made = if batch_residency() {
         // One call for everything asked while another runs (`combine`): the
@@ -512,6 +544,9 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
         bounded::make_resident(device, &[Some(object)])
     };
     let us = started.elapsed().as_micros() as u64;
+    if let Some((at, (home, bytes))) = site {
+        crate::opcost::resident_at(at, home, bytes, us * 1000);
+    }
     if us >= crate::room::SLOW_MS * 1000 {
         // It came back, but the card is in trouble all the same (`crate::room`).
         crate::room::distress(crate::room::Cause::SlowResident);

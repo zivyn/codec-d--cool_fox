@@ -309,11 +309,243 @@ pub(crate) fn line(frames: f64) {
             "list translation by operation per frame (VICTORY_LIST_OPS; each inside the next is in both, the clock's own 25-30 ns in each): {text}"
         );
     }
+    if let Some(text) = sites_text(&take_sites(), frames, SITES_SHOWN) {
+        tracing::info!(
+            "new memory made resident by the line that asked, per frame (VICTORY_LIST_OPS; wall time of the call with its wait in the one-at-a-time batch, all threads; card = the card's own memory, PC = system memory the card reads): {text}"
+        );
+    }
+}
+
+/// Where new memory is: the card's own, the PC's (system memory the card reads), or not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Home {
+    Card,
+    Pc,
+    Unknown,
+}
+
+impl Home {
+    fn name(self) -> &'static str {
+        match self {
+            Home::Card => "card",
+            Home::Pc => "PC",
+            Home::Unknown => "?",
+        }
+    }
+}
+
+/// Where memory made in a heap of `heap_type` lies: a default heap and the card's mapped upload heap are the card's, upload and readback heaps are the
+/// PC's, a custom one by the pool it prefers (`pool_l1`: the card's own).
+pub(crate) fn home_of(
+    heap_type: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE,
+    pool_l1: bool,
+) -> Home {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD,
+        D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
+    };
+    if heap_type == D3D12_HEAP_TYPE_DEFAULT || heap_type == D3D12_HEAP_TYPE_GPU_UPLOAD {
+        Home::Card
+    } else if heap_type == D3D12_HEAP_TYPE_UPLOAD || heap_type == D3D12_HEAP_TYPE_READBACK {
+        Home::Pc
+    } else if heap_type == D3D12_HEAP_TYPE_CUSTOM {
+        if pool_l1 { Home::Card } else { Home::Pc }
+    } else {
+        Home::Unknown
+    }
+}
+
+/// What one line of the code asked to be made resident, in one stretch.
+#[derive(Clone, Copy, Debug)]
+struct Site {
+    at: &'static std::panic::Location<'static>,
+    home: Home,
+    calls: u64,
+    ns: u64,
+    longest_ns: u64,
+    bytes: u64,
+}
+
+/// The sites since the last line (a few dozen at most: a lock and a scan cost less than the call they follow).
+static SITES: std::sync::Mutex<Vec<Site>> = std::sync::Mutex::new(Vec::new());
+
+/// Sites kept in a stretch, at most, and the ones a line names.
+const SITES_MOST: usize = 64;
+const SITES_SHOWN: usize = 8;
+
+/// Whether `resident` calls are told of (`VICTORY_LIST_OPS=1` or `2`, diagnostics builds).
+pub(crate) fn sites_on() -> bool {
+    on()
+}
+
+/// One call that made `bytes` of memory resident in `ns` nanoseconds (its wait in the batch included), asked for at
+/// `at`, the memory lying in `home`.
+pub(crate) fn resident_at(
+    at: &'static std::panic::Location<'static>,
+    home: Home,
+    bytes: u64,
+    ns: u64,
+) {
+    if !on() {
+        return;
+    }
+    let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    tally_site(&mut sites, at, home, bytes, ns);
+}
+
+fn tally_site(
+    sites: &mut Vec<Site>,
+    at: &'static std::panic::Location<'static>,
+    home: Home,
+    bytes: u64,
+    ns: u64,
+) {
+    let same = |s: &Site| s.home == home && s.at.line() == at.line() && s.at.file() == at.file();
+    if let Some(site) = sites.iter_mut().find(|s| same(s)) {
+        site.calls += 1;
+        site.ns += ns;
+        site.longest_ns = site.longest_ns.max(ns);
+        site.bytes += bytes;
+    } else if sites.len() < SITES_MOST {
+        sites.push(Site {
+            at,
+            home,
+            calls: 1,
+            ns,
+            longest_ns: ns,
+            bytes,
+        });
+    }
+}
+
+fn take_sites() -> Vec<Site> {
+    std::mem::take(&mut *SITES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The text of the sites' line: the `shown` that took the most time, per frame: calls, milliseconds (all threads),
+/// the call's mean and longest, and megabytes made.
+fn sites_text(sites: &[Site], frames: f64, shown: usize) -> Option<String> {
+    if sites.is_empty() || frames <= 0.0 {
+        return None;
+    }
+    let mut order: Vec<&Site> = sites.iter().collect();
+    order.sort_by(|a, b| b.ns.cmp(&a.ns).then(a.at.line().cmp(&b.at.line())));
+    let total_ns: u64 = sites.iter().map(|s| s.ns).sum();
+    let total_calls: u64 = sites.iter().map(|s| s.calls).sum();
+    let parts: Vec<String> = order
+        .iter()
+        .take(shown)
+        .map(|s| {
+            let file = s.at.file().rsplit(['/', '\\']).next().unwrap_or("?");
+            format!(
+                "{file}:{} {} {:.1} calls {:.1} ms ({:.2} ms each, longest {:.1} ms, {:.1} MB)",
+                s.at.line(),
+                s.home.name(),
+                s.calls as f64 / frames,
+                s.ns as f64 / 1e6 / frames,
+                s.ns as f64 / 1e6 / s.calls as f64,
+                s.longest_ns as f64 / 1e6,
+                s.bytes as f64 / (1 << 20) as f64 / frames
+            )
+        })
+        .collect();
+    Some(format!(
+        "{:.1} calls {:.1} ms in all: {}",
+        total_calls as f64 / frames,
+        total_ns as f64 / 1e6 / frames,
+        parts.join(", ")
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[track_caller]
+    fn here() -> &'static std::panic::Location<'static> {
+        std::panic::Location::caller()
+    }
+
+    #[test]
+    fn a_site_is_a_line_of_code_and_where_the_memory_is() {
+        let a = here();
+        let b = here();
+        assert_ne!(a.line(), b.line());
+        let mut sites = Vec::new();
+        tally_site(&mut sites, a, Home::Pc, 1 << 20, 4_000_000);
+        tally_site(&mut sites, a, Home::Pc, 1 << 20, 6_000_000);
+        tally_site(&mut sites, a, Home::Card, 1 << 20, 1_000_000);
+        tally_site(&mut sites, b, Home::Pc, 0, 1_000);
+        // The same line in two homes is two sites; the same line and home add up.
+        assert_eq!(sites.len(), 3);
+        let first = sites[0];
+        assert_eq!(
+            (first.calls, first.ns, first.longest_ns, first.bytes),
+            (2, 10_000_000, 6_000_000, 2 << 20)
+        );
+    }
+
+    #[test]
+    fn the_sites_line_names_the_slowest_first_and_per_frame() {
+        let a = here();
+        let b = here();
+        let c = here();
+        let mut sites = Vec::new();
+        // Over two frames: a, 4 calls of 1 ms; b, 2 calls of 5 ms; c, 1 call of 0.4 ms.
+        for _ in 0..4 {
+            tally_site(&mut sites, a, Home::Card, 2 << 20, 1_000_000);
+        }
+        for _ in 0..2 {
+            tally_site(&mut sites, b, Home::Pc, 4 << 20, 5_000_000);
+        }
+        tally_site(&mut sites, c, Home::Unknown, 0, 400_000);
+        let said = sites_text(&sites, 2.0, 2).unwrap();
+        let file = a.file().rsplit(['/', '\\']).next().unwrap();
+        assert!(said.starts_with("3.5 calls 7.2 ms in all: "), "{said}");
+        let slow = format!(
+            "{file}:{} PC 1.0 calls 5.0 ms (5.00 ms each, longest 5.0 ms, 4.0 MB)",
+            b.line()
+        );
+        let next = format!(
+            "{file}:{} card 2.0 calls 2.0 ms (1.00 ms each, longest 1.0 ms, 4.0 MB)",
+            a.line()
+        );
+        assert!(said.contains(&slow), "{said}");
+        assert!(said.contains(&next), "{said}");
+        // Two shown of three: the slowest first, the smallest left out.
+        assert!(said.find(&slow).unwrap() < said.find(&next).unwrap());
+        assert!(!said.contains(&format!(":{} ?", c.line())), "{said}");
+        assert_eq!(sites_text(&[], 2.0, 8), None);
+        assert_eq!(sites_text(&sites, 0.0, 8), None);
+    }
+
+    #[test]
+    fn one_line_in_every_home_is_three_sites_however_often_it_asks() {
+        let mut sites = Vec::new();
+        let at = here();
+        for i in 0..2 * SITES_MOST {
+            let home = [Home::Card, Home::Pc, Home::Unknown][i % 3];
+            tally_site(&mut sites, at, home, 0, 1);
+        }
+        assert_eq!(sites.len(), 3);
+        assert_eq!(
+            sites.iter().map(|s| s.calls).sum::<u64>(),
+            (2 * SITES_MOST) as u64
+        );
+    }
+
+    #[test]
+    fn memory_is_the_cards_in_a_default_or_gpu_upload_heap_or_a_custom_one_that_prefers_the_cards_pool()
+     {
+        use windows::Win32::Graphics::Direct3D12::*;
+        assert_eq!(home_of(D3D12_HEAP_TYPE_DEFAULT, false), Home::Card);
+        assert_eq!(home_of(D3D12_HEAP_TYPE_UPLOAD, false), Home::Pc);
+        assert_eq!(home_of(D3D12_HEAP_TYPE_READBACK, false), Home::Pc);
+        assert_eq!(home_of(D3D12_HEAP_TYPE_CUSTOM, false), Home::Pc);
+        assert_eq!(home_of(D3D12_HEAP_TYPE_CUSTOM, true), Home::Card);
+        assert_eq!(home_of(D3D12_HEAP_TYPE_GPU_UPLOAD, false), Home::Card);
+        assert_eq!(home_of(D3D12_HEAP_TYPE(99), false), Home::Unknown);
+    }
 
     #[test]
     fn the_names_are_one_for_each_operation_in_order() {

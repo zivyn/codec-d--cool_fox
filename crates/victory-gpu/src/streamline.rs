@@ -1769,7 +1769,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     if code != 0 {
         if code == OUT_OF_VRAM {
             // (The system's budget dipped under the card's use: the room is made for the next ones, `crate::lowbudget`.)
-            crate::lowbudget::dlss_out_of_vram(crate::host::host().and_then(|h| h.video_memory_os()));
+            crate::lowbudget::dlss_out_of_vram(
+                crate::host::host().and_then(|h| h.video_memory_os()),
+            );
         }
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }

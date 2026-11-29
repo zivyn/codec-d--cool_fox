@@ -124,8 +124,35 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    // (`VICTORY_SEND_SPARE_MB`, `VICTORY_RAM_LEAN`: less.)
-    crate::lean::send_spare_mb(if on_card() { 256 } else { 768 }) << 20
+    // (`VICTORY_SEND_SPARE_MB`, `VICTORY_RAM_LEAN`: less; less still while the PC is short of memory, [`crate::ram`].)
+    (crate::lean::send_spare_mb(if on_card() { 256 } else { 768 }) << 20).min(CAP.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The most kept while the PC is short of memory (`u64::MAX`: as the code says).
+static CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+pub(crate) fn set_send_cap(bytes: u64) {
+    CAP.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Lets go of kept memory past `bytes` (the biggest go first, as [`give_back`] does); the bytes let go.
+pub(crate) fn trim_send_to(bytes: u64) -> u64 {
+    if bytes == u64::MAX {
+        return 0;
+    }
+    let mut gone = 0;
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.iter().map(|m| m.size).sum::<u64>() > bytes && !spare.is_empty() {
+            let memory = spare.remove(0);
+            gone += memory.size;
+            freed.push(memory);
+        }
+    }
+    // Freed outside the lock.
+    drop(freed);
+    gone
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

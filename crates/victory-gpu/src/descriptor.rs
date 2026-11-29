@@ -10,6 +10,7 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+pub(crate) mod shapes;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
@@ -1274,9 +1275,8 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
-    /// The shapes of views of placed memory, and where each is.
-    shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    /// The shapes of views of placed memory, each kept once ([`shapes::Shapes`]).
+    shapes: shapes::Shapes,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1288,8 +1288,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+    shapes: shapes::Shapes::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1411,7 +1410,7 @@ fn shape_known(shape: &Shape) -> Option<u32> {
     if kept.is_some() {
         return kept;
     }
-    let known = views_read().shape_index.get(shape).copied();
+    let known = views_read().shapes.get(shape);
     let number = known.or_else(|| views_write().shape(*shape))?;
     SHAPES_SEEN.with_borrow_mut(|seen| seen[slot] = Some((*shape, number)));
     Some(number)
@@ -1427,23 +1426,14 @@ impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
     fn shape(&mut self, shape: Shape) -> Option<u32> {
-        if let Some(&at) = self.shape_index.get(&shape) {
-            return Some(at);
-        }
-        if self.shapes.len() >= SHAPES {
-            return None;
-        }
-        let at = self.shapes.len() as u32;
-        self.shapes.push(shape);
-        self.shape_index.insert(shape, at);
-        Some(at)
+        self.shapes.number(shape, SHAPES)
     }
 
     /// The view of placed memory [`placed_words`] named.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
         let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        let &(unordered, resource, rest) = self.shapes.at((payload >> PLACED_ADDRESS_BITS) as usize)?;
         let mut desc = [0u32; 16];
         desc[..10].copy_from_slice(&rest[..10]);
         (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -1504,7 +1494,7 @@ fn words_for(view: View) -> [u32; 2] {
                     let shape = if shape_cache() {
                         shape_known(&shape)
                     } else {
-                        let known = views_read().shape_index.get(&shape).copied();
+                        let known = views_read().shapes.get(&shape);
                         known.or_else(|| views_write().shape(shape))
                     };
                     if let Some(shape) = shape {
@@ -1544,7 +1534,6 @@ pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = views_read();
     let each = size_of::<(View, u32)>() as u64;
-    let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
     for (view, _) in &views.list {
         match view {
@@ -1558,8 +1547,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
+            + views.shapes.bytes(),
         constants,
         placed,
         views.shapes.len() as u64,
@@ -2351,7 +2339,7 @@ mod tests {
             for (n, &number) in numbers.iter().enumerate() {
                 let n = n as u32;
                 assert_eq!(shape_known(&shape(n, n.is_multiple_of(2))), Some(number), "round {round}");
-                assert_eq!(VIEWS.read().unwrap().shape_index.get(&shape(n, n.is_multiple_of(2))), Some(&number));
+                assert_eq!(VIEWS.read().unwrap().shapes.get(&shape(n, n.is_multiple_of(2))), Some(number));
             }
         }
         let mut distinct = numbers.clone();

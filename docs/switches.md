@@ -788,6 +788,7 @@ translation of shaders.
 | `VICTORY_QUIET_COMPARE` | off | flag |  | live |  | Compare copies against the CPU side and note only what differs. |
 | `VICTORY_QUIET_COPIES` | on (=0 turns off) | flag |  | live |  | Keep working buffers of upscalers from being copied whole at every refresh. |
 | `VICTORY_R11G11B10_AS_F16` | off | flag |  |  |  | Make R11G11B10 targets and volumes as 16-bit float RGBA stand-ins. |
+| `VICTORY_RAM_GOVERN` | off | flag |  | live |  | The PC's free memory limits the texture staging (blocks of upload memory are made only while the free memory after them stays over 3 GiB, 1.5 GiB for a texture a draw waits for) and what is kept for reuse is trimmed by level (4 GiB free of 40: soft; 2 GiB: tight; 1 GiB or the system's low-memory signal: critical). RAM2. |
 | `VICTORY_RAM_LEAN` | off | number |  |  |  | Memory caps level: 1 the caps, 2 caps and finer windows. |
 | `VICTORY_RAM_TOTAL_GB` | off | number |  |  |  | Make the host take the PC for one with this many GiB of RAM. |
 | `VICTORY_RANGE_VALID` | off | flag |  | live |  | Validate copies by the log of changes instead of counts. |

@@ -1,0 +1,589 @@
+//! The PC's free memory, read often, and what the host does about it before the system pages
+//! (`VICTORY_RAM_GOVERN=1`; off by default, live in the A/B).
+//!
+//! CRIT-D1 (a run of 20 minutes indoors, 40 GiB PC, the title at 24 GB private) stalled for
+//! 0.4-4 s at a time when the free memory fell to 0.7-1.6 GiB: `host memory pressure` lines and
+//! `slow host submission` lines of 262-401 ms (one list making blocks of upload memory, 16,384
+//! first-touch faults each, while the system paged) were its marks. What took the memory was
+//! not steady: the staging blocks of textures (`pool.rs`, 64 MiB of write-combined upload
+//! memory each, resident from the moment they are made) swung from 0.6 GiB to 4.7 GiB and back
+//! within seconds, in bursts of a scene's textures, while the pieces in them held 0.3-1.9 GiB
+//! (pieces rest 2.5 s after they are given back, and a block with one piece in it stays). The
+//! admission that was there looked at the commit left (the pressure state, once a second, enters
+//! at 2 GiB free and was entered after the burst had gone through it).
+//!
+//! What this does, from a thread that reads the memory four times a second (and from the
+//! texture passes, which read it every 32 ms for the commit):
+//!
+//! - A level: `Plenty`, `Soft` (the free memory is under 10 % of the PC's, 4 GiB of 40), `Tight`
+//!   (the old pressure state: 2 GiB free or 4 GiB of commit left) and `Critical` (1 GiB free, 1.5
+//!   GiB of commit, or the system's own low-memory signal, which Windows gives at
+//!   about 64 MiB free on a PC of this size, so it is the last line and not the first).
+//! - Admission of new staging memory by what the PC has free ([`admit_growth`]): a block of
+//!   staging is made only while the free memory after it stays over a reserve (3 GiB for
+//!   textures nobody asked for yet, 1.5 GiB for those a draw waits for; a bake never waits).
+//!   Eight blocks (512 MiB) are always allowed so that the textures go on. What is refused is
+//!   asked again on a later frame, as when the commit is short.
+//! - Trimming what is kept for reuse, by level ([`caps`]): empty blocks of staging, scratch chunks
+//!   no list holds, memory the submissions send up with. The caps stay while the level does, so
+//!   what is let go is not kept again.
+//!
+//! Nothing here runs while the free memory is plenty, and none of it is on a frame's path then:
+//! the thread sleeps, and the admission is one load.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// Blocks of staging that are always allowed, whatever the PC has free.
+pub(crate) const FREE_BLOCKS: u64 = 8;
+
+/// Whether the governor runs (`VICTORY_RAM_GOVERN=1`).
+pub(crate) fn on() -> bool {
+    crate::ab::live_flag!("VICTORY_RAM_GOVERN")
+}
+
+/// How short the PC is of memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Level {
+    Plenty = 0,
+    Soft = 1,
+    Tight = 2,
+    Critical = 3,
+}
+
+impl Level {
+    #[cfg(any(test, all(windows, feature = "diagnostics")))]
+    fn of(n: u8) -> Level {
+        match n {
+            0 => Level::Plenty,
+            1 => Level::Soft,
+            2 => Level::Tight,
+            _ => Level::Critical,
+        }
+    }
+}
+
+/// The free physical memory at which each level begins, for a PC with `total` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Bounds {
+    /// At or under this: `Soft`.
+    pub(crate) soft: u64,
+    /// At or under this: `Tight` (the pressure state of [`crate::residency`]).
+    pub(crate) enter: u64,
+    /// Under this: `Critical`.
+    pub(crate) critical: u64,
+}
+
+/// Commit left at or under which the level is `Tight` and `Soft`, and under which it is `Critical`.
+const COMMIT_TIGHT: u64 = 4 * GIB;
+const COMMIT_SOFT: u64 = 6 * GIB;
+const COMMIT_CRITICAL: u64 = 1536 * MIB;
+/// What a level asks over its bound before it is left: a level that flaps trims at each flap.
+const LEAVE: u64 = 512 * MIB;
+
+pub(crate) fn bounds(total: u64, legacy: bool) -> Bounds {
+    let (enter, _) = crate::residency::physical_bounds(total, legacy);
+    // 4 GiB on 40, 5 on a PC of 32 or less (3 + 2), 6.4 on 64.
+    let soft = (enter + 2 * GIB).max(total / 10).min(8 * GIB);
+    Bounds {
+        soft,
+        enter,
+        critical: GIB,
+    }
+}
+
+/// Whether a level whose bound is `bound` holds for `value`: at or under it, or, when it held a moment ago, under it
+/// and `LEAVE` more.
+fn holds(was: bool, value: u64, bound: u64) -> bool {
+    if was {
+        value < bound.saturating_add(LEAVE)
+    } else {
+        value <= bound
+    }
+}
+
+/// The level for `avail` bytes of free memory and `commit` left, given the one before (`os_low`: Windows says it is
+/// short).
+pub(crate) fn level_of(was: Level, avail: u64, commit: u64, os_low: bool, b: Bounds) -> Level {
+    if os_low || avail < b.critical || commit < COMMIT_CRITICAL {
+        Level::Critical
+    } else if holds(was >= Level::Tight, avail, b.enter)
+        || holds(was >= Level::Tight, commit, COMMIT_TIGHT)
+    {
+        Level::Tight
+    } else if holds(was >= Level::Soft, avail, b.soft)
+        || holds(was >= Level::Soft, commit, COMMIT_SOFT)
+    {
+        Level::Soft
+    } else {
+        Level::Plenty
+    }
+}
+
+/// What may be kept for reuse at a level, in bytes: scratch chunks no list holds, memory the submissions send up with,
+/// and empty blocks of staging (`u64::MAX`: as the code says it). `Plenty` keeps what the code keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Caps {
+    pub(crate) scratch: u64,
+    pub(crate) send: u64,
+    pub(crate) staging_blocks: usize,
+}
+
+pub(crate) fn caps(level: Level) -> Caps {
+    match level {
+        Level::Plenty => Caps {
+            scratch: u64::MAX,
+            send: u64::MAX,
+            staging_blocks: usize::MAX,
+        },
+        Level::Soft => Caps {
+            scratch: 256 * MIB,
+            send: 128 * MIB,
+            staging_blocks: 2,
+        },
+        Level::Tight => Caps {
+            scratch: 64 * MIB,
+            send: 32 * MIB,
+            staging_blocks: 1,
+        },
+        Level::Critical => Caps {
+            scratch: 0,
+            send: 0,
+            staging_blocks: 0,
+        },
+    }
+}
+
+/// The free memory a new block of staging must leave: 3 GiB (at 40: the pressure bound and one more) for what nobody
+/// waits for, 1.5 GiB for what a draw does.
+pub(crate) fn reserve(b: Bounds, speculative: bool) -> u64 {
+    if speculative {
+        b.enter + GIB
+    } else {
+        b.critical + GIB / 2
+    }
+}
+
+/// Whether `bytes` more memory leave `avail` (less what was admitted since it was read) over `reserve`.
+fn admits(avail: u64, taken: u64, bytes: u64, reserve: u64) -> bool {
+    avail.saturating_sub(taken).saturating_sub(bytes) >= reserve
+}
+
+/// Bytes admitted since the memory was last read: the free memory read does not show them yet.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Called when the free memory is read anew.
+pub(crate) fn sampled() {
+    TAKEN.store(0, Relaxed);
+}
+
+static LEVEL: AtomicU8 = AtomicU8::new(0);
+
+/// The level now (`Plenty` while the governor is off).
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+pub(crate) fn level() -> Level {
+    Level::of(LEVEL.load(Relaxed))
+}
+
+fn the_bounds() -> Bounds {
+    static B: OnceLock<Bounds> = OnceLock::new();
+    *B.get_or_init(|| {
+        let total = crate::residency::read_memory().map_or(40 * GIB, |(_, _, total)| total);
+        bounds(total, crate::residency::legacy_bounds())
+    })
+}
+
+/// Counters for the memory line: blocks of staging and buffers refused (speculative, asked for), the blocks that went in
+/// spite of the reserve (the free ones), trims and the bytes they let go, and the seconds at each level.
+static REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static FORCED: AtomicU64 = AtomicU64::new(0);
+static TRIMS: AtomicU64 = AtomicU64::new(0);
+static TRIMMED: AtomicU64 = AtomicU64::new(0);
+static OS_SIGNALS: AtomicU64 = AtomicU64::new(0);
+static AT_LEVEL_MS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static LOWEST_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether the system said the memory is low at the last look.
+static OS_LOW: AtomicBool = AtomicBool::new(false);
+
+/// May the staging make a block of `bytes` of upload memory? `blocks` of staging are alive; `speculative`: nobody waits
+/// for the texture it is for (bindless prefetch); `baking`: a bake samples its inputs at once and cannot wait (always).
+/// Always true with the governor off.
+pub(crate) fn admit_growth(blocks: u64, bytes: u64, speculative: bool, baking: bool) -> bool {
+    if baking || !on() {
+        return true;
+    }
+    let Some(avail) = crate::residency::avail_phys_fast() else {
+        return true;
+    };
+    let b = the_bounds();
+    if admits(avail, TAKEN.load(Relaxed), bytes, reserve(b, speculative)) {
+        TAKEN.fetch_add(bytes, Relaxed);
+        return true;
+    }
+    if blocks < FREE_BLOCKS {
+        FORCED.fetch_add(1, Relaxed);
+        TAKEN.fetch_add(bytes, Relaxed);
+        return true;
+    }
+    REFUSED[usize::from(!speculative)].fetch_add(1, Relaxed);
+    false
+}
+
+/// The same for a buffer of its own that a staging upload makes when the pool does not serve it (one of more than half
+/// a block, or a block refused): with few blocks alive it goes in, as a block does.
+pub(crate) fn admit_buffer(bytes: u64, speculative: bool, baking: bool) -> bool {
+    if baking || !on() {
+        return true;
+    }
+    admit_growth(
+        crate::pool::staging_bytes() / (64 * MIB),
+        bytes,
+        speculative,
+        baking,
+    )
+}
+
+/// Starts the thread, once, when the governor is on (asked from the once-a-second sweep, so a switch the A/B turns on
+/// later starts it too).
+pub(crate) fn ensure_started() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Relaxed) || !on() || STARTED.swap(true, Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("victory-ram".into())
+        .spawn(run);
+}
+
+/// How often the memory is read, in milliseconds.
+const TICK_MS: u32 = 250;
+
+/// The system's low-memory notification, if it could be made: its handle.
+fn notification() -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{
+        CreateMemoryResourceNotification, LowMemoryResourceNotification,
+    };
+    // SAFETY: a plain call; a null handle is its failure.
+    let handle = unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) };
+    (!handle.is_null()).then_some(handle as usize)
+}
+
+/// Whether the notification is signaled now.
+fn signaled(handle: usize) -> bool {
+    use windows_sys::Win32::System::Memory::QueryMemoryResourceNotification;
+    let mut state = 0i32;
+    // SAFETY: the handle is ours and open; the state a plain integer.
+    let ok = unsafe { QueryMemoryResourceNotification(handle as _, &mut state) };
+    ok != 0 && state != 0
+}
+
+fn run() {
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    let handle = notification();
+    let mut level = Level::Plenty;
+    let mut applied = caps(Level::Plenty);
+    let mut last_trim = 0u64;
+    let mut stamp = crate::host::now_ms();
+    loop {
+        // While the system says low memory its event stays signaled, and a wait on it would return at once: it is
+        // waited on only while it is not, so that the first signal is met when it comes.
+        let low = handle.is_some_and(signaled);
+        if low {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(TICK_MS)));
+        } else if let Some(handle) = handle {
+            // SAFETY: the handle is ours and open.
+            unsafe { WaitForSingleObject(handle as _, TICK_MS) };
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(TICK_MS)));
+        }
+        let now = crate::host::now_ms();
+        AT_LEVEL_MS[level as usize].fetch_add(now.saturating_sub(stamp), Relaxed);
+        stamp = now;
+        if !on() {
+            // Turned off in the A/B: what was capped is let go of its caps.
+            if level != Level::Plenty {
+                level = Level::Plenty;
+                LEVEL.store(0, Relaxed);
+                applied = apply(caps(level), applied);
+            }
+            continue;
+        }
+        let low = low || handle.is_some_and(signaled);
+        if low && !OS_LOW.swap(true, Relaxed) {
+            OS_SIGNALS.fetch_add(1, Relaxed);
+            tracing::warn!(
+                "the system says the PC's memory is low: trimming what is kept for reuse"
+            );
+        } else if !low {
+            OS_LOW.store(false, Relaxed);
+        }
+        let Some((avail, commit, _)) = crate::residency::read_memory() else {
+            continue;
+        };
+        crate::residency::store_sample(avail, commit);
+        sampled();
+        LOWEST_FREE.fetch_min(avail, Relaxed);
+        let was = level;
+        level = level_of(level, avail, commit, low, the_bounds());
+        LEVEL.store(level as u8, Relaxed);
+        if level != was {
+            tracing::info!(
+                level = ?level,
+                was = ?was,
+                physical_free_mib = avail >> 20,
+                available_commit_mib = commit >> 20,
+                os_low = low,
+                "host memory level changed"
+            );
+        }
+        // The pressure state the old code keeps (and its log lines) follows at this pace too.
+        crate::residency::refresh();
+        applied = apply(caps(level), applied);
+        // While the level holds, what came back since is let go once a second.
+        if level >= Level::Soft && (level > was || now.saturating_sub(last_trim) >= 1000) {
+            last_trim = now;
+            trim(caps(level));
+        }
+    }
+}
+
+/// Sets the caps the kept things read.
+fn apply(now: Caps, was: Caps) -> Caps {
+    if now != was {
+        crate::host::set_spare_cap(now.scratch);
+        crate::host::set_send_cap(now.send);
+    }
+    now
+}
+
+/// Lets go of what is kept past the caps now.
+fn trim(caps: Caps) {
+    let mut bytes = crate::host::trim_spare_to(caps.scratch);
+    bytes += crate::host::trim_send_to(caps.send);
+    bytes += crate::pool::trim_staging(caps.staging_blocks);
+    if bytes > 0 {
+        TRIMS.fetch_add(1, Relaxed);
+        TRIMMED.fetch_add(bytes, Relaxed);
+    }
+}
+
+/// For the memory line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line() -> String {
+    let at: Vec<u64> = AT_LEVEL_MS
+        .iter()
+        .map(|ms| ms.load(Relaxed) / 1000)
+        .collect();
+    let lowest = LOWEST_FREE.load(Relaxed);
+    format!(
+        "memory, governor (VICTORY_RAM_GOVERN={}): level {:?}; seconds at plenty {}, soft {}, tight {}, critical {}; \
+         the system's low-memory signal seen {} times; blocks and buffers of staging refused: {} nobody waits for, \
+         {} a draw waits for, let through as one of the {} free ones {}; trims {} let go {} MB; lowest free memory \
+         seen {} MB",
+        u8::from(on()),
+        level(),
+        at[0],
+        at[1],
+        at[2],
+        at[3],
+        OS_SIGNALS.load(Relaxed),
+        REFUSED[0].load(Relaxed),
+        REFUSED[1].load(Relaxed),
+        FREE_BLOCKS,
+        FORCED.load(Relaxed),
+        TRIMS.load(Relaxed),
+        TRIMMED.load(Relaxed) >> 20,
+        if lowest == u64::MAX { 0 } else { lowest >> 20 },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const B40: Bounds = Bounds {
+        soft: 4 * GIB,
+        enter: 2 * GIB,
+        critical: GIB,
+    };
+
+    #[test]
+    fn the_bounds_follow_the_size_of_the_pc() {
+        assert_eq!(bounds(40 * GIB, false), B40);
+        // 3 GiB to enter on a PC of 32 or less, two more for soft; the tenth of a big one wins past 50.
+        assert_eq!(
+            bounds(32 * GIB, false),
+            Bounds {
+                soft: 5 * GIB,
+                enter: 3 * GIB,
+                critical: GIB
+            }
+        );
+        assert_eq!(bounds(16 * GIB, false).soft, 5 * GIB);
+        assert_eq!(bounds(64 * GIB, false).soft, 64 * GIB / 10);
+        assert_eq!(bounds(512 * GIB, false).soft, 8 * GIB);
+        // The legacy switch gives every PC the old entry.
+        assert_eq!(bounds(40 * GIB, true).enter, 3 * GIB);
+        for total in (8..=256).map(|g| g * GIB) {
+            let b = bounds(total, false);
+            assert!(b.critical < b.enter && b.enter < b.soft, "{total}");
+        }
+    }
+
+    #[test]
+    fn the_level_follows_the_free_memory_with_its_hysteresis() {
+        let big = 20 * GIB;
+        let mut was = Level::Plenty;
+        let mut seen = Vec::new();
+        // The free memory of the burst of CRIT-D1 at 02:50 (MiB): 4,486, 1,949, 2,606, 1,020, 2,653, 3,161, 700, 2,096, 3,762, 4,040.
+        for mib in [
+            4486u64, 1949, 2606, 1020, 2653, 3161, 700, 2096, 3762, 4040, 4700, 9000,
+        ] {
+            was = level_of(was, mib * MIB, big, false, B40);
+            seen.push(was);
+        }
+        use Level::*;
+        // 4.4 GiB; 1.9; 2.5 (past 2 GiB and the 512 MiB it takes to leave); 1,020 MiB (under 1 GiB); 2.6; 3.1; 0.7; 2.1; 3.7; 3.9; 4.6 (past 4 GiB and 512 MiB); 9.
+        assert_eq!(
+            seen,
+            [
+                Plenty, Tight, Soft, Critical, Soft, Soft, Critical, Tight, Soft, Soft, Plenty,
+                Plenty
+            ]
+        );
+    }
+
+    #[test]
+    fn commit_and_the_systems_signal_count_too() {
+        let big = 20 * GIB;
+        assert_eq!(
+            level_of(Level::Plenty, big, 4 * GIB, false, B40),
+            Level::Tight
+        );
+        assert_eq!(
+            level_of(Level::Plenty, big, 5 * GIB, false, B40),
+            Level::Soft
+        );
+        assert_eq!(
+            level_of(Level::Plenty, big, 3 * GIB, false, B40),
+            Level::Tight
+        );
+        assert_eq!(
+            level_of(Level::Plenty, big, 6 * GIB, false, B40),
+            Level::Soft
+        );
+        assert_eq!(
+            level_of(Level::Plenty, big, 7 * GIB, false, B40),
+            Level::Plenty
+        );
+        assert_eq!(
+            level_of(Level::Plenty, big, GIB, false, B40),
+            Level::Critical
+        );
+        assert_eq!(
+            level_of(Level::Plenty, big, 20 * GIB, true, B40),
+            Level::Critical
+        );
+        assert_eq!(
+            level_of(Level::Plenty, GIB - 1, 20 * GIB, false, B40),
+            Level::Critical
+        );
+        // Plenty of everything: plenty.
+        assert_eq!(
+            level_of(Level::Critical, 10 * GIB, 20 * GIB, false, B40),
+            Level::Plenty
+        );
+    }
+
+    #[test]
+    fn the_caps_only_shrink_with_the_level() {
+        let all = [Level::Plenty, Level::Soft, Level::Tight, Level::Critical].map(caps);
+        for pair in all.windows(2) {
+            assert!(pair[1].scratch < pair[0].scratch);
+            assert!(pair[1].send < pair[0].send);
+            assert!(pair[1].staging_blocks < pair[0].staging_blocks);
+        }
+        assert_eq!(
+            all[3],
+            Caps {
+                scratch: 0,
+                send: 0,
+                staging_blocks: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_block_is_admitted_while_the_free_memory_after_it_stays_over_the_reserve() {
+        let b = B40;
+        assert_eq!(reserve(b, true), 3 * GIB);
+        assert_eq!(reserve(b, false), 3 * GIB / 2);
+        // 4.4 GiB free: one block of 64 MiB leaves 4.3, over 3.
+        assert!(admits(4400 * MIB, 0, 64 * MIB, reserve(b, true)));
+        // What was admitted since the memory was read counts: 20 blocks of 64 MiB take 1,280 MiB, and the 4.4 GiB is 3.2.
+        assert!(admits(
+            4400 * MIB,
+            19 * 64 * MIB,
+            64 * MIB,
+            reserve(b, true)
+        ));
+        assert!(!admits(
+            4400 * MIB,
+            20 * 64 * MIB,
+            64 * MIB,
+            reserve(b, true)
+        ));
+        // A texture a draw waits for has the lower reserve.
+        assert!(admits(2400 * MIB, 0, 64 * MIB, reserve(b, false)));
+        assert!(!admits(2400 * MIB, 0, 64 * MIB, reserve(b, true)));
+        // Nothing free: nothing, and no wrap.
+        assert!(!admits(0, 0, 64 * MIB, reserve(b, false)));
+        assert!(!admits(10 * MIB, 100 * MIB, 64 * MIB, MIB));
+    }
+
+    #[test]
+    fn the_staging_of_the_burst_is_held_to_what_the_pc_had() {
+        // CRIT-D1, 02:49:51: 1,020 MiB free with 71 blocks (4,544 MiB) of staging alive. With the reserve of 3 GiB
+        // nothing more is made past the free blocks; at 02:49:44, 2,453 MiB free and 29 blocks, none either; at
+        // 02:49:21, 4,486 MiB free and 10 blocks, the 18 that fit under 3 GiB.
+        let b = B40;
+        let blocks_made = |free: u64, alive: u64| {
+            let (mut taken, mut made) = (0, 0);
+            while admits(free * MIB, taken, 64 * MIB, reserve(b, true))
+                || alive + made < FREE_BLOCKS
+            {
+                taken += 64 * MIB;
+                made += 1;
+                if made > 200 {
+                    break;
+                }
+            }
+            made
+        };
+        assert_eq!(blocks_made(1020, 71), 0);
+        assert_eq!(blocks_made(2453, 29), 0);
+        assert_eq!(blocks_made(4486, 10), 22);
+        // A pool smaller than the free ones is let grow to them whatever the PC has.
+        assert_eq!(blocks_made(500, 3), 5);
+    }
+
+    #[test]
+    fn the_notification_can_be_made_and_asked() {
+        let handle = notification().expect("a low-memory notification");
+        // Whatever the state of this PC, asking does not fail.
+        let _ = signaled(handle);
+        let _ = signaled(handle);
+    }
+
+    #[test]
+    fn nothing_is_admitted_or_trimmed_with_the_governor_off() {
+        // (The A/B and the variable are unset here.)
+        assert!(admit_growth(1000, GIB, true, false));
+        assert!(admit_buffer(GIB, false, false));
+        assert_eq!(level(), Level::Plenty);
+    }
+}

@@ -130,6 +130,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_QUICK_FIND", Kind::Flag),
     ("VICTORY_QUIET_COMPARE", Kind::Flag),
     ("VICTORY_QUIET_COPIES", Kind::Flag),
+    ("VICTORY_RAM_GOVERN", Kind::Flag),
     ("VICTORY_RANGE_VALID", Kind::Flag),
     ("VICTORY_READY_ONCE", Kind::Flag),
     ("VICTORY_REFRESH_NARROW", Kind::Count),

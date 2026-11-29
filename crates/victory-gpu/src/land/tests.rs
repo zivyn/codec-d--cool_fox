@@ -1132,6 +1132,9 @@ fn an_own_landed_page_is_skipped_only_if_no_write_of_the_titles_came_between() {
         unsafe { ((memory.at + (block - first) * BLOCK + PAGE + 8) as *mut u8).write_volatile(0xEE) };
     };
     // Block 0: nobody writes. Block 1: the title writes between our bytes and the reset. Block 2: after it.
+    let clean_before: Vec<_> = (first..first + 3).map(crate::watch::kernel_block_clean).collect();
+    let counts = |i: usize| STATS[i].load(Ordering::Relaxed);
+    let (unwatched, dirty, away) = (counts(stat::UNWATCHED), counts(stat::UNWATCH_DIRTY), counts(stat::UNWATCH_NOT_WATCHED));
     land_block(&memory, &copy, at, first, &now, true, || {});
     land_block(&memory, &copy, at, first + 1, &now, true, || write(first + 1));
     land_block(&memory, &copy, at, first + 2, &now, true, || {});
@@ -1145,7 +1148,10 @@ fn an_own_landed_page_is_skipped_only_if_no_write_of_the_titles_came_between() {
     assert_eq!(
         took,
         [false, true, true],
-        "block 0 is held by the copy, 1 and 2 hold a write of the title's (taken at {stamps:?}, the journal {written:?} at {asked}, blocks from {first}, OWN {own:?}, TAKEN {taken_counts:?})"
+        "block 0 is held by the copy, 1 and 2 hold a write of the title's (taken at {stamps:?}, the journal {written:?} at {asked}, blocks from {first}, OWN {own:?}, TAKEN {taken_counts:?}; clean before {clean_before:?}; pieces taken off the watch {}, dirty before {}, not watched {})",
+        counts(stat::UNWATCHED) - unwatched,
+        counts(stat::UNWATCH_DIRTY) - dirty,
+        counts(stat::UNWATCH_NOT_WATCHED) - away
     );
     assert!(held == memory.bytes(), "the copy's CPU side is title memory");
     assert_eq!(memory.bytes()[BLOCK + PAGE + 8], 0xEE);

@@ -1,5 +1,5 @@
-//! What the title's calls into memory cost, in a line every 5 s
-//! (`VICTORY_MEMORY_STATS=0`: not said): by call, how many, the pages in them
+//! What the title's calls into memory cost, in a line every 5 s (every second while
+//! an A/B runs: `VICTORY_MEMORY_STATS=0`: not said): by call, how many, the pages in them
 //! and the time (in all and the longest); how long they waited for the lock of
 //! the views, and for the readers of title memory in place that the other
 //! lock keeps them from; the host's own calls under them; and who those
@@ -224,10 +224,19 @@ fn ms(ns: u64) -> f64 {
     ns as f64 / 1e6
 }
 
+/// How long a window of the line is: 5 s, 1 s while an A/B runs (each line is then of one phase).
+fn window_ms() -> u64 {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if victory_gpu::ab::running() {
+        return 1000;
+    }
+    5000
+}
+
 fn report_if_due() {
     let now = START.elapsed().as_millis() as u64;
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 5000
+    if now < last + window_ms()
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -319,8 +328,8 @@ fn by_phase_line(w: &Window) -> String {
         .map(|(i, name)| {
             let row = &w.by_phase[i * PH..(i + 1) * PH];
             let rest = w.ns[i].saturating_sub(row.iter().sum());
-            let parts: Vec<String> = names.iter().zip(row).map(|(n, ns)| format!("{n} {:.0}", ms(*ns))).collect();
-            format!("{name} ({:.0} ms): {}, own work {:.0}", ms(w.ns[i]), parts.join(", "), ms(rest))
+            let parts: Vec<String> = names.iter().zip(row).map(|(n, ns)| format!("{n} {:.1}", ms(*ns))).collect();
+            format!("{name} ({:.1} ms): {}, own work {:.1}", ms(w.ns[i]), parts.join(", "), ms(rest))
         })
         .collect();
     format!(

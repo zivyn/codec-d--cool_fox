@@ -9,6 +9,9 @@
 //! - `VICTORY_FAULT_SPIN=<microseconds>`: a title thread that faults on a
 //!   stripe another thread holds looks for it again for that long before it
 //!   sleeps on it ([`spin_for`]).
+//! - `VICTORY_GUARD_HANDOFF=<microseconds>`: a helper that lets go of its stripes between two runs of blocks
+//!   (`Guards::again`) waits, up to that long, for the threads asleep or spinning on them to take them first
+//!   ([`hand_off`]).
 //! - `VICTORY_ALIAS_BATCH=1`: the other views of a run of blocks are made
 //!   read-only by one change of protection for each run of them that lies
 //!   side by side (`super::cover_batched`).
@@ -36,6 +39,7 @@ pub(crate) struct Lean {
     pub(crate) around: usize,
     pub(crate) spin_us: u64,
     pub(crate) batch: bool,
+    pub(crate) handoff_us: u64,
 }
 
 #[cfg(test)]
@@ -44,6 +48,7 @@ impl Lean {
         around: 0,
         spin_us: 0,
         batch: false,
+        handoff_us: 0,
     };
 }
 
@@ -152,7 +157,7 @@ pub(super) fn faulting() -> bool {
 
 /// The stripe `lock`, if it is free within [`spin_us`] of looking for it again and again; none if the thread is
 /// not in the fault handler, or the time is up (it sleeps on the lock then, as before).
-pub(super) fn spin_for(lock: &'static Mutex<()>) -> Option<MutexGuard<'static, ()>> {
+pub(super) fn spin_for(stripe: usize, lock: &'static Mutex<()>) -> Option<MutexGuard<'static, ()>> {
     if !faulting() {
         return None;
     }
@@ -160,6 +165,8 @@ pub(super) fn spin_for(lock: &'static Mutex<()>) -> Option<MutexGuard<'static, (
     if us == 0 {
         return None;
     }
+    // (A thread that lets go of the stripe for the waiters, `hand_off`, knows this one is one.)
+    let _waiting = Waiting::on(stripe);
     let began = Instant::now();
     let limit = Duration::from_micros(us);
     loop {
@@ -174,6 +181,108 @@ pub(super) fn spin_for(lock: &'static Mutex<()>) -> Option<MutexGuard<'static, (
             super::faultstat::spun(false, began.elapsed());
             return None;
         }
+    }
+}
+
+/// `VICTORY_GUARD_HANDOFF`: the most microseconds a thread that lets go of its stripes between two pieces of work waits for
+/// the threads that want them (0: it takes them again at once, as before).
+pub(super) fn handoff_us() -> u64 {
+    #[cfg(test)]
+    {
+        LEAN_IN_TEST.get().handoff_us
+    }
+    #[cfg(not(test))]
+    {
+        crate::ab::live_value!("VICTORY_GUARD_HANDOFF", u64, |v| {
+            v.and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(5000)
+        })
+    }
+}
+
+/// Threads that wait for a stripe (asleep on its lock, or looking for it again and again), a count each.
+static WAITING: [AtomicU32; super::STRIPES] = [const { AtomicU32::new(0) }; super::STRIPES];
+
+/// This thread wants stripe `stripe` and has not got it, until it is dropped (it is dropped once the lock is taken).
+pub(super) struct Waiting(usize);
+
+impl Waiting {
+    pub(super) fn on(stripe: usize) -> Waiting {
+        let stripe = stripe.min(super::STRIPES - 1);
+        WAITING[stripe].fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Waiting(stripe)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING[self.0].fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Waits until `waiting` is 0 or `limit` is up (it looks, spins a little, then gives its turn away): whether it is 0.
+/// The one that holds a lock and lets it go to take it again at once (a mutex is not handed over: the thread that was
+/// woken finds it taken again and sleeps anew) waits here for the ones that want it to have had it.
+pub(super) fn wait_for_none(waiting: &AtomicU32, limit: Duration) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if waiting.load(Acquire) == 0 {
+        return true;
+    }
+    let began = Instant::now();
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        if waiting.load(Acquire) == 0 {
+            return true;
+        }
+    }
+    loop {
+        // (Its own turn, so that a thread that has just been woken, and wants a processor, may have this one.)
+        std::thread::yield_now();
+        if waiting.load(Acquire) == 0 {
+            return true;
+        }
+        if began.elapsed() >= limit {
+            return false;
+        }
+    }
+}
+
+/// A thread has let go of the stripes of `mask` and is to take them again: it gives the threads that wait for any of
+/// them the time (at most [`handoff_us`] in all) to take them first. Not in the fault handler (the title's own threads
+/// never delay themselves).
+pub(super) fn hand_off(mask: u64) {
+    let us = handoff_us();
+    if us == 0 || mask == 0 || faulting() {
+        return;
+    }
+    hand_off_in(&WAITING, mask, Duration::from_micros(us));
+}
+
+/// [`hand_off`] over the counts in `table` (a test's own), for at most `limit` in all.
+fn hand_off_in(table: &[AtomicU32], mask: u64, limit: Duration) {
+    use std::sync::atomic::Ordering::Acquire;
+    let mut left = mask;
+    let mut began: Option<Instant> = None;
+    let mut got_through = true;
+    while left != 0 {
+        let stripe = left.trailing_zeros() as usize;
+        left &= left - 1;
+        let Some(waiting) = table.get(stripe) else {
+            continue;
+        };
+        if waiting.load(Acquire) == 0 {
+            continue;
+        }
+        let since = *began.get_or_insert_with(Instant::now);
+        let spent = since.elapsed();
+        if spent >= limit || !wait_for_none(waiting, limit - spent) {
+            got_through = false;
+            break;
+        }
+    }
+    if let Some(since) = began {
+        super::faultstat::handed(got_through, since.elapsed());
     }
 }
 
@@ -308,6 +417,110 @@ mod tests {
         // A fault of its own makes it hot again, with the age of the last note.
         assert_eq!(faulted(block, frame + 5), Some(7));
         assert!(hot(block, frame + 5));
+    }
+
+    /// A thread of ours that lets go of a lock between two runs and takes it again at once is not overtaken by one that
+    /// sleeps on it (a mutex is not handed over); with the hand-off it is, at the first run's end.
+    fn runs_until_overtaken(handoff: bool) -> usize {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+        static LOCK: Mutex<()> = Mutex::new(());
+        // (The test's own counts: the stripes' are shared by every test of the guards.)
+        let table = [AtomicU32::new(0)];
+        let runs_done = AtomicUsize::new(0);
+        let waiter_in = AtomicBool::new(false);
+        let at_run = AtomicUsize::new(usize::MAX);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut held = LOCK.lock().unwrap();
+                for run in 0..60 {
+                    // A run of blocks: about 300 microseconds under the lock.
+                    let began = Instant::now();
+                    while began.elapsed() < Duration::from_micros(300) {
+                        std::hint::spin_loop();
+                    }
+                    runs_done.store(run + 1, SeqCst);
+                    if run == 2 {
+                        waiter_in.store(true, SeqCst);
+                        // (Let it come to the lock and sleep.)
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    drop(held);
+                    if handoff {
+                        hand_off_in(&table, 1, Duration::from_millis(5));
+                    }
+                    held = LOCK.lock().unwrap();
+                }
+                drop(held);
+            });
+            s.spawn(|| {
+                while !waiter_in.load(SeqCst) {
+                    std::thread::yield_now();
+                }
+                table[0].fetch_add(1, SeqCst);
+                let _g = LOCK.lock().unwrap();
+                table[0].fetch_sub(1, SeqCst);
+                at_run.store(runs_done.load(SeqCst), SeqCst);
+            });
+        });
+        at_run.load(SeqCst)
+    }
+
+    #[test]
+    fn a_waiter_gets_the_lock_between_two_runs_when_the_holder_hands_off() {
+        // With the hand-off the waiter has the lock at the end of the run it asked in (at the latest, one more).
+        let got = (0..5).map(|_| runs_until_overtaken(true)).min().unwrap();
+        assert!(got <= 5, "the waiter got the lock after {got} runs");
+    }
+
+    #[test]
+    fn the_wait_for_waiters_ends_when_they_have_it_and_never_runs_past_its_limit() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Nobody waits: at once.
+        let none = AtomicU32::new(0);
+        let began = Instant::now();
+        assert!(wait_for_none(&none, Duration::from_millis(500)));
+        assert!(began.elapsed() < Duration::from_millis(100));
+        // One waits and has it after a while: the wait ends then, well before the limit.
+        let one = AtomicU32::new(1);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(5));
+                one.fetch_sub(1, SeqCst);
+            });
+            let began = Instant::now();
+            assert!(wait_for_none(&one, Duration::from_secs(5)));
+            let took = began.elapsed();
+            assert!(took < Duration::from_secs(2), "{took:?}");
+        });
+        // One that never has it: the wait gives up at its limit.
+        let stuck = AtomicU32::new(1);
+        let began = Instant::now();
+        assert!(!wait_for_none(&stuck, Duration::from_millis(20)));
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(20) && took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn the_hand_off_is_off_without_the_switch_and_in_the_fault_handler_and_counts_the_waiting() {
+        const STRIPE: usize = super::super::STRIPES - 2;
+        let waiting = Waiting::on(STRIPE);
+        LEAN_IN_TEST.set(Lean::OFF);
+        let began = Instant::now();
+        hand_off(1 << STRIPE);
+        assert!(began.elapsed() < Duration::from_millis(50), "off: no wait");
+        // On, a waiter that never comes: it waits for the limit and no longer.
+        LEAN_IN_TEST.set(Lean { handoff_us: 20_000, ..Lean::OFF });
+        let began = Instant::now();
+        hand_off(1 << STRIPE);
+        assert!(began.elapsed() >= Duration::from_millis(15) && began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+        // In the fault handler a thread never delays itself.
+        let _in = Faulting::enter();
+        let began = Instant::now();
+        hand_off(1 << STRIPE);
+        assert!(began.elapsed() < Duration::from_millis(15), "{:?}", began.elapsed());
+        drop(_in);
+        drop(waiting);
+        LEAN_IN_TEST.set(Lean::OFF);
     }
 
     #[test]

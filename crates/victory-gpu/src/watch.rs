@@ -2361,9 +2361,11 @@ fn lock_stripe(stripe: usize) -> std::sync::MutexGuard<'static, ()> {
         return g;
     }
     // (`VICTORY_FAULT_SPIN`: a title thread in the fault handler looks for it again for a while first.)
-    if let Some(g) = lean::spin_for(&STRIPE[stripe].0) {
+    if let Some(g) = lean::spin_for(stripe, &STRIPE[stripe].0) {
         return g;
     }
+    // (Known to the threads that let go of stripes for the ones that want them, `VICTORY_GUARD_HANDOFF`, until this one has it.)
+    let _waiting = lean::Waiting::on(stripe);
     #[cfg(feature = "diagnostics")]
     let (holder, began) = (faultstat::holder(stripe), std::time::Instant::now());
     let g = waited(3, || STRIPE[stripe].0.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2459,6 +2461,9 @@ impl Guards {
     fn again(self) -> Guards {
         let (mask, n) = (self.mask, self.n);
         drop(self);
+        // (A mutex is not handed to the thread that waits for it: this one would take it again before that one is awake,
+        // and the waiter, a title thread in the fault handler, would wait for every run of blocks after this one.)
+        lean::hand_off(mask);
         Guards::lock(mask, n, true)
     }
 
@@ -5435,7 +5440,7 @@ mod tests {
 
     impl LeanFor {
         fn set(around: usize, spin_us: u64, batch: bool) -> LeanFor {
-            lean::LEAN_IN_TEST.set(lean::Lean { around, spin_us, batch });
+            lean::LEAN_IN_TEST.set(lean::Lean { around, spin_us, batch, handoff_us: 0 });
             LeanFor
         }
     }
@@ -6534,11 +6539,24 @@ mod many_askers_tests {
     fn no_write_is_lost_when_faults_open_runs_and_views_are_guarded_in_runs() {
         use super::lean::Lean;
         for (shards, rest) in [(0, 0), (64, 0), (2, 50)] {
-            writes_to_views_are_not_lost_lean::<3, 12, 4>(rest, shards, Lean { around: 8, spin_us: 0, batch: true });
-            writes_to_views_are_not_lost_lean::<1, 12, 4>(rest, shards, Lean { around: 4, spin_us: 40, batch: false });
+            writes_to_views_are_not_lost_lean::<3, 12, 4>(rest, shards, Lean { around: 8, spin_us: 0, batch: true, handoff_us: 0 });
+            writes_to_views_are_not_lost_lean::<1, 12, 4>(rest, shards, Lean { around: 4, spin_us: 40, batch: false, handoff_us: 0 });
         }
-        writes_to_views_are_not_lost_lean::<3, 140, 70>(0, 64, Lean { around: 64, spin_us: 20, batch: true });
-        writes_to_views_are_not_lost_lean::<3, 12, 4>(0, MIXED, Lean { around: 3, spin_us: 5, batch: true });
+        writes_to_views_are_not_lost_lean::<3, 140, 70>(0, 64, Lean { around: 64, spin_us: 20, batch: true, handoff_us: 0 });
+        writes_to_views_are_not_lost_lean::<3, 12, 4>(0, MIXED, Lean { around: 3, spin_us: 5, batch: true, handoff_us: 0 });
+    }
+
+    /// The same with the askers handing the stripes to the threads that wait for them between two runs of blocks
+    /// (`VICTORY_GUARD_HANDOFF`), with the faults spinning for a stripe (which counts them as waiting) or not, in the
+    /// modes of the guards and with blocks that rest: no write is lost.
+    #[test]
+    fn a_helper_that_hands_off_loses_no_write_with_title_threads_faulting() {
+        use super::lean::Lean;
+        for (shards, rest) in [(0, 0), (64, 0), (2, 50)] {
+            writes_to_views_are_not_lost_lean::<3, 12, 4>(rest, shards, Lean { around: 0, spin_us: 0, batch: false, handoff_us: 300 });
+            writes_to_views_are_not_lost_lean::<1, 12, 4>(rest, shards, Lean { around: 4, spin_us: 40, batch: true, handoff_us: 1000 });
+        }
+        writes_to_views_are_not_lost_lean::<3, 12, 4>(0, MIXED, Lean { around: 3, spin_us: 5, batch: false, handoff_us: 200 });
     }
 
     /// The mode of the guards that changes with the round (and goes through the gate).
@@ -6548,7 +6566,7 @@ mod many_askers_tests {
     /// has the switches of `super::lean` on (cpu5: faults opening runs, the spin, the alias batch).
     fn one_case<const VIEWS: usize>(rest: u64, mode: usize, lean_on: bool) {
         let lean = if lean_on {
-            super::lean::Lean { around: 8, spin_us: 40, batch: true }
+            super::lean::Lean { around: 8, spin_us: 40, batch: true, handoff_us: 0 }
         } else {
             super::lean::Lean::OFF
         };

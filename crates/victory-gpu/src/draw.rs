@@ -533,6 +533,9 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    /// The array slice the bound depth view starts at (`crate::shadowdump`).
+    #[cfg(feature = "diagnostics")]
+    depth_slice: u32,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
@@ -1725,6 +1728,10 @@ impl State {
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
+            #[cfg(feature = "diagnostics")]
+            {
+                self.depth_slice = depth_slice(record.depth_desc().as_ref());
+            }
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
@@ -5647,6 +5654,10 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
+        #[cfg(feature = "diagnostics")]
+        if self.depth_state != DEPTH_READ {
+            crate::shadowdump::note_draw(self.depth, self.depth_slice, &self.viewports, &self.scissors);
+        }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }
@@ -6136,6 +6147,16 @@ pub(crate) fn view_kind(view: &View) -> Option<ResourceType> {
     }
 }
 
+/// The first array slice a depth view shows (0 for a view of one texture).
+#[cfg(feature = "diagnostics")]
+fn depth_slice(desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> u32 {
+    match desc {
+        // SAFETY: the member of the union the dimension names.
+        Some(d) if d.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY => unsafe { d.Anonymous.Texture2DArray.FirstArraySlice },
+        _ => 0,
+    }
+}
+
 /// The host state a depth view needs of its texture: the read state if the
 /// view writes no plane the format has (the title's read-only flags), else
 /// the write state.
@@ -6334,6 +6355,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, entry: Option<&Use
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
+            #[cfg(feature = "diagnostics")]
+            crate::shadowdump::note_buffer(address, len);
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
@@ -6401,6 +6424,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, entry: Option<&Use
             crate::capture::note_target(*resource as This);
             #[cfg(feature = "diagnostics")]
             crate::probe_watch::note(*resource as This);
+            #[cfg(feature = "diagnostics")]
+            crate::shadowdump::note_uav(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.

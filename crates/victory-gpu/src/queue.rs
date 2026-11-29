@@ -1105,6 +1105,10 @@ extern "system" fn present(
             crate::capture::dump_targets(crate::capture::dump_name(frame));
             crate::capture::window_done(frame);
         }
+        if crate::shadowdump::due(frame, crate::draw::drawn()) {
+            before_sync();
+            crate::shadowdump::dump(frame);
+        }
     }
     #[cfg(windows)]
     if behind::on() && !this.is_null() {

@@ -221,7 +221,7 @@ static SWEEP_NOW: AtomicBool = AtomicBool::new(false);
 static CAUSES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static STEPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PEAK: AtomicU64 = AtomicU64::new(0);
-static DENIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 3];
+static DENIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static EVENTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// What had no memory at all although asked for (no PC copy of a title buffer, no unordered-access buffer):
 /// kept by the places that say it.
@@ -370,7 +370,7 @@ pub(crate) fn line() -> String {
     format!(
         "vram room (VICTORY_ROOM_GOVERN={}): the layer counts {} MB less of the card's budget (peak {} MB; {} steps down, {} back); \
          trouble seen: {} waits ran out, {} slow MakeResident; waits for new memory that ran out {} and refused at once {} since the start; \
-         refused for lack of room: {} card copies of title buffers, {} blocks of textures, {} heaps of tiles; {} title buffers or unordered-access buffers \
+         refused for lack of room: {} card copies of title buffers, {} heaps of tiles; {} title buffers or unordered-access buffers \
          with no memory at all; the system's budget notifications {} ({} with room that came back){}{}",
         u8::from(governing()),
         backoff() / MB,
@@ -408,7 +408,7 @@ pub(crate) fn start() {
     if DONE.swap(true, Relaxed) {
         return;
     }
-    crate::vram::watch(host);
+    crate::vram::watch_budget(host);
     let mb = hog_mb();
     if mb != 0 {
         hold(host, mb);

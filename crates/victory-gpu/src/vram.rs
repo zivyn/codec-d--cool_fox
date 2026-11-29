@@ -185,7 +185,7 @@ pub(crate) fn tile_heap_priority(lowered: bool) -> D3D12_RESIDENCY_PRIORITY {
 }
 
 /// Starts the system's budget notifications (`os::start`), once.
-pub(crate) fn watch(host: &'static crate::host::Host) {
+pub(crate) fn watch_budget(host: &'static crate::host::Host) {
     os::start(host);
 }
 

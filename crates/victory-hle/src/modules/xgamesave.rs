@@ -1321,9 +1321,9 @@ mod tests {
         let c = Some(OsStr::new("C:"));
         assert!(on_system_drive(Path::new(r"C:\Users\me\saves"), c));
         assert!(on_system_drive(Path::new(r"c:\Users\me\saves"), c));
-        assert!(on_system_drive(Path::new(r"\?\C:\Users\me\saves"), c));
+        assert!(on_system_drive(Path::new(r"\\?\C:\Users\me\saves"), c));
         assert!(!on_system_drive(Path::new(r"G:\victory-data\data"), c));
-        assert!(!on_system_drive(Path::new(r"\?\G:\victory-data"), c));
+        assert!(!on_system_drive(Path::new(r"\\?\G:\victory-data"), c));
         assert!(!on_system_drive(Path::new(r"C:\saves"), None));
     }
 

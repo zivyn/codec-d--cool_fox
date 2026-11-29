@@ -376,14 +376,16 @@ mod tests {
         unsafe { assert_eq!(moved.cast::<u8>().read(), fill(runs[3], 1)) };
         // A page of the section not mapped anywhere, never written: zeros, as the title is promised.
         let untouched = pages[5];
-        let slice = page_table().pages[&untouched].clone();
-        assert!(
-            View::map(&slice, 1)
-                .expect("a view")
-                .bytes()
-                .iter()
-                .all(|&b| b == 0)
-        );
+        {
+            let slice = page_table().pages[&untouched].clone();
+            assert!(
+                View::map(&slice, 1)
+                    .expect("a view")
+                    .bytes()
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        }
 
         for p in [at, alias] {
             assert_eq!(XMemMapPhysicalPages(p, total, std::ptr::null()), p);
@@ -480,6 +482,12 @@ mod tests {
                 // SAFETY: committed read-write.
                 unsafe { block.cast::<u8>().write_bytes(1, BLOCK) };
                 let charged = committed().saturating_sub(before);
+                eprintln!(
+                    "commit probe: before {} MB, after {} MB; process private {} MB",
+                    before / MB,
+                    committed() / MB,
+                    victory_gpu::commit::process().0 / MB
+                );
                 assert!(
                     charged + TOLERANCE > BLOCK as u64,
                     "committed: {} MB",

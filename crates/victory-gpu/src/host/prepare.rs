@@ -18,6 +18,15 @@ fn force_of(text: Option<&str>) -> u64 {
     text.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1500).max(100)
 }
 
+/// When (`now_ms`) the sweep that lets idle host objects go last ran.
+static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the sweep is due: a submission behind flights, with the present sent ahead ([`late_free_present`]), settles them
+/// for it once in [`sweep_force_ms`] (nothing else brings a moment with nothing in the air).
+pub(super) fn sweep_due() -> bool {
+    now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_force_ms()
+}
+
 impl Host {
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
@@ -559,16 +568,19 @@ impl Host {
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_force_ms() {
+        } else if late_free_present() && sweep_due() && !(staged_number.is_some() && front::sweep_only_when_due()) {
             // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
+            // with nothing in the air: one is made for the sweep. (Not for a submission stage A prepared: its asking,
+            // refreshes and steps read title memory under the flights in the air, and settling them now would land
+            // theirs under what it did. Stage A declined every submission for the sweep before it was due
+            // ([`front::Host::front_with`]); one that came due while it worked is left for the next submission, which
+            // stage A declines.)
             flights_waited = true;
             self.settle(&mut submitted, WHY_SYNC);
             if upcheck::on() {

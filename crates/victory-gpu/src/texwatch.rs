@@ -50,16 +50,28 @@ const PARK_FRAMES: u64 = 8;
 const ARMING: u64 = u64::MAX;
 
 /// The mode (see the module).
+///
+/// Live in the A/B (diagnostics builds): named in `VICTORY_AB` (`VICTORY_TEX_WATCH=2`) the A phases are 0 and the B phases
+/// the value given. The slots armed in a B phase stay armed in the A phase after it (their blocks still note a write, the
+/// pass does not run), and the next B pass takes what was touched meanwhile, so a flip loses nothing.
 pub(crate) fn level() -> u8 {
-    static LEVEL: OnceLock<u8> = OnceLock::new();
-    *LEVEL.get_or_init(
-        || match std::env::var("VICTORY_TEX_WATCH").as_deref().map(str::trim) {
-            Ok("1" | "on" | "all") => 1,
-            Ok("2" | "hot") => 2,
-            _ => 0,
-        },
-    )
+    crate::ab::live_value!("VICTORY_TEX_WATCH", u8, level_of)
 }
+
+fn level_of(text: Option<&str>) -> u8 {
+    match text.map(str::trim) {
+        Some("1" | "on" | "all") => 1,
+        Some("2" | "hot") => 2,
+        _ => 0,
+    }
+}
+
+/// Whether any slot was ever armed (the memory report prints the watch's line then, whichever phase it is).
+pub(crate) fn ever() -> bool {
+    EVER.load(Relaxed)
+}
+
+static EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn parking() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -201,6 +213,7 @@ pub(crate) fn arm(index: u32, at: u64, len: u64, frame: u64) -> Arm {
             return Arm::Not;
         }
         st.arms += 1;
+        EVER.store(true, Relaxed);
         // (An older entry of the slot, at other memory or unguarded, goes.)
         remove_locked(&mut st, index);
         // The blocks are watched before the asking: a write after it touches them.
@@ -265,7 +278,7 @@ pub(crate) fn arm(index: u32, at: u64, len: u64, frame: u64) -> Arm {
 
 /// Slot `index` is not watched any more (its memory went, or the title made it another texture's).
 pub(crate) fn disarm(index: u32) {
-    if level() == 0 {
+    if !ever() {
         return;
     }
     remove_locked(&mut lock(), index);

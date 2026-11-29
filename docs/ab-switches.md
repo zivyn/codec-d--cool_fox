@@ -699,3 +699,13 @@ One live switch, `VICTORY_HEAP_PRIVATE=1` (`ab/registry.rs`, a flag; the A phase
 | switch | read by | what a flip changes | tests |
 |---|---|---|---|
 | `VICTORY_HEAP_PRIVATE` (`=1`) | `watch::private::promote_heaps` (thread `victory-watch2`), `heap_on` | how the heap-sync rounds learn the title's writes to the descriptor heap: the kernel's dirty bit by 4 KiB page (B) or write faults and guards by 64 KiB block (A) | `watch::private_tests::a_descriptor_heap_is_named_to_the_runtime_until_its_blocks_are_private`, `heap_records_are_never_lost_or_stale_across_views_and_a_private_run` |
+
+## What integ/validation-42 adds to the A/B (2026-11-29, tasks\integ42.md)
+
+integ/validation-41d (a85031742) plus, all `--no-ff`: perf/smt1, perf/title4, perf/upload1, fix/texidx2. Every switch of them is off by default. Live in the A/B (`ab/registry.rs`): `VICTORY_PLACE` (the value 7), `VICTORY_SMT_ECO`, `VICTORY_HEAP_PRIVATE`, `VICTORY_UPLOAD_DIRECT`, `VICTORY_SYNC_FOLD` (the rows of the sections above) and, new in this integration, **`VICTORY_TEX_WATCH`** (a number: name it with its value, `VICTORY_AB=10,VICTORY_TEX_WATCH=2`; the A phase is 0).
+
+| switch | read by | what a flip changes | tests |
+|---|---|---|---|
+| `VICTORY_TEX_WATCH` (`=1` every watched texture, `=2` view memory only for slots found changed late) | `texwatch::level` (`arm`, `poll`, `disarm`, the memory line) | whether a texture picked by index whose memory is written after its upload is told of at once. It was read once at start-up on fix/texidx2; it is `live_value!` here, so the screen can flip it. A slot armed in a B phase stays armed in the A phase after it (its blocks still note a write; the pass does not run) and the next B pass takes what was touched meanwhile | `ab::registry::tests` (the name is read through `live_value!` and listed), `texwatch::tests` (the pass itself, unchanged) |
+
+`VICTORY_TEX_RECHECK_LATE` and `VICTORY_TEX_WATCH_PARK` stay read once (not live).

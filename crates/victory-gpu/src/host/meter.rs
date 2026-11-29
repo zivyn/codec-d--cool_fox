@@ -459,7 +459,7 @@ impl Lines {
                     "{same} looks at uploaded textures picked by index found their memory as it was, {changed} found it changed; {}",
                     crate::draw::changed::line()
                 );
-                if crate::texwatch::level() != 0 {
+                if crate::texwatch::level() != 0 || crate::texwatch::ever() {
                     tracing::info!(target: "victory_gpu::host", "{}", crate::texwatch::line());
                 }
             }

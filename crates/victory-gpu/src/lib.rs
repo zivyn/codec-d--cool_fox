@@ -86,6 +86,8 @@ mod precompiled;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
+mod wide;
+#[cfg(windows)]
 mod pool;
 #[cfg(windows)]
 mod ram;

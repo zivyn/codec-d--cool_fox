@@ -263,6 +263,10 @@ pub(crate) struct Ranges {
     pub(crate) written: Vec<Range>,
     /// To be compared only.
     pub(crate) looked: Vec<Range>,
+    /// To be compared only, as `looked`, of copies the submission declares ranges of too: what `crate::wide` leaves
+    /// undeclared of a narrowed range (the part it looks at in turn, or with the check the rest), cut to what the
+    /// submission does not declare. What is found changed there is noted by `crate::wide`, not here.
+    pub(crate) wide: Vec<Range>,
 }
 
 /// Of a submission that is about to go to the card, its refreshes done: what

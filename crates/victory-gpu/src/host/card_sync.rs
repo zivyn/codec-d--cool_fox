@@ -6,7 +6,19 @@ impl CardPlan {
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
     pub(super) fn picked_found(&self, differs: &[u32]) {
-        for r in self.ranges.iter().filter(|r| r.picked) {
+        // Copies with big ranges declared as the pieces found written (`crate::wide`): every piece the compare found
+        // changed, in a range declared or in one only looked at, is noted. (A piece found where it was only looked at
+        // is one the declaration left out: said, and declared from here on.)
+        if crate::wide::known() {
+            let mut notes = crate::wide::notes();
+            for r in self.ranges.iter().filter(|r| r.compared) {
+                for p in (0..r.span.pieces).filter(|&p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d))) {
+                    let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                    notes.found(&r.shadow, lo, hi, r.wide);
+                }
+            }
+        }
+        for r in self.ranges.iter().filter(|r| r.picked && !r.wide) {
             let changed = (0..r.span.pieces).find(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
             if let Some(p) = changed {
                 // (Without the picked views, what is looked at is what `VICTORY_PRECISE_VIEWS` left undeclared.)
@@ -221,8 +233,12 @@ impl Host {
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
         // (Of a copy with a declared range here, that says it.)
-        let looked: Vec<&crate::picked::Range> =
+        let mut looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+        // (What `crate::wide` leaves undeclared of narrowed ranges is cut to what this submission does not declare of the
+        // copy: it is looked at whether the copy has a declared range here or not.)
+        let plain = looked.len();
+        looked.extend(picked.wide.iter().filter(|w| w.0.carded()));
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         // (Read once: how this submission looks at the copies' twins.)
@@ -480,13 +496,14 @@ impl Host {
                     at,
                     compared,
                     picked: false,
+                    wide: false,
                 });
                 if compared {
                     at += span.pieces;
                 }
             }
         }
-        for (shadow, from, len) in looked {
+        for (i, (shadow, from, len)) in looked.into_iter().enumerate() {
             let twin = if lean { shadow.has_before() } else { shadow.card_sides().is_some_and(|(_, before, _)| before.is_some()) };
             if let Some(span) = shadow.card_span(*from, from + len)
                 && twin
@@ -499,6 +516,7 @@ impl Host {
                     at,
                     compared: true,
                     picked: true,
+                    wide: i >= plain,
                 });
                 at += span.pieces;
             }

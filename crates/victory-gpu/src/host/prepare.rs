@@ -879,6 +879,15 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        // Of the big ranges declared as the pieces found written (`crate::wide`): the part of each copy's looked at in turn,
+        // or with the check what the lists left out; cut to what this submission declares.
+        if crate::wide::on() {
+            picked.wide = if crate::wide::check() {
+                crate::wide::rest(HostList::wide_rest_of(runs), &declared)
+            } else {
+                crate::wide::look(&declared)
+            };
+        }
         // What it declares written is in the line before the card is given
         // anything of it (`VICTORY_PENDING_FLIGHT=1`).
         let pending = (late && pending_flights()).then(|| {

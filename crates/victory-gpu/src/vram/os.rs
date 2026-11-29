@@ -372,6 +372,8 @@ pub(crate) fn start(host: &'static crate::host::Host) {
                 };
                 let before = LAST_BUDGET.swap(own[0], Ordering::Relaxed);
                 let n = EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
+                // (Room that came back closes the breakers of the waits for new memory: `crate::room`.)
+                crate::room::budget_event(own[0], own[1]);
                 if before == 0 || before.abs_diff(own[0]) >= 32 * MB {
                     tracing::info!(
                         "the system's budget event {n} (frame {}): the card's budget {} MB -> {} MB, in use {} MB, the PC's shared memory in use {} MB",

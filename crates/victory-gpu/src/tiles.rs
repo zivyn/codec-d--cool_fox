@@ -192,6 +192,15 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     let index = match found {
         Some(index) => index,
         None => {
+            // A new heap is not made past the layer's lowered budget (`crate::room`): those levels stay empty, the
+            // texture keeps what it has (the tail of its chain), until room comes back.
+            if crate::room::denies(
+                crate::host::host().and_then(|h| h.video_memory()),
+                u64::from(HEAP_TILES) * TILE,
+                crate::room::Kind::TileHeap,
+            ) {
+                return None;
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: u64::from(HEAP_TILES) * TILE,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -305,6 +314,28 @@ fn give_back_with(index: usize, runs: &[(u32, u32)], release: bool) {
 /// line).
 pub(crate) fn bytes() -> (u64, u64) {
     (STATS[3].load(Ordering::Relaxed), STATS[2].load(Ordering::Relaxed))
+}
+
+/// Sets the residency priority of the pool's heaps: low while the layer's budget is lowered (`crate::room`: when the
+/// system must move memory to the PC's it moves the sparsely read tiles before what every frame reads), the
+/// usual one after. Heaps made later are given theirs by `crate::vram::prioritize`.
+pub(crate) fn set_priority(lowered: bool) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let priority = crate::vram::tile_heap_priority(lowered);
+    let heaps: Vec<ID3D12Heap> = {
+        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter().flatten().map(|h| h.heap.clone()).collect()
+    };
+    for heap in &heaps {
+        crate::vram::set_priority(&host.device, heap, priority);
+    }
+    tracing::info!(
+        "vram room: {} heaps of tiles are {} for the system to move first now",
+        heaps.len(),
+        if lowered { "asked" } else { "no longer asked" }
+    );
 }
 
 /// The pool's heaps by how free they are ([`crate::vram::occupancy`]).

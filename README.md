@@ -74,8 +74,9 @@ What happens the first time you start it:
   title's storage and `crashes.log`, per title id: keep it), `home` (NVIDIA's DLSS files, below), `logs` and `temp`. If the
   game itself is on `C:`, the files stay beside it and the start says they are on the system drive. To put one of them
   elsewhere set `VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR` or `VICTORY_HOME` (or `cache_dir` and `data_dir` in `victory.toml`).
-  A `%LOCALAPPDATA%\victory` folder from an earlier version is no longer read: the start names it, and copying its `data`
-  folder into the new one keeps your saves.
+  A `%LOCALAPPDATA%\victory` folder from an earlier version is no longer used, but its saves are copied: at the first start
+  the `saves` and `storage` of each title in its `data` folder are copied (never over what is already in the new place,
+  never deleting the old folder) and the start says how many files. The earlier cache is not copied (it is rebuilt).
 - **Shaders compile.** The title's shaders and pipelines are built on the first start (the cache is empty), which takes
   many minutes (about 21 on the test PC) and stutters. The progress is on the window's **title bar**, as `COMPILING SHADERS`
   and how many pipelines are ready and how long is left (builds with the first-run progress line, `perf/cold3`; an

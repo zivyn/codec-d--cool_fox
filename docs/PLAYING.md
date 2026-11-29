@@ -69,8 +69,8 @@ The tested PC: RTX 4060 8 GB, Ryzen 5 5500, 40 GB RAM, Windows 11. Only that PC 
 A game folder on `C:` keeps the files on `C:` and the start says so. Two things stay outside: the graphics driver's own
 shader cache (`%LOCALAPPDATA%\NVIDIA\DXCache` and `D3DSCache`; the driver's control panel or a junction to another drive
 moves it) and the few files Windows PowerShell keeps in your profile when it fetches the DLSS files. Before
-`integ/validation-37` the default was `%LOCALAPPDATA%\victory`; that folder is no longer read, so copy its `data` folder into
-the new one to keep old saves.
+`integ/validation-37` the default was `%LOCALAPPDATA%\victory`; that folder is no longer used, but at the first start the `saves` and `storage` of each title in its `data` folder are
+copied into the new one (nothing is overwritten or deleted; the start says how many files).
 
 ## Controls and controllers
 

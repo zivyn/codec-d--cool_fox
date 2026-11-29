@@ -67,7 +67,42 @@ fn keep_files_off_the_profile(cfg: &victory_core::Config) {
         }
     }
     let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    // A player's saves from an earlier version (under the user profile) are copied to the new place, once, before
+    // the title starts: the new data folder would otherwise show a new game. Nothing is overwritten or deleted.
+    let mut saves_looked_after = false;
+    if !cfg.data_dir_named
+        && let Some(local) = &local
+    {
+        let old = local.join("victory").join("data");
+        if old != cfg.data_dir
+            && old.is_dir()
+            && victory_core::ensure_outside_repo(&cfg.data_dir).is_ok()
+        {
+            match victory_core::config::copy_earlier_saves(&old, &cfg.data_dir) {
+                Ok(copied) => {
+                    saves_looked_after = true;
+                    if copied.files > 0 {
+                        println!(
+                            "earlier saves  copied {} files ({:.1} MB) from {} to {}; the earlier folder is left as it was, delete it when you are sure",
+                            copied.files,
+                            copied.bytes as f64 / 1e6,
+                            old.display(),
+                            cfg.data_dir.display()
+                        );
+                    }
+                }
+                Err(e) => eprintln!(
+                    "earlier saves  could not be copied from {} to {}: {e}; copy the folder by hand to keep what is in it",
+                    old.display(),
+                    cfg.data_dir.display()
+                ),
+            }
+        }
+    }
     for (old, now) in cfg.earlier_folders(local.as_deref(), |p| p.is_dir()) {
+        if saves_looked_after && now == cfg.data_dir {
+            continue;
+        }
         println!(
             "earlier files  {} is from an earlier version and is no longer used; copy it to {} to keep what is in it",
             old.display(),

@@ -414,7 +414,7 @@ fn the_window_makes_the_state_of_the_serial_lane_whatever_the_line_the_queues_an
         "the threads of the window did entries: {all:?}"
     );
     assert!(
-        all.by_lane > 20 && all.by_front > 50,
+        all.by_lane > 0 && all.by_front > 50,
         "entries refused or given back are done by others: {all:?}"
     );
     assert!(

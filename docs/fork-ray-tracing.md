@@ -154,6 +154,9 @@ after it was given them as an unordered access view.
 | `VICTORY_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
 | `VICTORY_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow); the same as `VICTORY_BVH_SIZES=wait` |
 | `VICTORY_BVH_SIZES=off\|wait\|predict\|both` | with the builder: what is done about the compacted sizes the title reads (`sizes.rs`): nothing, wait for the card, write the learned size into the slot before the title reads it, or both (off) |
+| `VICTORY_BVH_LEAN=1` | RT3, with the builder: the arenas have tiers (a hard share of the card, `VICTORY_BVH_CARD_MB`, 640; the rest in the PC's memory), the directory is always on the card, dynamic pages go to the card first, the compacted sizes are predicted unless `VICTORY_BVH_SIZES` says another; the pages taken from faults are limited to 65,536 unless `VICTORY_MEMORY_FAULT_PAGES` says another; the log says what the tiers did (`title memory by address, tiers`) |
+| `VICTORY_BVH_PAGING=1` with `VICTORY_BVH_PROBE=1` | RT3: pages move between the tiers by use. `PROBE` is a translation switch: a directory entry may carry a flag (`MEMORY_PROBE`) and a program that reads such a page notes its number in the faults list as it reads, so the host learns which pages are used without any access lost; one queue and enhanced barriers are needed |
+| `VICTORY_BVH_LAZY=1` | RT3 (live in the A/B): the pages of a range the builder was given to write are looked at once, the sweep does the rest |
 | `VICTORY_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
 | `VICTORY_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
@@ -275,3 +278,34 @@ counts, since the last one, the dispatches raised and the ones not and why
   and raw addresses.
 - `crates/victory-gpu/src/pipeline.rs`, `draw.rs`: the builder rule and the
   host side of root views and title memory.
+
+## RT3: what the builder costs on an 8 GB card, and the tiers (`VICTORY_BVH_LEAN`)
+
+The structures are the title's own, built and refitted by its own builder, and its 64 programs walk them through raw addresses: nothing here
+is a ray-tracing acceleration structure of the host, so there is nothing to compact, evict or refit on our side. What the layer controls is
+where the bytes are and what it spends to keep them. In the run that had the builder on the 8 GB card (the only one with the memory layer's
+lines) the arenas were 1,230 MB in 21 arenas, the card had room for 592 of them (the layer keeps below its budget and the title's textures had
+filled it), and every arena made after that was in the PC's memory, read by the card over the bus with every step of every ray; a skinning list
+that read its copy that way took 50 ms against 4.5 on the card. The builder's 259 dispatches a frame call `memory::ready` under one lock, and
+the call looked at 1,750 pages a frame (4-5 ms).
+
+What RT3 builds, all of it off by default and behind `VICTORY_BVH_LEAN`:
+
+1. **Tiers and a budget** (`bvhres.rs`, `memory.rs`): a card tier up to `VICTORY_BVH_CARD_MB` that the layer's own budget does not refuse, a
+   host tier beyond it; a new page goes to the card while the share has room, static pages up to 70 % of it, so that the dynamic pages (the
+   skinned meshes' structures, read and written every frame) that come later are not left in the PC's memory; the directory is always on the card.
+2. **A reference bit that loses no access** (`VICTORY_BVH_PROBE`, `MEMORY_PROBE`): the host flags a rotating set of pages in the directory; the
+   shaders read them as always and note their numbers; the host reads the notes once a frame. Which pages the rays use was never known; this
+   says it, per tier, in the log (`pages used N % on the card ... in the PC's memory`), whether or not paging is on.
+3. **Demand paging between the tiers** (`VICTORY_BVH_PAGING`): a page of the PC's memory that is used takes the place of a page of the card
+   that has not been used in three flagged periods in a row. A move is one list: the card copies the page's bytes at the start of the first list
+   of the frame that comes to memory by address (a barrier on each side), the directory is changed at that list's submission and its refresh sends
+   the entry before the list runs, so the new place is read only by what runs after the copy and the old one by what ran before; nothing waits and
+   nothing reads a place that is not filled. One queue (not `VICTORY_ASYNC_COMPUTE=2`) and enhanced barriers are needed, else no paging.
+4. **Lazy look at the builder's ranges** (`VICTORY_BVH_LAZY`, live in the A/B).
+5. **The sizes** are predicted (`sizes.rs`) unless `VICTORY_BVH_SIZES` says another.
+
+What is not built, and why: a rebuild-once-and-refit scheme, `PREFER_FAST_TRACE`, a distance or instance cull and lower-detail geometry all
+need the builder's inputs (vertex and index buffers, instance descriptors, prebuild information), which are inside the title's library, not
+visible to the layer (RT2 section 3); the title already refits its skinned meshes every frame, ships the static world packed and rehydrates it
+once. The builder on the async compute queue is the title's own lists on `VICTORY_ASYNC_COMPUTE=2`; paging stays off with it.

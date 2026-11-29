@@ -68,6 +68,27 @@ fn bvh_miss() -> bool {
     })
 }
 
+/// `VICTORY_BVH_PROBE=1` (off by default): a directory entry that carries
+/// [`super::shader::MEMORY_PROBE`] is read as any entry, and an access through it notes the page in the
+/// faults list as an access to a page without a copy does. The host's reference bit for the pages of the
+/// structure builder's arenas (`bvhres.rs`): which pages the traces and the builder use, with no access
+/// lost. Part of the translation: the shader cache keys on the variable.
+pub(in crate::emit) fn bvh_probe() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PROBE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_PROBE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' way to turn [`bvh_probe`] on or off for the programs this thread lowers.
+    pub(in crate::emit) static TEST_PROBE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Where the instruction's node is."""
 #[derive(Clone, Copy)]
 enum NodeAt {

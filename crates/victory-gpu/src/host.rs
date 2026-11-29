@@ -3951,6 +3951,7 @@ mod panel;
 mod onepass;
 mod place;
 mod present_aside;
+pub(crate) use place::{copy_ordered, enhanced_barriers};
 pub(crate) mod precise;
 mod prefetch;
 mod front;

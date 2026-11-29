@@ -240,6 +240,68 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
     }
 }
 
+/// Whether the device orders buffer accesses with enhanced barriers (the one kind of barrier
+/// [`copy_ordered`] uses).
+pub(crate) fn enhanced_barriers(host: &Host) -> bool {
+    static ENHANCED: OnceLock<bool> = OnceLock::new();
+    *ENHANCED.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+    })
+}
+
+/// Copies `len` bytes of `src` at `src_at` to `dst` at `dst_at` at this place of an open `list`, after
+/// everything the list recorded before and before everything it records next (a barrier on all of the
+/// device's work on both sides), for the move of a page of an arena between its tiers
+/// (`crate::bvhres`). `false`, with nothing recorded, if the device has no enhanced barriers or the
+/// list cannot take them.
+///
+/// # Safety
+/// An open list; live buffers (the caller keeps them until the list has run), ranges inside them.
+pub(crate) unsafe fn copy_ordered(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    dst: &ID3D12Resource,
+    dst_at: u64,
+    src: &ID3D12Resource,
+    src_at: u64,
+    len: u64,
+) -> bool {
+    if !enhanced_barriers(host) {
+        return false;
+    }
+    let Ok(l7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+        return false;
+    };
+    let all = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    }];
+    let group = [D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+    }];
+    crate::host::ours::drain(crate::host::ours::Site::Place);
+    // SAFETY: the caller's; the barrier groups live through the calls.
+    unsafe {
+        l7.Barrier(&group);
+        list.CopyBufferRegion(dst, dst_at, src, src_at, len);
+        l7.Barrier(&group);
+    }
+    true
+}
+
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
@@ -523,6 +585,61 @@ mod tests {
         let placed = [(0, 100, 7), (100, 150, 8), (300, 400, 9)];
         assert_eq!(covered(&placed, 50, 90), Cover::Whole(0));
         assert_eq!(covered(&placed, 120, 160), Cover::Partial(1));
+    }
+
+    /// The move of a page between the tiers of an arena (`crate::bvhres`): `copy_ordered` puts the bytes of a
+    /// range of one buffer into another at its place in a list, after what the list recorded before (a copy
+    /// into the source) and before what it records next (a copy out of the destination), or records nothing and
+    /// says so on a device that has no enhanced barriers. A page of 64 KiB, the bytes made by a pattern, a
+    /// neighbour range of the destination left as it was.
+    #[test]
+    fn a_page_is_copied_between_buffers_in_place_or_refused_for_want_of_enhanced_barriers() {
+        use super::*;
+        let Some(host) = super::host() else {
+            return;
+        };
+        const LEN: usize = 3 << 16;
+        const PAGE: usize = 1 << 16;
+        let Some((allocator, list)) = host.make_prelude() else {
+            return;
+        };
+        let (Some(source), Some(dest)) = (host.uav_buffer(LEN as u64), host.uav_buffer(LEN as u64)) else {
+            return;
+        };
+        let (Some((upload, up)), Some((out, back))) = (host.upload_buffer(LEN as u64), host.shared_buffer(LEN as u64)) else {
+            return;
+        };
+        let pattern = |i: usize| (i.wrapping_mul(2654435761) >> 7) as u8;
+        // SAFETY: the mapping of an upload buffer of LEN bytes.
+        unsafe { (0..LEN).for_each(|i| up.add(i).write(pattern(i))) };
+        let enhanced = super::enhanced_barriers(host);
+        let mut recorded = false;
+        // SAFETY: objects of our own, waited for before they go; an open list and live buffers.
+        unsafe {
+            allocator.Reset().unwrap();
+            list.Reset(&allocator, None).unwrap();
+            list.CopyBufferRegion(&source, 0, &upload, 0, LEN as u64);
+            // The second page of the source goes to the first page of the destination.
+            recorded = super::copy_ordered(host, &list, &dest, 0, &source, PAGE as u64, PAGE as u64);
+            if recorded {
+                list.CopyBufferRegion(&out, 0, &dest, 0, LEN as u64);
+            }
+            list.Close().unwrap();
+            if recorded {
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                host.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                host.queue.Signal(&fence, 1).unwrap();
+                fence.SetEventOnCompletion(1, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                // The first page of the destination holds the source's second page; the rest was not touched.
+                for i in 0..PAGE {
+                    assert_eq!(back.add(i).read(), pattern(PAGE + i), "byte {i} of the moved page");
+                }
+            }
+        }
+        assert_eq!(recorded, enhanced, "recorded exactly where the device has enhanced barriers");
     }
 
     /// What copies with two sides cost to make (ignored: a measurement for

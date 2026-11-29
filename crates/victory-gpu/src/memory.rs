@@ -69,12 +69,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
+use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_PROBE, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
 
+use crate::bvhres::{self, Class, Tier};
 use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
-use crate::shadow::Shadow;
+use crate::shadow::{Placement, Shadow};
 
 /// Copies that can be numbered (the run of heap slots is one longer).
 const COPIES: u32 = (1 << 12) - 1;
@@ -110,6 +111,8 @@ const BACK: u64 = 256 << 10;
 /// sets it (2048: as it was).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 8192;
+/// The limit with `VICTORY_BVH_LEAN` where `VICTORY_MEMORY_FAULT_PAGES` names none (4 GiB).
+const FAULTS_LEAN: usize = 65536;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -118,7 +121,12 @@ const SWEEP: usize = 128;
 fn fault_limit() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        fault_limit_from(std::env::var("VICTORY_MEMORY_FAULT_PAGES").ok().as_deref())
+        let named = std::env::var("VICTORY_MEMORY_FAULT_PAGES").ok();
+        // (The lean builder runs for the length of a session, and 8,192 pages were spent within 20 minutes.)
+        match named.as_deref() {
+            None if bvhres::lean() => FAULTS_LEAN,
+            other => fault_limit_from(other),
+        }
     })
 }
 
@@ -190,6 +198,17 @@ struct Memory {
     packed_sweep: usize,
     /// Places of pages that are free: the copy, the address in the arena.
     free: Vec<(usize, usize)>,
+    /// With `VICTORY_BVH_LEAN` (`bvhres.rs`): the planner of the tiers; the places that are free in
+    /// the PC's memory (`free` has those of the card's); the numbers of the copies that are there;
+    /// the arenas made on the card; the moves the planner began that no list has recorded yet; the
+    /// moves recorded, by page (the place taken, its copy and address, and the frame).
+    plan: Option<bvhres::Planner>,
+    free_host: Vec<(usize, usize)>,
+    host_copies: std::collections::HashSet<usize>,
+    card_arenas: usize,
+    todo: Vec<(u64, Tier)>,
+    air: HashMap<u64, (usize, usize, u64)>,
+    lean: LeanStats,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
@@ -206,6 +225,16 @@ struct Memory {
     dump: dump::Dump,
     #[cfg(feature = "diagnostics")]
     trace: trace::Trace,
+}
+
+/// What the tiers did since the last report (`VICTORY_BVH_LEAN`).
+#[derive(Default)]
+struct LeanStats {
+    recorded: u64,
+    landed: u64,
+    refused: u64,
+    probe_notes: u64,
+    flagged: u64,
 }
 
 /// Since the last report.
@@ -384,7 +413,9 @@ impl Memory {
         let bytes = u64::from(MEMORY_PAGES) * 8;
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        // (With the tiers the directory is on the card whatever the budget says: every step of every ray reads it.)
+        let placement = if bvhres::lean() { Placement::Card } else { Placement::Auto };
+        let directory = crate::shadow::by_address_in(entries as u64, bytes, placement)?.0;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
@@ -407,6 +438,13 @@ impl Memory {
             packed_order: Vec::new(),
             packed_sweep: 0,
             free: Vec::new(),
+            plan: lean_plan(host),
+            free_host: Vec::new(),
+            host_copies: Default::default(),
+            card_arenas: 0,
+            todo: Vec::new(),
+            air: HashMap::new(),
+            lean: LeanStats::default(),
             open: Default::default(),
             faulted: 0,
             heaps: HashMap::new(),
@@ -433,7 +471,7 @@ impl Memory {
             return None;
         }
         // SAFETY: an entry of the directory.
-        ((unsafe { self.entry(page).read() } & !MEMORY_READ_ONLY) as usize).checked_sub(1)
+        ((unsafe { self.entry(page).read() } & !(MEMORY_READ_ONLY | MEMORY_PROBE)) as usize).checked_sub(1)
     }
 
     /// Whether `page` can be given a place: in the directory, not turned down
@@ -480,6 +518,12 @@ impl Memory {
     /// Gives `page` a place, if it has none and the memory is the title's;
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
+        self.map_class(page, Class::Static)
+    }
+
+    /// [`Memory::map`] of a page of this class: what the planner of the tiers (`VICTORY_BVH_LEAN`)
+    /// puts on the card first.
+    fn map_class(&mut self, page: u64, class: Class) -> bool {
         if self.copy_of(page).is_some() {
             return true;
         }
@@ -533,39 +577,112 @@ impl Memory {
             ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
             return false;
         }
-        if let Some((copy, at)) = self.free.pop() {
-            self.hold(page, at, copy);
-            return true;
-        }
-        if !self.another() {
-            return false;
-        }
-        let Some((copy, at)) = self.free.pop() else {
+        self.take_slot(page, class)
+    }
+
+    /// A place for `page` and its hold: in the tier the planner says (`VICTORY_BVH_LEAN`), else the one list.
+    fn take_slot(&mut self, page: u64, class: Class) -> bool {
+        let want = self.plan.as_ref().map(|p| p.place(class));
+        let Some((copy, at, tier)) = self.slot(want) else {
             return false;
         };
-        self.hold(page, at, copy);
+        self.hold(page, at, copy, class, tier);
         true
     }
 
-    /// Another arena's pages.
-    fn another(&mut self) -> bool {
+    /// A free place in `want` (none named: the one list, as before the tiers), an arena made for it if
+    /// there is none; a card that cannot take another arena gives its place to the PC's memory.
+    fn slot(&mut self, want: Option<Tier>) -> Option<(usize, usize, Tier)> {
+        let Some(want) = want else {
+            if self.free.is_empty() && !self.another(None) {
+                return None;
+            }
+            return self.free.pop().map(|(copy, at)| (copy, at, Tier::Card));
+        };
+        let tiers: &[Tier] = match want {
+            Tier::Card => &[Tier::Card, Tier::Host],
+            Tier::Host => &[Tier::Host],
+        };
+        for &tier in tiers {
+            let empty = match tier {
+                Tier::Card => self.free.is_empty(),
+                Tier::Host => self.free_host.is_empty(),
+            };
+            if empty && !self.another(Some(tier)) {
+                continue;
+            }
+            let places = match tier {
+                Tier::Card => &mut self.free,
+                Tier::Host => &mut self.free_host,
+            };
+            if let Some((copy, at)) = places.pop() {
+                return Some((copy, at, tier));
+            }
+        }
+        None
+    }
+
+    /// A place goes back to the list of its tier.
+    fn release_slot(&mut self, copy: usize, at: usize) {
+        if self.host_copies.contains(&copy) {
+            self.free_host.push((copy, at));
+        } else {
+            self.free.push((copy, at));
+        }
+    }
+
+    /// Another arena's pages (`tier`: with `VICTORY_BVH_LEAN`, the card's own memory up to its share, or
+    /// the PC's).
+    fn another(&mut self, tier: Option<Tier>) -> bool {
+        let placement = match tier {
+            None => Placement::Auto,
+            Some(Tier::Card) => {
+                let used = self.card_arenas as u64 * (ARENA / PAGE);
+                if self.plan.as_ref().is_some_and(|p| used >= p.config().card_pages as u64) {
+                    return false;
+                }
+                Placement::Card
+            }
+            Some(Tier::Host) => Placement::Host,
+        };
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let Some((shadow, on_card)) = crate::shadow::by_address_in(at as u64, ARENA, placement) else {
+            return false;
+        };
+        let Some(n) = self.number(shadow) else {
             return false;
         };
         self.arenas.push((n, at));
+        let on_host = match tier {
+            None => false,
+            Some(Tier::Card) => !on_card,
+            Some(Tier::Host) => true,
+        };
+        if tier == Some(Tier::Card) && on_card {
+            self.card_arenas += 1;
+        }
         // The lowest first.
-        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        let places = (0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize));
+        if on_host {
+            self.host_copies.insert(n);
+            self.free_host.extend(places);
+        } else {
+            self.free.extend(places);
+        }
         true
     }
 
-    /// `page` is held at `at` in the arena that is `copy`.
-    fn hold(&mut self, page: u64, at: usize, copy: usize) {
+    /// `page` is held at `at` in the arena that is `copy`, a page of `class` in `tier`.
+    fn hold(&mut self, page: u64, at: usize, copy: usize, class: Class, tier: Tier) {
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        let frame = self.frame;
+        if let Some(plan) = self.plan.as_mut() {
+            plan.add(page, tier, class, frame);
+        }
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -576,8 +693,12 @@ impl Memory {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
+                let (copy, at) = (held.copy, held.at);
                 self.pages.remove(&page);
+                self.release_slot(copy, at);
+                if let Some(plan) = self.plan.as_mut() {
+                    plan.remove(page);
+                }
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { self.entry(page).write_volatile(0) };
             }
@@ -656,6 +777,205 @@ impl Memory {
             end += 1;
         }
         self.bring(first, end);
+    }
+
+    /// [`Memory::ready`] for the pages of a view the builder was given to write: pages that come
+    /// for it are dynamic ones (on the card first); with `VICTORY_BVH_LAZY` only the pages never
+    /// taken are looked at (the builder's own results are on the card, the title's CPU writes
+    /// nothing there, and the sweep looks at every page again in turn): the look at a range of 4 MiB
+    /// in each list, each frame, is most of what the pages cost the title's thread.
+    fn ready_built(&mut self, address: u64, len: u64) {
+        let first = address / PAGE;
+        let mut end = first;
+        while end * PAGE < address + len && self.map_class(end, Class::Dynamic) {
+            end += 1;
+        }
+        if lazy() {
+            for page in first..end {
+                if self.pages.get(&page).is_some_and(|h| h.taken == 0) {
+                    self.bring(page, page + 1);
+                }
+            }
+        } else {
+            self.bring(first, end);
+        }
+    }
+
+    /// Keeps the free places of each tier at [`SPARE`] pages, as far as the card's share and the
+    /// pages' own limit go.
+    fn spare(&mut self, builds: bool) {
+        if !builds {
+            return;
+        }
+        let card = self.plan.as_ref().map(|_| Tier::Card);
+        while self.free.len() < SPARE && self.pages.len() + self.free.len() < MOST {
+            let before = self.free.len();
+            if !self.another(card) || self.free.len() == before {
+                break;
+            }
+        }
+        let host_wanted = self
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.place(Class::Static) == Tier::Host || p.place(Class::Dynamic) == Tier::Host);
+        while host_wanted && self.free_host.len() < SPARE && self.pages.len() + self.free_host.len() < MOST {
+            let before = self.free_host.len();
+            if !self.another(Some(Tier::Host)) || self.free_host.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// Puts the reference bit on or takes it off a page that is held: the flag in its directory entry.
+    fn set_probe(&mut self, page: u64, on: bool) {
+        if !self.pages.contains_key(&page) {
+            return;
+        }
+        let entry = self.entry(page);
+        // SAFETY: an entry of the directory, under the mutex.
+        let now = unsafe { entry.read_volatile() };
+        if now & !MEMORY_READ_ONLY == 0 {
+            return;
+        }
+        let next = if on { now | MEMORY_PROBE } else { now & !MEMORY_PROBE };
+        if next != now {
+            // SAFETY: as above.
+            unsafe { entry.write_volatile(next) };
+        }
+    }
+
+    /// Once a frame, with the tiers: the flags that come off and go on (`MEMORY_PROBE`), the moves
+    /// the planner begins (recorded by the next list that comes to memory by address), the moves
+    /// that no list ever carried given up.
+    fn paging_step(&mut self) {
+        let frame = self.frame;
+        let Some(plan) = self.plan.as_mut() else { return };
+        // (The places of moves given up are given back by their lists' own step, which is where
+        // the card may still write them.)
+        plan.take_cancelled();
+        let step = plan.step(frame);
+        self.lean.flagged += step.flag.len() as u64;
+        for &page in &step.unflag {
+            self.set_probe(page, false);
+        }
+        for &page in &step.flag {
+            self.set_probe(page, true);
+        }
+        self.todo.extend(step.moves);
+        let stale: Vec<u64> = self.air.iter().filter(|(_, v)| v.2 + AIR < frame).map(|(&p, _)| p).collect();
+        for page in stale {
+            if let Some((copy, at, _)) = self.air.remove(&page) {
+                // (A list that was recorded and never submitted: the card never copied into it.)
+                self.release_slot(copy, at);
+            }
+            if let Some(plan) = self.plan.as_mut() {
+                plan.abort(page, frame);
+            }
+        }
+    }
+
+    /// In the list that comes first to memory by address in this frame (`list`): the moves the
+    /// planner began. The page's bytes are copied on the card to the place taken in the other
+    /// tier, at the start of the list, where no dispatch of the list has read or written them; the
+    /// title's side of the page is copied to the new place's (the arena's refresh sends it first,
+    /// and the card's copy puts the real bytes over it); and the directory is changed at the
+    /// list's submission, whose refresh sends the entry before the list runs. So the new place is
+    /// read only by what runs after the copy, and the old one by what ran before; the card runs
+    /// the lists of a queue in order, and a place is free again only when this list has been
+    /// submitted.
+    fn record_moves(&mut self, list: &HostList) {
+        let Some(host) = host() else { return };
+        let frame = self.frame;
+        let todo = std::mem::take(&mut self.todo);
+        for (page, to) in todo {
+            let Some(plan) = self.plan.as_ref() else { return };
+            if !plan.is_moving(page) || plan.tier_of(page) != Some(to.other()) {
+                continue;
+            }
+            let Some(held) = self.pages.get(&page) else {
+                self.refuse(page, frame);
+                continue;
+            };
+            let (from_copy, from_at) = (held.copy, held.at);
+            let Some((to_copy, to_at, got)) = self.slot(Some(to)) else {
+                self.refuse(page, frame);
+                continue;
+            };
+            if got != to {
+                // (The card cannot take another arena: the page stays where it is.)
+                self.release_slot(to_copy, to_at);
+                self.refuse(page, frame);
+                continue;
+            }
+            let (from, dest) = (self.copies[from_copy].clone(), self.copies[to_copy].clone());
+            let (from_offset, to_offset) = (from_at - from.span().0 as usize, to_at - dest.span().0 as usize);
+            // SAFETY: the title's side of two places in arenas of ours, whole pages, under the mutex;
+            // a place that is free is not read by anyone.
+            unsafe { std::ptr::copy_nonoverlapping(from_at as *const u8, to_at as *mut u8, PAGE as usize) };
+            crate::watch::wrote(to_at, PAGE as usize);
+            // SAFETY: an open list of ours; live buffers (the list keeps them), whole pages inside them.
+            let recorded = unsafe {
+                crate::host::copy_ordered(
+                    host,
+                    &list.list,
+                    &dest.buffer,
+                    to_offset as u64,
+                    &from.buffer,
+                    from_offset as u64,
+                    PAGE,
+                )
+            };
+            if !recorded {
+                self.release_slot(to_copy, to_at);
+                self.refuse(page, frame);
+                continue;
+            }
+            list.keep(&dest.buffer);
+            list.keep(&from.buffer);
+            if let Some(plan) = self.plan.as_mut() {
+                plan.copied(page);
+            }
+            self.air.insert(page, (to_copy, to_at, frame));
+            self.lean.recorded += 1;
+            list.defer_host(crate::host::relax::Kind::MemoryLanded, move || {
+                if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    m.flip(page);
+                }
+            });
+        }
+    }
+
+    /// A move that cannot be made: given up.
+    fn refuse(&mut self, page: u64, frame: u64) {
+        self.lean.refused += 1;
+        if let Some(plan) = self.plan.as_mut() {
+            plan.abort(page, frame);
+        }
+    }
+
+    /// At the submission of the list that copied a page's bytes: the directory entry goes to the new
+    /// place, the old place is free. A page that was used again, written or let go in between stays
+    /// where it is (the new place goes back).
+    fn flip(&mut self, page: u64) {
+        let frame = self.frame;
+        let Some((to_copy, to_at, _)) = self.air.remove(&page) else { return };
+        let wanted = self.plan.as_ref().is_some_and(|p| p.may_finish(page).is_some());
+        if !wanted || !self.pages.contains_key(&page) {
+            self.release_slot(to_copy, to_at);
+            return;
+        }
+        let Some(held) = self.pages.get_mut(&page) else { return };
+        let (old_copy, old_at) = (held.copy, held.at);
+        held.copy = to_copy;
+        held.at = to_at;
+        let offset = to_at as u64 - self.copies[to_copy].span().0;
+        // (A plain number: the flag, if the page had one, is off.)
+        fill(self.entry(page), to_copy, offset);
+        self.release_slot(old_copy, old_at);
+        if let Some(plan) = self.plan.as_mut() {
+            plan.finished(page, frame);
+        }
+        self.lean.landed += 1;
     }
 
     /// Takes the pages `[first, end)` that are in arenas from title memory
@@ -780,10 +1100,19 @@ impl Memory {
         {
             return false;
         }
-        let Some((copy, at)) = self.free.pop() else {
+        // (Only a place there is already, at a submission: no arena is made here.)
+        let tier = match self.plan.as_ref().map(|p| p.place(Class::Static)) {
+            Some(Tier::Host) => Tier::Host,
+            _ => Tier::Card,
+        };
+        let places = match tier {
+            Tier::Card => &mut self.free,
+            Tier::Host => &mut self.free_host,
+        };
+        let Some((copy, at)) = places.pop() else {
             return false;
         };
-        self.hold(page, at, copy);
+        self.hold(page, at, copy, Class::Static, tier);
         crate::watch::wrote(self.entry(page) as usize, 8);
         self.take(page, 0, PAGE as usize, true);
         true
@@ -842,6 +1171,26 @@ impl Memory {
         // Several threads find the same page empty: a page counts once.
         pages.sort_unstable();
         pages.dedup();
+        // With the tiers: a page that is held was noted because it carries the reference bit
+        // (`MEMORY_PROBE`): it was used. Not a fault.
+        let frame = self.frame;
+        if let Some(plan) = self.plan.as_mut() {
+            let held = &self.pages;
+            let mut notes = 0u64;
+            pages.retain(|&page| {
+                if held.contains_key(&page) {
+                    plan.touched(page, frame);
+                    notes += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            self.lean.probe_notes += notes;
+            if pages.is_empty() {
+                return;
+            }
+        }
         let limit = fault_limit();
         let mut made = 0;
         let mut starved = 0;
@@ -976,6 +1325,46 @@ impl Memory {
             self.faulted,
             fault_limit()
         );
+        if let Some(plan) = self.plan.as_mut() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let st = plan.take_stats();
+            let (card, budget, pages) = (plan.card_used(), plan.config().card_pages, plan.pages());
+            let (wall, lock, calls) = (READY_NS[0].swap(0, Relaxed), READY_NS[1].swap(0, Relaxed), READY_NS[2].swap(0, Relaxed));
+            let l = std::mem::take(&mut self.lean);
+            let rate = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f64 * 100.0 / b as f64 };
+            tracing::info!(
+                "title memory by address, tiers (VICTORY_BVH_LEAN): {} pages on the card ({} MB) of a share of {} MB, {} in the PC's memory ({} MB), {} arenas of the card; \
+                 per frame {:.2} ms in the calls for memory (of it {:.2} ms waiting for the lock; {:.0} calls); the reference bit: {:.1} pages flagged a frame, {} periods ended, \
+                 pages used {:.0} % on the card ({} of {}) and {:.0} % in the PC's memory ({} of {}), {:.1} notes a frame; moves: {} recorded, {} landed, {} refused, {} promoted, {} demoted, \
+                 {} given up, {} waiting, {} in the air",
+                card,
+                (card as u64 * PAGE) >> 20,
+                (budget as u64 * PAGE) >> 20,
+                pages - card.min(pages),
+                ((pages - card.min(pages)) as u64 * PAGE) >> 20,
+                self.card_arenas,
+                wall as f64 / 1e6 / frames,
+                lock as f64 / 1e6 / frames,
+                calls as f64 / frames,
+                l.flagged as f64 / frames,
+                st.periods,
+                rate(st.hit[0], st.ended[0]),
+                st.hit[0],
+                st.ended[0],
+                rate(st.hit[1], st.ended[1]),
+                st.hit[1],
+                st.ended[1],
+                l.probe_notes as f64 / frames,
+                l.recorded,
+                l.landed,
+                l.refused,
+                st.promoted,
+                st.demoted,
+                st.aborted,
+                st.waiting,
+                plan.in_air()
+            );
+        }
         crate::sizes::report();
         self.stats.from = Some((now, self.frame));
     }
@@ -983,6 +1372,63 @@ impl Memory {
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
 const SIZES: usize = usize::MAX - (9 << 33);
+
+/// The first list of a frame to come to memory by address with moves to record has this key.
+const MOVES: usize = usize::MAX - (10 << 33);
+
+/// A move whose list was not submitted in so many frames is given up.
+const AIR: u64 = 240;
+
+/// `VICTORY_BVH_LAZY` (live in the A/B, off): see [`Memory::ready_built`].
+fn lazy() -> bool {
+    crate::ab::live_flag!("VICTORY_BVH_LAZY")
+}
+
+/// How long [`ready`] took since the last report, and how much of it was the wait for the lock
+/// (`VICTORY_BVH_LEAN`): nanoseconds, and calls.
+static READY_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Adds the time of one call of [`ready`] to [`READY_NS`] when it ends, however it ends.
+struct ReadyTime {
+    started: std::time::Instant,
+    locked: std::time::Instant,
+}
+
+impl Drop for ReadyTime {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        READY_NS[0].fetch_add(self.started.elapsed().as_nanos() as u64, Relaxed);
+        READY_NS[1].fetch_add(self.locked.duration_since(self.started).as_nanos() as u64, Relaxed);
+        READY_NS[2].fetch_add(1, Relaxed);
+    }
+}
+
+/// The planner of the tiers, with `VICTORY_BVH_LEAN=1`: the card's share (`VICTORY_BVH_CARD_MB`), and
+/// the paging only with its own switches and a device and queue that can do it.
+fn lean_plan(host: &crate::host::Host) -> Option<bvhres::Planner> {
+    if !bvhres::lean() {
+        return None;
+    }
+    let mut cfg = bvhres::Config::with_card_mb(bvhres::card_mb());
+    if std::env::var("VICTORY_BVH_PAGING").is_ok_and(|v| v.trim() == "1") && !bvhres::paging() {
+        tracing::warn!("VICTORY_BVH_PAGING=1 needs VICTORY_BVH_PROBE=1 as well (the reference bit is a translation switch): no paging");
+    }
+    let async_queue = std::env::var("VICTORY_ASYNC_COMPUTE").is_ok_and(|v| v.trim() == "2");
+    if bvhres::paging() && (async_queue || !crate::host::enhanced_barriers(host)) {
+        tracing::warn!(async_queue, "VICTORY_BVH_PAGING needs one queue and enhanced barriers: no paging");
+        cfg.rate = 0;
+    }
+    if !bvhres::paging() {
+        cfg.rate = 0;
+    }
+    tracing::info!(
+        card_mb = bvhres::card_mb(),
+        paging = cfg.rate > 0,
+        rate = cfg.rate,
+        "title memory by address: the arenas have tiers (VICTORY_BVH_LEAN): a share of the card, the rest in the PC's memory"
+    );
+    Some(bvhres::Planner::new(cfg))
+}
 
 /// Whether a submission that asks for the sizes of structures is waited for,
 /// and landed, before the title goes on (`VICTORY_BVH_SIZES=wait` or
@@ -1093,7 +1539,9 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    let started = bvhres::lean().then(std::time::Instant::now);
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let _time = started.map(|started| ReadyTime { started, locked: std::time::Instant::now() });
     if guard.is_none() {
         *guard = Memory::new();
     }
@@ -1103,6 +1551,7 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
+        m.paging_step();
         m.look_again();
         m.report();
         crate::sizes::look(frame);
@@ -1124,7 +1573,10 @@ pub(crate) fn ready(
             list.first_use(SIZES);
         }
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    if m.plan.is_some() && !m.todo.is_empty() && list.first_use(MOVES) {
+        m.record_moves(list);
+    }
+    m.spare(builds);
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -1200,7 +1652,7 @@ pub(crate) fn ready(
                     (built.1, built.2) = (frame, built.2 + 1);
                 }
                 let before = held(m);
-                m.ready(at, BUILT);
+                m.ready_built(at, BUILT);
                 came[1] += held(m).saturating_sub(before);
             }
         }

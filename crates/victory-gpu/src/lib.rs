@@ -108,6 +108,8 @@ mod memory;
 #[cfg(windows)]
 mod sizes;
 #[cfg(windows)]
+mod bvhres;
+#[cfg(windows)]
 mod pagedrive;
 #[cfg(windows)]
 mod placedcache;

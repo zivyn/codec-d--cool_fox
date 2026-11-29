@@ -15,7 +15,7 @@
 //! through the directory, which is only checked to lower and validate.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
-use super::lower::intersect::{TEST_MEMORY, TEST_MISS};
+use super::lower::intersect::{TEST_MEMORY, TEST_MISS, TEST_PROBE};
 use super::{HostShader, lower, validator};
 use crate::bvh::{self, Ray, tests as nodes};
 use crate::native::{
@@ -864,6 +864,36 @@ fn the_short_circuit_asks_for_no_title_memory() {
         let (shader, _) = build(wide, WHOLE).expect("lowers without it");
         assert!(!shader.root_srvs.contains(&super::SLOT_MEMORY));
         assert!(!shader.root_uavs.contains(&super::SLOT_FAULTS));
+    }
+}
+
+/// `VICTORY_BVH_PROBE`: a program that reads title memory by address lowers and validates with the
+/// reference bit (a page that carries `MEMORY_PROBE` is read and noted), asks the host for the same
+/// views as without, and its DXIL is another (the switch is in the shader cache's key by its name).
+#[test]
+fn the_reference_bit_in_a_directory_entry_lowers_and_changes_only_the_program_that_asks() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_PROBE.set(None);
+        }
+    }
+    let _reset = Reset;
+    for wide in [true, false] {
+        TEST_PROBE.set(Some(false));
+        let (plain, _) = build(wide, WHOLE).expect("lowers through the directory");
+        let again = build(wide, WHOLE).expect("lowers again").0;
+        assert_eq!(plain.dxil, again.dxil, "the same program lowers to the same bytes");
+        TEST_PROBE.set(Some(true));
+        let (probed, _) = build(wide, WHOLE).expect("lowers with the reference bit");
+        assert!(probed.root_srvs.contains(&super::SLOT_MEMORY));
+        assert!(probed.root_uavs.contains(&super::SLOT_FAULTS));
+        assert_eq!(probed.root_srvs, plain.root_srvs);
+        assert_eq!(probed.root_uavs, plain.root_uavs);
+        assert_ne!(probed.dxil, plain.dxil, "the flag is looked at");
+        // The flag has a bit of its own, below the read-only one and above the copy numbers.
+        assert_eq!(super::MEMORY_PROBE & super::MEMORY_READ_ONLY, 0);
+        assert!(super::MEMORY_PROBE > 0xFFF);
     }
 }
 

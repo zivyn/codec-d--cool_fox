@@ -1068,3 +1068,177 @@ fn declaring_entries_are_let_through_and_ordered_whatever_the_threads_do() {
     assert!(declaring > 100, "{declaring} entries were done by the window");
     assert!(ordered > 0, "{ordered} entries waited for an entry before them that declares what they declare");
 }
+
+/// Runs `f` on a thread and says so, instead of hanging the test run, if it does not end in `limit`.
+fn within<T: Send + 'static>(limit: std::time::Duration, what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limit).unwrap_or_else(|_| panic!("HANG11: {what} did not end in {limit:?}: the lane waits for work nobody does"))
+}
+
+/// HANG11 (the S8-0, S10-0 and S11-0 hangs, "the window holds: 23296:Running#11550+ 23296:Named/front"): a thread of the window
+/// had entry 2 for some lists and finished it; the line offered the same entry number again for other lists, to `victory-front`,
+/// which took its number and said so to the window. The window found the slot of the number (the thread's, for the first lists),
+/// made it "Running" again with nobody to finish it, and kept the second slot "Named" for ever: the lane's turn for the second
+/// lists waited for the first slot, for ever. One slot for each entry number, and a commit that finds the slot of other lists
+/// leaves it alone: the lane's turn ends, and what the thread did stays for its own lists.
+#[test]
+fn an_entry_offered_again_for_other_lists_does_not_leave_the_lane_waiting_for_work_nobody_does() {
+    let w: Arc<Window<u64>> = Arc::new(Window::new());
+    w.name(&chain(&[1, 2, 3]));
+    assert_eq!(w.offer_first(1, &[101], &[]), Offer::Front);
+    w.committed(1, &[101], &[], foot(&[]), 11);
+    let two = w.claim(3, true).expect("entry 2");
+    assert!(w.confirm(two.entry));
+    w.committed(2, &[102], &[], foot(&[]), 12);
+    assert!(w.finish_ok(2, 12).is_ok(), "the thread of the window did entry 2: it stands done");
+    let _ = w.take(&[101], &[], Some(1));
+    // The line offers entry 2 again, for other lists (and parts): whoever is told to prepare it does what `victory-front` does.
+    let by_front = w.offer_first(2, &[202], &[7]) == Offer::Front;
+    if by_front {
+        w.committed(2, &[202], &[7], foot(&[]), 13);
+        w.front_done(2);
+    }
+    assert!(Window::unique(&w.lock().slots), "one slot for each entry number");
+    let taken = {
+        let w = w.clone();
+        within(std::time::Duration::from_secs(5), "the lane's turn for entry 2 under its new lists", move || w.take(&[202], &[7], Some(2)))
+    };
+    assert!(taken.front.is_none(), "nothing was done for the new lists by a thread of the window: they are `victory-front`'s or the lane's");
+    // What the thread did stays for the lists it was done for: it is a stray when a later entry is taken (and parked for its turn).
+    let later = w.take(&[103], &[], Some(3));
+    assert!(later.front.is_none() && later.strays == vec![12], "{:?} {:?}", later.front, later.strays);
+}
+
+/// A thread that claimed the entry and has not said it will number it is told no when the line offers the entry again for other
+/// lists, and the entry is `victory-front`'s; one that said so has its number, and the entry is the lane's.
+#[test]
+fn an_entry_claimed_and_offered_again_for_other_lists_is_front_s_and_the_thread_is_told_no() {
+    let w: Arc<Window<u64>> = Arc::new(Window::new());
+    w.name(&chain(&[1, 2]));
+    assert_eq!(w.offer_first(1, &[101], &[]), Offer::Front);
+    w.committed(1, &[101], &[], foot(&[]), 11);
+    let two = w.claim(3, true).expect("entry 2");
+    // (The thread has not said it is about to take the number.)
+    assert_eq!(w.offer_first(2, &[202], &[]), Offer::Front, "nobody numbered it: it is made again for the new lists, and `victory-front` has it");
+    assert!(!w.confirm(two.entry), "the thread is told no, before its number");
+    w.finish_err(two.entry);
+    w.committed(2, &[202], &[], foot(&[]), 12);
+    w.front_done(2);
+    assert!(Window::unique(&w.lock().slots));
+    let _ = w.take(&[101], &[], Some(1));
+    let taken = within(std::time::Duration::from_secs(5), "the lane's turn", {
+        let w = w.clone();
+        move || w.take(&[202], &[], Some(2))
+    });
+    assert!(taken.front.is_none(), "it is in `front::DONE`");
+    assert_eq!(w.untaken(), 0);
+    // A thread that confirmed has its number: the lane does the entry itself and the thread's work stands for its lists.
+    let w: Window<u64> = Window::new();
+    w.name(&chain(&[1, 2]));
+    w.offer_first(1, &[101], &[]);
+    w.committed(1, &[101], &[], foot(&[]), 11);
+    let two = w.claim(3, true).expect("entry 2");
+    assert!(w.confirm(two.entry));
+    assert_ne!(w.offer_first(2, &[202], &[]), Offer::Front, "a thread is about to number it: not given to `victory-front`");
+    assert!(Window::unique(&w.lock().slots));
+    w.committed(2, &[102], &[], foot(&[]), 12);
+    assert!(w.finish_ok(2, 12).is_ok());
+    assert!(Window::unique(&w.lock().slots));
+}
+
+/// At random: entries offered again for other lists, and for the same ones, with threads of the window claiming, confirming,
+/// numbering and finishing at their own pace, `victory-front` numbering what it is given, and the lane taking in order: the lane's
+/// turn always ends, and no two slots ever carry one entry number.
+#[test]
+fn the_lane_s_turn_ends_whatever_the_line_offers_again_and_the_threads_do() {
+    for seed in 1..=300u64 {
+        within(std::time::Duration::from_secs(60), &format!("seed {seed}"), move || offered_again(seed));
+    }
+}
+
+fn offered_again(seed: u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let entries = 8 + rng.below(10);
+    let other: Vec<bool> = (0..entries).map(|_| rng.below(3) == 0).collect();
+    let pause: Vec<u64> = (0..entries * 4).map(|_| rng.below(4)).collect();
+    let pause = Arc::new(pause);
+    let w: Arc<Window<u64>> = Arc::new(Window::new());
+    let counter = Arc::new(AtomicU64::new(100));
+    let stop = Arc::new(AtomicBool::new(false));
+    fn nap(n: u64) {
+        match n {
+            0 => {}
+            1 => std::thread::yield_now(),
+            n => std::thread::sleep(std::time::Duration::from_micros(n * 80)),
+        }
+    }
+    let mut threads = Vec::new();
+    for t in 0..3u64 {
+        let (w, counter, stop, pause) = (w.clone(), counter.clone(), stop.clone(), pause.clone());
+        threads.push(std::thread::spawn(move || {
+            let mut at = t as usize;
+            while !stop.load(SeqCst) {
+                let Some(claim) = w.claim(3, true) else {
+                    std::thread::yield_now();
+                    continue;
+                };
+                at += 1;
+                nap(pause[at % pause.len()]);
+                if !w.confirm(claim.entry) {
+                    w.finish_err(claim.entry);
+                    continue;
+                }
+                nap(pause[(at + 1) % pause.len()]);
+                if counter.compare_exchange(claim.after, claim.after + 1, SeqCst, SeqCst).is_err() {
+                    w.finish_err(claim.entry);
+                    continue;
+                }
+                let number = claim.after + 1;
+                w.committed(claim.entry, &claim.lists, &claim.parts, foot(&[]), number);
+                nap(pause[(at + 2) % pause.len()]);
+                let _ = w.finish_ok(claim.entry, number);
+            }
+        }));
+    }
+    for p in 0..entries {
+        let entry = p + 1;
+        let ahead: Vec<u64> = (entry..=entries).take(3).collect();
+        w.name(&chain(&ahead));
+        let (lists, parts): (Vec<usize>, Vec<usize>) = if other[p as usize] { (vec![entry as usize + 1000], vec![9]) } else { (vec![entry as usize + 100], Vec::new()) };
+        nap(pause[(p * 4) as usize]);
+        let by_front = w.offer_first(entry, &lists, &parts) == Offer::Front;
+        if by_front {
+            // (`victory-front`: numbers what it is given, says so, does its steps, and the lane joins it before its turn.)
+            let (w, counter, lists, parts, pause) = (w.clone(), counter.clone(), lists.clone(), parts.clone(), pause.clone());
+            std::thread::spawn(move || {
+                nap(pause[(p * 4 + 1) as usize]);
+                let number = counter.fetch_add(1, SeqCst) + 1;
+                w.committed(entry, &lists, &parts, foot(&[]), number);
+                nap(pause[(p * 4 + 2) as usize]);
+                w.front_done(entry);
+            })
+            .join()
+            .unwrap();
+        }
+        assert!(Window::unique(&w.lock().slots), "seed {seed}: one slot for each entry number");
+        let taken = w.take(&lists, &parts, Some(entry));
+        assert!(Window::unique(&w.lock().slots), "seed {seed}: one slot for each entry number");
+        if !by_front && taken.front.is_none() {
+            // (The lane prepares it: it numbers it in the window when the slot is its own, and the chain goes on from there.)
+            let number = counter.fetch_add(1, SeqCst) + 1;
+            if w.wants_number(entry, &lists, &parts) {
+                assert!(w.lane_numbered(entry, &lists, &parts, foot(&[]), number));
+            }
+            w.front_done(entry);
+        }
+    }
+    stop.store(true, SeqCst);
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert!(Window::unique(&w.lock().slots), "seed {seed}: one slot for each entry number");
+}

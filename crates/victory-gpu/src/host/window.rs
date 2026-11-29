@@ -231,6 +231,11 @@ impl<F> Window<F> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether no two slots carry the same entry number (what every call that takes an entry number relies on).
+    fn unique(slots: &[Slot<F>]) -> bool {
+        slots.iter().enumerate().all(|(i, s)| slots[..i].iter().all(|q| q.entry != s.entry))
+    }
+
     fn settle(&self, w: &Win<F>) {
         self.any.store(!w.slots.is_empty(), Ordering::Release);
         self.changed.notify_all();

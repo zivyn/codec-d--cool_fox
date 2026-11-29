@@ -439,3 +439,13 @@ One live switch, `VICTORY_GUARD_HOT=<ms>` (`ab/registry.rs`, a number; the A pha
 |---|---|---|---|
 | `VICTORY_GUARD_HOT` (`=<ms>`; name it with its value, `VICTORY_AB=10,VICTORY_GUARD_HOT=150`) | `watch::rests`, `watch::opened_block` | the rest of hot blocks: write faults a frame (CPU5's counters), blocks compared at each asking | `a_block_that_faulted_in_three_frames_in_a_row_is_hot_for_a_frame_or_two`, `a_hot_block_rests_longer_and_the_others_as_before` |
 | `VICTORY_PLACE=6` | `place::Placer::apply` | the process's heavy threads leave the siblings of the critical title threads' processors | `the_heavy_threads_keep_off_the_siblings_and_keep_room` |
+
+## What integ/validation-36 adds to the A/B (2026-11-29)
+
+integ/validation-35 (9eff7e71e, with 35b) plus, all `--no-ff`, in this order: tools/crit1 (220e40eee), perf/lane6 (b86366625), perf/title1 (fa68b6e2f), perf/gpu6 (c1f0f5461, with gpu5), perf/vram3 (0f0e1bee7), fix/hang1-vram (894f0036b), perf/cold3 (221724418), perf/ind6 (bad700d07, with ind5), fix/flaky4 (064821b68), fix/flaky5 (840769fcd) and feat/rt3 (290fb3089).
+
+`ab/registry.rs` has **138 entries** (main's 130 plus `VICTORY_BVH_LAZY`, `VICTORY_EPOCH_TARGETED`, `VICTORY_GUARD_HOT`, `VICTORY_HEAT`, `VICTORY_PLACED_PARTIAL`, `VICTORY_PRESENT_ASIDE`, `VICTORY_SPARSE_TABLES`, `VICTORY_SWEEP_FORCE_MS`; no repeats, sorted). `VICTORY_RT_RESOLVE` changed kind from `OnByDefault` to `Flag` (perf/cold3: it follows the BVH builder, off without it).
+
+Semantic merges: `syncshim.rs` (crit1 stamps the wait hooks with `crit::now`/`crit::wait_end`, title1 times them with `titlestat::timed`/`blocking`; every hook does both, crit outside, titlestat inside, and `wanted()` is on for either), `host/place.rs` tests (lane6's cover tests and rt3's `copy_ordered` test both kept) and `host.rs` (`present_aside` and rt3's `copy_ordered`/`enhanced_barriers` re-export).
+
+Defaults that move against integ/validation-35b: `VICTORY_ROOM_BOUND` on (fix/hang1-vram), `VICTORY_RT_RESOLVE` follows the builder (off), `VICTORY_RESOLVE_ASYNC` and `VICTORY_PIPELINE_NOW_FIRST` on, `VICTORY_PIPELINE_AHEAD` and `VICTORY_PIPELINE_WIDE` automatic (perf/cold3, group `VICTORY_COLD_START`). Everything else of the new branches is off. `VICTORY_BAKE_ROOM_PERCENT` stays 0.

@@ -1071,7 +1071,7 @@ translation of shaders.
 | `VICTORY_TITLE_TAIL` | on (=0 turns off) | flag |  |  |  | Descriptor slots past the table read the title's tail data instead of what a table put there. |
 | `VICTORY_TOLD_DUMP_MS` | 400 (0: never) | number |  |  |  | How long a change of title memory told to this side stands before the stacks of the other threads are written (`STUCK` lines; at most 12 a process). |
 | `VICTORY_TOLD_MS` | 100 | number |  |  |  | How long a change of title memory told to this side stands before it is said, with the context that decides what it waits for. |
-| `VICTORY_TOLD_WATCH` | on (=0 turns off) | flag |  |  |  | The record of the steps of each telling of a change of title memory, the line of them every window and the thread that says the ones that stand. |
+| `VICTORY_TOLD_WATCH` | off (`=1` turns on; integ48 changed it from on) | flag |  |  |  | (perf/land3) Off by default because at `VICTORY_TOLD_DUMP_MS` (400 ms) the thread suspends every thread in turn to dump the stacks. The record of the steps of each telling of a change of title memory, the line of them every window and the thread that says the ones that stand. |
 | `VICTORY_TRAIL` | on (=0 turns off) | flag |  |  |  | Keeps and reports a trail of recent events; =0 keeps and says nothing. |
 | `VICTORY_TRANSLATE_ONLY` | n/a (all containers) | list |  |  | diag | Tool parameter: comma list of hash prefixes, translates only those shader containers. |
 | `VICTORY_TRANSLATOR` | n/a | text |  |  |  | Compile-time stamp (hash of translator sources) set by build.rs and hashed into the shader cache key. |

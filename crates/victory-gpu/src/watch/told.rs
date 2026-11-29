@@ -13,7 +13,8 @@
 //!   `VICTORY_TOLD_MS` (100) is said while it stands, with the context that decides what it waits for (units owed,
 //!   waits for landings that stand and why, page faults of the process since the call began, free memory), and one
 //!   that has stood `VICTORY_TOLD_DUMP_MS` (400) makes `stuck::dump` write the stack of every other thread, which
-//!   names the holder. `VICTORY_TOLD_WATCH=0` leaves all of it out (no record, no thread).
+//!   names the holder. All of it is OFF unless `VICTORY_TOLD_WATCH=1`: no record, no thread, and no dump (the dump at 400 ms
+//!   suspends every thread of the process in turn to read its stack, which a player's run must not do by default).
 //!
 //! Cost: a thread-local, a clock read and an atomic store a step, nine steps a call.
 
@@ -127,9 +128,16 @@ thread_local! {
 /// Since the last line: calls, microseconds in all, calls over the bound, the longest, and the microseconds by step.
 static TOTAL: [AtomicU64; 4 + STEPS] = [const { AtomicU64::new(0) }; 4 + STEPS];
 
+/// Whether `VICTORY_TOLD_WATCH` as read turns the watch on: only `1` does (off by default: at `VICTORY_TOLD_DUMP_MS` the
+/// watch suspends every thread to dump its stack, which must not happen to a player's run).
+fn on_by(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// The watch is on with `VICTORY_TOLD_WATCH=1` (read once; the tests of this module run with it on).
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TOLD_WATCH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| cfg!(test) || on_by(std::env::var_os("VICTORY_TOLD_WATCH").as_deref()))
 }
 
 fn ms_from_env(name: &str, default: u64) -> u64 {
@@ -158,7 +166,7 @@ pub(crate) struct Told {
 }
 
 /// Opens the record of a telling on this thread (nothing when one is open already, when the table is full, or when
-/// `VICTORY_TOLD_WATCH=0`).
+/// `VICTORY_TOLD_WATCH` is not `1`).
 pub(crate) fn begin(kind: Kind) -> Told {
     if !enabled() {
         return Told { on: false };
@@ -463,6 +471,17 @@ fn watch() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The watch is off unless `VICTORY_TOLD_WATCH=1`: unset, `0`, empty and anything else leave it off.
+    #[test]
+    fn the_watch_is_off_by_default_and_on_only_with_one() {
+        use std::ffi::OsStr;
+        assert!(!on_by(None));
+        assert!(!on_by(Some(OsStr::new("0"))));
+        assert!(!on_by(Some(OsStr::new(""))));
+        assert!(!on_by(Some(OsStr::new("true"))));
+        assert!(on_by(Some(OsStr::new("1"))));
+    }
 
     /// The steps add up to the call, a nested begin is nothing, and the slot is free again after.
     #[test]

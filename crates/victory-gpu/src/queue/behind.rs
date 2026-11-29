@@ -388,14 +388,14 @@ pub(super) fn stamp() -> u64 {
 }
 
 /// Whether a round of the heaps' records is asked for as a submission comes
-/// into the line (`VICTORY_HEAPS_EARLY=1`; off by default): it is made while
+/// into the line (`VICTORY_HEAPS_EARLY`; on by default since integ41d, `=0` turns it off): it is made while
 /// the thread prepares what is before it, and the submission's own preparing
 /// waits for it at its end as for one begun then. Not for one that waited
 /// for flights ([`crate::host`] begins another after the wait).
 pub(super) fn heaps_early() -> bool {
     // (With `VICTORY_HEAP_FENCE` the round is asked for here too: the card's queue waits for it, and the sooner it is asked
     // the sooner it ends.)
-    crate::ab::live_flag!("VICTORY_HEAPS_EARLY") || crate::descriptor::fence_on()
+    crate::ab::live_flag_on!("VICTORY_HEAPS_EARLY") || crate::descriptor::fence_on()
 }
 
 /// See the module's text.
@@ -1944,6 +1944,19 @@ mod tests {
     use std::sync::Arc;
 
     type Log = Arc<Mutex<Vec<String>>>;
+
+    /// `VICTORY_HEAPS_EARLY` is on unless its variable is `0` (it won its screen: LEV41-SCR, integ41d).
+    #[test]
+    fn the_heaps_round_ahead_is_on_by_default_and_off_with_zero() {
+        use std::ffi::OsStr;
+        assert!(crate::ab::on_unless_zero(None));
+        assert!(crate::ab::on_unless_zero(Some(OsStr::new("1"))));
+        assert!(!crate::ab::on_unless_zero(Some(OsStr::new("0"))));
+        // (The tests run with the variable unset and no A/B list: the switch reads its default.)
+        if std::env::var_os("VICTORY_HEAPS_EARLY").is_none() && std::env::var_os("VICTORY_HEAP_FENCE").is_none() {
+            assert!(heaps_early());
+        }
+    }
 
     /// A job of a test: what it stands at, and what it does.
     enum T {

@@ -115,7 +115,7 @@ fn beside_on() -> bool {
 
 /// Whether what a piece puts into write-watched memory the title's CPU
 /// cannot write (a default heap) is taken off the watch again
-/// (`VICTORY_LAND_UNWATCH=1`, off by default).
+/// (`VICTORY_LAND_UNWATCH`, on by default since integ41d; `=0` turns it off).
 ///
 /// A piece put through the title's own address sets the kernel's dirty bits
 /// of the pages it writes, and the next asking about them tells them
@@ -133,9 +133,9 @@ fn beside_on() -> bool {
 /// before the piece, the reset is made inside the journal's hold ([`crate::watch::landed_beside_resetting`]), and the
 /// copy's CPU side is compared with title memory, page by page, after the reset ([`Notes::flush`]): a write of the title's
 /// before the reset is in the bytes compared and the copy is not told it holds the page, one after it sets the bit again.
-/// Live in the A/B (`VICTORY_AB=10,VICTORY_LAND_UNWATCH`).
+/// Live in the A/B (`VICTORY_AB=10,VICTORY_LAND_UNWATCH`: the A phase is off).
 pub(crate) fn unwatch_on() -> bool {
-    crate::ab::live_flag!("VICTORY_LAND_UNWATCH")
+    crate::ab::live_flag_on!("VICTORY_LAND_UNWATCH")
 }
 
 /// Since the last frame-rate line, in bytes of 4 KiB pages: landed into clean write-watched blocks and then found equal

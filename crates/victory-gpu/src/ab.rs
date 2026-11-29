@@ -421,6 +421,35 @@ macro_rules! live_flag {
 }
 pub(crate) use live_flag;
 
+/// Whether a switch that is on unless its variable says `0` is on: `value` is the variable's text, `None` when it is not set.
+pub(crate) fn on_unless_zero(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// [`live_flag`] for a switch that became the default (rule 14: it won its screen): on unless its variable is `0`. With
+/// `VICTORY_AB` naming it (diagnostics builds) the A phase is still off and the B phase on, so the A/B can turn it off as an arm.
+macro_rules! live_flag_on {
+    ($name:literal) => {{
+        #[cfg(feature = "diagnostics")]
+        {
+            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+            match BIT.get_or_init(|| match $crate::ab::bit($name) {
+                Some(bit) => Err(bit),
+                None => Ok($crate::ab::on_unless_zero(std::env::var_os($name).as_deref())),
+            }) {
+                Ok(on) => *on,
+                Err(bit) => $crate::ab::on(*bit),
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| $crate::ab::on_unless_zero(std::env::var_os($name).as_deref()))
+        }
+    }};
+}
+pub(crate) use live_flag_on;
+
 /// A switch with a value of type `$ty` that `$parse` (a `fn(Option<&str>) -> $ty`, the text of the variable or `None`
 /// when it is not set) makes of its text; with `VICTORY_AB` naming it (diagnostics builds), the value of the unset
 /// variable in the phases without its bit, and in those with it the value of `<switch>=<value>` (of `1` if none).
@@ -788,6 +817,15 @@ fn displayed_text(mean: f32, presents: u64, shown: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_that_is_the_default_is_on_unless_its_variable_is_zero() {
+        use std::ffi::OsStr;
+        assert!(on_unless_zero(None));
+        assert!(on_unless_zero(Some(OsStr::new(""))));
+        assert!(on_unless_zero(Some(OsStr::new("1"))));
+        assert!(!on_unless_zero(Some(OsStr::new("0"))));
+    }
 
     #[test]
     fn a_phase_with_frame_generation_says_what_the_screen_got() {

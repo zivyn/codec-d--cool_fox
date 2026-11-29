@@ -532,6 +532,7 @@ impl Tiled {
     /// (For a list that writes the levels `held` only: the levels `untouched` are the title's
     /// too, are not written by it and get no tiles from it (a tile holds what its last owner left, and nothing of
     /// this list's copies reaches it); they count in the levels a view may show.)
+    #[allow(dead_code)]
     pub(crate) fn uploaded_levels(&self, texture: &ID3D12Resource, held: u32, untouched: u32, cap: u64) -> (bool, bool) {
         match host() {
             Some(host) => self.uploaded_levels_on(host.queue(), &host.device, texture, held, untouched, cap),
@@ -579,6 +580,7 @@ impl Tiled {
     }
 
     /// [`Tiled::uploaded_levels`] on a queue and a device.
+    #[allow(dead_code)]
     pub(crate) fn uploaded_on(
         &self,
         queue: &ID3D12CommandQueue,
@@ -591,6 +593,7 @@ impl Tiled {
     }
 
     /// [`Tiled::uploaded_levels`] on a queue and a device.
+    #[allow(dead_code)]
     pub(crate) fn uploaded_levels_on(
         &self,
         queue: &ID3D12CommandQueue,
@@ -1273,6 +1276,7 @@ impl Tiled {
     /// For a texture a draw reads through a table: whether it is hot, is short
     /// of levels under a cap `may` says the card takes more than now, and was
     /// not asked about in the last second. The caller uploads it again.
+    #[allow(dead_code)]
     pub(crate) fn retry_hot(&self, may: impl Fn(u64) -> bool) -> bool {
         self.retry_short(may, |_| false)
     }
@@ -2993,6 +2997,8 @@ void look() {
             sampled: AtomicU64::new(0),
             touched: AtomicU64::new(0),
             given_at: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            prio: AtomicU32::new(0),
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
             floor: AtomicU32::new(0),

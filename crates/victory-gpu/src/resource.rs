@@ -1847,10 +1847,24 @@ fn headroom(memory: Option<[u64; 4]>) -> i64 {
 /// memory, and its views start at the first that has some (a lower mip: the
 /// texture is blurred, not black). A card with room for 1.5 GB more asks
 /// nothing of them; each 256 to 512 MB less takes the next size away, and
-/// past the line a level of one tile and the packed small ones still go in
-/// until the card is 128 MB past it.
+/// past the line a level of one tile and the packed small ones (the tail of
+/// the chain: one tile of 64 KiB for a texture) still go in until the card
+/// is [`TAIL_MB`] past it (TEXRES1: it was 128 MB, after which a new texture
+/// got no level at all and showed black until the title let go of something).
 #[cfg(any(windows, test))]
 pub(crate) fn level_cap_for(headroom: i64) -> u64 {
+    level_cap_within(headroom, -(TAIL_MB << 20))
+}
+
+/// Megabytes past its line the card may stand while textures still get the
+/// tail of their chain, unless `VICTORY_TEXTURE_TAIL_MB` says another (0:
+/// 128, as before TEXRES1).
+#[cfg(any(windows, test))]
+const TAIL_MB: i64 = 1024;
+
+/// [`level_cap_for`] with the headroom at which the tail stops going in.
+#[cfg(any(windows, test))]
+pub(crate) fn level_cap_within(headroom: i64, tail_floor: i64) -> u64 {
     const MB: i64 = 1 << 20;
     match headroom {
         h if h >= 1536 * MB => u64::MAX,
@@ -1858,24 +1872,44 @@ pub(crate) fn level_cap_for(headroom: i64) -> u64 {
         h if h >= 512 * MB => 4 << 20,
         h if h >= 256 * MB => 1 << 20,
         h if h > 0 => 256 << 10,
-        h if h >= -128 * MB => 64 << 10,
+        h if h >= tail_floor.min(-128 * MB) => 64 << 10,
         _ => 0,
     }
+}
+
+/// The headroom under which no texture gets any level (the tail included):
+/// [`TAIL_MB`] or `VICTORY_TEXTURE_TAIL_MB` past the line, but never more
+/// than what keeps the card under 97 % of its budget, and never less than
+/// 128 MB.
+#[cfg(windows)]
+fn tail_floor(memory: Option<[u64; 4]>) -> i64 {
+    static MB: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let asked = *MB.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_TAIL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map_or(TAIL_MB, |mb| mb.clamp(0, 8192))
+    });
+    let share = memory.map_or(i64::MAX, |[budget, ..]| {
+        i64::try_from(budget / 100 * 97u64.saturating_sub(room_percent())).unwrap_or(i64::MAX)
+    });
+    const LEAST: i64 = 128 << 20;
+    if asked == 0 { -LEAST } else { -(asked << 20).min(share).max(LEAST) }
 }
 
 /// [`level_cap_for`] for the card as it is now. `VICTORY_TEXTURE_SQUEEZE=0`:
 /// any size while there is room, none without (as before).
 #[cfg(windows)]
 pub(crate) fn level_cap(memory: Option<[u64; 4]>) -> u64 {
-    cap_at(headroom(memory))
+    cap_at(headroom(memory), memory)
 }
 
 /// [`level_cap`] for a card with `headroom` bytes left to its line.
 #[cfg(windows)]
-fn cap_at(headroom: i64) -> u64 {
+fn cap_at(headroom: i64, memory: Option<[u64; 4]>) -> u64 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SQUEEZE").is_none_or(|v| v != "0")) {
-        level_cap_for(headroom)
+        level_cap_within(headroom, tail_floor(memory))
     } else if headroom > 0 {
         u64::MAX
     } else {
@@ -1888,7 +1922,7 @@ fn cap_at(headroom: i64) -> u64 {
 #[cfg(windows)]
 pub(crate) fn hot_level_cap(memory: Option<[u64; 4]>) -> (u64, u64) {
     let headroom = headroom(memory);
-    let cap = cap_at(headroom);
+    let cap = cap_at(headroom, memory);
     (cap, crate::priority::hot_cap(cap, headroom, crate::priority::Heat::Hot))
 }
 
@@ -1957,8 +1991,9 @@ pub(crate) fn level_cap_lately() -> u64 {
     if AT.load(Relaxed) == tenth {
         return CAP.load(Relaxed);
     }
-    let headroom = headroom(crate::host::host().and_then(|h| h.video_memory()));
-    let cap = cap_at(headroom);
+    let memory = crate::host::host().and_then(|h| h.video_memory());
+    let headroom = headroom(memory);
+    let cap = cap_at(headroom, memory);
     LATE_HEADROOM.store(headroom, Relaxed);
     CAP.store(cap, Relaxed);
     AT.store(tenth, Relaxed);
@@ -2024,15 +2059,38 @@ const TARGETS_SETTLED_MS: u64 = 20_000;
 /// textures wait (runs 170-174); the card copies of title buffers from
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
+/// `VICTORY_ROOM_ENTRY_PERCENT` (0, off, by default) is the share used instead while the queue has a
+/// backlog of 1,024 slots or more due (a world's first minutes), when it is above this one: the fluid
+/// mode's 80 leaves the room a scene's first textures need for what the title lets go of a minute later.
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PERCENT.get_or_init(|| {
+    static ENTRY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let base = *PERCENT.get_or_init(|| {
         crate::defaults::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(90, |percent| percent.clamp(50, 97))
-    })
+    });
+    let entry = *ENTRY.get_or_init(|| {
+        std::env::var("VICTORY_ROOM_ENTRY_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |percent| percent.clamp(50, 97))
+    });
+    if entry > base && ENTRY_BACKLOG.load(std::sync::atomic::Ordering::Relaxed) { entry } else { base }
+}
+
+/// Whether the texture queue has a backlog of a scene's first minutes
+/// (1,024 slots or more due: `draw.rs` `heap_textures`).
+#[cfg(windows)]
+static ENTRY_BACKLOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The texture queue says whether it has a backlog (see
+/// `VICTORY_ROOM_ENTRY_PERCENT`).
+#[cfg(windows)]
+pub(crate) fn set_entry_backlog(backlog: bool) {
+    ENTRY_BACKLOG.store(backlog, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -2418,7 +2476,6 @@ pub(crate) fn let_go_idle() {
 #[cfg(windows)]
 pub(crate) fn compact_pool() {
     use std::sync::atomic::Ordering::Relaxed;
-    use windows::core::Interface;
     let Some(victims) = crate::pool::compact_step(crate::host::now_ms()) else {
         return;
     };
@@ -2432,31 +2489,12 @@ pub(crate) fn compact_pool() {
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
-        if !fills(&r.desc) {
-            continue;
-        }
-        let Ok(mut made) = r.host.made.try_lock() else {
+        let Some(size) = remake_for_compaction(at, r, &victims) else {
             continue;
         };
-        let hit = made.as_ref().is_some_and(|(host, _)| {
-            host.tiled.is_none() && host.filled && victims.contains(&(host.texture.as_raw() as usize))
-        });
-        if !hit || crate::texture::host_wrote(at) || alias_of(at as This).is_some() {
-            continue;
-        }
-        // Under the lock, as in `want_level` and `let_go_idle`.
-        crate::texture::unstage(at as This);
-        r.host.wanted.store(u32::MAX, Relaxed);
-        r.host.grown.store(true, Relaxed);
-        let Some(old) = made.take() else {
-            continue;
-        };
-        let size = old.0.bytes;
         left = left.saturating_sub(size.max(1));
         moved += 1;
         bytes += size;
-        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
-        drop(made);
         // The slots at its memory are due from the next frame, as when the
         // runtime maps memory under them.
         crate::descriptor::host::remapped(r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size) as usize);
@@ -2467,6 +2505,53 @@ pub(crate) fn compact_pool() {
         crate::pool::COMPACTED[4].fetch_add(bytes, Relaxed);
         crate::host::trail(|| format!("pool compaction: {moved} host copies of textures ({} KiB) made again out of blocks being emptied", bytes >> 10));
     }
+}
+
+/// The first level the next host copy of a texture is asked for after
+/// [`compact_pool`] took its copy, whose levels began at `base`
+/// (`VICTORY_HELD_LEVELS`, [`HostTexture::base`]): the one that replaces
+/// it must hold every level the old one held, so the slots that wait for it
+/// show what they showed. It was `u32::MAX` (whatever views ask for when
+/// the copy is made): with no view at the texture's memory at that moment
+/// the base was 0 (a whole texture, more than was needed), and with only a
+/// view of a later level than the old copy held, a base above the old one,
+/// which cut the larger levels off until a view asked for them (the next
+/// [`want_level`]). The base [`base_level`] gives for this level is never
+/// above `base`. TEXRES1.
+#[cfg(any(windows, test))]
+fn level_after_compaction(base: u32) -> u32 {
+    base
+}
+
+/// [`compact_pool`] for one texture: takes the host copy of `at` (`r`) if it
+/// lies in one of the blocks being emptied (`victims`) and holds only what
+/// title memory holds, and leaves the texture ready to be made again whole
+/// and filled from title memory (its staging state gone, the upload that
+/// fills the new copy not skipped as `unchanged`). Returns the bytes of the
+/// copy taken. The copy is held in [`REPLACED`], for the threads that may
+/// be about to record its use and the slots that show it.
+#[cfg(windows)]
+fn remake_for_compaction(at: usize, r: &Resource, victims: &std::collections::BTreeSet<usize>) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
+    if !fills(&r.desc) {
+        return None;
+    }
+    let mut made = r.host.made.try_lock().ok()?;
+    let hit = made.as_ref().is_some_and(|(host, _)| {
+        host.tiled.is_none() && host.filled && victims.contains(&(host.texture.as_raw() as usize))
+    });
+    if !hit || crate::texture::host_wrote(at) || alias_of(at as This).is_some() {
+        return None;
+    }
+    // Under the lock, as in `want_level` and `let_go_idle`.
+    crate::texture::unstage(at as This);
+    let old = made.take()?;
+    r.host.wanted.store(level_after_compaction(old.0.base), Relaxed);
+    r.host.grown.store(true, Relaxed);
+    let size = old.0.bytes;
+    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+    Some(size)
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -5120,8 +5205,23 @@ float4 lit() : SV_Target { return 1.0; }
             [1535, 1024, 1023, 512, 511, 256, 255, 1, 0, -128, -129].map(|mb| level_cap_for(mb * MB)).to_vec();
         assert_eq!(
             caps,
-            [16 << 20, 16 << 20, 4 << 20, 4 << 20, 1 << 20, 1 << 20, 256 << 10, 256 << 10, 64 << 10, 64 << 10, 0]
+            [16 << 20, 16 << 20, 4 << 20, 4 << 20, 1 << 20, 1 << 20, 256 << 10, 256 << 10, 64 << 10, 64 << 10, 64 << 10]
         );
+        // TEXRES1: past the line by more than 128 MB a texture still gets the tail of its chain (one tile and the
+        // packed levels), until the card stands `TAIL_MB` past it; a card that must stop at 128 MB (the old rule)
+        // gives none beyond.
+        assert_eq!(level_cap_for(-TAIL_MB * MB), 64 << 10);
+        assert_eq!(level_cap_for(-TAIL_MB * MB - 1), 0);
+        assert_eq!(level_cap_within(-129 * MB, -128 * MB), 0);
+        assert_eq!(level_cap_within(-128 * MB, -128 * MB), 64 << 10);
+        assert_eq!(level_cap_within(-500 * MB, -600 * MB), 64 << 10);
+        assert_eq!(level_cap_within(-601 * MB, -600 * MB), 0);
+        // Never less than the old 128 MB, whatever the floor says.
+        assert_eq!(level_cap_within(-100 * MB, 0), 64 << 10);
+        // The cap never grows as the card fills.
+        let rising: Vec<u64> = (-1100..=1600).step_by(7).map(|mb| level_cap_for(mb * MB)).collect();
+        assert!(rising.windows(2).all(|w| w[0] <= w[1]));
+        assert!((-1024..0).all(|mb| level_cap_for(mb * MB) > 0), "a texture short of room is never left with no level");
         assert!(caps.windows(2).all(|w| w[0] >= w[1]), "never more memory for a fuller card");
         // Past an explicit limit: none.
         assert_eq!(level_cap_for(i64::MIN), 0);
@@ -5141,7 +5241,7 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(retry_allowed(later, at, true));
         assert!(!retry_allowed(later, later, true));
         // A texture that got no level at all (cap 0) tries again as soon as any fits.
-        assert!(retry_allowed(level_cap_for(-100 * MB), level_cap_for(-200 * MB), true));
+        assert!(retry_allowed(level_cap_for(-100 * MB), level_cap_for(-2000 * MB), true));
         // The old rule (`VICTORY_LEVELS_RETRY=0`): only with room for any size.
         assert!(!retry_allowed(later, at, false));
         assert!(retry_allowed(u64::MAX, at, false));
@@ -5178,5 +5278,66 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// The compaction takes a copy out of a block being emptied; the one
+    /// made in its place holds every level the first did, is not taken for
+    /// filled (the upload that fills it from title memory is not skipped as
+    /// `unchanged`) and has no staging state of the old one.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_made_again_by_the_compaction_comes_back_whole_and_unfilled() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !held_only() {
+            return;
+        }
+        // 256x256 BC7, nine levels.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let texture = texture_at(at as u64, &desc).unwrap();
+        let r = resource(texture);
+        let raw = |copy: &HostTexture| copy.texture.as_raw() as usize;
+        // A copy of the levels from the third on.
+        want_level(texture, 2);
+        let first = host_copy(texture).unwrap();
+        assert_eq!(first.base, 2);
+        // A block not being emptied, or none: nothing is taken.
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(remake_for_compaction(texture as usize, r, &none), None);
+        assert_eq!(host_copy(texture).unwrap().serial, first.serial);
+        // In a block being emptied: taken, and the next one holds the same levels.
+        let victims = std::collections::BTreeSet::from([raw(&first)]);
+        assert_eq!(remake_for_compaction(texture as usize, r, &victims), Some(first.bytes));
+        assert!(made_copy(texture).is_none(), "the copy is taken at once");
+        assert!(!crate::texture::is_staged(texture), "its staging state goes with it");
+        assert_eq!(r.host.wanted.load(Relaxed), 2, "the next copy is asked for from the level the last began at");
+        let second = host_copy(texture).unwrap();
+        assert!(second.serial != first.serial);
+        assert!(second.base <= first.base, "never fewer levels than before: {} against {}", second.base, first.base);
+        assert!(second.grown.load(Relaxed));
+        assert!(second.holds.lock().unwrap().is_none(), "it is filled from title memory: nothing is held for it yet");
+        // SAFETY: live textures.
+        let (a, b) = unsafe { (first.texture.GetDesc(), second.texture.GetDesc()) };
+        assert_eq!((a.Width, a.Height, a.MipLevels), (b.Width, b.Height, b.MipLevels));
+        // A whole copy comes back whole.
+        want_level(texture, 0);
+        let more = host_copy(texture).unwrap();
+        assert_eq!(more.base, 0);
+        let victims = std::collections::BTreeSet::from([raw(&more)]);
+        assert_eq!(remake_for_compaction(texture as usize, r, &victims), Some(more.bytes));
+        assert_eq!(r.host.wanted.load(Relaxed), 0);
+        let again = host_copy(texture).unwrap();
+        // SAFETY: a live texture.
+        let d = unsafe { again.texture.GetDesc() };
+        assert_eq!((again.base, d.Width, d.MipLevels), (0, 256, 9));
+        assert!(again.holds.lock().unwrap().is_none());
+        // The level the next copy is asked for never lies above the old base.
+        for level in [0u32, 2, 8] {
+            assert!(base_level(&r.desc, level_after_compaction(level)) <= level);
+        }
     }
 }

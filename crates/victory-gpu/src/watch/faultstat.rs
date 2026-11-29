@@ -46,6 +46,8 @@ impl Probe {
     pub(super) fn opened(&mut self, _blocks: usize, _beside: usize) {}
     #[inline(always)]
     pub(super) fn heat(&mut self, _block: usize, _frame: u64, _before: Option<u32>) {}
+    #[inline(always)]
+    pub(super) fn at(&mut self, _block: usize) {}
 }
 
 /// A look at a stripe that was busy, by a thread in the handler: it looked for `d`, and got it or not.
@@ -95,6 +97,25 @@ mod on {
         )
     };
         THREADS];
+
+    /// Per thread (the same slot as in [`THREAD`]): the faults on the descriptor heaps' blocks.
+    static THREAD_HEAP: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
+
+    /// The faults that opened a block or found it open, by what the block is: the descriptor heaps' (faults, wall ns, ns waiting
+    /// for the guards) and the rest (the same).
+    static BY_KIND: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+    /// The faults of the rest by region of 16 MiB: its number plus one (0: the slot is free), faults, wall ns, ns waiting.
+    const REGIONS: usize = 48;
+    #[allow(clippy::type_complexity)]
+    static REGION: [(AtomicU64, AtomicU64, AtomicU64, AtomicU64); REGIONS] = [const {
+        (
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        )
+    }; REGIONS];
 
     /// The exceptions passed on: code, number, wall ns.
     const CODES: usize = 16;
@@ -158,6 +179,8 @@ mod on {
         wait: u64,
         hold: u64,
         blocks: u64,
+        /// The block the write was to (0: not known).
+        block: usize,
     }
 
     impl Probe {
@@ -170,7 +193,13 @@ mod on {
                 wait: 0,
                 hold: 0,
                 blocks: 0,
+                block: 0,
             }
+        }
+
+        /// The write faulted in `block`.
+        pub(in crate::watch) fn at(&mut self, block: usize) {
+            self.block = block;
         }
 
         pub(in crate::watch) fn is(&mut self, kind: Kind) {
@@ -242,6 +271,34 @@ mod on {
                     CODE[at].2.fetch_add(wall, Relaxed);
                 }
             }
+            // What the block is: a descriptor heap's, or other memory (by region of 16 MiB).
+            let heap = self.block != 0
+                && matches!(self.kind, Kind::Open | Kind::Seen)
+                && super::super::private::is_heap_block(self.block);
+            if self.block != 0 && matches!(self.kind, Kind::Open | Kind::Seen) {
+                let by = &BY_KIND[usize::from(!heap)];
+                by[0].fetch_add(1, Relaxed);
+                by[1].fetch_add(wall, Relaxed);
+                by[2].fetch_add(self.wait, Relaxed);
+                if !heap {
+                    let key = ((self.block * super::super::BLOCK) >> 24) as u64 + 1;
+                    let start = key as usize % REGIONS;
+                    for step in 0..8 {
+                        let at = &REGION[(start + step) % REGIONS];
+                        let there = at.0.load(Relaxed);
+                        if there == key
+                            || (there == 0
+                                && (at.0.compare_exchange(0, key, Relaxed, Relaxed).is_ok()
+                                    || at.0.load(Relaxed) == key))
+                        {
+                            at.1.fetch_add(1, Relaxed);
+                            at.2.fetch_add(wall, Relaxed);
+                            at.3.fetch_add(self.wait, Relaxed);
+                            break;
+                        }
+                    }
+                }
+            }
             let me = tid().max(1);
             let start = me as usize % THREADS;
             for step in 0..8 {
@@ -256,6 +313,9 @@ mod on {
                     slot.2.fetch_add(wall, Relaxed);
                     slot.3.fetch_add(self.wait, Relaxed);
                     slot.4.fetch_add(cycles, Relaxed);
+                    if heap {
+                        THREAD_HEAP[(start + step) % THREADS].fetch_add(1, Relaxed);
+                    }
                     break;
                 }
             }
@@ -346,15 +406,17 @@ mod on {
             "faults taken in the vectored handler per frame (diagnostics; thread cycles at {ghz:.2} GHz): {}",
             if kinds.is_empty() { "none".to_string() } else { kinds.join("; ") }
         ));
-        let mut threads: Vec<(u32, u64, u64, u64, u64)> = THREAD
+        let mut threads: Vec<(u32, u64, u64, u64, u64, u64)> = THREAD
             .iter()
-            .map(|t| {
+            .zip(&THREAD_HEAP)
+            .map(|(t, heap)| {
                 (
                     t.0.load(Relaxed),
                     t.1.swap(0, Relaxed),
                     t.2.swap(0, Relaxed),
                     t.3.swap(0, Relaxed),
                     t.4.swap(0, Relaxed),
+                    heap.swap(0, Relaxed),
                 )
             })
             .filter(|t| t.1 > 0)
@@ -372,9 +434,10 @@ mod on {
                 }
                 (i < 8).then(|| {
                     format!(
-                        "{} {name} {:.1} faults, {:.2} ms ({:.2} waiting, {:.2} of processor time)",
+                        "{} {name} {:.1} faults ({:.1} on the descriptor heaps), {:.2} ms ({:.2} waiting, {:.2} of processor time)",
                         t.0,
                         t.1 as f64 / frames,
+                        t.5 as f64 / frames,
                         t.2 as f64 / 1e6 / frames,
                         t.3 as f64 / 1e6 / frames,
                         t.4 as f64 / ghz / 1e6 / frames
@@ -410,6 +473,38 @@ mod on {
             pct(near[1]),
             pct(near[2]),
             beside as f64 / frames
+        ));
+        let [heap, rest] = [0, 1].map(|i| [0, 1, 2].map(|k| BY_KIND[i][k].swap(0, Relaxed)));
+        let mut regions: Vec<(u64, u64, u64, u64)> = REGION
+            .iter()
+            .map(|r| {
+                (
+                    r.0.load(Relaxed),
+                    r.1.swap(0, Relaxed),
+                    r.2.swap(0, Relaxed),
+                    r.3.swap(0, Relaxed),
+                )
+            })
+            .filter(|r| r.1 > 0)
+            .collect();
+        regions.sort_unstable_by_key(|r| std::cmp::Reverse(r.2));
+        let ms = |ns: u64| ns as f64 / 1e6 / frames;
+        out.push(format!(
+            "faults by region per frame (VICTORY_HEAP_PRIVATE={}): the descriptor heaps' blocks {:.1} faults {:.2} ms ({:.2} waiting for the guards); other memory {:.1} faults {:.2} ms ({:.2} waiting), \
+             its busiest regions of 16 MiB (address, faults, ms): {}",
+            u8::from(super::super::private::heap_on()),
+            heap[0] as f64 / frames,
+            ms(heap[1]),
+            ms(heap[2]),
+            rest[0] as f64 / frames,
+            ms(rest[1]),
+            ms(rest[2]),
+            regions
+                .iter()
+                .take(8)
+                .map(|r| format!("{:#x} {:.1} {:.2}", (r.0 - 1) << 24, r.1 as f64 / frames, ms(r.2)))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
         let mut codes: Vec<(u32, u64, u64)> = CODE
             .iter()

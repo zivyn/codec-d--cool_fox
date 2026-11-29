@@ -689,3 +689,11 @@ On integ/validation-41d (a85031742). `VICTORY_PLACE` takes one more value, **7, 
 | `VICTORY_SMT_ECO` | `place::Placer::apply7` | whether the list translators and the pipeline workers are EcoQoS (`SetThreadInformation(ThreadPowerThrottling)`); only in mode 7 | `place::tests::ecoqos_is_set_and_taken_back_on_a_thread_of_ours_and_refused_on_none` |
 
 What the picture could depend on: nothing. The placement changes where threads run and how fast, never what they compute.
+
+## What perf/title4 adds to the A/B (2026-11-29, tasks\title4.md)
+
+One live switch, `VICTORY_HEAP_PRIVATE=1` (`ab/registry.rs`, a flag; the A phase is off): read by `watch::private::heap_on` (the thread that makes hot runs private, and the diagnostics line). A flip changes only whether the placed shader-visible descriptor heaps (those the title writes as bytes, `descriptor::Heap::written`) are named to the runtime (`PrivateBacker::promote`) as soon as they are made and whenever a run of theirs was put back: the blocks of a heap that the runtime made private are asked about by the kernel's dirty bit (no write fault of the title's threads, no guard of the heap-sync rounds) and the others stay as they were. With both `VICTORY_HEAP_PRIVATE` and `VICTORY_WATCH2` off the runs are put back to views about 100 ms after the flip; with either on they stand.
+
+| switch | read by | what a flip changes | tests |
+|---|---|---|---|
+| `VICTORY_HEAP_PRIVATE` (`=1`) | `watch::private::promote_heaps` (thread `victory-watch2`), `heap_on` | how the heap-sync rounds learn the title's writes to the descriptor heap: the kernel's dirty bit by 4 KiB page (B) or write faults and guards by 64 KiB block (A) | `watch::private_tests::a_descriptor_heap_is_named_to_the_runtime_until_its_blocks_are_private`, `heap_records_are_never_lost_or_stale_across_views_and_a_private_run` |

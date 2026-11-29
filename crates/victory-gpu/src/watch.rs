@@ -37,6 +37,7 @@ pub(crate) mod preask;
 mod stripes;
 
 pub use private::{Frozen, PrivateBacker, freeze_others, set_private_backer, title_memory_private, title_memory_unprivate};
+pub(crate) use private::{heap_created, heap_dropped};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -1284,6 +1285,11 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
 }
 
 impl Tracked {
+    /// The range tracked.
+    pub(crate) fn range(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.
     pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
@@ -4359,6 +4365,7 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        probe.at(block);
         // (Memory the runtime is changing may be there before it is what the title left in it: after the change.)
         if ours.is_none() && being_changed(block) {
             change_done();

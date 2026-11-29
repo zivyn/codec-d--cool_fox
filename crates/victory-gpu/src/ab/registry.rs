@@ -81,6 +81,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_GUARD_SHARDS", Kind::Count),
     ("VICTORY_HEAPS_EARLY", Kind::Flag),
     ("VICTORY_HEAP_FENCE", Kind::Flag),
+    ("VICTORY_HEAP_PRIVATE", Kind::Flag),
     ("VICTORY_HEAP_ROUND", Kind::Count),
     ("VICTORY_HEAP_SYNC_BACKOFF", Kind::Count),
     ("VICTORY_HEAT", Kind::Flag),

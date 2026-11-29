@@ -778,6 +778,11 @@ fn the_gate_under_flights_leaves_alone_only_what_the_title_did_not_write() {
         let word = |from: usize| unsafe { ((from + at) as *const u32).read_volatile() };
         let put = |v: u32| unsafe { ((c.start + at) as *mut u32).write_volatile(v) };
         let mut runs = usize::MAX;
+        // (The first look at fresh memory finds every page written: the kernel zeroed them when the copy read them. One
+        // look takes them in, and from then on a round in which the title wrote nothing finds nothing.)
+        crate::watch::ask_once(&asked);
+        assert_eq!(c.shadow.merge_under_writes_with(c.start, c.len, &mut runs, Locks::Wait), Merged::Done);
+        crate::watch::ask_once_end();
         let _ = crate::shadow::under_gated();
         let mut last = 0u32;
         for round in 0..8u32 {

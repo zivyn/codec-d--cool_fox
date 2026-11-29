@@ -130,9 +130,170 @@ pub(crate) unsafe fn apply(address: u64, bias: f32) -> bool {
     true
 }
 
+/// The passes of the title's exposure chain that write its 1x1 exposure history, by the names their containers carry
+/// (`PS_CalculateExposure` adapts the history towards the target; `PS_SetExposurePrevious` and `PS_ResetExposure` write
+/// it at once, the first from the current luminance, the second the constant -1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pass {
+    Calculate,
+    SetPrevious,
+    Reset,
+}
+
+/// Which pass of the chain the container is, if any.
+pub(crate) fn pass(container: &[u8]) -> Option<Pass> {
+    const NAMES: [(&[u8], Pass); 3] = [
+        (b"PS_CalculateExposure", Pass::Calculate),
+        (b"PS_SetExposurePrevious", Pass::SetPrevious),
+        (b"PS_ResetExposure", Pass::Reset),
+    ];
+    NAMES
+        .iter()
+        .find(|(name, _)| container.windows(name.len()).any(|w| w == *name))
+        .map(|&(_, pass)| pass)
+}
+
+/// `VICTORY_EXPOSURE_TRACE=1` (EXPO5): a line in the log for each draw of the passes above, with the constants that
+/// decide the exposure (the adaptation rates, the key, the mode, the limits, the flags), so a cutscene's exposure series
+/// can be read from the log next to the 1x1 and 5x1 targets the title reads back (`VICTORY_WALLS_TRACE=1`).
+pub(crate) fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXPOSURE_TRACE").is_some_and(|v| v == "1"))
+}
+
+/// The dwords the trace reads: the adaptation (233 the step, 234 and 235 the least and most a step moves, 236 the
+/// gain, 237 the distance within which the history jumps to the target), 256 the key, 260 the mode, 264 and 265 the
+/// limits, 266 and 267 the bias and the gain of the limits' reach, 322 and 325 flags and 336 to 339 counters (the
+/// last four are not understood: they are read to see whether they move at a cut).
+const TRACED: [usize; 17] = [233, 234, 235, 236, 237, 256, 260, 264, 265, 266, 267, 322, 325, 336, 337, 338, 339];
+/// Bytes the constants must have for the trace.
+pub(crate) const TRACE_NEEDS: u32 = 4 * (339 + 1);
+
+/// The traced dwords of the constants at `address`.
+///
+/// # Safety
+/// `address` must be committed title memory of at least [`TRACE_NEEDS`] bytes.
+pub(crate) unsafe fn traced(address: u64) -> [u32; TRACED.len()] {
+    let words = address as *const u32;
+    // SAFETY: by the caller.
+    TRACED.map(|i| unsafe { words.add(i).read_unaligned() })
+}
+
+/// The dwords as `index=value`, a number as a float and a pattern no float of an exposure's constants would be
+/// (a counter, a flag) as `#hex`.
+pub(crate) fn describe(words: &[u32; TRACED.len()]) -> String {
+    let mut out = String::new();
+    for (&index, &bits) in TRACED.iter().zip(words) {
+        let value = f32::from_bits(bits);
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if bits == 0 || (value.is_finite() && value.abs() >= 1e-6 && value.abs() < 1e7) {
+            out.push_str(&format!("{index}={value}"));
+        } else {
+            out.push_str(&format!("{index}=#{bits:x}"));
+        }
+    }
+    out
+}
+
+/// What the trace last wrote for a pass: its dwords, and the draws since.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Last {
+    words: Option<[u32; TRACED.len()]>,
+    quiet: u32,
+}
+
+/// Draws of an adapting pass the trace stays quiet for when its constants have not moved.
+const QUIET_DRAWS: u32 = 15;
+
+/// Whether the trace writes a line for `now`: the first draw, a change of any dword, and every sixteenth draw of the
+/// same numbers (the passes that write the history at once are rare and always written, see [`always`]).
+pub(crate) fn due(last: &mut Last, now: &[u32; TRACED.len()]) -> bool {
+    if last.words == Some(*now) && last.quiet < QUIET_DRAWS {
+        last.quiet += 1;
+        return false;
+    }
+    last.words = Some(*now);
+    last.quiet = 0;
+    true
+}
+
+/// A pass whose every draw is written: the ones that set the history at once.
+pub(crate) fn always(pass: Pass) -> bool {
+    pass != Pass::Calculate
+}
+
+/// The trace state of `pass`.
+pub(crate) fn last(pass: Pass) -> &'static Mutex<Last> {
+    static LAST: [Mutex<Last>; 3] = [
+        Mutex::new(Last { words: None, quiet: 0 }),
+        Mutex::new(Last { words: None, quiet: 0 }),
+        Mutex::new(Last { words: None, quiet: 0 }),
+    ];
+    &LAST[pass as usize]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_passes_of_the_chain_are_known_by_name() {
+        assert_eq!(pass(b"xx PS_CalculateExposure xx"), Some(Pass::Calculate));
+        assert_eq!(pass(b"PS_SetExposurePrevious"), Some(Pass::SetPrevious));
+        assert_eq!(pass(b"..PS_ResetExposure.."), Some(Pass::Reset));
+        assert_eq!(pass(b"PS_Exposure"), None);
+        assert_eq!(pass(b""), None);
+        // The lever's program is the one that adapts, and only it.
+        assert!(program(b"PS_CalculateExposure"));
+        assert!(!program(b"PS_SetExposurePrevious"));
+        assert!(!program(b"PS_ResetExposure"));
+    }
+
+    #[test]
+    fn the_trace_reads_only_its_dwords_and_describes_them() {
+        let mut words = vec![0u32; 340];
+        words[233] = 0.066_666_69f32.to_bits();
+        words[256] = 0.18f32.to_bits();
+        words[260] = 1;
+        words[264] = (-5.5f32).to_bits();
+        words[322] = 0x8000_0000;
+        words[339] = 32;
+        // SAFETY: a buffer of 1360 bytes.
+        let read = unsafe { traced(words.as_ptr() as u64) };
+        assert_eq!(read.len(), 17);
+        let text = describe(&read);
+        assert!(text.starts_with("233=0.06666669 234=0 "), "{text}");
+        assert!(text.contains(" 256=0.18 "), "{text}");
+        assert!(text.contains(" 260=#1 "), "{text}");
+        assert!(text.contains(" 264=-5.5 "), "{text}");
+        assert!(text.contains(" 322=#80000000 "), "{text}");
+        assert!(text.ends_with(" 339=#20"), "{text}");
+    }
+
+    #[test]
+    fn an_adapting_pass_is_written_when_it_changes_and_now_and_then() {
+        let mut last = Last::default();
+        let a = [1u32; 17];
+        let mut b = a;
+        b[3] = 2;
+        assert!(due(&mut last, &a), "the first draw");
+        for _ in 0..QUIET_DRAWS {
+            assert!(!due(&mut last, &a), "the same numbers");
+        }
+        assert!(due(&mut last, &a), "every sixteenth draw");
+        assert!(!due(&mut last, &a));
+        assert!(due(&mut last, &b), "any dword moved");
+        assert!(due(&mut last, &a), "and back");
+        assert!(always(Pass::SetPrevious) && always(Pass::Reset) && !always(Pass::Calculate));
+        assert_eq!(last_slots(), 3);
+    }
+
+    /// `last` has a state for each pass (the index is the discriminant).
+    fn last_slots() -> usize {
+        [Pass::Calculate, Pass::SetPrevious, Pass::Reset].iter().map(|&p| last(p) as *const _).collect::<std::collections::HashSet<_>>().len()
+    }
 
     fn bits(low: f32, high: f32) -> [u32; 2] {
         [low.to_bits(), high.to_bits()]

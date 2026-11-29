@@ -4176,6 +4176,45 @@ impl State {
         }
     }
 
+    /// `VICTORY_EXPOSURE_TRACE` (`crate::exposure`): a line for a draw of a pass of the title's exposure chain, with the
+    /// constants that decide its exposure, read from the buffer its pixel stage reads them from.
+    fn trace_exposure(&self, p: &HostPipeline, pass: crate::exposure::Pass) {
+        let Some(stage) = p.stages.iter().find(|s| s.shader.stage == "pixel") else {
+            return;
+        };
+        for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table) {
+            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
+                continue;
+            };
+            let needs = crate::exposure::TRACE_NEEDS;
+            if size >= needs && crate::texture::committed(address as *const u8, needs as usize) {
+                // SAFETY: the constants are committed title memory of at least TRACE_NEEDS bytes.
+                let words = unsafe { crate::exposure::traced(address) };
+                let due = crate::exposure::always(pass) || {
+                    let mut last = crate::exposure::last(pass).lock().unwrap_or_else(|e| e.into_inner());
+                    crate::exposure::due(&mut last, &words)
+                };
+                if due {
+                    tracing::info!(
+                        frame = crate::frame::current(),
+                        pass = ?pass,
+                        constants = %crate::exposure::describe(&words),
+                        "exposure trace: a pass of the title's exposure chain draws"
+                    );
+                }
+                return;
+            }
+        }
+        // A pass with no constants of its own (the reset writes a constant): its draw is the news.
+        if pass == crate::exposure::Pass::Reset {
+            tracing::info!(frame = crate::frame::current(), pass = ?pass, "exposure trace: a pass of the title's exposure chain draws");
+        }
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
@@ -5242,6 +5281,12 @@ impl State {
             && p.stages.iter().any(|s| s.shader.exposure)
         {
             self.force_exposure(p, bias);
+        }
+        if crate::exposure::trace()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(pass) = p.stages.iter().find_map(|s| s.shader.exposure_pass)
+        {
+            self.trace_exposure(p, pass);
         }
         if crate::streamline::hudless_wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);

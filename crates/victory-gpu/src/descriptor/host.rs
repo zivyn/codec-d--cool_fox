@@ -1545,6 +1545,8 @@ pub(crate) fn probe_view_limit() {
             raw_twins = raw != 0,
             binding_tier = tier,
             plus_one_fits = view_heap_fits(&host.device, views + 1),
+            plus_one_refusal = %view_heap_refusal(&host.device, views + 1),
+            title_heap_refusal = %view_heap_refusal(&host.device, TITLE_VIEWS),
             "host view heaps hold {views} views (resource binding tier {tier}; the title's heap has {TITLE_VIEWS}); view indices are clamped to the null slot at the end from the first shader on"
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
@@ -1553,6 +1555,21 @@ pub(crate) fn probe_view_limit() {
 
 /// Whether `device` makes a shader-visible view heap of `count` views.
 pub(crate) fn view_heap_fits(device: &ID3D12Device, count: u32) -> bool {
+    try_view_heap(device, count).is_ok()
+}
+
+/// What `device` says to a shader-visible view heap of `count` views, for the
+/// log: "made" or the error it gives (which of "out of memory" and "invalid
+/// argument" a driver's limit comes as is what says whether it is a limit of
+/// the size or of the memory).
+fn view_heap_refusal(device: &ID3D12Device, count: u32) -> String {
+    match try_view_heap(device, count) {
+        Ok(()) => "made".to_owned(),
+        Err(e) => format!("{:#010x}", e.code().0),
+    }
+}
+
+fn try_view_heap(device: &ID3D12Device, count: u32) -> windows::core::Result<()> {
     // SAFETY: plain heap creation; the heap is released at once.
     let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
         device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -1562,7 +1579,7 @@ pub(crate) fn view_heap_fits(device: &ID3D12Device, count: u32) -> bool {
             NodeMask: 0,
         })
     };
-    made.is_ok()
+    made.map(drop)
 }
 
 /// The views in the title's own shader-visible heap in the retail game (a
@@ -6848,6 +6865,22 @@ mod tests {
         assert!(views > PORTABLE_VIEWS && views <= 1_100_000, "{views}");
         assert_eq!(capped(MID_VIEWS), (MID_VIEWS, 0));
         assert_eq!(capped(UNCAPPED_VIEWS), (UNCAPPED_VIEWS, 0));
+    }
+
+    /// The log says what the device answers to a heap: "made", or the error
+    /// it gave, as the code (a count no device takes: a refusal).
+    #[test]
+    fn the_refusal_of_a_view_heap_is_said_as_a_code() {
+        let Some(host) = host() else {
+            eprintln!("no host device; skipped");
+            return;
+        };
+        assert_eq!(view_heap_refusal(&host.device, 1024), "made");
+        assert!(view_heap_fits(&host.device, 1024));
+        let said = view_heap_refusal(&host.device, u32::MAX);
+        assert_ne!(said, "made");
+        assert!(said.starts_with("0x") && said.len() == 10, "{said}");
+        assert!(!view_heap_fits(&host.device, u32::MAX));
     }
 
     #[test]

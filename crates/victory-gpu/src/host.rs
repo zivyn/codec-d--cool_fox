@@ -6959,6 +6959,7 @@ impl Host {
                     0
                 }
             };
+            crate::crit::host_present(frame, 0);
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -6988,7 +6989,9 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
+            crate::crit::host_present(frame, 1);
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            crate::crit::host_present(frame, 2);
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");

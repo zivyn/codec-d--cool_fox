@@ -1,0 +1,559 @@
+//! The critical path of a frame, stamped (`VICTORY_CRIT`).
+//!
+//! Cutting CPU time often does not move the frame: the process does ~900 ms of CPU a frame on 12 logical processors,
+//! and the frame is not the sum of anything, it is the longest chain of things that wait for each other. This trace
+//! stamps the points of that chain, per frame, with a few atomic operations each and no allocation:
+//!
+//! - the title: Present N called and returned (it returns when the lane has finished Present N-1: the title is at most
+//!   one frame ahead, `VICTORY_SUBMIT_FRAMES`), its submission calls, what it was blocked on in our code (the present,
+//!   room in the line, drains, the frame-event sleeps), the waits of its imports (the present thread's and all threads'),
+//!   the present thread's processor cycles;
+//! - the translators: recordings made and finished, the time between;
+//! - the lane (`victory-submit`): its first job of the frame, its Present job's start and end, its time in jobs, every
+//!   wait it counts (`host::waits`) by group and kind, and the longer ones as events;
+//! - the card: every send (the card clock's signal after it) and, from a thread of ours that waits for each of those
+//!   signals, when the card finished it; from them the time the card was busy and the time it stood empty;
+//! - inside the host's present: the copy sent, the swap chain's Present called and returned.
+//!
+//! Every [`line`] (the 5 s line of the frame meter) closes the frames that are done, says one summary line (which side
+//! bound the frames, what the bound side's period is made of, the slack of the others) and, with
+//! `VICTORY_CRIT=<path>`, appends the frames to `<path>.frames.csv` and the events to `<path>.events.csv`, for the
+//! reader `crit-read.py` (kept with the pilot tools, outside the repository: the policy lists no .py), which walks each
+//! frame's chain and says which segment was critical and the slack of every other. `VICTORY_CRIT=1` says the lines
+//! only. Off, every stamp is one load of a flag; in a release build it is the same (nothing needs the diagnostics
+//! feature, but the lane's waits are counted: `VICTORY_LANE_WAITS` goes on with it).
+
+mod math;
+mod path;
+mod ring;
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+
+use math::f::*;
+use ring::{Clock, Events, Slots, Trace};
+
+/// Frames kept, and how many ahead of the title's present are open for stamps.
+const RING: usize = 1024;
+const HEAD: u64 = 16;
+/// Events kept between two lines.
+const EVENTS: usize = 1 << 17;
+/// Frames closed only when this many behind both the title and the lane (the card's completions come late).
+const MARGIN: u64 = 4;
+/// A lane wait at least this long (nanoseconds) is an event of its own.
+const LONG_WAIT_NS: u64 = 50_000;
+/// Sends waiting for their completion stamp, at most.
+const SENDS_MOST: usize = 8192;
+
+static SLOTS: Slots<RING> = Slots::new();
+static EV: Events<EVENTS> = Events::new();
+static TRACE: Mutex<Option<Trace>> = Mutex::new(None);
+
+/// The last Present the title called, the frame the lane is at (the number of its last Present job plus one; 0 before
+/// the first), the first frame seen, how far the slots are open, and the thread that calls Present.
+static TITLE_N: AtomicU64 = AtomicU64::new(0);
+static LANE_N: AtomicU64 = AtomicU64::new(0);
+static FIRST_N: AtomicU64 = AtomicU64::new(0);
+static OPENED: AtomicU64 = AtomicU64::new(0);
+static PRESENT_TID: AtomicU64 = AtomicU64::new(0);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn env_value() -> Option<String> {
+    std::env::var("VICTORY_CRIT")
+        .ok()
+        .filter(|v| !v.is_empty() && v != "0")
+}
+
+/// Whether the trace is on (`VICTORY_CRIT`; read once).
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = env_value().is_some();
+        if on {
+            let _ = clock();
+        }
+        on
+    })
+}
+
+fn freq() -> u64 {
+    static FREQ: OnceLock<u64> = OnceLock::new();
+    *FREQ.get_or_init(|| {
+        let mut f = 0i64;
+        // SAFETY: a valid out pointer.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut f) };
+        (f as u64).max(1)
+    })
+}
+
+/// The performance counter.
+pub(crate) fn ticks() -> u64 {
+    let mut t = 0i64;
+    // SAFETY: a valid out pointer.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut t) };
+    t as u64
+}
+
+/// Now, or 0 when the trace is off: what a hook that times something takes before, and gives back after.
+#[inline]
+pub(crate) fn now() -> u64 {
+    if on() { ticks() } else { 0 }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unused_unsafe)]
+fn tsc() -> u64 {
+    // SAFETY: reads the time-stamp counter.
+    unsafe { std::arch::x86_64::_rdtsc() }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn tsc() -> u64 {
+    0
+}
+
+fn clock() -> &'static Clock {
+    static CLOCK: OnceLock<Clock> = OnceLock::new();
+    CLOCK.get_or_init(|| Clock {
+        base: ticks(),
+        freq: freq(),
+        epoch_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+        tsc0: tsc(),
+    })
+}
+
+fn ns_to_ticks_at(ns: u64, freq: u64) -> u64 {
+    (u128::from(ns) * u128::from(freq) / 1_000_000_000) as u64
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+    fn QueryProcessCycleTime(process: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+}
+
+fn thread_cycles() -> u64 {
+    let mut c = 0u64;
+    // SAFETY: the calling thread's pseudo handle and a valid out pointer.
+    unsafe {
+        QueryThreadCycleTime(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            &mut c,
+        )
+    };
+    c
+}
+
+fn process_cycles() -> u64 {
+    let mut c = 0u64;
+    // SAFETY: our own process's pseudo handle and a valid out pointer.
+    unsafe {
+        QueryProcessCycleTime(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            &mut c,
+        )
+    };
+    c
+}
+
+fn thread_id() -> u64 {
+    // SAFETY: a plain query.
+    u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() })
+}
+
+/// The frame the title is building.
+pub(crate) fn title_frame() -> u64 {
+    TITLE_N.load(Acquire) + 1
+}
+
+/// The frame the lane is working on.
+fn lane_frame() -> u64 {
+    LANE_N.load(Acquire).max(1)
+}
+
+/// Opens the places of the frames up to `frame + HEAD`.
+fn ensure_open(frame: u64) {
+    let to = frame + HEAD;
+    let from = OPENED.load(Acquire);
+    if to <= from {
+        return;
+    }
+    if OPENED.compare_exchange(from, to, AcqRel, Acquire).is_ok() {
+        let start = if from == 0 { frame } else { from + 1 };
+        for n in start..=to {
+            SLOTS.open(n);
+        }
+    }
+}
+
+/// What the title was blocked on in our code.
+pub(crate) const ROOM: usize = 1;
+pub(crate) const DRAIN: usize = 2;
+pub(crate) const PACE: usize = 3;
+const PRESENT: usize = 0;
+
+/// What an import of the title's waits on, for the present thread's waits.
+pub(crate) const WAIT_OBJ: usize = 0;
+pub(crate) const WAIT_ADDR: usize = 1;
+pub(crate) const WAIT_COND: usize = 2;
+pub(crate) const WAIT_SLEEP: usize = 3;
+
+/// The title calls Present `frame` (called before the present goes in the line).
+pub(crate) fn title_present(frame: u64) {
+    if !on() {
+        return;
+    }
+    let now = ticks();
+    let _ = FIRST_N.compare_exchange(0, frame, AcqRel, Acquire);
+    let _ = LANE_N.compare_exchange(0, frame, AcqRel, Acquire);
+    ensure_open(frame);
+    SLOTS.put(frame, T_CALL, now);
+    SLOTS.put(frame, PT_CYC, thread_cycles());
+    PRESENT_TID.store(thread_id(), Relaxed);
+    TITLE_N.store(frame, Release);
+}
+
+/// The title's Present `frame` returns, after waiting `waited` ticks for the lane.
+pub(crate) fn title_present_ret(frame: u64, waited: u64) {
+    if !on() {
+        return;
+    }
+    let now = ticks();
+    SLOTS.add(frame, W_PRESENT, waited);
+    SLOTS.last(frame, T_RET, now);
+    if waited >= ns_to_ticks_at(LONG_WAIT_NS, freq()) {
+        EV.push(math::EV_TITLE_WAIT, now, frame, [waited, PRESENT as u64, 0]);
+    }
+}
+
+/// A submission call of the title's, from its entry to its return.
+pub(crate) struct Submit(u64);
+
+pub(crate) fn submit() -> Submit {
+    if !on() {
+        return Submit(0);
+    }
+    let frame = title_frame();
+    SLOTS.first(frame, T_FIRST_SUBMIT, ticks());
+    SLOTS.add(frame, SUBMITS, 1);
+    Submit(frame)
+}
+
+impl Drop for Submit {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            SLOTS.last(self.0, T_LAST_SUBMIT, ticks());
+        }
+    }
+}
+
+/// A title thread was blocked in our code (`ROOM`, `DRAIN`, `PACE`) since `began` ([`now`]).
+pub(crate) fn blocked(what: usize, began: u64) {
+    if began == 0 {
+        return;
+    }
+    let (frame, end) = (title_frame(), ticks());
+    let took = end.saturating_sub(began);
+    let field = match what {
+        ROOM => W_ROOM,
+        DRAIN => W_DRAIN,
+        _ => W_PACE,
+    };
+    SLOTS.add(frame, field, took);
+    if took >= ns_to_ticks_at(LONG_WAIT_NS, freq()) {
+        EV.push(math::EV_TITLE_WAIT, end, frame, [took, what as u64, 0]);
+    }
+}
+
+/// A wait in one of the title's imports ended; it began at `began` ([`now`]). The present thread's are told apart.
+pub(crate) fn wait_end(began: u64, class: usize) {
+    if began == 0 {
+        return;
+    }
+    let (frame, end) = (title_frame(), ticks());
+    let took = end.saturating_sub(began);
+    SLOTS.add(frame, TA_WAIT, took);
+    if thread_id() == PRESENT_TID.load(Relaxed) {
+        SLOTS.add(frame, PT_WAIT_OBJ + class.min(3), took);
+    }
+}
+
+/// A recording is made: the frame the title is in and when.
+pub(crate) fn recording_born() -> (u64, u64) {
+    if !on() {
+        return (0, 0);
+    }
+    let frame = title_frame();
+    SLOTS.add(frame, TR_CREATED, 1);
+    (frame, ticks())
+}
+
+/// A recording of `frame`, made at `born`, is translated.
+pub(crate) fn recording_done(frame: u64, born: u64) {
+    if frame == 0 {
+        return;
+    }
+    let now = ticks();
+    let latency = now.saturating_sub(born);
+    SLOTS.add(frame, TR_DONE, 1);
+    SLOTS.last(frame, TR_DONE_LAST, now);
+    SLOTS.add(frame, TR_LAT_SUM, latency);
+    SLOTS.last(frame, TR_LAT_MAX, latency);
+    EV.push(math::EV_TRANSLATED, now, frame, [born, 0, 0]);
+}
+
+/// A translator spent the time since `began` ([`now`]) on a recording of `frame`.
+pub(crate) fn translated(frame: u64, began: u64) {
+    if frame != 0 && began != 0 {
+        SLOTS.add(frame, TR_WORK, ticks().saturating_sub(began));
+    }
+}
+
+/// The lane begins a job: the frame it is at and when (0: off).
+pub(crate) fn lane_job() -> (u64, u64) {
+    if !on() {
+        return (0, 0);
+    }
+    let (frame, now) = (lane_frame(), ticks());
+    SLOTS.first(frame, L_FIRST, now);
+    SLOTS.add(frame, L_JOBS, 1);
+    (frame, now)
+}
+
+/// The job begun at `began` ([`lane_job`]) is done.
+pub(crate) fn lane_job_end(began: (u64, u64)) {
+    if began.1 != 0 {
+        SLOTS.add(began.0, L_BUSY, ticks().saturating_sub(began.1));
+    }
+}
+
+/// The lane's Present job of `frame` begins (`ends` false) or ends. The end moves the lane to the next frame.
+pub(crate) fn lane_present(frame: u64, ends: bool) {
+    if !on() {
+        return;
+    }
+    let now = ticks();
+    if ends {
+        SLOTS.put(frame, L_PRES_END, now);
+        SLOTS.put(frame, P_CYC, process_cycles());
+        LANE_N.store(frame + 1, Release);
+    } else {
+        SLOTS.put(frame, L_PRES_START, now);
+    }
+}
+
+/// A stage of the host's present of `frame`: 0 the copy to the back buffer sent, 1 the swap chain's Present called,
+/// 2 it returned.
+pub(crate) fn host_present(frame: u64, stage: usize) {
+    if !on() {
+        return;
+    }
+    let field = [H_COPY_SENT, H_SC_CALL, H_SC_RET][stage.min(2)];
+    SLOTS.put(frame, field, ticks());
+}
+
+/// The lane waited `ns` for `kind` (`host::waits::Wait`), for `who` (`host::waits::Who`).
+pub(crate) fn lane_wait(kind: usize, who: usize, ns: u64) {
+    if !on() {
+        return;
+    }
+    let frame = lane_frame();
+    let took = ns_to_ticks_at(ns, freq());
+    SLOTS.add(frame, LW_GROUP + math::group(kind, who), took);
+    if kind < math::WAIT_KINDS {
+        SLOTS.add(frame, LW_KIND + kind, took);
+    }
+    if ns >= LONG_WAIT_NS {
+        EV.push(
+            math::EV_LANE_WAIT,
+            ticks(),
+            frame,
+            [took, kind as u64, who as u64],
+        );
+    }
+}
+
+/// A send of the lane's (or another's under the submission lock) went to the card, and the card clock's fence was told to
+/// signal `value` behind it: when, and which frame.
+struct Sent {
+    value: u64,
+    at: u64,
+    frame: u64,
+}
+
+static SENDS: Mutex<VecDeque<Sent>> = Mutex::new(VecDeque::new());
+static SENDS_MOVED: Condvar = Condvar::new();
+/// When the last send that was found complete was.
+static PREV_DONE: AtomicU64 = AtomicU64::new(0);
+
+/// Lists went to the card and the card clock's fence will signal `value` behind them.
+pub(crate) fn card_sent(value: u64) {
+    if !on() {
+        return;
+    }
+    let (frame, at) = (lane_frame(), ticks());
+    SLOTS.first(frame, G_FIRST_SEND, at);
+    SLOTS.last(frame, G_LAST_SEND, at);
+    SLOTS.add(frame, G_SENDS, 1);
+    EV.push(math::EV_SEND, at, frame, [value, 0, 0]);
+    let mut sends = lock(&SENDS);
+    if sends.len() >= SENDS_MOST {
+        sends.pop_front();
+    }
+    sends.push_back(Sent { value, at, frame });
+    drop(sends);
+    SENDS_MOVED.notify_one();
+}
+
+/// The value of the oldest send not found complete yet; waits until there is one.
+pub(crate) fn first_pending() -> u64 {
+    let mut sends = lock(&SENDS);
+    loop {
+        if let Some(first) = sends.front() {
+            return first.value;
+        }
+        sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// The fence has reached `completed`, seen at `now`: every send up to it is done.
+pub(crate) fn sends_done(completed: u64, now: u64) {
+    let mut sends = lock(&SENDS);
+    while let Some(first) = sends.front() {
+        if first.value > completed {
+            break;
+        }
+        let Some(Sent { value, at, frame }) = sends.pop_front() else {
+            break;
+        };
+        let prev = PREV_DONE.swap(now, Relaxed);
+        let (busy, gap) = math::busy_gap(prev, at, now);
+        SLOTS.add(frame, G_BUSY, busy);
+        SLOTS.add(frame, G_GAP, gap);
+        SLOTS.last(frame, G_DONE_LAST, now);
+        EV.push(math::EV_DONE, now, frame, [value, at, 0]);
+    }
+}
+
+fn make_trace() -> Trace {
+    let text = env_value().unwrap_or_default();
+    let path = (text.len() > 1).then_some(text);
+    let open = |what: &str| -> Option<Box<dyn Write + Send>> {
+        let file = std::fs::File::create(format!("{}.{what}.csv", path.as_ref()?)).ok()?;
+        Some(Box::new(std::io::BufWriter::new(file)))
+    };
+    Trace::new(
+        *clock(),
+        FIRST_N.load(Acquire),
+        open("frames"),
+        open("events"),
+    )
+}
+
+/// The frame-rate line's turn: closes the frames that are done, writes them and the events, and says the summary.
+pub(crate) fn line() {
+    if !on() {
+        return;
+    }
+    let mut guard = lock(&TRACE);
+    let trace = guard.get_or_insert_with(make_trace);
+    let horizon = TITLE_N
+        .load(Acquire)
+        .min(LANE_N.load(Acquire))
+        .saturating_sub(MARGIN);
+    trace.collect(&SLOTS, &EV, horizon, ticks(), tsc());
+    let lines = trace.summary();
+    drop(guard);
+    for text in lines {
+        tracing::info!("{}", text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::waits::{Wait, Who};
+
+    #[test]
+    fn nanoseconds_become_ticks_at_the_counters_rate() {
+        assert_eq!(ns_to_ticks_at(1_000_000, 10_000_000), 10_000);
+        assert_eq!(ns_to_ticks_at(50_000, 10_000_000), 500);
+        assert!(ns_to_ticks_at(u64::MAX / 2, 10_000_000) > 0);
+    }
+
+    #[test]
+    fn the_wait_kinds_and_whos_the_lane_counts_are_the_ones_the_groups_assume() {
+        assert_eq!(crate::host::waits::KIND_COUNT, math::WAIT_KINDS);
+        assert_eq!(Wait::IdleTitle as usize, 20);
+        assert_eq!(Wait::IdleTranslate as usize, 21);
+        assert_eq!(Wait::IdleGate as usize, 22);
+        assert_eq!(Wait::Present as usize, 19);
+        assert_eq!(Wait::FlightsRead as usize, 12);
+        assert_eq!(Wait::Heaps as usize, 9);
+        assert_eq!(Wait::Guards as usize, 2);
+        assert_eq!(math::KIND_NAMES[Wait::FlightsRead as usize], "flights_read");
+        assert_eq!(math::KIND_NAMES[Wait::StageA as usize], "stage_a");
+        assert_eq!(math::KIND_NAMES[Wait::CardFence as usize], "card_fence");
+        assert_eq!(Who::Card as usize, 0);
+        assert_eq!(Who::Relay as usize, 1);
+        assert_eq!(Who::Title as usize, 2);
+        assert_eq!(Who::HeapSync as usize, 3);
+        assert_eq!(Who::Kept as usize, 4);
+        assert_eq!(Who::StageA as usize, 5);
+        assert_eq!(Who::Translators as usize, 6);
+        assert_eq!(Who::Display as usize, 7);
+        assert_eq!(Who::Other as usize, 8);
+        assert_eq!(
+            math::group(Wait::FlightsRead as usize, Who::Card as usize),
+            math::G_CARD
+        );
+        assert_eq!(
+            math::group(Wait::FlightsRead as usize, Who::Relay as usize),
+            math::G_LANDING
+        );
+        assert_eq!(
+            math::group(Wait::IdleTranslate as usize, Who::Translators as usize),
+            math::G_IDLE_TRANSLATE
+        );
+    }
+
+    #[test]
+    fn the_clock_runs_forward_and_the_cycle_counters_answer() {
+        let (a, b) = (ticks(), ticks());
+        assert!(a > 0 && b >= a);
+        assert!(freq() >= 1_000_000);
+        assert!(thread_cycles() > 0);
+        assert!(process_cycles() > 0);
+        assert!(thread_id() > 0);
+    }
+
+    #[test]
+    fn off_nothing_is_stamped_and_the_hooks_are_free_to_call() {
+        // (The variable is not set in the tests.)
+        if on() {
+            return;
+        }
+        assert_eq!(now(), 0);
+        assert_eq!(recording_born(), (0, 0));
+        assert_eq!(lane_job(), (0, 0));
+        drop(submit());
+        blocked(ROOM, 0);
+        wait_end(0, WAIT_OBJ);
+        title_present(5);
+        title_present_ret(5, 10);
+        lane_wait(8, 0, 1_000_000);
+        card_sent(1);
+        assert_eq!(title_frame(), 1);
+        line();
+    }
+}

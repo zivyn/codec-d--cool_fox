@@ -1,0 +1,950 @@
+//! The arithmetic of the critical-path trace (`VICTORY_CRIT`): which field of a frame's record is what, how a record
+//! becomes a row of milliseconds, which side bound the frame, and the summary line. Nothing here reads a clock or
+//! touches the process, so every rule is tested on synthetic frames.
+//!
+//! The pipeline it describes: the title builds frame N and calls Present N; that call returns
+//! when the lane (`victory-submit`) has finished its Present N-1 (`VICTORY_SUBMIT_FRAMES`, 1), so the title is at most
+//! one frame ahead of the lane. The lane prepares and sends the submissions, the card runs them, and the lane's
+//! Present job copies to the back buffer and calls the swap chain. Hence the frame period (Present N returns after
+//! Present N-1 returned) is `max(title's own time, lane's cycle)`; the side that is not the longer waits (the title at
+//! the present, the lane idle), and the waits of the longer side name what it waits for.
+
+// (Fields and names that only the tests and the readers of the files use.)
+#![allow(dead_code)]
+
+/// Number of kinds of wait the lane counts (`host::waits::Wait`).
+pub const WAIT_KINDS: usize = 23;
+/// Groups the lane's waits are put in.
+pub const GROUPS: usize = 11;
+pub const G_CARD: usize = 0;
+pub const G_LANDING: usize = 1;
+pub const G_HEAPS: usize = 2;
+pub const G_KEPT: usize = 3;
+pub const G_STAGE_A: usize = 4;
+pub const G_TITLE_LOCKS: usize = 5;
+pub const G_DISPLAY: usize = 6;
+pub const G_OTHER: usize = 7;
+pub const G_IDLE_TITLE: usize = 8;
+pub const G_IDLE_TRANSLATE: usize = 9;
+pub const G_IDLE_GATE: usize = 10;
+
+pub const GROUP_NAMES: [&str; GROUPS] = [
+    "card",
+    "landing",
+    "heaps",
+    "kept",
+    "stage_a",
+    "title_locks",
+    "display",
+    "other",
+    "idle_title",
+    "idle_translate",
+    "idle_gate",
+];
+
+/// The first idle kind of `host::waits::Wait`.
+const IDLE_FROM: usize = 20;
+
+/// The group of a wait of `kind` (the index of `host::waits::Wait`) for `who` (the index of `host::waits::Who`: card 0,
+/// relay 1, title 2, heap-sync 3, kept 4, stage A 5, translators 6, display 7, other 8). The idle kinds are groups of
+/// their own: the lane has nothing to do then, and who it stands idle for is the critical one at that moment.
+pub fn group(kind: usize, who: usize) -> usize {
+    if kind >= IDLE_FROM {
+        return match kind - IDLE_FROM {
+            0 => G_IDLE_TITLE,
+            1 => G_IDLE_TRANSLATE,
+            _ => G_IDLE_GATE,
+        };
+    }
+    match who {
+        0 => G_CARD,
+        1 => G_LANDING,
+        2 => G_TITLE_LOCKS,
+        3 => G_HEAPS,
+        4 => G_KEPT,
+        5 => G_STAGE_A,
+        7 => G_DISPLAY,
+        _ => G_OTHER,
+    }
+}
+
+/// What a field of a frame's record holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unit {
+    /// A moment (performance-counter ticks; 0: not set).
+    Stamp,
+    /// A time span (ticks).
+    Span,
+    /// A count, or processor cycles.
+    Count,
+}
+
+/// Indices of a frame's record. All values are `u64`: stamps and spans in performance-counter ticks.
+pub mod f {
+    /// The title's Present call (entry), and its return.
+    pub const T_CALL: usize = 0;
+    pub const T_RET: usize = 1;
+    /// The first title submission call of the frame (entry) and the last one's return.
+    pub const T_FIRST_SUBMIT: usize = 2;
+    pub const T_LAST_SUBMIT: usize = 3;
+    /// Title time blocked in our code: at the present (waiting for the lane), for room in the line, in a drain, in
+    /// the frame-event sleeps (the title's pacing).
+    pub const W_PRESENT: usize = 4;
+    pub const W_ROOM: usize = 5;
+    pub const W_DRAIN: usize = 6;
+    pub const W_PACE: usize = 7;
+    /// The present thread's blocking waits by the call: objects, addresses, condition variables, sleeps.
+    pub const PT_WAIT_OBJ: usize = 8;
+    pub const PT_WAIT_ADDR: usize = 9;
+    pub const PT_WAIT_COND: usize = 10;
+    pub const PT_WAIT_SLEEP: usize = 11;
+    /// All title threads' blocking waits added.
+    pub const TA_WAIT: usize = 12;
+    /// The present thread's processor cycles when it called Present.
+    pub const PT_CYC: usize = 13;
+    /// Title submission calls.
+    pub const SUBMITS: usize = 14;
+    /// Recordings made, finished; the last finish; the translators' time; the sum and longest of the time from
+    /// a recording's making to its finish.
+    pub const TR_CREATED: usize = 15;
+    pub const TR_DONE: usize = 16;
+    pub const TR_DONE_LAST: usize = 17;
+    pub const TR_WORK: usize = 18;
+    pub const TR_LAT_SUM: usize = 19;
+    pub const TR_LAT_MAX: usize = 20;
+    /// The lane: its first job of the frame, its Present job's start and end, the time of its jobs, their number.
+    pub const L_FIRST: usize = 21;
+    pub const L_PRES_START: usize = 22;
+    pub const L_PRES_END: usize = 23;
+    pub const L_BUSY: usize = 24;
+    pub const L_JOBS: usize = 25;
+    /// Inside the host's present: the copy to the back buffer sent, the swap chain's Present called and returned.
+    pub const H_COPY_SENT: usize = 26;
+    pub const H_SC_CALL: usize = 27;
+    pub const H_SC_RET: usize = 28;
+    /// The process's cycles at the end of the lane's Present job.
+    pub const P_CYC: usize = 29;
+    /// The card: first and last send of the frame, sends, the last one's completion, the time the card was busy with
+    /// them and the time it stood with nothing queued before them.
+    pub const G_FIRST_SEND: usize = 30;
+    pub const G_LAST_SEND: usize = 31;
+    pub const G_SENDS: usize = 32;
+    pub const G_DONE_LAST: usize = 33;
+    pub const G_BUSY: usize = 34;
+    pub const G_GAP: usize = 35;
+    /// The lane's waits of the frame by group, then by kind.
+    pub const LW_GROUP: usize = 36;
+    pub const LW_KIND: usize = LW_GROUP + super::GROUPS;
+    pub const NF: usize = LW_KIND + super::WAIT_KINDS;
+}
+
+use f::*;
+
+/// The unit of each field.
+pub const fn unit(i: usize) -> Unit {
+    match i {
+        T_CALL | T_RET | T_FIRST_SUBMIT | T_LAST_SUBMIT | TR_DONE_LAST | L_FIRST | L_PRES_START
+        | L_PRES_END | H_COPY_SENT | H_SC_CALL | H_SC_RET | G_FIRST_SEND | G_LAST_SEND
+        | G_DONE_LAST => Unit::Stamp,
+        W_PRESENT | W_ROOM | W_DRAIN | W_PACE | PT_WAIT_OBJ | PT_WAIT_ADDR | PT_WAIT_COND
+        | PT_WAIT_SLEEP | TA_WAIT | TR_WORK | TR_LAT_SUM | TR_LAT_MAX | L_BUSY | G_BUSY | G_GAP => {
+            Unit::Span
+        }
+        _ if i >= LW_GROUP => Unit::Span,
+        _ => Unit::Count,
+    }
+}
+
+const FIXED_NAMES: [&str; LW_GROUP] = [
+    "t_call",
+    "t_ret",
+    "t_first_submit",
+    "t_last_submit",
+    "w_present",
+    "w_room",
+    "w_drain",
+    "w_pace",
+    "pt_wait_obj",
+    "pt_wait_addr",
+    "pt_wait_cond",
+    "pt_wait_sleep",
+    "ta_wait",
+    "pt_cyc",
+    "submits",
+    "tr_created",
+    "tr_done",
+    "tr_done_last",
+    "tr_work",
+    "tr_lat_sum",
+    "tr_lat_max",
+    "l_first",
+    "l_pres_start",
+    "l_pres_end",
+    "l_busy",
+    "l_jobs",
+    "h_copy_sent",
+    "h_sc_call",
+    "h_sc_ret",
+    "p_cyc",
+    "g_first_send",
+    "g_last_send",
+    "g_sends",
+    "g_done_last",
+    "g_busy",
+    "g_gap",
+];
+
+/// Names of the lane's wait kinds, for the columns (`host::waits::Wait` in order).
+pub const KIND_NAMES: [&str; WAIT_KINDS] = [
+    "hold",
+    "journal",
+    "guards",
+    "copy_locks",
+    "join_refresh",
+    "join_under",
+    "join_snapshots",
+    "join_other",
+    "flights",
+    "heaps",
+    "flights_value",
+    "flights_stale",
+    "flights_read",
+    "flights_most",
+    "flights_fence",
+    "pool_turn",
+    "submit_lock",
+    "stage_a",
+    "card_fence",
+    "present_path",
+    "idle_title",
+    "idle_translate",
+    "idle_gate",
+];
+
+/// The header of a frame file: the number, the wall clock of the title's present return (ms since 1970), then every field
+/// (stamps in microseconds since the trace began, spans in microseconds; counts and cycles as they are).
+pub fn header() -> String {
+    let mut h = String::from("n,epoch_ms");
+    for name in FIXED_NAMES {
+        h.push(',');
+        h.push_str(name);
+        match unit_of_name(name) {
+            Unit::Count => {}
+            _ => h.push_str("_us"),
+        }
+    }
+    for g in GROUP_NAMES {
+        h.push_str(",lw_");
+        h.push_str(g);
+        h.push_str("_us");
+    }
+    for k in KIND_NAMES {
+        h.push_str(",lk_");
+        h.push_str(k);
+        h.push_str("_us");
+    }
+    h
+}
+
+fn unit_of_name(name: &str) -> Unit {
+    FIXED_NAMES
+        .iter()
+        .position(|n| *n == name)
+        .map_or(Unit::Count, unit)
+}
+
+/// One line of a frame file for the record `v` of frame `n`: `base` is the tick the trace began at, `freq` the ticks
+/// a second, `epoch_ms` the wall clock at `base`.
+pub fn csv_line(n: u64, v: &[u64; NF], base: u64, freq: u64, epoch_ms: u64) -> String {
+    use std::fmt::Write as _;
+    let us = |t: u64| (u128::from(t) * 1_000_000 / u128::from(freq.max(1))) as u64;
+    let stamp = |t: u64| {
+        if t == 0 {
+            0
+        } else {
+            us(t.saturating_sub(base))
+        }
+    };
+    let wall = if v[T_RET] == 0 {
+        0
+    } else {
+        epoch_ms + stamp(v[T_RET]) / 1000
+    };
+    let mut line = format!("{n},{wall}");
+    for (i, &x) in v.iter().enumerate() {
+        let shown = match unit(i) {
+            Unit::Stamp => stamp(x),
+            Unit::Span => us(x),
+            Unit::Count => x,
+        };
+        let _ = write!(line, ",{shown}");
+    }
+    line
+}
+
+/// Kinds of event in the event file (`t_us,kind,frame,a,b,c`).
+pub const EV_SEND: u64 = 1;
+pub const EV_DONE: u64 = 2;
+pub const EV_LANE_WAIT: u64 = 3;
+pub const EV_TITLE_WAIT: u64 = 4;
+pub const EV_TRANSLATED: u64 = 5;
+
+/// What an event line explains, for the head of the file.
+pub const EVENT_KINDS: &str = "kinds: 1 send (a: the card clock's signal value) | 2 done (a: the value, b: when it was sent, us) | 3 lane wait (t: its end, a: its length us, b: the kind of wait, c: who is waited for) | 4 title wait (t: its end, a: its length us, b: 0 present, 1 room, 2 drain, 3 pace) | 5 recording translated (a: when it was made, us)";
+
+/// One line of the event file for an event of `kind` of frame `frame` that happened at `t` (ticks); `a`, `b`, `c` are as
+/// the kind says (ticks where a duration or a moment is meant).
+pub fn event_line(kind: u64, t: u64, frame: u64, abc: [u64; 3], clock: (u64, u64)) -> String {
+    let [a, b, c] = abc;
+    let (base, freq) = clock;
+    let us = |t: u64| (u128::from(t) * 1_000_000 / u128::from(freq.max(1))) as u64;
+    let stamp = |t: u64| {
+        if t == 0 {
+            0
+        } else {
+            us(t.saturating_sub(base))
+        }
+    };
+    let (a, b) = match kind {
+        EV_DONE => (a, stamp(b)),
+        EV_LANE_WAIT | EV_TITLE_WAIT => (us(a), b),
+        EV_TRANSLATED => (stamp(a), b),
+        _ => (a, b),
+    };
+    format!("{},{kind},{frame},{a},{b},{c}", stamp(t))
+}
+
+/// A frame as the analysis sees it, in milliseconds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Row {
+    pub n: u64,
+    /// The title's Present N returned this long after Present N-1 did.
+    pub period: f64,
+    /// The title stood at Present N waiting for the lane.
+    pub gate: f64,
+    /// The title's own frame: Present N-1's return to Present N's call.
+    pub title_span: f64,
+    /// Of it, the title was blocked in our code: for room in the line, in drains, and in the frame-event sleeps.
+    pub room: f64,
+    pub drain: f64,
+    pub pace: f64,
+    /// The present thread's blocking waits in the title's imports, and its processor time (0: not known).
+    pub pt_wait: f64,
+    pub pt_cpu: f64,
+    /// The lane's Present N ended this long after its Present N-1 did.
+    pub lane_cycle: f64,
+    /// The lane's waits in lane frame N by group.
+    pub lane: [f64; GROUPS],
+    /// The card's time with the frame's sends, and standing with nothing queued before them.
+    pub card_busy: f64,
+    pub card_gap: f64,
+    /// The longest time from a recording's making to its translation's end.
+    pub tr_latency: f64,
+}
+
+/// The title's wait at the present that makes a frame lane-bound, at least (ms).
+pub const GATE_LEAST: f64 = 1.0;
+
+/// Which side set the frame's period.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bound {
+    /// The title stood at the present: the lane's Present N-1 ended after the title called Present N.
+    Lane,
+    /// It did not: the title's own frame was the longer.
+    Title,
+}
+
+pub fn bound(r: &Row) -> Bound {
+    if r.gate >= GATE_LEAST.max(0.05 * r.period) {
+        Bound::Lane
+    } else {
+        Bound::Title
+    }
+}
+
+/// A row from the record `cur` of frame N and the record `prev` of frame N-1 (all zero for the first frame), `freq` ticks a
+/// second, `cycles_per_us` the processor cycles in a microsecond (0: not known). `None` when the frame has no present
+/// return yet or the one before it has none.
+pub fn row(
+    n: u64,
+    prev: &[u64; NF],
+    cur: &[u64; NF],
+    freq: u64,
+    cycles_per_us: f64,
+) -> Option<Row> {
+    if cur[T_RET] == 0 || prev[T_RET] == 0 || cur[T_RET] < prev[T_RET] {
+        return None;
+    }
+    let ms = |t: u64| t as f64 * 1000.0 / freq.max(1) as f64;
+    let between = |a: u64, b: u64| {
+        if a == 0 || b == 0 || b < a {
+            0.0
+        } else {
+            ms(b - a)
+        }
+    };
+    let mut lane = [0.0; GROUPS];
+    for (g, slot) in lane.iter_mut().enumerate() {
+        *slot = ms(cur[LW_GROUP + g]);
+    }
+    let cpu = if cycles_per_us > 0.0 && cur[PT_CYC] > prev[PT_CYC] && prev[PT_CYC] != 0 {
+        (cur[PT_CYC] - prev[PT_CYC]) as f64 / cycles_per_us / 1000.0
+    } else {
+        0.0
+    };
+    Some(Row {
+        n,
+        period: between(prev[T_RET], cur[T_RET]),
+        gate: ms(cur[W_PRESENT]),
+        title_span: between(prev[T_RET], cur[T_CALL]),
+        room: ms(cur[W_ROOM]),
+        drain: ms(cur[W_DRAIN]),
+        pace: ms(cur[W_PACE]),
+        pt_wait: ms(cur[PT_WAIT_OBJ] + cur[PT_WAIT_ADDR] + cur[PT_WAIT_COND] + cur[PT_WAIT_SLEEP]),
+        pt_cpu: cpu,
+        lane_cycle: between(prev[L_PRES_END], cur[L_PRES_END]),
+        lane,
+        card_busy: ms(cur[G_BUSY]),
+        card_gap: ms(cur[G_GAP]),
+        tr_latency: ms(cur[TR_LAT_MAX]),
+    })
+}
+
+/// Names of the parts a lane-bound frame's period is split in, in order: the lane's own work, then the lane's waits by
+/// group (whoever the lane waits for is the one the frame waits for at that moment).
+pub const LANE_PARTS: [&str; GROUPS + 1] = [
+    "lane_cpu",
+    "card",
+    "landing",
+    "heaps",
+    "kept",
+    "stage_a",
+    "title_locks",
+    "display",
+    "other",
+    "idle_title",
+    "idle_translate",
+    "idle_gate",
+];
+
+/// A lane-bound frame's period split by who the frame waits for: index 0 is the lane's own work (its cycle less every
+/// wait it counted: processor time, and time not on a core), then the groups in [`GROUP_NAMES`] order.
+pub fn lane_split(r: &Row) -> [f64; GROUPS + 1] {
+    let waits: f64 = r.lane.iter().sum();
+    let mut out = [0.0; GROUPS + 1];
+    out[0] = (r.lane_cycle - waits).max(0.0);
+    out[1..].copy_from_slice(&r.lane);
+    out
+}
+
+/// Names of the parts of a title-bound frame: the title's own time, the time it was blocked on the lane (room, drain)
+/// and the pacing sleeps.
+pub const TITLE_PARTS: [&str; 4] = ["title_own", "room", "drain", "pace"];
+
+pub fn title_split(r: &Row) -> [f64; 4] {
+    let blocked = r.room + r.drain + r.pace;
+    [(r.title_span - blocked).max(0.0), r.room, r.drain, r.pace]
+}
+
+/// The slack of each stage in a frame: how much longer it could have taken without moving the period (ms).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Slack {
+    /// The title: its wait at the present.
+    pub title: f64,
+    /// The lane: the time it stood idle (nothing in the line, lists not translated, a fence or value not met).
+    pub lane: f64,
+    /// The card: the period less the time it was busy with the frame's sends.
+    pub card: f64,
+}
+
+pub fn slack(r: &Row) -> Slack {
+    Slack {
+        title: r.gate,
+        lane: r.lane[G_IDLE_TITLE] + r.lane[G_IDLE_TRANSLATE] + r.lane[G_IDLE_GATE],
+        card: (r.period - r.card_busy).max(0.0),
+    }
+}
+
+/// A sorted copy's value at `q` (0..1), by the nearest rank.
+pub fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let at = ((sorted.len() as f64 - 1.0) * q).round() as usize;
+    sorted[at.min(sorted.len() - 1)]
+}
+
+/// What a window of frames comes to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Summary {
+    pub frames: usize,
+    pub p50: f64,
+    pub p95: f64,
+    pub lane_bound: usize,
+    pub title_bound: usize,
+    /// Mean split of the lane-bound frames' periods, and their mean period.
+    pub lane_period: f64,
+    pub lane_parts: [f64; GROUPS + 1],
+    /// The same for the title-bound frames.
+    pub title_period: f64,
+    pub title_parts: [f64; 4],
+    /// Mean slack over all frames.
+    pub slack: Slack,
+    /// Mean time the card was busy / standing empty, and the longest translation latency's mean.
+    pub card_busy: f64,
+    pub card_gap: f64,
+    pub tr_latency: f64,
+    /// Mean of the present thread's waits and processor time (frames that know it).
+    pub pt_wait: f64,
+    pub pt_cpu: f64,
+}
+
+pub fn summarize(rows: &[Row]) -> Summary {
+    let mut s = Summary {
+        frames: rows.len(),
+        ..Summary::default()
+    };
+    if rows.is_empty() {
+        return s;
+    }
+    let mut periods: Vec<f64> = rows.iter().map(|r| r.period).collect();
+    periods.sort_by(|a, b| a.total_cmp(b));
+    s.p50 = percentile(&periods, 0.5);
+    s.p95 = percentile(&periods, 0.95);
+    let n = rows.len() as f64;
+    let (mut lane_n, mut title_n) = (0usize, 0usize);
+    for r in rows {
+        match bound(r) {
+            Bound::Lane => {
+                lane_n += 1;
+                s.lane_period += r.period;
+                for (acc, x) in s.lane_parts.iter_mut().zip(lane_split(r)) {
+                    *acc += x;
+                }
+            }
+            Bound::Title => {
+                title_n += 1;
+                s.title_period += r.period;
+                for (acc, x) in s.title_parts.iter_mut().zip(title_split(r)) {
+                    *acc += x;
+                }
+            }
+        }
+        let k = slack(r);
+        s.slack.title += k.title / n;
+        s.slack.lane += k.lane / n;
+        s.slack.card += k.card / n;
+        s.card_busy += r.card_busy / n;
+        s.card_gap += r.card_gap / n;
+        s.tr_latency += r.tr_latency / n;
+        s.pt_wait += r.pt_wait / n;
+        s.pt_cpu += r.pt_cpu / n;
+    }
+    s.lane_bound = lane_n;
+    s.title_bound = title_n;
+    if lane_n > 0 {
+        let d = lane_n as f64;
+        s.lane_period /= d;
+        s.lane_parts.iter_mut().for_each(|x| *x /= d);
+    }
+    if title_n > 0 {
+        let d = title_n as f64;
+        s.title_period /= d;
+        s.title_parts.iter_mut().for_each(|x| *x /= d);
+    }
+    s
+}
+
+impl Summary {
+    /// The line the log gets (nothing for a window with no frame).
+    pub fn line(&self) -> Option<String> {
+        use std::fmt::Write as _;
+        if self.frames == 0 {
+            return None;
+        }
+        let pct = |k: usize| 100.0 * k as f64 / self.frames as f64;
+        let mut text = format!(
+            "critical path, last window (VICTORY_CRIT): {} frames, period p50 {:.1} ms p95 {:.1}; bound by the lane {:.0} % \
+             (the title waited at the present), by the title {:.0} %",
+            self.frames,
+            self.p50,
+            self.p95,
+            pct(self.lane_bound),
+            pct(self.title_bound)
+        );
+        if self.lane_bound > 0 {
+            let _ = write!(text, "; lane-bound frame {:.1} ms =", self.lane_period);
+            for (name, ms) in LANE_PARTS.iter().zip(self.lane_parts) {
+                if ms >= 0.05 {
+                    let _ = write!(text, " {name} {ms:.1}");
+                }
+            }
+        }
+        if self.title_bound > 0 {
+            let _ = write!(text, "; title-bound frame {:.1} ms =", self.title_period);
+            for (name, ms) in TITLE_PARTS.iter().zip(self.title_parts) {
+                if ms >= 0.05 {
+                    let _ = write!(text, " {name} {ms:.1}");
+                }
+            }
+        }
+        let _ = write!(
+            text,
+            "; slack (ms a frame) title {:.1} lane {:.1} card {:.1}; card busy {:.1} standing empty before sends {:.1}; \
+             longest translation latency {:.1}",
+            self.slack.title,
+            self.slack.lane,
+            self.slack.card,
+            self.card_busy,
+            self.card_gap,
+            self.tr_latency
+        );
+        if self.pt_wait > 0.0 || self.pt_cpu > 0.0 {
+            let _ = write!(
+                text,
+                "; the title's present thread: waits in its imports {:.1} ms, processor {:.1} ms",
+                self.pt_wait, self.pt_cpu
+            );
+        }
+        Some(text)
+    }
+}
+
+/// What the card did for a send that was made at `sent` and found complete at `done`, after the one before it was
+/// complete at `prev_done` (0: none): the time it was busy with it (a queue runs its submissions in order, so it began
+/// when the send was made or when the one before it ended, whichever was later), and the time it stood with nothing queued
+/// before it (the gap between the end of the one before and the send).
+pub fn busy_gap(prev_done: u64, sent: u64, done: u64) -> (u64, u64) {
+    let began = sent.max(prev_done);
+    let busy = done.saturating_sub(began);
+    let gap = if prev_done == 0 {
+        0
+    } else {
+        sent.saturating_sub(prev_done)
+    };
+    (busy, gap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FREQ: u64 = 10_000_000;
+
+    fn ticks(ms: f64) -> u64 {
+        (ms * FREQ as f64 / 1000.0) as u64
+    }
+
+    /// A record of a frame: present returns at `ret` ms, calls at `call`, the lane's Present ends at `lane_end`.
+    fn rec(ret: f64, call: f64, lane_end: f64, wait: f64) -> [u64; NF] {
+        let mut v = [0u64; NF];
+        v[T_RET] = ticks(ret);
+        v[T_CALL] = ticks(call);
+        v[L_PRES_END] = ticks(lane_end);
+        v[W_PRESENT] = ticks(wait);
+        v
+    }
+
+    #[test]
+    fn the_names_the_units_and_the_header_agree() {
+        assert_eq!(FIXED_NAMES.len(), LW_GROUP);
+        assert_eq!(NF, LW_GROUP + GROUPS + WAIT_KINDS);
+        let cols = header().split(',').count();
+        assert_eq!(cols, 2 + NF);
+        // Stamps and spans are in microseconds, counts are not.
+        let h = header();
+        assert!(
+            h.contains(",t_ret_us,") && h.contains(",w_present_us,") && h.contains(",submits,")
+        );
+        assert!(h.contains(",lw_card_us,"));
+        assert!(h.contains(",lk_flights_us,"));
+        assert_eq!(unit(T_RET), Unit::Stamp);
+        assert_eq!(unit(W_ROOM), Unit::Span);
+        assert_eq!(unit(SUBMITS), Unit::Count);
+        assert_eq!(unit(PT_CYC), Unit::Count);
+        assert_eq!(unit(LW_KIND + 3), Unit::Span);
+    }
+
+    #[test]
+    fn a_csv_line_has_a_column_for_each_field_in_microseconds() {
+        let mut v = [0u64; NF];
+        v[T_RET] = ticks(250.0) + 7;
+        v[W_PRESENT] = ticks(21.5);
+        v[SUBMITS] = 9;
+        let line = csv_line(42, &v, 7, FREQ, 1_000_000);
+        let cells: Vec<&str> = line.split(',').collect();
+        assert_eq!(cells.len(), 2 + NF);
+        assert_eq!(cells[0], "42");
+        assert_eq!(cells[1], "1000250");
+        assert_eq!(cells[2 + T_RET], "250000");
+        assert_eq!(cells[2 + W_PRESENT], "21500");
+        assert_eq!(cells[2 + SUBMITS], "9");
+        // A stamp that was never set stays 0 whatever the base is.
+        assert_eq!(cells[2 + L_PRES_END], "0");
+    }
+
+    #[test]
+    fn the_groups_follow_who_is_waited_for_and_the_idle_kinds_stand_apart() {
+        assert_eq!(group(12, 0), G_CARD);
+        assert_eq!(group(12, 1), G_LANDING);
+        assert_eq!(group(9, 3), G_HEAPS);
+        assert_eq!(group(4, 4), G_KEPT);
+        assert_eq!(group(17, 5), G_STAGE_A);
+        assert_eq!(group(2, 2), G_TITLE_LOCKS);
+        assert_eq!(group(19, 7), G_DISPLAY);
+        assert_eq!(group(0, 8), G_OTHER);
+        assert_eq!(group(20, 2), G_IDLE_TITLE);
+        assert_eq!(group(21, 6), G_IDLE_TRANSLATE);
+        assert_eq!(group(22, 0), G_IDLE_GATE);
+        for kind in 0..WAIT_KINDS {
+            for who in 0..9 {
+                assert!(group(kind, who) < GROUPS);
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_needs_two_returns_and_measures_the_period_between_them() {
+        let prev = rec(100.0, 90.0, 99.0, 0.0);
+        let cur = rec(205.0, 150.0, 204.0, 40.0);
+        let r = row(7, &prev, &cur, FREQ, 0.0).unwrap();
+        assert_eq!(r.n, 7);
+        assert!((r.period - 105.0).abs() < 1e-6);
+        assert!((r.gate - 40.0).abs() < 1e-6);
+        assert!((r.title_span - 50.0).abs() < 1e-6);
+        assert!((r.lane_cycle - 105.0).abs() < 1e-6);
+        let none = [0u64; NF];
+        assert!(row(1, &none, &cur, FREQ, 0.0).is_none());
+        assert!(row(1, &prev, &none, FREQ, 0.0).is_none());
+        assert!(row(1, &cur, &prev, FREQ, 0.0).is_none());
+    }
+
+    #[test]
+    fn the_processor_time_of_the_present_thread_needs_both_cycle_counts() {
+        let mut prev = rec(100.0, 90.0, 99.0, 0.0);
+        let mut cur = rec(200.0, 190.0, 199.0, 0.0);
+        prev[PT_CYC] = 1_000_000;
+        cur[PT_CYC] = 1_000_000 + 3_600_000 * 50;
+        // 3.6 cycles per ns = 3600 a microsecond: 50 ms of processor time.
+        let r = row(2, &prev, &cur, FREQ, 3600.0).unwrap();
+        assert!((r.pt_cpu - 50.0).abs() < 1e-6, "{}", r.pt_cpu);
+        assert_eq!(row(2, &prev, &cur, FREQ, 0.0).unwrap().pt_cpu, 0.0);
+        prev[PT_CYC] = 0;
+        assert_eq!(row(2, &prev, &cur, FREQ, 3600.0).unwrap().pt_cpu, 0.0);
+    }
+
+    #[test]
+    fn a_frame_is_lane_bound_when_the_title_stood_at_the_present() {
+        let mut r = Row {
+            period: 100.0,
+            gate: 30.0,
+            ..Row::default()
+        };
+        assert_eq!(bound(&r), Bound::Lane);
+        r.gate = 0.5;
+        assert_eq!(bound(&r), Bound::Title);
+        // A wait under 5 % of a long frame is not a gate.
+        r = Row {
+            period: 400.0,
+            gate: 15.0,
+            ..Row::default()
+        };
+        assert_eq!(bound(&r), Bound::Title);
+        r.gate = 25.0;
+        assert_eq!(bound(&r), Bound::Lane);
+        r = Row {
+            period: 400.0,
+            gate: 19.0,
+            ..Row::default()
+        };
+        assert_eq!(bound(&r), Bound::Title);
+    }
+
+    #[test]
+    fn a_lane_bound_period_is_split_by_who_the_lane_waits_for_and_adds_up() {
+        let mut r = Row {
+            period: 110.0,
+            gate: 25.0,
+            lane_cycle: 110.0,
+            ..Row::default()
+        };
+        r.lane[G_CARD] = 25.0;
+        r.lane[G_LANDING] = 4.0;
+        r.lane[G_HEAPS] = 6.0;
+        r.lane[G_IDLE_TITLE] = 1.0;
+        let split = lane_split(&r);
+        assert!((split[0] - 74.0).abs() < 1e-9);
+        assert_eq!(split[1 + G_CARD], 25.0);
+        let sum: f64 = split.iter().sum();
+        assert!((sum - 110.0).abs() < 1e-9);
+        // Waits longer than the cycle (clock noise) leave the lane's own work at 0, not negative.
+        r.lane_cycle = 30.0;
+        assert_eq!(lane_split(&r)[0], 0.0);
+    }
+
+    #[test]
+    fn a_title_bound_period_is_split_into_its_own_time_and_what_it_was_blocked_on() {
+        let r = Row {
+            period: 90.0,
+            title_span: 90.0,
+            room: 6.0,
+            drain: 4.0,
+            pace: 0.0,
+            ..Row::default()
+        };
+        let split = title_split(&r);
+        assert!((split[0] - 80.0).abs() < 1e-9);
+        assert_eq!(split[1], 6.0);
+        assert!((split.iter().sum::<f64>() - 90.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn slack_is_what_each_stage_could_lose_without_moving_the_period() {
+        let mut r = Row {
+            period: 100.0,
+            gate: 22.0,
+            card_busy: 70.0,
+            ..Row::default()
+        };
+        r.lane[G_IDLE_TITLE] = 1.0;
+        r.lane[G_IDLE_TRANSLATE] = 0.5;
+        r.lane[G_IDLE_GATE] = 0.25;
+        r.lane[G_CARD] = 30.0;
+        let k = slack(&r);
+        assert_eq!(k.title, 22.0);
+        assert!((k.lane - 1.75).abs() < 1e-9);
+        assert!((k.card - 30.0).abs() < 1e-9);
+    }
+
+    fn lane_row(period: f64, gate: f64, card_wait: f64, busy: f64) -> Row {
+        let mut r = Row {
+            period,
+            gate,
+            lane_cycle: period,
+            card_busy: busy,
+            ..Row::default()
+        };
+        r.lane[G_CARD] = card_wait;
+        r
+    }
+
+    #[test]
+    fn a_summary_counts_the_bounds_and_averages_each_kind_of_frame_apart() {
+        let mut rows = vec![
+            lane_row(100.0, 20.0, 20.0, 60.0),
+            lane_row(120.0, 30.0, 40.0, 90.0),
+        ];
+        rows.push(Row {
+            period: 80.0,
+            gate: 0.0,
+            title_span: 80.0,
+            room: 8.0,
+            ..Row::default()
+        });
+        rows.push(Row {
+            period: 80.0,
+            gate: 0.0,
+            title_span: 80.0,
+            room: 0.0,
+            ..Row::default()
+        });
+        let s = summarize(&rows);
+        assert_eq!((s.frames, s.lane_bound, s.title_bound), (4, 2, 2));
+        assert!((s.lane_period - 110.0).abs() < 1e-9);
+        assert!((s.lane_parts[1 + G_CARD] - 30.0).abs() < 1e-9);
+        assert!((s.lane_parts[0] - 80.0).abs() < 1e-9);
+        assert!((s.title_period - 80.0).abs() < 1e-9);
+        assert!((s.title_parts[0] - 76.0).abs() < 1e-9);
+        assert!((s.title_parts[1] - 4.0).abs() < 1e-9);
+        assert!((s.slack.title - 12.5).abs() < 1e-9);
+        assert!(
+            (s.p50 - 100.0).abs() < 1e-9
+                || (s.p50 - 80.0).abs() < 1e-9
+                || (s.p50 - 120.0).abs() < 1e-9
+        );
+        assert!((s.p95 - 120.0).abs() < 1e-9);
+        assert!((s.card_busy - 37.5).abs() < 1e-9);
+        let line = s.line().unwrap();
+        assert!(
+            line.contains("4 frames") && line.contains("bound by the lane 50 %"),
+            "{line}"
+        );
+        assert!(
+            line.contains("lane-bound frame 110.0 ms = lane_cpu 80.0 card 30.0"),
+            "{line}"
+        );
+        assert!(
+            line.contains("title-bound frame 80.0 ms = title_own 76.0 room 4.0"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn an_empty_window_says_nothing_and_a_window_of_one_frame_works() {
+        assert!(summarize(&[]).line().is_none());
+        let s = summarize(&[lane_row(100.0, 20.0, 20.0, 60.0)]);
+        assert_eq!((s.p50, s.p95), (100.0, 100.0));
+        assert!(s.line().unwrap().contains("1 frames"));
+    }
+
+    #[test]
+    fn percentiles_take_the_nearest_rank() {
+        let v: Vec<f64> = (1..=100).map(f64::from).collect();
+        assert_eq!(percentile(&v, 0.5), 51.0);
+        assert_eq!(percentile(&v, 0.95), 95.0);
+        assert_eq!(percentile(&v, 1.0), 100.0);
+        assert_eq!(percentile(&[], 0.5), 0.0);
+        assert_eq!(percentile(&[3.0], 0.99), 3.0);
+    }
+
+    #[test]
+    fn an_event_line_puts_moments_and_lengths_in_microseconds_since_the_base() {
+        let base = 1000;
+        let line = event_line(
+            EV_LANE_WAIT,
+            base + ticks(12.0),
+            5,
+            [ticks(3.0), 12, 0],
+            (base, FREQ),
+        );
+        assert_eq!(line, "12000,3,5,3000,12,0");
+        let line = event_line(
+            EV_DONE,
+            base + ticks(20.0),
+            5,
+            [77, base + ticks(8.0), 0],
+            (base, FREQ),
+        );
+        assert_eq!(line, "20000,2,5,77,8000,0");
+        let line = event_line(EV_SEND, base + ticks(1.0), 6, [78, 0, 0], (base, FREQ));
+        assert_eq!(line, "1000,1,6,78,0,0");
+        let line = event_line(
+            EV_TRANSLATED,
+            base + ticks(9.0),
+            6,
+            [base + ticks(2.0), 0, 0],
+            (base, FREQ),
+        );
+        assert_eq!(line, "9000,5,6,2000,0,0");
+        let line = event_line(
+            EV_TITLE_WAIT,
+            base + ticks(30.0),
+            6,
+            [ticks(25.0), 0, 0],
+            (base, FREQ),
+        );
+        assert_eq!(line, "30000,4,6,25000,0,0");
+    }
+
+    #[test]
+    fn the_card_is_busy_from_the_send_or_the_end_of_the_one_before() {
+        // Nothing before: busy from the send, no gap counted.
+        assert_eq!(busy_gap(0, 100, 160), (60, 0));
+        // The card was still on the one before when this was sent: busy from that one's end, no gap.
+        assert_eq!(busy_gap(150, 100, 200), (50, 0));
+        // The card finished the one before and stood with nothing queued until the send.
+        assert_eq!(busy_gap(100, 130, 180), (50, 30));
+        // Found complete at the moment the one before was (a batch): no busy time of its own.
+        assert_eq!(busy_gap(180, 130, 180), (0, 0));
+    }
+}

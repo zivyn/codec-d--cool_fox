@@ -4402,7 +4402,7 @@ impl<'a> Lower<'a> {
             // constant other than 0, and the same operand twice is itself.
             let known = |l: &Self, x: V| l.s.m.float_k(x);
             let nonzero = |l: &Self, x: V| known(l, x).is_some_and(|k| !k.is_nan() && k != 0.0);
-            if a == b || nonzero(self, a) || nonzero(self, b) {
+            if self.s.m.same_value(a, b) || nonzero(self, a) || nonzero(self, b) {
                 return r;
             }
             // The maximum of +0 and x: x where it is above 0 (a NaN and the zeros are not),
@@ -4758,7 +4758,7 @@ impl<'a> Lower<'a> {
             // finite: nothing is left of it), the host's product is the console's but for the
             // sign of a zero, which the multiply-add with +0 makes +0 as the console does.
             let number = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b {
+            if self.s.m.same_value(a, b) {
                 return self.s.m.bin(c, Bin::Mul, a, b);
             }
             let finite = |l: &Self, x: V| l.s.m.bounded(x, 12).is_some();

@@ -4714,6 +4714,21 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// Whether `VICTORY_REFRESH_CHECK=1` (see [`Shadow::refresh_check`]).
+fn refresh_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// What a landing decided about a 64 KiB block of a copy: the copy's id, the block's last write before the landing's note,
+/// the note's own number, whether the copy was told it held the block, whether the kernel's bits were taken off, and the
+/// asking the copy held the block by.
+type Landing = (u64, (u64, u64, bool, bool, u64));
+
+/// With `VICTORY_REFRESH_CHECK=1`: the last landing that decided about each block ([`Shadow::landed`]), for the log of a
+/// stale block ([`Shadow::stale_detail`], STALE41).
+static LAST_LANDED: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, Landing>>> = std::sync::LazyLock::new(Default::default);
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -6408,8 +6423,7 @@ impl Shadow {
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
+        if !refresh_check_on() {
             return;
         }
         const SAMPLE: usize = 256;
@@ -6444,6 +6458,9 @@ impl Shadow {
                                 refreshed = format_args!("{from:#x}..{to:#x}"),
                                 on_the_card = self.card.is_some(),
                                 window = self.window,
+                                title_head = format_args!("{:02x?}", &title[..n.min(16)]),
+                                copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
+                                detail = %self.stale_detail(at),
                                 "a host copy of title memory is stale after its refresh, three times in a row:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
                             );
                         }
@@ -6453,6 +6470,45 @@ impl Shadow {
             // The first bytes of the next 64 KiB block.
             at = (at / PAGE + 1) * PAGE;
         }
+    }
+
+    /// For the log of a stale block ([`Shadow::refresh_check`]; STALE41): what each record says of the 64 KiB block at
+    /// `at`: the asking the copy holds it by, the journal's last write and the ledger's note, whether its guard is up,
+    /// the other views of its page with the same, and the last landing that told this copy it held the block (its
+    /// numbers: the block's last write before, the landing's own, whether the copy was told, whether the kernel's bits
+    /// were taken off).
+    fn stale_detail(&self, at: usize) -> String {
+        let page = at / PAGE;
+        let base = self.start as usize / PAGE;
+        let held = self.copied.lock().unwrap_or_else(|e| e.into_inner()).get(page.wrapping_sub(base)).copied();
+        let mut text = format!(
+            "block {page:#x}: the copy holds it by asking {held:?}, the journal says written by asking {}, the ledger holds {:?} (since {}), asking numbers reached {}, guard up {}, landed on in the last 2 frames {} and the last 60 {}; shown at {} other views",
+            crate::watch::journal_written(page),
+            self.ledger.noted(page),
+            self.ledger.since(),
+            crate::watch::asked_so_far(),
+            crate::watch::block_published(page),
+            crate::watch::landed_lately(page * PAGE, PAGE, 2),
+            crate::watch::landed_lately(page * PAGE, PAGE, 60),
+            crate::inplace::pages_of(page * PAGE).len(),
+        );
+        for other in crate::inplace::pages_of(page * PAGE) {
+            text += &format!(
+                "; view {other:#x}: written by asking {}, guard up {}",
+                crate::watch::journal_written(other / PAGE),
+                crate::watch::block_published(other / PAGE)
+            );
+        }
+        match LAST_LANDED.lock().unwrap_or_else(|e| e.into_inner()).get(&page) {
+            Some((copy, last)) => {
+                text += &format!(
+                    "; the last landing noted here: copy #{copy}, the block's write before it {}, its own number {}, told held {}, kernel bits taken off {}, the copy held it by {} then",
+                    last.0, last.1, last.2, last.3, last.4
+                )
+            }
+            None => text += "; no landing noted here",
+        }
+        text
     }
 
     /// Copies the pages of `[from, to)` written after their last copy
@@ -7384,6 +7440,13 @@ impl Shadow {
             return false;
         };
         let held = *at != 0 && *at >= before && (clean || crate::watch::block_published(block));
+        if refresh_check_on() {
+            // (STALE41: what the landing decided, for the log of a stale block: [`Shadow::stale_detail`].)
+            LAST_LANDED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(block, (self.id, (before, now, held, clean, *at)));
+        }
         if held {
             *at = (*at).max(now);
             self.ledger.settle(&[(block, *at)]);

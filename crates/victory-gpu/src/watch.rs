@@ -126,6 +126,11 @@ pub(crate) fn asked_so_far() -> u64 {
     ASKED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The asking that last found 64 KiB page `page` written (0: none), for the log of a stale copy (STALE41).
+pub(crate) fn journal_written(page: usize) -> u64 {
+    journal().written.get(&page).copied().unwrap_or(0)
+}
+
 /// A title-memory range whose changed pages another subsystem needs to read.
 pub(crate) struct Tracked {
     start: usize,

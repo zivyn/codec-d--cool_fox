@@ -574,6 +574,7 @@ fn at_once(patch: bool) {
             // `VICTORY_UNDER_GATE`, as a submission's do; the rounds after it and the end hold what it leaves to the proof.)
             let gated = round % 3 == 2;
             crate::shadow::under_gate_for_test(gated.then_some(true));
+            crate::pagedrive::force_mode(gated.then_some(2));
             let standing = gated.then(|| {
                 let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
                 crate::watch::ask_once(&asked_all);
@@ -598,6 +599,7 @@ fn at_once(patch: bool) {
             }
             drop(standing);
             crate::shadow::under_gate_for_test(None);
+            crate::pagedrive::force_mode(None);
             let mut ranges = Vec::new();
             for (shadow, start, len) in
                 carded.iter().map(|c| (&c.shadow, c.start, c.len)).chain(plains.iter().map(|p| (&p.0, p.1, p.2)))
@@ -757,7 +759,9 @@ fn the_gate_under_flights_leaves_alone_only_what_the_title_did_not_write() {
     use crate::shadow::{Locks, Merged};
     const LEN: usize = 8 * PAGE;
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let driven = crate::pagedrive::mode() == 2 && crate::watch::light();
+    // (The driven mode, for this thread, whatever the suite runs in.)
+    crate::pagedrive::force_mode(Some(2));
+    let driven = crate::watch::light();
     let mut held_by_gate: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
     for (which, gate) in [false, true].into_iter().enumerate() {
         crate::shadow::under_gate_for_test(Some(gate));
@@ -803,6 +807,7 @@ fn the_gate_under_flights_leaves_alone_only_what_the_title_did_not_write() {
         }
     }
     crate::shadow::under_gate_for_test(None);
+    crate::pagedrive::force_mode(None);
     assert_eq!(held_by_gate[0], held_by_gate[1], "the copy holds the same after each look with the gate and without it");
 }
 

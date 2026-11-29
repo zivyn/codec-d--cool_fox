@@ -319,6 +319,7 @@ This table is a selection: every `VICTORY_*` variable, with its default, is in [
 | `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
 | `VICTORY_KEYS_FILE=<path>` | holds the keys named in that file (comma separated, `W,Enter`; rewritten live by a driver script, empty or missing = none), focus or not, so a script can press keys without taking the keyboard from the user |
 | `VICTORY_TEXT_ENTRY=default` | (any build) the title's text entry (on-screen keyboard) answers with the title's default text at once instead of opening a host dialog; `cancel` answers as cancelled. For runs nobody sits at |
+| `VICTORY_SCREENSHOT_KEY=0` | (any build) turns F12 off. F12, with the game window in front, saves the frame as a PNG in the `screenshots` folder beside the title's storage, under the data directory; the title's own screenshot call (`XAppCaptureTakeScreenshot`) saves there too |
 | `VICTORY_TRIGGER_RUMBLE=0` | (any build) the title's trigger motors are dropped; by default a trigger's level also drives, at half, the host pad's main motor on its side (XInput has no trigger motors) |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |

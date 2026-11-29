@@ -56,6 +56,48 @@ static SKIPPED: [AtomicU64; 2] = zeros();
 /// Single pages mapped, of them mapped where and as one was unmapped a moment before, and of those within 50 ms, 1 s.
 static BACK: [AtomicU64; 4] = zeros();
 
+/// What the worker of `VICTORY_UNMAP_LATER` and the calls that wait for it did ([`Later`]): handed, done by the worker, done
+/// by a call that needed the address, refused by the host; then the calls that waited for an unmapping (count, ns, longest
+/// ns) and the most views waiting at once.
+static LATER: [AtomicU64; 8] = zeros();
+/// The first four of [`LATER`] since the start (the tests read them).
+#[cfg(test)]
+static LATER_TOTAL: [AtomicU64; 4] = zeros();
+
+/// What happened to a view whose host unmapping was handed to the worker.
+#[derive(Clone, Copy)]
+pub(super) enum Later {
+    Handed,
+    ByWorker,
+    ByAsker,
+    Refused,
+}
+
+/// `n` views of a kind of [`Later`].
+pub(super) fn later(kind: Later, n: u64) {
+    LATER[kind as usize].fetch_add(n, Ordering::Relaxed);
+    #[cfg(test)]
+    LATER_TOTAL[kind as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// `n` views are waiting for their host unmapping.
+pub(super) fn later_depth(n: u64) {
+    LATER[7].fetch_max(n, Ordering::Relaxed);
+}
+
+/// A call waited `ns` (and did what it waited for, or waited for the worker to) for a host unmapping of an address it wanted.
+pub(super) fn later_asked(ns: u64) {
+    LATER[4].fetch_add(1, Ordering::Relaxed);
+    LATER[5].fetch_add(ns, Ordering::Relaxed);
+    LATER[6].fetch_max(ns, Ordering::Relaxed);
+}
+
+/// Views of a kind since the start, for the tests.
+#[cfg(test)]
+pub(super) fn later_so_far(kind: Later) -> u64 {
+    LATER_TOTAL[kind as usize].load(Ordering::Relaxed)
+}
+
 /// What a call's time goes into besides what is left over (our own work around them).
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
@@ -316,6 +358,7 @@ struct Window {
     by_phase: Vec<u64>,
     skipped: Vec<u64>,
     back: Vec<u64>,
+    later: Vec<u64>,
 }
 
 fn take(of: &[AtomicU64]) -> Vec<u64> {
@@ -363,17 +406,19 @@ fn report_if_due() {
         by_phase: take(&PHASE),
         skipped: take(&SKIPPED),
         back: take(&BACK),
+        later: take(&LATER),
     };
     if on() && window.calls.iter().any(|&n| n > 0) {
         let (calls, host) = (by_call(&window), host_calls(&window));
         tracing::info!(
-            "title memory calls, last {seconds:.1} s (VICTORY_MEMORY_STATS){calls}; waited for the views' lock {} times {:.0} ms (longest {:.1}); {}; host calls under them: {host}; page by page: {}; {}",
+            "title memory calls, last {seconds:.1} s (VICTORY_MEMORY_STATS){calls}; waited for the views' lock {} times {:.0} ms (longest {:.1}); {}; host calls under them: {host}; page by page: {}; {}{}",
             window.views[0],
             ms(window.views[1]),
             ms(window.views[2]),
             readers_line(&window, &readers),
             phases_line(&window),
             by_phase_line(&window),
+            later_line(&window),
         );
     }
     if let Some(line) = victory_gpu::lockstat::take_line(seconds) {
@@ -445,6 +490,25 @@ fn phases_line(w: &Window) -> String {
         ms(w.phases[1]),
         ms(w.phases[2]),
         w.phases[3]
+    )
+}
+
+/// What `VICTORY_UNMAP_LATER` did in the window (nothing said when it did nothing).
+fn later_line(w: &Window) -> String {
+    let l = &w.later;
+    if l[0] + l[1] + l[2] + l[4] == 0 {
+        return String::new();
+    }
+    format!(
+        "; unmaps handed to the worker (VICTORY_UNMAP_LATER): {} handed, {} done by the worker, {} by a call that wanted the address first, {} refused by the host; calls that waited for one {} times {:.1} ms in all (longest {:.2}); most views waiting at once {}",
+        l[0],
+        l[1],
+        l[2],
+        l[3],
+        l[4],
+        ms(l[5]),
+        ms(l[6]),
+        l[7]
     )
 }
 
@@ -543,6 +607,7 @@ pub(super) fn describe(calls: u64, pages: u64, ns: u64, longest: u64) -> String 
         by_phase: vec![0; KINDS.len() * PH],
         skipped: vec![0; 2],
         back: vec![0; 4],
+        later: vec![0; 8],
     };
     (w.calls[0], w.pages[0], w.ns[0], w.longest[0]) = (calls, pages, ns, longest);
     by_call(&w)

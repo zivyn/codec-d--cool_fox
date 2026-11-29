@@ -1068,6 +1068,7 @@ translation of shaders.
 | `VICTORY_UNDER_TRY` | off | flag |  | live |  | Copies whose locks are free go first, copies a landing holds go last. |
 | `VICTORY_UNDER_WIDE` | on (=0 turns off) | flag |  | live |  | Compares pages of merged under-writes on several threads instead of the submitting thread. |
 | `VICTORY_UNDER_WORDS` | on (=0 turns off) | flag |  |  |  | Sends the changed words under a copy instead of the changed bytes. |
+| `VICTORY_UNMAP_LATER` | off | flag |  | live |  | (perf/map2) The title's unmapping of whole views (`XMemMapPhysicalPages` with no pages, an alias map of nothing) hands the host's `UnmapViewOfFile2` to a worker thread (`title-unmap`) and returns: what the title sees, our views and what the GPU side was told are changed before the call returns; every host call that wants the address (a map over it, a cut or join of placeholders, the title's `VirtualFree`/`VirtualAlloc` of it) first waits for the worker or does the unmapping itself. Takes the 50-120 us (1-10 ms when the address-space lock is crowded) of each unmap and the views' lock held across it off the title thread. |
 | `VICTORY_UNIFORM_LOADS` | 0 | number | yes |  |  | Treats loads at lane-uniform addresses as alike in every lane (1 LDS reads, 2 buffer loads too). |
 | `VICTORY_UNWATCHED_FRAMES` | 1 | number |  | live |  | Refreshes copies of memory that is not write-watched every N frames; 1 is every frame. |
 | `VICTORY_UPCOPY_CHECK` | off | flag |  |  |  | Diagnostic that compares what is sent up to a card copy against what the card holds. |

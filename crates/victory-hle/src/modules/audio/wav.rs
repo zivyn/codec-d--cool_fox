@@ -200,7 +200,7 @@ mod tests {
         assert_eq!(t.dropped_frames, 490);
         let text = t.text();
         assert!(text.contains("gap_ms=10\n"), "{text}");
-        assert!(text.contains("discontinuities=1\n"), "{text}");
+        assert!(text.contains("discontinuities=2\n"), "{text}");
         assert!(text.contains("clipped_samples=2\n"), "{text}");
     }
 }

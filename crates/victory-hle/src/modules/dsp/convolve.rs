@@ -1153,10 +1153,8 @@ mod tests {
     /// block would click there).
     #[test]
     fn a_steady_tone_has_no_discontinuity_at_the_block_edges() {
-        // A one-sided exponential: a low-pass, smooth at every edge.
-        let ir: Vec<f32> = (0..2 * B)
-            .map(|n| 0.01 * (-(n as f32) / 60.0).exp())
-            .collect();
+        // A decaying, smoothed response (a low-pass, as the others here).
+        let ir = smooth(&decaying(97, 3 * B, 800.0));
         let blocks = 24;
         let tone: Vec<f32> = (0..blocks * B)
             .map(|n| 0.5 * (n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin())

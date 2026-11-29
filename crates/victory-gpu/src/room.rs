@@ -240,7 +240,8 @@ static BUDGET: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 /// Trouble not taken as the card's (it had room).
 static IGNORED: AtomicU64 = AtomicU64::new(0);
-/// Room that the free-room figure of the last budget notification left, to see it grow ([`UNSEEN`] before the first).
+/// The lowest room the budget notifications left since room last came back ([`came_back_step`]; with
+/// `VICTORY_BUDGET_PACE=0` the room the last one left), to see it grow ([`UNSEEN`] before the first).
 static FREE: AtomicU64 = AtomicU64::new(UNSEEN);
 /// The back-off went from none to some or the other way: the priorities of the heaps are to be set again.
 static PRIORITY_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -266,8 +267,34 @@ const UNSEEN: u64 = u64::MAX;
 
 /// Whether a notification that says `free` bytes of room, after one that said `before`, is room that came back (64 MB
 /// more). The first notification (`before` [`UNSEEN`]) is not.
-fn room_came_back(before: u64, free: u64) -> bool {
+pub(crate) fn room_came_back(before: u64, free: u64) -> bool {
     before != UNSEEN && free >= before.saturating_add(64 * MB)
+}
+
+/// [`UNSEEN`] for the tests of the pace of the events (`crate::vram::pace`).
+#[cfg(test)]
+pub(crate) const UNSEEN_FREE: u64 = UNSEEN;
+
+/// The rise of the room over its low-water mark that is room that came back: 64 MB or 2 % of the budget (a budget
+/// that flaps by 66 to 74 MB with the card's use steady is the system's noise, not room).
+fn came_back_band(budget: u64) -> u64 {
+    (64 * MB).max(budget / 50)
+}
+
+/// A notification said `free` bytes of room at `budget`: whether that is room that came back over `low`, the
+/// lowest room seen since the last time it came back (ROOM3; the first notification only sets it). The room that
+/// falls lowers the mark, a rise of [`came_back_band`] over it is room that came back and becomes the mark, so that
+/// a slow climb counts and a flap does not.
+pub(crate) fn came_back_step(low: &mut u64, free: u64, budget: u64) -> bool {
+    if *low == UNSEEN || free < *low {
+        *low = free;
+        return false;
+    }
+    if free >= low.saturating_add(came_back_band(budget)) {
+        *low = free;
+        return true;
+    }
+    false
 }
 
 /// The back-off now, in bytes.
@@ -405,8 +432,16 @@ pub(crate) fn none_made() {
 pub(crate) fn budget_event(budget: u64, used: u64) {
     EVENTS[0].fetch_add(1, Relaxed);
     let free = budget.saturating_sub(used);
-    let before = FREE.swap(free, Relaxed);
-    if room_came_back(before, free) {
+    // (Only the thread of the notifications comes here: the mark is read and written without a swap.)
+    let came_back = if crate::vram::pace::on() {
+        let mut low = FREE.load(Relaxed);
+        let back = came_back_step(&mut low, free, budget);
+        FREE.store(low, Relaxed);
+        back
+    } else {
+        room_came_back(FREE.swap(free, Relaxed), free)
+    };
+    if came_back {
         EVENTS[1].fetch_add(1, Relaxed);
         crate::degrade::room_arrived();
     }

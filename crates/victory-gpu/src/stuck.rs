@@ -358,6 +358,12 @@ struct Aligned(CONTEXT);
 /// What the threads were doing, said once in a while: `why` is what is waited for and for how long. The calling thread's own stack is
 /// not listed (it is the one that looks).
 pub(crate) fn dump(why: &str) {
+    dump_of(why, |_| true);
+}
+
+/// [`dump`] of the threads `keep` says yes to (a test reads only its own: reading every thread of a test process walks the
+/// stacks of threads that exit at that moment, which is the nit S1b of REVIEW46 and crashed `test-page-refresh (1)` once).
+fn dump_of(why: &str, keep: impl Fn(u32) -> bool) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
@@ -375,7 +381,7 @@ pub(crate) fn dump(why: &str) {
     // SAFETY: a plain query.
     let me = unsafe { GetCurrentThreadId() };
     let mut seen = 0usize;
-    for tid in threads.into_iter().filter(|&t| t != me) {
+    for tid in threads.into_iter().filter(|&t| t != me && keep(t)) {
         let Some((name, stack)) = read(tid) else {
             continue;
         };
@@ -858,9 +864,9 @@ mod tests {
             stack.iter().any(|&at| locate(at as usize).contains('+')),
             "some frame is in an image"
         );
+        // The dump itself runs (it says what it read to the log), over the waiting thread alone.
+        dump_of("a test", |t| t == tid);
         tx.send(()).unwrap();
         waiter.join().unwrap();
-        // The dump itself runs (it says what it read to the log).
-        dump("a test");
     }
 }

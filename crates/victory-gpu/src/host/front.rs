@@ -172,6 +172,9 @@ struct Asked {
     parts: Vec<usize>,
     /// The entry after it (its number and lists), named when `VICTORY_STAGE_A_DEEP` or `VICTORY_STAGE_A_FRONT2` is on.
     deeper: Option<(u64, Vec<usize>)>,
+    /// Where the parts of that entry begin, when it was named marked prepared (`VICTORY_STAGE_A_WHOLE`): the second thread
+    /// may do all of its stage A.
+    deeper_parts: Option<Vec<usize>>,
     /// What the second thread did for this entry while the one before was prepared (`VICTORY_STAGE_A_FRONT2`).
     cert: Option<front2::Cert>,
 }
@@ -302,6 +305,13 @@ pub(super) struct Declined {
     kinds: Vec<&'static str>,
 }
 
+impl Declined {
+    /// Why, for the counts of the thread that asked.
+    pub(super) fn why(&self) -> &str {
+        &self.why
+    }
+}
+
 impl From<&'static str> for Declined {
     fn from(why: &'static str) -> Declined {
         Declined { why: why.to_string(), need: 0, kinds: Vec::new() }
@@ -366,8 +376,27 @@ pub(super) fn offer() -> bool {
         not_offered("the next submission holds no lists");
         return false;
     }
-    // (The entry after the next, named now: when the thread runs, the line may have moved on.)
-    let deeper = if relax::deep() || front2::on() { crate::queue::deeper_next_entry() } else { None };
+    // Done whole already, by the second thread, beside the submission before it (`VICTORY_STAGE_A_WHOLE`): nothing is asked of
+    // this thread; the lane takes what was done when its turn comes ([`take`]).
+    if whole::named(entry, &lists, &parts) {
+        OFFERED_EVER.store(true, Ordering::Release);
+        LANE.with(|l| l.set(true));
+        HOLD.set(true);
+        STATS[OFFERS].fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    // (The entry after the next, named now: when the thread runs, the line may have moved on. With `VICTORY_STAGE_A_WHOLE` it
+    // is named marked prepared, so that its lists are the ones it runs.)
+    let (deeper, deeper_parts) = if whole::on() {
+        match crate::queue::prefold_after_next() {
+            Some((number, lists, parts)) => (Some((number, lists)), Some(parts)),
+            None => (crate::queue::deeper_next_entry(), None),
+        }
+    } else if relax::deep() || front2::on() {
+        (crate::queue::deeper_next_entry(), None)
+    } else {
+        (None, None)
+    };
     if relax::deep() {
         STATS[if deeper.is_some() { DEEP_ASKED } else { DEEP_NONE }].fetch_add(1, Ordering::Relaxed);
     }
@@ -377,7 +406,7 @@ pub(super) fn offer() -> bool {
     OFFERED_EVER.store(true, Ordering::Release);
     LANE.with(|l| l.set(true));
     HOLD.set(true);
-    match GATE.offer(Asked { entry, lists, parts, deeper, cert }) {
+    match GATE.offer(Asked { entry, lists, parts, deeper, deeper_parts, cert }) {
         Ok(()) => {
             STATS[OFFERS].fetch_add(1, Ordering::Relaxed);
             true
@@ -409,10 +438,13 @@ pub(super) fn take(runs: &[&HostList], parts: &[usize]) -> Option<Front> {
     if !OFFERED_EVER.load(Ordering::Acquire) {
         return None;
     }
-    let front = DONE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    HOLD.set(false);
-    let front = front?;
     let at: Vec<usize> = runs.iter().map(|&run| std::ptr::from_ref::<HostList>(run) as usize).collect();
+    let front = DONE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // (Nothing of `victory-front`'s: this may be the entry the second thread did whole.)
+    let front = front.or_else(|| whole::take(&at, parts));
+    // (Threads that make a number of their own stay held back while an entry that has its number is not taken.)
+    HOLD.set(whole::pending());
+    let front = front?;
     if !same(&front, &at, parts) {
         fail(format_args!(
             "stage A prepared {} lists in {} parts and the submission to run has {} in {} (their steps are done and cannot be undone)",
@@ -429,6 +461,15 @@ pub(super) fn take(runs: &[&HostList], parts: &[usize]) -> Option<Front> {
 impl Front {
     pub(super) fn number(&self) -> u64 {
         self.number
+    }
+
+    /// The lists it was done for (addresses, in order) and where their parts begin.
+    pub(super) fn lists(&self) -> &[usize] {
+        &self.lists
+    }
+
+    pub(super) fn parts(&self) -> &[usize] {
+        &self.parts
     }
 
     pub(super) fn into_placed(self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)> {
@@ -519,6 +560,14 @@ impl Host {
     /// [`Host::submit`] makes of a submission that waits for nothing ([`self`]'s third and fourth points), or a
     /// reason why it is not done, given before any step is.
     fn front(&self, asked: &Asked) -> Result<Front, Declined> {
+        self.front_with(asked, None)
+    }
+
+    /// [`Host::front`], for the entry after the next with the whole of its stage A done beside the submission before
+    /// (`beside`, `VICTORY_STAGE_A_WHOLE`): the same steps in the same order, but where the submission before would make this
+    /// one wait, plan for the card or wait for flights, it is given back (before any step), and the number is taken only if
+    /// nothing was numbered since the submission before took its own.
+    fn front_with(&self, asked: &Asked, beside: Option<&whole::Ctx>) -> Result<Front, Declined> {
         // SAFETY: the entry is the first of the line and nothing takes it, or changes what it holds, before the
         // thread of submissions has called [`join`] (`Host::execute_parts` begins with it): the host lists do not move.
         let runs: Vec<&HostList> = asked.lists.iter().map(|&at| unsafe { &*(at as *const HostList) }).collect();
@@ -530,6 +579,17 @@ impl Host {
         }
         if let Some(why) = seen.hard {
             return Err(Declined { why: format!("a step that no bit lets through: {why}"), need: 0, kinds: Vec::new() });
+        }
+        // Beside the submission before it, the whole of the stage: what that one does and what this one does must leave each
+        // other alone (a footprint of each, by grain: `whole::Foot::conflicts`), and the asking must be one that stands beside
+        // another's.
+        if let Some(beside) = beside {
+            if !crate::watch::once() || !ask_tokens() {
+                return Err("the asking is not one that stands beside another (VICTORY_ASK_TOKENS)".into());
+            }
+            if let Some(why) = beside.refuse(&whole::Foot::of(&runs)) {
+                return Err(why.into());
+            }
         }
         if !late() || !relay_exact() || !pending_flights() {
             return Err("the relay is not on as this needs".into());
@@ -573,6 +633,11 @@ impl Host {
                 let blocked = blocked_by(&written, &runs, false).is_some();
                 let copied = card_steps::copied_read(&copies, &runs);
                 let mut waiting = blocked || copied;
+                if waiting && beside.is_some() {
+                    // (What the thread of the next would plan for the card or wait for: with the submission before still to be
+                    // prepared, neither can be told yet.)
+                    return Err("it reads what flights write".into());
+                }
                 if blocked && !copied && seen.need & !bits == 0 && plan::on() {
                     if aside_wanted {
                         let ranges = ask_spans(&runs, lean_steps());
@@ -690,6 +755,10 @@ impl Host {
         // submissions settles, or with bit 16 the thread waits for the flights that declared them, as `settle_stale`
         // does (three times at most: what is left after that waits as before).
         let mut stale = stale_under_flights(lists);
+        if !stale.is_empty() && beside.is_some() {
+            end(&mut asking);
+            return Err("title bytes under flights' writes wait for them".into());
+        }
         if !stale.is_empty() {
             need |= relax::WAIT_STALE;
             if bits & relax::WAIT_STALE == 0 || card_steps::stage() == 0 {
@@ -747,9 +816,25 @@ impl Host {
             planned.chosen.commit();
         }
         // Nothing is declined from here on: the submission has its number, and its steps are done.
-        let previous = STARTED.fetch_add(1, Ordering::AcqRel);
+        let previous = match beside {
+            // (Numbered right after the submission before it, or not at all: nothing is done yet that cannot be given back.)
+            Some(beside) => match STARTED.compare_exchange(beside.after, beside.after + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(previous) => previous,
+                Err(_) => {
+                    end(&mut asking);
+                    return Err("a number was taken after the submission before its own".into());
+                }
+            },
+            None => STARTED.fetch_add(1, Ordering::AcqRel),
+        };
         let number = previous + 1;
         crate::shadow::preparing(number);
+        if beside.is_some() {
+            // (The second thread has its number: the lane need not wait for it at the submission before, and the threads that
+            // make a number of their own wait until the lane has taken this entry, as for the one before it.)
+            whole::committed(asked.entry, &asked.lists, &asked.parts);
+            HOLD.set(true);
+        }
         // The certificate was made for the number before this one: if another submission took one in between (a thread
         // that waited for its number gave up waiting), nothing is taken as done, and the refreshes are made after all (the
         // asking left out ranges only; what the refresh needs it asks itself).
@@ -766,7 +851,9 @@ impl Host {
         if let Some((entry, next)) = &asked.deeper {
             if front2::on() {
                 let plan_held = ahead.as_ref().map(|planned| front2::Held::of(&[planned.chosen.list()])).unwrap_or_default();
-                front2::offer(&asked.lists, plan_held, (*entry, next.as_slice()), number);
+                // (With the whole of its stage A for the second thread when the submission being prepared plans nothing for the card.)
+                let parts = asked.deeper_parts.as_deref().filter(|_| ahead.is_none());
+                front2::offer(&asked.lists, plan_held, (*entry, next.as_slice()), number, parts);
             } else if relax::deep() {
                 prefetch::offer_deep(lists, next);
             }
@@ -792,6 +879,16 @@ impl Host {
             taken,
             generation,
         })
+    }
+}
+
+/// The whole stage A of the entry (its number, lists and parts) after the one being prepared, on the second thread
+/// (`VICTORY_STAGE_A_WHOLE`, [`whole`]): what [`Host::front`] makes of it beside that one, or why it is not done (before any step).
+pub(super) fn whole_stage(entry: u64, lists: Vec<usize>, parts: Vec<usize>, beside: &whole::Ctx) -> Result<Front, Declined> {
+    let asked = Asked { entry, lists, parts, deeper: None, deeper_parts: None, cert: None };
+    match host() {
+        Some(host) => host.front_with(&asked, Some(beside)),
+        None => Err("no host".into()),
     }
 }
 

@@ -471,7 +471,7 @@ fn big_blocks() -> String {
 
 /// The system's allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
-struct Counting;
+pub(crate) struct Counting;
 
 // SAFETY: every call goes to the system's allocator unchanged; only
 // counters are kept beside it.
@@ -516,8 +516,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 }
 
-#[global_allocator]
-static HEAP: Counting = Counting;
+// (The process's heap is `crate::lane7`'s `HEAP`: this one with the lane's thread cache in front of it.)
 
 #[cfg(test)]
 mod command_tests {

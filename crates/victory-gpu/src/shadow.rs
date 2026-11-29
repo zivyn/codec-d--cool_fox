@@ -1277,10 +1277,26 @@ pub(crate) fn relay() -> bool {
 /// [`Shadow::writing`] counts a declared range for ([`Flights`]).
 static PREPARED: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// The same, for the steps this thread does: the thread of submissions, the thread of stage A and the one that does the
+    /// whole stage A of the entry after the next (`VICTORY_STAGE_A_WHOLE`) each prepare a submission of their own at the
+    /// same time, and none of them may count its declarations for another's.
+    static PREPARED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A submission's preparing begins (`crate::host`, under the submission
 /// lock).
 pub(crate) fn preparing(number: u64) {
     PREPARED.store(number, Ordering::Relaxed);
+    PREPARED_HERE.with(|n| n.set(number));
+}
+
+/// The number the ranges declared by this thread's steps are counted for.
+fn prepared_here() -> u64 {
+    match PREPARED_HERE.with(std::cell::Cell::get) {
+        0 => PREPARED.load(Ordering::Relaxed),
+        number => number,
+    }
 }
 
 /// With [`relay`]: the number of the last send of changed ranges to the
@@ -4873,7 +4889,7 @@ impl Shadow {
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
         if relay() {
-            self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
+            self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, prepared_here());
         }
         // Dispatches declare the same ranges thousands of times.
         if pending.contains(&range) {

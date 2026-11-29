@@ -303,6 +303,15 @@ pub(super) fn deeper_entry() -> Option<(u64, Vec<usize>)> {
     LANE.deeper_entry_with(lookahead())
 }
 
+/// While our thread does an entry and [`prefold`] named a submission with the look ahead: the one after it, named, taken
+/// along into and marked prepared ([`Lane::prefold_after`]).
+pub(super) fn prefold_after() -> Option<(u64, Vec<usize>, Vec<usize>)> {
+    if !DOING.get() {
+        return None;
+    }
+    LANE.prefold_after()
+}
+
 /// Tests: stage A's question answers yes.
 #[cfg(test)]
 static FORCE_STAGE_A: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -488,6 +497,7 @@ impl<W: Work> Lane<W> {
                 (state.asked, state.next)
             };
             crate::sched::lane_sync();
+            crate::lane7::lane_sync();
             self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
@@ -642,6 +652,96 @@ impl<W: Work> Lane<W> {
         if found.is_some() {
             named(at, other_queue, own);
         }
+        found
+    }
+
+    /// While the entry [`Lane::prefold_with`] named last (E1, with the look ahead) is prepared and stands at its place: names
+    /// the submission the lane does right after it (E2), takes along what follows it, marks it prepared and says what it is
+    /// (its number, the host lists it will run and where its parts begin), exactly as [`Lane::prefold_with`] would name it were
+    /// E1 out of the line: E2 is the next submission of the line after E1, and what stands before it on its own queue, but for
+    /// E1, is a signal or a wait that is met now (a present, a submission that is not known, a wait that is not met name
+    /// nothing: the lane would not do E2 next, or its lists would not be known). Nothing between E1 and E2 is a submission
+    /// (E2 is the first that is), so no other submission goes in between; and E2 is prepared, so nothing more is taken into
+    /// it and the lists named are the lists it runs (`VICTORY_STAGE_A_WHOLE` does their steps before it is done).
+    pub(super) fn prefold_after(&self) -> Option<(u64, Vec<usize>, Vec<usize>)> {
+        let (mut entry, at, limit) = loop {
+            let (at, gates) = {
+                let state = self.lock();
+                let Some(named) = state.named else {
+                    return None;
+                };
+                let Some(first) = state.items.iter().position(|e| e.prepared && e.number == named) else {
+                    return None;
+                };
+                let Some(after) = state.items.iter().skip(first + 1).position(|e| e.what.runs()) else {
+                    drop(state);
+                    no_next("no submission stands after the one named");
+                    return None;
+                };
+                let at = first + 1 + after;
+                let queue = state.items[at].queue;
+                let mut gates = Vec::new();
+                let mut held_back = None;
+                for (i, before) in state.items.iter().enumerate().take(at) {
+                    if i == first || before.queue != queue {
+                        continue;
+                    }
+                    match before.what.gate() {
+                        Gate::Go => {}
+                        Gate::Met(ask, why) => gates.push((ask, why)),
+                        Gate::No(why) => {
+                            held_back = Some(why);
+                            break;
+                        }
+                    }
+                }
+                if let Some(why) = held_back {
+                    drop(state);
+                    no_next(why);
+                    return None;
+                }
+                (at, gates)
+            };
+            // (Without the lane's lock: the answer may be the host's, as in `look_ahead`. Nothing but this thread takes an entry
+            // out of the line and what comes in goes to the end, so the entry is where it was.)
+            if let Some((_, why)) = gates.iter().find(|(ask, _)| !W::met_now(ask)) {
+                no_next(why);
+                return None;
+            }
+            let state = self.lock();
+            let first = &state.items[at];
+            if first.what.folded() {
+                // (A submission whose lists were translated since: unfolded here, as when its turn comes.)
+                let ask = first.what.ask();
+                drop(state);
+                if !ask.is_none_or(|ask| W::met(&ask)) {
+                    no_next("the submission after the one named is one whose lists are not translated yet");
+                    return None;
+                }
+                let mut state = self.lock();
+                let entry = state.items.remove(at)?;
+                Self::unfold(&mut state, at, entry);
+                continue;
+            }
+            if !first.what.runs() || first.what.peek().is_none() {
+                let why = if first.what.runs() { "the submission after the one named has lists that are not known" } else { first.what.kind() };
+                drop(state);
+                no_next(why);
+                return None;
+            }
+            let mut state = state;
+            let entry = state.items.remove(at)?;
+            state.held = Some(entry.queue);
+            break (entry, at, state.next);
+        };
+        if !entry.prepared {
+            entry.along += self.gather(&mut entry, at, limit);
+            entry.prepared = true;
+        }
+        let found = entry.what.peek().map(|lists| (entry.number, lists, entry.what.parts()));
+        let mut state = self.lock();
+        state.items.insert(at, entry);
+        state.held = None;
         found
     }
 
@@ -1364,6 +1464,7 @@ fn started() -> bool {
             crate::threadcpu::register("submit");
             crate::host::waits::this_is_the_lane();
             crate::sched::this_is_the_lane();
+            crate::lane7::adopt_this_thread();
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
@@ -2255,5 +2356,137 @@ mod tests {
         lane.drain();
         assert_eq!(*log.lock().unwrap(), ["stuck", "present 1", "present 2"]);
         assert_eq!(GATE.totals().0, 1, "one wait ran out; the others were refused");
+    }
+
+    /// The submission named after the one named first (`VICTORY_STAGE_A_WHOLE` does its steps before the lane gets to it) is the
+    /// one the lane does right after it, with exactly the lists it was named with: at random, lines of waits (met and not),
+    /// signals, presents and submissions over three queues, the lane doing any of them; where it names one, running the line
+    /// does the first named and then the second, with no submission between, and the second has the lists it was given.
+    #[test]
+    fn the_submission_named_after_the_named_is_the_one_the_lane_does_next() {
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: u64) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 % n
+            }
+        }
+        let (mut named_two, mut named_none) = (0, 0);
+        for seed in 1..=400u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let lane = Lane::new();
+            let log: Log = Default::default();
+            let (met, unmet, sink) = (fence(), fence(), fence());
+            crate::fence::set(met as This, 5);
+            let mut names: Vec<(u64, &'static str)> = Vec::new();
+            let mut value = 0;
+            for i in 0..(3 + rng.below(12)) {
+                let queue = 1 + rng.below(3) as usize;
+                let name: &'static str = Box::leak(format!("s{i}").into_boxed_str());
+                let what = match rng.below(9) {
+                    0 => T::Wait(met, 1 + rng.below(5)),
+                    1 => T::Wait(unmet, 9),
+                    2 => {
+                        value += 1;
+                        T::Signal(sink, value, log.clone())
+                    }
+                    3 => T::Present(Box::leak(format!("p{i}").into_boxed_str()), log.clone()),
+                    _ => T::Group(vec![name], log.clone(), Vec::new()),
+                };
+                let is_submission = matches!(what, T::Group(..));
+                lane.push(queue, [what]);
+                if is_submission {
+                    names.push((lane.lock().items.back().unwrap().number, name));
+                }
+            }
+            lane.lock().running = Some(1 + rng.below(3) as usize);
+            let name_of = |number: u64| names.iter().find(|(n, _)| *n == number).map(|(_, name)| *name);
+            let Some((first, ..)) = lane.prefold_with(true) else {
+                named_none += 1;
+                continue;
+            };
+            let before: Vec<(u64, bool)> = lane.lock().items.iter().map(|e| (e.number, e.prepared)).collect();
+            let Some((second, lists, _)) = lane.prefold_after() else {
+                // Nothing named: nothing marked, nothing taken.
+                let after: Vec<(u64, bool)> = lane.lock().items.iter().map(|e| (e.number, e.prepared)).collect();
+                assert_eq!(before, after, "seed {seed}: a naming that finds nothing changes nothing");
+                assert!(lane.lock().held.is_none());
+                continue;
+            };
+            named_two += 1;
+            assert_ne!(first, second, "seed {seed}");
+            {
+                let state = lane.lock();
+                assert!(state.held.is_none(), "seed {seed}");
+                let marked: Vec<u64> = state.items.iter().filter(|e| e.prepared).map(|e| e.number).collect();
+                assert!(marked.contains(&first) && marked.contains(&second), "seed {seed}: both are marked: {marked:?}");
+                assert_eq!(marked.len(), 2, "seed {seed}: only those two");
+            }
+            // (The lists it was named with are what a Group of its names says: one per name, in order.)
+            let second_name = name_of(second).expect("a submission");
+            assert!(lists.len() >= 1 && lists[0] == second_name.len(), "seed {seed}: the lists named");
+            // Asked again nothing moves: the second is still the one named after the first.
+            assert_eq!(lane.prefold_after().map(|f| f.0), Some(second), "seed {seed}");
+            // The lane does the line: the first submission it does is the first named, the next the second.
+            lane.lock().running = None;
+            look(&lane);
+            let submissions: Vec<String> =
+                log.lock().unwrap().iter().filter(|l| l.starts_with('s') && !l.starts_with("signal")).cloned().collect();
+            let first_name = name_of(first).expect("a submission");
+            assert!(submissions.len() >= 2, "seed {seed}: {submissions:?}");
+            assert!(submissions[0].starts_with(first_name), "seed {seed}: {submissions:?} but {first_name} was named first");
+            assert!(submissions[1].starts_with(second_name), "seed {seed}: {submissions:?} but {second_name} was named second");
+        }
+        assert!(named_two > 15, "the line gave two names {named_two} times of 400 ({named_none} without even one)");
+    }
+
+    /// The submission after the one named: not named past a present, a wait that is not met or a submission on its own queue
+    /// that the lane would do first, and named, taken along into and marked, when what stands before it is a signal or a met wait.
+    #[test]
+    fn the_submission_after_the_named_is_named_only_when_the_lane_does_it_next() {
+        let log: Log = Default::default();
+        let (f, g) = (fence(), fence());
+        crate::fence::set(f as This, 1);
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        // Queue 1: the named takes three along and is full; the next of the queue takes the one after it along.
+        let lane = Lane::new();
+        lane.push(1, [part("a"), part("bb"), part("cc"), part("dd"), part("ee")]);
+        lane.lock().running = Some(2);
+        assert!(lane.prefold_after().is_none(), "nothing was named first");
+        let (n1, lists1, _) = lane.prefold_with(true).expect("the first");
+        assert_eq!(lists1, vec![1, 2, 2]);
+        let (n2, lists, parts) = lane.prefold_after().expect("the second");
+        assert!(n2 > n1);
+        assert_eq!((lists, parts), (vec![2, 2], Vec::new()), "what follows it is taken along");
+        assert_eq!(lane.lock().items.iter().filter(|e| e.prepared).count(), 2);
+        // Another queue's submission behind a signal and a wait that is met is named; the wait and the signal go first.
+        let lane = Lane::new();
+        lane.push(1, [part("a")]);
+        lane.push(3, [T::Signal(g, 1, log.clone()), T::Wait(f, 1), part("zzz")]);
+        lane.lock().running = Some(2);
+        lane.prefold_with(true).expect("the first");
+        let (_, lists, _) = lane.prefold_after().expect("the second, past a signal and a wait that is met");
+        assert_eq!(lists, vec![3]);
+        // A present of the second's queue in front of it: not named.
+        let lane = Lane::new();
+        lane.push(1, [part("a"), T::Present("present", log.clone()), part("bb")]);
+        lane.lock().running = Some(2);
+        lane.prefold_with(true).expect("the first");
+        no_next_taken();
+        assert!(lane.prefold_after().is_none());
+        assert!(no_next_taken().iter().any(|(why, _)| *why == "a test present"));
+        // A wait that is not met on the second's queue, even one in front of the first, holds it.
+        let lane = Lane::new();
+        let unmet = fence();
+        lane.push(3, [T::Wait(unmet, 9)]);
+        lane.push(1, [part("a")]);
+        lane.push(3, [part("bb")]);
+        lane.lock().running = Some(2);
+        lane.prefold_with(true).expect("the first: its own queue has nothing before it");
+        assert!(lane.prefold_after().is_none(), "queue 3 stands at a wait that is not met");
+        crate::fence::set(unmet as This, 9);
+        assert!(lane.prefold_after().is_some(), "met now");
     }
 }

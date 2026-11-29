@@ -980,8 +980,9 @@ impl Host {
                     WaitForSingleObject(event, INFINITE);
                     return Ok(behind);
                 }
-                // In the order of the queue: the sends of title bytes so
-                // far are ahead of this fetch, every later one behind it.
+                // Behind the sends the ordered thread was given before this (`sendq`), then in the order of the queue: the
+                // sends of title bytes so far are ahead of this fetch, every later one behind it.
+                sendq::barrier();
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((compute, value)) = behind_compute {
                     spans::wait_seen(spans::wait_site::LANDING);
@@ -1402,6 +1403,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    sendq::barrier();
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;

@@ -3958,6 +3958,8 @@ pub(crate) mod precise;
 mod prefetch;
 mod front;
 mod front2;
+mod sendq;
+mod whole;
 mod plan;
 pub(crate) mod relax;
 mod scratch;
@@ -4169,6 +4171,7 @@ impl Host {
     /// it on this queue is met at once.
     pub(crate) fn queue_wait(&self, fence: &ID3D12Fence, value: u64) {
         spans::wait_seen(spans::wait_site::LANE_FENCE);
+        sendq::barrier();
         // SAFETY: our queue and a fence of ours.
         if let Err(e) = unsafe { self.queue.Wait(fence, value) } {
             tracing::warn!(error = %e, "the host queue was not told to wait for a lane");
@@ -4177,6 +4180,7 @@ impl Host {
 
     /// The host queue signals `fence` with `value` behind what it was given.
     pub(crate) fn queue_signal(&self, fence: &ID3D12Fence, value: u64) {
+        sendq::barrier();
         // SAFETY: our queue and a fence of ours.
         if let Err(e) = unsafe { self.queue.Signal(fence, value) } {
             tracing::warn!(error = %e, "the host queue did not signal a lane");
@@ -6308,6 +6312,8 @@ impl Host {
     /// in order with the lists (`crate::tiles`: a texture's levels are
     /// given memory ahead of the list that uploads them).
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
+        // (Behind the sends the ordered thread was given: the caller's call is ordered with them as it was with the lane's.)
+        sendq::barrier();
         &self.queue
     }
 
@@ -6786,6 +6792,9 @@ impl Host {
             );
             // The call, and what is done after it. By a thread of its own (`VICTORY_PRESENT_ASIDE`), or here: the lane goes
             // on to the next frame's submissions, and the next present waits for this one's call to be over.
+            // (Behind the frame's lists: the ordered thread may still hold the last of them. Here, on the lane, before the call is
+            // given to its thread or made: the sends given so far are made by then, as without the thread.)
+            sendq::barrier();
             let swap_chain = p.swap_chain.clone();
             let present = present_aside::Later(move || {
                 let called = crate::streamline::present_called(&presenting);

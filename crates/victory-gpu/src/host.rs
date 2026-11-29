@@ -7304,23 +7304,31 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    not_resident(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+        // Cut from a block of memory made once (`VICTORY_SHARED_POOL=1`): no allocation, no wait for it to be resident.
+        let made = match crate::pool::shared(self, size) {
+            Some((pooled, mapping)) => {
+                buffer = Some(pooled);
+                data = mapping.cast();
+                Ok(())
+            }
+            // SAFETY: plain creation and mapping of a CPU-visible buffer.
+            None => unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        not_resident(),
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        resident(&self.device, b)?;
+                        mapped(&self.device)?;
+                        b.Map(0, None, Some(&mut data))
+                    })
+            },
         };
         #[cfg(feature = "diagnostics")]
         if made.is_ok()

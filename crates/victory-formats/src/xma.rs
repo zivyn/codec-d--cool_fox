@@ -546,6 +546,16 @@ impl Channel {
     }
 }
 
+/// What a [`Decoder`] carries from one frame into the next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carry {
+    /// Each channel's last block length (an unused channel as new).
+    pub block_len: [u16; 2],
+    /// Half a frame per channel, interleaved: the overlap still to be added
+    /// to by the next frame.
+    pub samples: Vec<i16>,
+}
+
 /// Decodes the frames of one mono or stereo stream.
 #[derive(Clone)]
 pub struct Decoder {
@@ -660,6 +670,13 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
+        self.take_frame(out);
+        result
+    }
+
+    /// Appends the frame the channels hold and moves the overlap that
+    /// follows it to their start.
+    fn take_frame(&mut self, out: &mut Vec<i16>) {
         for i in 0..FRAME_SAMPLES {
             for c in 0..self.channels {
                 out.push(to_i16(self.ch[c].out[i]));
@@ -668,7 +685,46 @@ impl Decoder {
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
-        result
+    }
+
+    /// What this decoder carries into its next frame, for a stream that goes
+    /// on in another decoder: the console's XMA contexts of one voice chain
+    /// through an overlap buffer, and a stream that starts cold at each
+    /// context decodes its first half frame without the overlap it should be
+    /// added to, and flushes its last one without the frame that completes it.
+    pub fn carry(&self) -> Carry {
+        let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
+        for i in 0..FRAME_SAMPLES / 2 {
+            for c in 0..self.channels {
+                samples.push(to_i16(self.ch[c].out[i]));
+            }
+        }
+        Carry {
+            block_len: [0, 1].map(|c| self.ch[c].prev_block_len as u16),
+            samples,
+        }
+    }
+
+    /// Goes on from what a decoder of the same channels carried
+    /// ([`Decoder::carry`]); false, and the decoder new, for one of other
+    /// channels or block lengths that no stream has.
+    pub fn resume(&mut self, carry: &Carry) -> bool {
+        self.reset();
+        if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
+            return false;
+        }
+        for c in 0..self.channels {
+            let len = usize::from(carry.block_len[c]);
+            if !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two() {
+                self.reset();
+                return false;
+            }
+            self.ch[c].prev_block_len = len;
+            for i in 0..FRAME_SAMPLES / 2 {
+                self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
+            }
+        }
+        true
     }
 
     /// The overlap left after the last frame, then silence: half a frame of
@@ -1179,6 +1235,156 @@ fn to_i16(v: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MDCT coefficients of the block of `2 * FRAME_SAMPLES` samples of a
+    /// signal at `base` (the forward transform that pairs with `imdct_half`
+    /// by sign, as in `imdct_and_window_reconstruct_a_signal`); `cos` is
+    /// `cosines()`.
+    fn forward(cos: &[f64], signal: impl Fn(usize) -> f32, base: usize) -> Vec<f32> {
+        let n = FRAME_SAMPLES;
+        let mut coeffs = vec![0f64; n];
+        for i in 0..2 * n {
+            let window = ((i as f64 + 0.5) * std::f64::consts::PI / (2.0 * n as f64)).sin();
+            let x = -f64::from(signal(base + i)) * window;
+            for (k, c) in coeffs.iter_mut().enumerate() {
+                *c += x * cos[i * n + k];
+            }
+        }
+        coeffs.into_iter().map(|c| c as f32).collect()
+    }
+
+    fn cosines() -> Vec<f64> {
+        let n = FRAME_SAMPLES;
+        let mut cos = Vec::with_capacity(2 * n * n);
+        for i in 0..2 * n {
+            let t = i as f64 + 0.5 + n as f64 / 2.0;
+            for k in 0..n {
+                cos.push((std::f64::consts::PI / n as f64 * t * (k as f64 + 0.5)).cos());
+            }
+        }
+        cos
+    }
+
+    /// A frame of one block of `FRAME_SAMPLES` per channel from its
+    /// coefficients, made as `subframe` makes it (the half IMDCT, then the
+    /// window and overlap with the block before) and taken like a decoded
+    /// one.
+    fn synth_frame(d: &mut Decoder, coeffs: &[Vec<f32>], out: &mut Vec<i16>) {
+        for (c, k) in coeffs.iter().enumerate() {
+            let ch = &mut d.ch[c];
+            let at = FRAME_SAMPLES / 2;
+            imdct_half(k, &mut ch.out[at..at + FRAME_SAMPLES], 2.0 / FRAME_SAMPLES as f32);
+            assert_eq!(ch.prev_block_len, FRAME_SAMPLES);
+            window_overlap(&mut ch.out[..FRAME_SAMPLES], &windows()[2]);
+        }
+        d.take_frame(out);
+    }
+
+    /// Two XMA contexts of one voice, chained through the overlap (what the
+    /// console's overlap buffer holds between them), give the stream that one
+    /// context would: no click at the seam. Decoded from a cold state, and
+    /// its tail flushed, as every context was before, the seam is a different
+    /// signal and half a frame longer.
+    #[test]
+    fn contexts_chained_through_a_carry_have_no_seam() {
+        const N: usize = FRAME_SAMPLES;
+        const AMPLITUDE: f32 = 0.3;
+        const OMEGA: [f32; 2] = [0.05, 0.07];
+        let signal = |c: usize| move |i: usize| AMPLITUDE * (i as f32 * OMEGA[c]).sin();
+        let cos = cosines();
+        for channels in 1..=2usize {
+            let blocks: Vec<Vec<Vec<f32>>> = (0..6)
+                .map(|k| (0..channels).map(|c| forward(&cos, signal(c), k * N)).collect())
+                .collect();
+            let run = |d: &mut Decoder, frames: std::ops::Range<usize>| {
+                let mut out = Vec::new();
+                for k in frames {
+                    synth_frame(d, &blocks[k], &mut out);
+                }
+                out
+            };
+            let whole = run(&mut Decoder::new(channels, 48_000), 0..6);
+            assert_eq!(whole.len(), 6 * N * channels);
+            // The frames after the first are the signal itself.
+            for i in N..6 * N {
+                for c in 0..channels {
+                    let want = signal(c)(i) * 32768.0;
+                    let got = f32::from(whole[i * channels + c]);
+                    assert!((got - want).abs() < 40.0, "{channels} channels, {i}: {got} vs {want}");
+                }
+            }
+
+            // Three frames, then the carry, and three frames of another decoder.
+            let mut first = Decoder::new(channels, 48_000);
+            let mut chained = run(&mut first, 0..3);
+            let carry = first.carry();
+            assert_eq!(carry.block_len[..channels], [N as u16; 2][..channels]);
+            let mut next = Decoder::new(channels, 48_000);
+            assert!(next.resume(&carry));
+            chained.extend(run(&mut next, 3..6));
+            assert_eq!(chained.len(), whole.len());
+            let worst = chained.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(2), "{channels} channels: chained differs by {worst:?}");
+            // No step at the seam beyond the sine's own.
+            for c in 0..channels {
+                let natural = AMPLITUDE * OMEGA[c] * 32768.0 + 3.0;
+                let at = 3 * N * channels + c;
+                for i in (3 * N - 4)..(3 * N + 4) {
+                    let step = f32::from(chained[(i + 1) * channels + c])
+                        - f32::from(chained[i * channels + c]);
+                    assert!(step.abs() <= natural, "seam step {step} at {i}, {at}");
+                }
+            }
+
+            // The same, each context cold and its tail flushed.
+            let mut first = Decoder::new(channels, 48_000);
+            let mut cut = run(&mut first, 0..3);
+            first.flush(&mut cut);
+            cut.extend(run(&mut Decoder::new(channels, 48_000), 3..6));
+            assert_eq!(cut.len(), whole.len() + N / 2 * channels);
+            let from = (3 * N + N / 2) * channels;
+            let wrong = cut[from..from + N / 2 * channels]
+                .iter()
+                .zip(&whole[3 * N * channels..])
+                .map(|(a, b)| a.abs_diff(*b))
+                .max();
+            assert!(wrong > Some(1600), "{channels} channels: cold start differs by {wrong:?}");
+        }
+    }
+
+    /// A decoder resumed from another's carry goes on as that one would:
+    /// the same overlap (to one 16-bit step) and block lengths, so the same
+    /// tail; other channel counts and bad block lengths are refused.
+    #[test]
+    fn a_carried_stream_goes_on_in_another_decoder() {
+        let mut first = Decoder::new(2, 48_000);
+        for c in 0..2 {
+            first.ch[c].prev_block_len = 256 >> c;
+            for i in 0..FRAME_SAMPLES / 2 {
+                first.ch[c].out[i] =
+                    ((i as f32 / 40.0).sin() * 0.5) * if c == 0 { 1.0 } else { -0.25 };
+            }
+        }
+        let carry = first.carry();
+        assert_eq!((carry.block_len, carry.samples.len()), ([256, 128], FRAME_SAMPLES));
+        let mut next = Decoder::new(2, 48_000);
+        assert!(next.resume(&carry));
+        assert_eq!((next.ch[0].prev_block_len, next.ch[1].prev_block_len), (256, 128));
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        first.flush(&mut a);
+        next.flush(&mut b);
+        assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 1), "the same tail");
+        assert!(a.iter().any(|&s| s != 0));
+
+        assert!(!Decoder::new(1, 48_000).resume(&carry), "another channel count");
+        let bad = Carry {
+            block_len: [100, 256],
+            ..carry
+        };
+        let mut refused = Decoder::new(2, 48_000);
+        assert!(!refused.resume(&bad), "not a block length");
+        assert_eq!(refused.ch[0].prev_block_len, FRAME_SAMPLES, "left new");
+    }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
     fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {

@@ -260,7 +260,8 @@ mod tests {
     #[test]
     fn the_work_a_record_asks_for_is_counted_by_kind() {
         // A dispatch's three dimensions multiply; an empty one in any of them is no work.
-        assert_eq!(work(2, [8, 1, 1]), 3);
+        assert_eq!(work(2, [8, 1, 1]), 2);
+        assert_eq!(work(2, [9, 1, 1]), 3);
         assert_eq!(work(2, [1, 1, 1]), 1);
         assert_eq!(work(2, [0, 5, 5]), 0);
         assert_eq!(work(10, [2, 2, 2]), 2);

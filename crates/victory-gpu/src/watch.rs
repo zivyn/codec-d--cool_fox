@@ -506,7 +506,20 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if journal().standing_any() {
         return;
     }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_HOLD.with(|h| h.take()) {
+        hook();
+    }
     let _all = Asking::hold_all();
+    // Looked at again with every range held: an asking that stands is made under this same hold (`ask_into`,
+    // `ask_rest`, `ask_standing` set what stands before they let go of it), so what is seen now stays so until this
+    // one is done. The look above, before the wait for the hold, may be older than an asking that was made while this
+    // thread waited; then this asking would put its ranges in the place of the standing one's (`j.ahead`, with `kept`
+    // still set), and `ask_ahead_done` would not take them out: ranges asked once, answered from the journal for
+    // as long as the other asking stands, with no look at what the title wrote since.
+    if journal().standing_any() {
+        return;
+    }
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let gap = ask_gap();
     let mut i = 0;
@@ -673,6 +686,26 @@ fn ask_early(every: std::time::Duration) {
         EARLY[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         last = ASKED.load(Relaxed);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does on this thread between `ask_ahead`'s first look at the standing asking and its wait for the hold,
+    /// where another thread's asking may come in.
+    static BEFORE_HOLD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+/// A test's step for [`BEFORE_HOLD`], once.
+#[cfg(test)]
+pub(crate) fn before_hold(hook: Box<dyn FnOnce()>) {
+    BEFORE_HOLD.with(|h| h.set(Some(hook)));
+}
+
+/// The journal's standing state, for a failing test's message.
+#[cfg(test)]
+pub(crate) fn state_line() -> String {
+    let j = journal();
+    format!("kept {} standing {} ahead {:?} ahead_asked {} asked_so_far {}", j.kept, j.standing.len(), j.ahead, j.ahead_asked, asked_so_far())
 }
 
 /// The submission's refreshes are done: `writes` asks the kernel again.

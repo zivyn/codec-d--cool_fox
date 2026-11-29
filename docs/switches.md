@@ -306,6 +306,7 @@ switch is read.
 | `VICTORY_STEPS_MERGE_READS` | off | yes | Records each list's reads in one go, whole or joined. |
 | `VICTORY_STORE_BESIDE` | off | no | Writes title stores to a second place beside the title memory. |
 | `VICTORY_SUBMIT_FRAMES` | 1 | yes | How many presents may be in the line when a present returns. |
+| `VICTORY_SWEEP_SLICE` (`VICTORY_SWEEP_SLICE_US`, 1500) | off | yes | The sweep that lets go of idle host objects is made in slices, a bit at each submission with flights in the air (about 1.5 ms of the lane a frame), and no submission settles every flight for it (perf/sweep1).
 | `VICTORY_TABLE_READY` | off | yes | A list does not bring a shader view of a table entry up to date again for the same record while nothing in the list changed (the entries of the title's tables are ~80 % the records of the call before). |
 | `VICTORY_TAKE_PARTS` | on (=0 turns off) | no | Takes only the parts of a page written since last taken instead of the whole page. |
 | `VICTORY_TEXTURE_PACE_MS` | off | yes | The texture catch-up (the pass that makes and uploads the textures shaders pick by index) takes a share of its budget that follows the frame time against this target in ms (20 to 5000): slower frames take the share down, faster ones give it back (CUT6). |
@@ -940,6 +941,8 @@ translation of shaders.
 | `VICTORY_STRICT_JOINS` | off | flag | yes |  |  | Marks joins read through other joins strictly when lowering, instead of the shortcut. |
 | `VICTORY_SUBMIT_DEPTH` | 64 | number |  |  |  | How many submissions may be in the line when a submit call returns. |
 | `VICTORY_SUBMIT_FRAMES` | 1 | number |  | live |  | How many presents may be in the line when a present returns. |
+| `VICTORY_SWEEP_SLICE` | off | flag |  | live |  | The sweep is made in slices (steps: memory, pool, library, shadow, texture, resource, compaction; a part of each table a call, paced by a bucket of `VICTORY_SWEEP_SLICE_US` microseconds a frame, 1500, at least 100, grown up to four times as a round ages), with flights in the air and no settle; staging buffers go through `retire` (perf/sweep1).
+| `VICTORY_SWEEP_SLICE_US` | 1500 | number |  |  |  | Microseconds of the sweep's work a frame with `VICTORY_SWEEP_SLICE` (not live; at least 100).
 | `VICTORY_SWEEP` | on (=0 turns off) | flag |  |  |  | Once a second lets go of host objects that nothing names any more. |
 | `VICTORY_SWEEP_FORCE_MS` | 1500 | number |  | live |  | Milliseconds after the last sweep that a submission behind flights stops everything to make another (perf/lane6). |
 | `VICTORY_SYNC_STAT` | off | flag |  |  | diag | Counts the title's waits and wakes (`Sleep`, `SwitchToThread`, `WaitFor*`, `SetEvent`, `WaitOnAddress`, the condition variables) and says the rate a second every 5 s (not live: it decides which imports are bound). |

@@ -577,7 +577,15 @@ impl Host {
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
-        if !behind {
+        if sweep_slice::on() {
+            // In slices (`VICTORY_SWEEP_SLICE`): a bit of the sweep at each submission, with flights in the air, and no settle;
+            // what is let go of goes through `retire` (see `host/sweep_slice.rs`).
+            if !behind && upcheck::on() {
+                upcheck::at_rest(self);
+            }
+            sweep_slice::step();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }

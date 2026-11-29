@@ -2428,11 +2428,24 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
+    let_go_idle_looks(None);
+}
+
+/// [`let_go_idle`] for the sweep made in slices (`VICTORY_SWEEP_SLICE`): looks at `looks` textures of the table after the
+/// cursor of the last call, and says whether the look is over (the cursor is back at the first, or the look is not made in
+/// parts: the card's memory has a limit, which orders the textures by idle time and takes the longest idle first).
+#[cfg(windows)]
+pub(crate) fn let_go_idle_slice(looks: usize) -> bool {
+    let_go_idle_looks(Some(looks.max(1)))
+}
+
+#[cfg(windows)]
+fn let_go_idle_looks(slice: Option<usize>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
-        return;
+        return true;
     }
     // Copies replaced by ones with more levels, as any let go.
     {
@@ -2479,23 +2492,29 @@ pub(crate) fn let_go_idle() {
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
+    // (In slices of `looks` the cursor is kept whatever the idle time: the same textures are looked at, a part a call.)
     let part = if most != u64::MAX {
         0
+    } else if let Some(looks) = slice {
+        looks
     } else if whole || idle_ms < 60_000 {
         usize::MAX
     } else {
         PART
     };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+    let cursor = most == u64::MAX && (slice.is_some() || part == PART);
+    let from = if cursor { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
+    let mut over = true;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
         looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        if cursor {
+            over = looked != part;
+            FROM.store(if looked == part { at + 1 } else { 0 }, Relaxed);
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
@@ -2534,6 +2553,10 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    if cursor && looked == 0 {
+        // (The table ended where the last look did: it begins again at the next.)
+        FROM.store(0, Relaxed);
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -2546,6 +2569,7 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+    over
 }
 
 /// The placed textures at title address `start`: their address as resources of the title and their description.

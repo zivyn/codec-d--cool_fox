@@ -4335,24 +4335,55 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let_go_idle_part(None, usize::MAX);
+}
+
+/// The keys of `map` after `after` (none: from the first), at most `scan` of them looked at, that `pick` says yes to; and the
+/// last key looked at when `scan` ran out before the end (where the next part goes on from), none at the end.
+fn part_keys<V>(
+    map: &BTreeMap<(u64, u64), V>,
+    after: Option<(u64, u64)>,
+    scan: usize,
+    mut pick: impl FnMut(&V) -> bool,
+) -> (Vec<(u64, u64)>, Option<(u64, u64)>) {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let from = after.map_or(Unbounded, Excluded);
+    let (mut looked, mut last) = (0usize, None);
+    let picked = map
+        .range((from, Unbounded))
+        .take(scan)
+        .inspect(|(key, _)| {
+            looked += 1;
+            last = Some(**key);
+        })
+        .filter(|(_, v)| pick(v))
+        .map(|(key, _)| *key)
+        .collect();
+    (picked, if looked >= scan { last } else { None })
+}
+
+/// [`let_go_idle`] for at most `scan` windows, those after `after` (none: from the first) in the table's order, so that the
+/// write lock of the table is held for a part of it at a time (`VICTORY_SWEEP_SLICE`). Gives the last window looked at if
+/// there may be more after it, none when the end of the table was reached; a call with that window goes on from there. The
+/// windows are the same ones the whole look would let go (a window that becomes idle behind the cursor goes at the next
+/// round).
+pub(crate) fn let_go_idle_part(after: Option<(u64, u64)>, scan: usize) -> Option<(u64, u64)> {
     const IDLE_FRAMES: u64 = 4;
+    let next;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            return None;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        let (idle, last) = part_keys(&*map, after, scan, |s: &Arc<Shadow>| {
+            Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+        });
+        next = last;
         for key in &idle {
             changed(key.0, key.0 + key.1);
         }
@@ -4384,6 +4415,7 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    next
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -9618,5 +9650,52 @@ mod gpu_readonly_tests {
         // Clean up both halves.
         title_memory_gpu_writable(base, 0x6_0000);
         assert!(!overlaps_gpu_readonly(base as u64, 0x6_0000));
+    }
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+
+    /// The look at the windows in parts of any size, each from where the last stopped, picks the keys the look at the whole
+    /// table picks, each once, and ends with no cursor.
+    #[test]
+    fn a_look_in_parts_picks_what_a_look_at_the_whole_does() {
+        let map: BTreeMap<(u64, u64), bool> = (0..257u64).map(|i| ((i * 4096, 4096 * (1 + i % 3)), i % 5 == 0 || i % 13 == 0)).collect();
+        let (whole, end) = part_keys(&map, None, usize::MAX, |v| *v);
+        assert_eq!(end, None);
+        assert_eq!(whole.len(), map.values().filter(|v| **v).count());
+        for scan in [1usize, 2, 3, 7, 8, 64, 256, 257, 258, 1000] {
+            let (mut got, mut after, mut calls) = (Vec::new(), None, 0);
+            loop {
+                let (picked, next) = part_keys(&map, after, scan, |v| *v);
+                got.extend(picked);
+                calls += 1;
+                match next {
+                    Some(key) => after = Some(key),
+                    None => break,
+                }
+                assert!(calls <= 300, "no end at scan {scan}");
+            }
+            assert_eq!(got, whole, "scan {scan}");
+            // (A table of 257 in parts of 257 ends one call later: the part was full, the next finds the end.)
+            assert_eq!(calls, 257usize.div_ceil(scan) + usize::from(257 % scan == 0), "scan {scan}");
+        }
+        assert_eq!(part_keys(&BTreeMap::<(u64, u64), bool>::new(), None, 8, |v| *v), (Vec::new(), None));
+    }
+
+    /// A window made after the cursor passed is looked at in the same round, one made before it at the next.
+    #[test]
+    fn a_window_made_behind_the_cursor_waits_for_the_next_round() {
+        let mut map: BTreeMap<(u64, u64), bool> = (0..10u64).map(|i| ((i * 100, 100), false)).collect();
+        let (_, next) = part_keys(&map, None, 5, |v| *v);
+        assert_eq!(next, Some((400, 100)));
+        map.insert((50, 10), true);
+        map.insert((950, 10), true);
+        let (picked, next) = part_keys(&map, next, 8, |v| *v);
+        assert_eq!(picked, [(950, 10)]);
+        assert_eq!(next, None);
+        let (picked, _) = part_keys(&map, None, usize::MAX, |v| *v);
+        assert_eq!(picked, [(50, 10), (950, 10)]);
     }
 }

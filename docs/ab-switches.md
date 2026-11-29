@@ -635,3 +635,13 @@ On integ/validation-35 (9eff7e71e) with perf/spike1 merged (the lane phase stamp
 The picture cannot change by this switch unless a refresh deferred past a copy reads bytes the copy wrote (the page rule is why it does not), or a step reads a host copy that a deferred refresh was to bring up to date and does not flush it (every reader between two title writes already met pending refreshes: `Step::GpuWrite` flushes its own copy, and the card reads the copies only after the flush that ends the steps).
 
 Not a switch: the lane's kept waits are now counted by the place that gave the work (`host::waits::Site`, the lines `kept waits per frame at ...` next to the lane wait lines) and stamped as nine lane phases (`kept_*`, `crit::p::KEPT_*`) that take their time out of the phase they are called in (`flush`, `ahead`, `steps`, `snap`, `card`, `stale`).
+
+## What perf/sweep1 adds to the A/B (2026-11-29)
+
+On main (9eff7e71e) with perf/spike1 (bd94199bf: the lane's phase stamps, so the new path reports in the same `sweep_*` columns). `ab/registry.rs` has **131 entries** on this branch (main's 130 and one live switch, off).
+
+| switch | where | off / on | tests |
+|---|---|---|---|
+| `VICTORY_SWEEP_SLICE` (`=1`; budget `VICTORY_SWEEP_SLICE_US`, 1500, not live) | `Host::submit` (`host/prepare.rs`), `host/sweep_slice.rs` | off: `sweep()` runs whole once a second at a moment with nothing in the air, and behind flights a submission settles every flight every 1.5 s to make one (the lane stands for the card, then sweeps with it idle); on: a round of seven steps begins every 1000 ms and each submission runs a bit of it, with flights in the air and no settle: a part of the table of windows of title memory, of staging buffers and of textures a call, paced by a bucket (1.5 ms of the lane a frame, up to four times as the round ages); staging buffers go through `host::retire` and not at once | `host::sweep_slice::tests` (pacing, order of the steps, cuts, a model of retirement with flights completing in random orders), `shadow::part_tests` |
+
+Nothing changes the picture, the translation or the sound: what is let go of is the same set (each part is the old function with a cursor, or with a bound a call, and the old function is the part called for the whole table), it goes later by at most a round (1 to ~3 s).

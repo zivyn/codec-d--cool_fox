@@ -1427,8 +1427,8 @@ mod host {
                 .map(|(i, vk)| {
                     // A scripted letter is the stand-in pad's key of that
                     // name, where a US layout has it (`pad_key`).
-                    let scan_code = Some(vk)
-                        .filter(|_| i < scripted_keys)
+                    let scan_code = (i < scripted_keys)
+                        .then_some(vk)
                         .and_then(super::letter_position)
                         // SAFETY: plain query.
                         .unwrap_or_else(|| unsafe {

@@ -40,6 +40,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
+mod adaptive;
 mod budget;
 pub mod choose;
 pub(crate) mod composite;
@@ -355,6 +356,8 @@ struct Calls {
     framegen_on: bool,
     framegen_times: u32,
     simulating: Option<u32>,
+    /// `VICTORY_FG_ADAPTIVE`: the controller of the rendered frame times (made at the first present).
+    adaptive: Option<adaptive::Adaptive>,
 }
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
@@ -363,6 +366,7 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     framegen_on: false,
     framegen_times: 0,
     simulating: None,
+    adaptive: None,
 });
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
@@ -2210,6 +2214,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     });
     let titled = title_markers();
     let mut calls = calls();
+    // `VICTORY_FG_ADAPTIVE`: the rendered frames' rolling mean decides whether frame generation is wanted at all
+    // (the gap from the last present is the number Streamline's pacer reads against its 100 ms).
+    let adaptive_off = adaptive::enabled() && !calls.adaptive.get_or_insert_with(adaptive::Adaptive::new).present();
     if titled {
         // The simulation's markers came from the title's thread ([`title_sim_end`], [`title_sim_start`]); here is
         // the submission: from the end of the last present to this one, what our line sends to the card.
@@ -2351,7 +2358,28 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let amount = if wanted != 0 { wanted } else { framegen_on_amount() };
         framegen_estimate(get_state, &planes, amount.max(2) - 1);
     }
-    let on = on && wanted != 0 && !budget::held_back(crate::host::now_ms(), || crate::host::host().and_then(|h| h.video_memory_os()));
+    // (Adaptive: off while the rendered frames are too slow for it; the F1 menu's amount comes back when they are not.)
+    let wanted = if adaptive_off { 0 } else { wanted };
+    // After a release the switch back on allocates frame generation's memory again: only where the card has room
+    // for it now (no spike, no answer 39), asked again at every present until it has.
+    let no_room = !adaptive_off
+        && wanted != 0
+        && !calls.framegen_on
+        && budget::is_released()
+        && !budget::room_to_switch_on(crate::host::host().and_then(|h| h.video_memory_os()));
+    if no_room {
+        static NOTED: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        if now.saturating_sub(NOTED.load(Relaxed)) >= 10_000 {
+            NOTED.store(now, Relaxed);
+            tracing::info!("DLSS Frame Generation: adaptive: the frame times allow it, but the card's memory has no room for its resources (released while it was off); it stays off and is asked again (said every 10 s)");
+        }
+    }
+    let release = adaptive_off && adaptive::release();
+    let on = on
+        && wanted != 0
+        && !no_room
+        && !budget::held_back(crate::host::now_ms(), || crate::host::host().and_then(|h| h.video_memory_os()));
     let times = if on { wanted } else { 0 };
     if on != calls.framegen_on || times != calls.framegen_times {
         let mut options = abi::DlssgOptions::new(if on { framegen_mode() } else { abi::DLSSG_OFF });
@@ -2373,16 +2401,33 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
         options.num_frames_to_generate = generated;
         FG_TIMES.store(generated + 1, Relaxed);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        // (The adaptive off keeps them unless `VICTORY_FG_ADAPTIVE_RELEASE=1`: then Streamline frees them.)
+        options.flags = if release && !on { 0 } else { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF };
         options.num_back_buffers = crate::host::BUFFERS;
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
+        if on {
+            // (Asked for again: the room its estimate takes is kept free of the textures from now on.)
+            budget::released(false);
+        }
         let used_before = if on && budget::on() { crate::host::host().and_then(|h| h.video_memory_os()) } else { None };
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
         diag::options(code);
-        tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        if !on {
+            budget::released(release && code == 0);
+        }
+        tracing::info!(
+            frame,
+            on,
+            times = generated + 1,
+            code,
+            result = abi::result_name(code),
+            retained = options.flags & abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF != 0,
+            adaptive_off,
+            "DLSS Frame Generation switched"
+        );
         // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
         // past its budget. Taken as set: asked again at every present (1,828 times in one
         // run, after the menu's 3X on a full 12 GB card) it showed no generated frame at all.

@@ -47,6 +47,9 @@ static SR_HELD: AtomicBool = AtomicBool::new(false);
 static BACKOFF: AtomicU64 = AtomicU64::new(0);
 /// The card's use (system's count) right before frame generation was switched on; 0 if none.
 static USED_BEFORE: AtomicU64 = AtomicU64::new(0);
+/// Frame generation was switched off by the adaptive controller without keeping its resources (`adaptive::release`):
+/// it holds none of the card's memory, and none is kept free for it either until it is asked for again.
+static RELEASED: AtomicBool = AtomicBool::new(false);
 /// Answers 39, switch-ons asked again after one, those of them that gave 0.
 static ANSWERS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -142,6 +145,32 @@ pub(crate) fn fg_held(held: bool) {
     FG_HELD.store(held, Relaxed);
 }
 
+/// Frame generation is off with its resources released (`true`), or is asked for again / was never released
+/// (`false`). While released, the room its estimate would take is the textures' ([`reserved`] keeps none for it).
+pub(crate) fn released(released: bool) {
+    if released {
+        FG_HELD.store(false, Relaxed);
+    }
+    RELEASED.store(released, Relaxed);
+}
+
+/// Frame generation is off with its resources released now.
+pub(crate) fn is_released() -> bool {
+    RELEASED.load(Relaxed)
+}
+
+/// Whether the switch back on, after a release, fits the card's memory now: its estimate, and a margin, on top of
+/// the use. `memory` is the system's (budget, use), `None` when it cannot say (then it fits: Streamline's own
+/// answer 39 backs the room off if it does not).
+pub(crate) fn room_to_switch_on(memory: Option<[u64; 4]>) -> bool {
+    memory.is_none_or(|[budget, used, ..]| fits(used, FG_BYTES.load(Relaxed), budget))
+}
+
+/// `need` and the retry margin on top of `used` stay within `budget`.
+pub(crate) fn fits(used: u64, need: u64, budget: u64) -> bool {
+    used.saturating_add(need).saturating_add(RETRY_MARGIN) <= budget
+}
+
 /// Called once an upscaling by DLSS was recorded: `evaluations` so far, for an output of `output`.
 /// The memory of DLSS is held by then (a second of them), and is in the system's count.
 pub(crate) fn sr_seen(evaluations: u64, output: [u32; 2]) {
@@ -164,7 +193,7 @@ pub(crate) fn reserved(fg: bool, sr: bool) -> u64 {
     if !on() {
         return 0;
     }
-    let fg = if fg && !FG_HELD.load(Relaxed) {
+    let fg = if fg && !FG_HELD.load(Relaxed) && !RELEASED.load(Relaxed) {
         FG_BYTES.load(Relaxed)
     } else {
         0
@@ -255,9 +284,7 @@ pub(crate) fn held_back(now_ms: u64, memory: impl FnOnce() -> Option<[u64; 4]>) 
     } else {
         FG_BYTES.load(Relaxed)
     };
-    let fits = memory().is_none_or(|[budget, used, ..]| {
-        used.saturating_add(need).saturating_add(RETRY_MARGIN) <= budget
-    });
+    let fits = memory().is_none_or(|[budget, used, ..]| fits(used, need, budget));
     recovery.blocked(now_ms, retry_ms(), fits)
 }
 

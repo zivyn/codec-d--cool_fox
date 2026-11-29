@@ -387,6 +387,7 @@ const SCALARS: &[(&str, &str)] = &[
     ),
     ("dpcs", "\\Processor Information(_Total)\\DPCs Queued/sec"),
     ("intrs", "\\Processor Information(_Total)\\Interrupts/sec"),
+    ("freq", "\\Processor Information(_Total)\\Actual Frequency"),
 ];
 
 /// The counters that come as one value for each instance (a process, an adapter, an engine).
@@ -578,6 +579,7 @@ const PDH_COLUMNS: &[(&str, &str)] = &[
     ("switches", "pdh_switches"),
     ("dpcs", "pdh_dpcs"),
     ("intrs", "pdh_intrs"),
+    ("freq", "pdh_freq_mhz"),
 ];
 
 /// The card's columns of the CSV.
@@ -804,6 +806,7 @@ impl Sampler {
         let (mut ours, mut system, mut charged) = ((0.0, 0.0), (0.0, 0.0), 0.0);
         let (mut ours_cycles, mut ours_ticks, mut ours_faults, mut ours_hard) =
             (0u64, 0u64, 0u32, 0u32);
+        let mut system_cycles = 0u64;
         let mut system_threads: Vec<(u32, u64, u64)> = Vec::new();
         for p in procs {
             if p.pid == 0 {
@@ -829,6 +832,7 @@ impl Sampler {
                 ours_hard = p.hard_faults.wrapping_sub(was.hard);
             } else if p.pid == 4 {
                 system = (cores(du), cores(dk));
+                system_cycles = p.cycles.saturating_sub(was.cycles);
                 system_threads = parse_threads(&self.buf, p);
             } else {
                 *by_name.entry(p.name.as_str()).or_default() += cores(du + dk);
@@ -955,6 +959,16 @@ impl Sampler {
         for column in GPU_COLUMNS {
             f.put(*column, f64::NAN);
         }
+        let freq_mhz = self
+            .pdh
+            .as_ref()
+            .filter(|_| pdh_ok)
+            .and_then(|p| p.scalar("freq"))
+            .unwrap_or(f64::NAN);
+        // What the threads' cycle counters say they ran, at the clock the system reports: no tick sampling in it.
+        let by_cycles = |cycles: u64| cycles as f64 / (freq_mhz * 1e6 * secs);
+        f.put("ours_cores_by_cycles", by_cycles(ours_cycles));
+        f.put("system_cores_by_cycles", by_cycles(system_cycles));
         let mut counters = String::new();
         let g = |key: &str, p: &Pdh| p.scalar(key).unwrap_or(f64::NAN);
         if let (Some(p), true) = (self.pdh.as_ref(), pdh_ok) {
@@ -984,7 +998,7 @@ impl Sampler {
             counters.push_str(&self.gpu_text(p, procs, f));
         }
         format!(
-            "KERN1 over {frames} frames in {wall:.0} ms ({n} logical): machine busy {:.2} cores = user {:.2} + kernel {:.2} (DPC {:.2}, interrupt {:.2}, other kernel {:.2}; the busiest processor's DPC {:.2}), {:.0} DPCs/s, {:.0} interrupts/s, {:.0} switches/s; charged to processes {:.2} cores: ours {:.2} = {:.2} user + {:.2} kernel (clock by cycles {clock:.2} GHz), System {:.2} = {:.2} + {:.2}, other processes {:.2} (top: {}); NOT charged to any process {:.2}; ours by role (cores user+kernel): {}; the most kernel time by group: {}; System threads by module ({resolved} of {} resolved): {}; our faults {:.0}/s = {:.0} a frame ({:.0}/s hard){counters}",
+            "KERN1 over {frames} frames in {wall:.0} ms ({n} logical): machine busy {:.2} cores = user {:.2} + kernel {:.2} (DPC {:.2}, interrupt {:.2}, other kernel {:.2}; the busiest processor's DPC {:.2}), {:.0} DPCs/s, {:.0} interrupts/s, {:.0} switches/s; charged to processes {:.2} cores: ours {:.2} = {:.2} user + {:.2} kernel (by cycle counters at the system's {freq_mhz:.0} MHz: {:.2} cores; the cycles per tick-second say {clock:.2} GHz), System {:.2} = {:.2} + {:.2}, other processes {:.2} (top: {}); NOT charged to any process {:.2}; ours by role (cores user+kernel): {}; the most kernel time by group: {}; System threads by module ({resolved} of {} resolved): {}; our faults {:.0}/s = {:.0} a frame ({:.0}/s hard){counters}",
             m.busy,
             m.user,
             m.privileged,
@@ -999,6 +1013,7 @@ impl Sampler {
             ours.0 + ours.1,
             ours.0,
             ours.1,
+            by_cycles(ours_cycles),
             system.0 + system.1,
             system.0,
             system.1,

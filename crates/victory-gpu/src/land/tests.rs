@@ -1058,6 +1058,9 @@ fn taken_copy(memory: &Watched, held: &mut Vec<u8>) -> std::sync::Arc<crate::sha
     held.resize(memory.len, 0);
     let copy = crate::shadow::Shadow::unbacked(memory.at as u64, held.as_mut_ptr(), memory.len as u64, true);
     refresh(&copy, memory, &[]);
+    // (Nothing wrote the memory, but the kernel's bits stand after a first touch by a read of fresh pages: nobody has
+    // written, so they are taken off.)
+    crate::watch::kernel_reset(memory.at, memory.len);
     copy
 }
 

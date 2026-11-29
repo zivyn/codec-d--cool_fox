@@ -233,7 +233,7 @@ fn a_title_copy_flushes_only_the_refreshes_of_its_pages() {
             let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
             crate::watch::ask_once(&asked);
             let mut batch = Batch::default();
-            // The whole flush: what each add reads, and when it would have (at the next copy, or the end).
+            // The whole flush: what each copy's refresh reads, and when it would have (at the next copy, or the end).
             let mut waiting: Vec<(usize, usize, usize)> = Vec::new();
             let mut want: Vec<(usize, usize, usize, Vec<u8>)> = Vec::new();
             // The partial flush: what is pending, by copy, from the lowest byte to the highest.
@@ -242,7 +242,15 @@ fn a_title_copy_flushes_only_the_refreshes_of_its_pages() {
                 match *op {
                     Op::Add(c, at, n) => {
                         batch.add(&copies[c].0, at, n);
-                        waiting.push((c, at, n));
+                        // (A copy's pending refreshes are one, from the lowest byte to the highest: what the batch reads.)
+                        match waiting.iter_mut().find(|w| w.0 == c) {
+                            Some(w) => {
+                                let end = (w.1 + w.2).max(at + n);
+                                w.1 = w.1.min(at);
+                                w.2 = end - w.1;
+                            }
+                            None => waiting.push((c, at, n)),
+                        }
                         match pending.iter_mut().find(|p| p.0 == c) {
                             Some(p) => (p.1, p.2) = (p.1.min(at), p.2.max(at + n)),
                             None => pending.push((c, at, at + n)),
@@ -288,7 +296,7 @@ fn a_title_copy_flushes_only_the_refreshes_of_its_pages() {
                 want.push((c, at, n, (0..n).map(|i| byte(at + i)).collect()));
             }
             let want_log = want.clone();
-            // Each byte holds what the last add that covered it read, in the order of the whole flush.
+            // Each byte holds what the last refresh that covered it read, in the order of the whole flush.
             let mut expected: Vec<Vec<Option<u8>>> = copies.iter().map(|c| vec![None; c.0.span().1 as usize]).collect();
             for (c, at, n, bytes) in &want {
                 let start = copies[*c].0.span().0 as usize;

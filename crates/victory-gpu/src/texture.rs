@@ -1845,30 +1845,39 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
+    fingerprint_parts(at, len).0
+}
+
+/// [`fingerprint`], and the digests of its windows (start, middle, end; a memory of 48 KiB or less is the start's
+/// alone, the others 0), folded to 64 bits: for finding which part of a texture changed.
+pub(crate) fn fingerprint_parts(at: u64, len: u64) -> (u64, [u64; 3]) {
     const WINDOW: usize = 16 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let len = len as usize;
     let mut print = 0u128;
+    let mut parts = [0u64; 3];
     READ.with(|read| {
         let mut read = read.borrow_mut();
         read.resize(3 * WINDOW, 0);
-        let mut take = |from: usize, bytes: usize| {
+        let mut take = |k: usize, from: usize, bytes: usize| {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
-            print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
+            let one = digest(&read[..bytes]).0;
+            parts[k] = one as u64 ^ (one >> 64) as u64;
+            print = print.rotate_left(37) ^ one;
         };
         if len <= 3 * WINDOW {
-            take(0, len);
+            take(0, 0, len);
         } else {
-            take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
+            take(0, 0, WINDOW);
+            take(1, (len / 2) & !0xfff, WINDOW);
+            take(2, len - WINDOW, WINDOW);
         }
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+    (u64::from_le_bytes(first) | 1, parts)
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -2652,5 +2661,42 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::{fingerprint, fingerprint_parts};
+
+    /// The windows say which part of a texture's memory changed, and the fingerprint is the same number as before.
+    #[test]
+    fn the_windows_of_a_fingerprint_name_the_part_that_changed() {
+        let mut memory = vec![7u8; 200 << 10];
+        let (at, len) = (memory.as_ptr() as u64, memory.len() as u64);
+        let (print, before) = fingerprint_parts(at, len);
+        assert_eq!(print, fingerprint(at, len));
+        assert!(before.iter().all(|&part| part != 0));
+        let changed = |memory: &[u8]| {
+            let (print_now, now) = fingerprint_parts(memory.as_ptr() as u64, memory.len() as u64);
+            let mask = (0..3).filter(|&k| now[k] != before[k]).fold(0u8, |m, k| m | 1 << k);
+            (print_now != print, mask)
+        };
+        assert_eq!(changed(&memory), (false, 0));
+        memory[5] = 8;
+        assert_eq!(changed(&memory), (true, 1));
+        memory[5] = 7;
+        memory[(len as usize / 2) & !0xfff] = 8;
+        assert_eq!(changed(&memory), (true, 2));
+        memory[(len as usize / 2) & !0xfff] = 7;
+        memory[len as usize - 1] = 8;
+        assert_eq!(changed(&memory), (true, 4));
+        // A byte between the windows is not seen (the look is a sample).
+        memory[len as usize - 1] = 7;
+        memory[(len as usize / 4) & !0xfff] = 8;
+        assert_eq!(changed(&memory), (false, 0));
+        // 48 KiB or less is all start window.
+        let small = vec![1u8; 40 << 10];
+        let (_, parts) = fingerprint_parts(small.as_ptr() as u64, small.len() as u64);
+        assert!(parts[0] != 0 && parts[1] == 0 && parts[2] == 0);
     }
 }

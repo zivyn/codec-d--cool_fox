@@ -851,7 +851,11 @@ translation of shaders.
 | `VICTORY_READ_PROBE` | off | flag |  |  |  | Probe pages of buffers only shaders touch to see if the title CPU reads them. |
 | `VICTORY_READ_WATCH` | n/a | flag |  |  |  | Names a past run option in a comment. |
 | `VICTORY_REAL_OCCLUSION` | off | flag |  |  |  | Run occlusion queries on the host instead of faking them. |
+| `VICTORY_RECHECK_REPORT` | off | `all` |  |  |  | `all` logs every texture found changed after its upload at warn (the old log); unset warns only for late findings. |
 | `VICTORY_RECHECK_SOON` | on (=0 turns off) | flag |  |  |  | Recheck again in the next frame instead of after four. |
+| `VICTORY_TEX_WATCH` | off | `1`, `2` |  |  |  | (fix/texidx2, TEXIDX2) Textures picked by index whose title memory is written after their upload are told of at once: a slot found as it was at a look of the pass is armed (the journal is asked about its pages, view memory and all the views of its pages are guarded, private memory is read through the kernel), and a write through ANY view of the pages makes the slot due in that frame's pass, which uploads it again if its whole memory differs from the host copy's; the fingerprint looks stay as the backstop. `1` every texture, `2` guards view memory only for slots found changed late (the rest only where the kernel keeps written pages: no fault). At most 128 arms and 512 askings a pass; a slot found written again and again is parked 8 to 64 frames. Counts in the memory line (`VICTORY_TEX_WATCH=` line). Pilot rows of tasks/texidx2.md. |
+| `VICTORY_TEX_WATCH_PARK` | on (=0 turns off) | flag |  |  |  | With `VICTORY_TEX_WATCH`: `0` never parks a slot found written every frame (the worst case of faults, for the A/B). |
+| `VICTORY_TEX_RECHECK_LATE` | off | number |  |  |  | (fix/texidx2) A slot found changed by a late look (16 frames or more after its upload) keeps being looked at every that many frames while resident, after the schedule's last look; `1` is 120. Without it such a slot is never looked at after the fifth look. |
 | `VICTORY_RECORD` | off | path |  |  | diag | Folder where a frame of D3D12 work is recorded for replay. |
 | `VICTORY_RECORD_ALWAYS` | off | flag |  |  | diag | Record every trigger instead of one capture. |
 | `VICTORY_RECORD_AT` | n/a | text |  |  | diag | When to record: seconds or f<frame>; else a file trigger. |

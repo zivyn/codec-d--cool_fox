@@ -35,6 +35,7 @@ mod lean;
 mod private;
 pub(crate) mod preask;
 mod stripes;
+pub(crate) mod texblocks;
 
 pub use private::{Frozen, PrivateBacker, freeze_others, set_private_backer, title_memory_private, title_memory_unprivate};
 
@@ -68,6 +69,7 @@ impl Journal {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         // (A copy's note that it found nothing new in the page is void.)
         stamp(page);
+        texblocks::touched(page, false);
         // The copies that cover the page are told, in this same step (`VICTORY_PAGE_REFRESH`).
         crate::pagedrive::noted(page, now);
         let before = self.written.insert(page, now).unwrap_or(0);
@@ -1569,6 +1571,7 @@ pub(crate) fn quiet_since(start: usize, end: usize, tick: u64) -> bool {
 /// Clears `block`'s bit, noting that it was touched.
 fn unpublish(block: usize) {
     stamp(block);
+    texblocks::touched(block, true);
     PUBLISHED.clear(block);
 }
 

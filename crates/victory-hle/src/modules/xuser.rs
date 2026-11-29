@@ -6,10 +6,12 @@
 
 use std::ffi::{c_char, c_void};
 
+use super::census;
 use super::xasync::{self, AsyncBlock, ProviderData};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
 };
+use super::xnetworking::UNREACHABLE;
 
 /// The user provider.
 pub const PROVIDER: Guid = Guid {
@@ -117,6 +119,7 @@ static ADD: u8 = 0;
 
 /// Any options add the one user, silently.
 extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
+    census::note("user", "add");
     tracing::info!(options, "XUserAddAsync: the offline local user");
     xasync::XAsyncBegin(
         block,
@@ -166,6 +169,7 @@ extern "system" fn get_gamertag(
     used: *mut usize,
 ) -> HRESULT {
     const MODERN_SUFFIX: u32 = 2;
+    census::note("user", "gamertag");
     let text = match component {
         MODERN_SUFFIX => "",
         _ => GAMERTAG,
@@ -177,10 +181,11 @@ extern "system" fn check_privilege(
     _: This,
     _: Handle,
     _options: u32,
-    _privilege: u32,
+    privilege: u32,
     has: *mut bool,
     reason: *mut u32,
 ) -> HRESULT {
+    census::note("user", &format!("check privilege {privilege}"));
     if !reason.is_null() {
         // SAFETY: checked non-null.
         unsafe { reason.write(0) };
@@ -227,6 +232,7 @@ extern "system" fn token_async(
     _body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    census::note("user", "token and signature");
     tracing::info!(
         url = text(url).unwrap_or_default(),
         "token and signature: offline"
@@ -245,6 +251,59 @@ extern "system" fn token_result(
     used: *mut usize,
 ) -> HRESULT {
     xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used)
+}
+
+/// How many users the console can have signed in at once (8, as the
+/// Xbox One and Series family allows).
+const MAX_USERS: u32 = 8;
+
+extern "system" fn max_users(_: This, out: *mut u32) -> HRESULT {
+    census::note("user", "maximum users");
+    put(out, MAX_USERS)
+}
+
+static PICTURE: u8 = 0;
+
+/// Pictures come from the service: nothing to show offline, and the title
+/// keeps its default avatar.
+extern "system" fn gamer_picture_async(
+    _: This,
+    _: Handle,
+    _size: u32,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    census::note("user", "gamer picture");
+    xasync::finished(block, (&raw const PICTURE).cast(), UNREACHABLE)
+}
+extern "system" fn gamer_picture_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
+    xasync::XAsyncGetResultSize(block, out)
+}
+extern "system" fn gamer_picture_result(
+    _: This,
+    block: *mut AsyncBlock,
+    size: usize,
+    buffer: *mut c_void,
+    used: *mut usize,
+) -> HRESULT {
+    xasync::XAsyncGetResult(block, (&raw const PICTURE).cast(), size, buffer, used)
+}
+
+static ISSUE: u8 = 0;
+
+/// An account issue (sign-in, terms, family settings) is the service's to
+/// raise: none is ever pending, so resolving it is done at once.
+extern "system" fn resolve_issue_async(
+    _: This,
+    _: Handle,
+    _url: *const c_char,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    census::note("user", "resolve issue");
+    xasync::finished(block, (&raw const ISSUE).cast(), S_OK)
+}
+extern "system" fn resolve_issue_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(block, (&raw const ISSUE).cast(), 0, none, none.cast())
 }
 
 /// The user never changes and no device is ever associated, so these
@@ -267,8 +326,8 @@ extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Hand
     USER_NOT_FOUND
 }
 
-// Unset slots (no title seen calls them): maximum users, gamer pictures,
-// the UTF-16 token calls, issue resolution.
+// Unset slots (no title seen calls them): the UTF-16 token calls and the
+// UTF-16 issue resolution.
 static VTABLE: Methods<35> = Methods([
     missing::<0> as *const (),             // 0x00 QueryInterface
     add_ref as *const (),                  // 0x08 AddRef
@@ -276,7 +335,7 @@ static VTABLE: Methods<35> = Methods([
     duplicate as *const (),                // 0x18
     close as *const (),                    // 0x20
     compare as *const (),                  // 0x28
-    missing::<6> as *const (),             // 0x30 maximum users
+    max_users as *const (),                // 0x30
     add_async as *const (),                // 0x38
     add_result as *const (),               // 0x40
     get_local_id as *const (),             // 0x48
@@ -286,9 +345,9 @@ static VTABLE: Methods<35> = Methods([
     get_is_guest as *const (),             // 0x68
     get_state as *const (),                // 0x70
     get_gamertag as *const (),             // 0x78 older gamertag slot
-    missing::<16> as *const (),            // 0x80 gamer picture: begin
-    missing::<17> as *const (),            // 0x88 result size
-    missing::<18> as *const (),            // 0x90 result
+    gamer_picture_async as *const (),      // 0x80
+    gamer_picture_size as *const (),       // 0x88
+    gamer_picture_result as *const (),     // 0x90
     get_age_group as *const (),            // 0x98
     check_privilege as *const (),          // 0xa0
     resolve_privilege_async as *const (),  // 0xa8 with UI
@@ -299,8 +358,8 @@ static VTABLE: Methods<35> = Methods([
     missing::<26> as *const (),            // 0xd0 the same, UTF-16: begin
     missing::<27> as *const (),            // 0xd8 result size
     missing::<28> as *const (),            // 0xe0 result
-    missing::<29> as *const (),            // 0xe8 resolve issue with UI: begin
-    missing::<30> as *const (),            // 0xf0 result
+    resolve_issue_async as *const (),      // 0xe8 resolve issue with UI
+    resolve_issue_result as *const (),     // 0xf0
     missing::<31> as *const (),            // 0xf8 the same, UTF-16: begin
     missing::<32> as *const (),            // 0x100 result
     register as *const (),                 // 0x108 change event
@@ -421,5 +480,65 @@ mod tests {
             xasync::XAsyncGetStatus(&mut block, true),
             FAILED_TO_GET_TOKEN
         );
+    }
+
+    fn block() -> AsyncBlock {
+        AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }
+    }
+
+    #[test]
+    fn the_console_has_eight_user_slots() {
+        type Max = extern "system" fn(This, *mut u32) -> HRESULT;
+        let mut max = 0;
+        assert_eq!(slot::<Max>(&OBJECT, 0x30)(&OBJECT, &mut max), S_OK);
+        assert_eq!(max, 8);
+        assert!(slot::<Max>(&OBJECT, 0x30)(&OBJECT, std::ptr::null_mut()) < 0);
+    }
+
+    /// No picture offline: the call completes with an error (it does not
+    /// stay "not implemented" and leave a waiting title without a completion).
+    #[test]
+    fn the_gamer_picture_is_unreachable_offline() {
+        type Begin = extern "system" fn(This, Handle, u32, *mut AsyncBlock) -> HRESULT;
+        type Size = extern "system" fn(This, *mut AsyncBlock, *mut usize) -> HRESULT;
+        type ResultFn =
+            extern "system" fn(This, *mut AsyncBlock, usize, *mut c_void, *mut usize) -> HRESULT;
+        let this: This = &OBJECT;
+        let mut b = block();
+        assert_eq!(
+            slot::<Begin>(&OBJECT, 0x80)(this, std::ptr::null(), 2, &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), UNREACHABLE);
+        let mut size = 9;
+        assert_eq!(
+            slot::<Size>(&OBJECT, 0x88)(this, &mut b, &mut size),
+            UNREACHABLE
+        );
+        assert_eq!(size, 9);
+        let mut used = 9;
+        let hr = slot::<ResultFn>(&OBJECT, 0x90)(this, &mut b, 0, std::ptr::null_mut(), &mut used);
+        assert_eq!(hr, UNREACHABLE);
+    }
+
+    /// There is never an account issue to resolve.
+    #[test]
+    fn an_account_issue_resolves_at_once() {
+        type Begin = extern "system" fn(This, Handle, *const c_char, *mut AsyncBlock) -> HRESULT;
+        type Done = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
+        let this: This = &OBJECT;
+        let mut b = block();
+        let begin = slot::<Begin>(&OBJECT, 0xe8);
+        assert_eq!(
+            begin(this, std::ptr::null(), c"https://x".as_ptr(), &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+        assert_eq!(slot::<Done>(&OBJECT, 0xf0)(this, &mut b), S_OK);
     }
 }

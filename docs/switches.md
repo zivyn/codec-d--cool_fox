@@ -831,6 +831,7 @@ translation of shaders.
 | `VICTORY_SCRATCH_POOL` | on (=0 turns off) | flag |  |  |  | Keeps scratch chunks in a shared pool instead of per list (4 MiB chunks). |
 | `VICTORY_SCRATCH_SPARE_MB` | 1024 on a PC of more than 32 GiB (when keep_freed), else 128; lean 128 | number |  |  |  | Megabytes of scratch chunks kept while no list holds them. |
 | `VICTORY_SCREEN_WAIT_MS` | 10000 | number |  |  |  | Longest wait in ms for screen-size compute passes to compile before they are skipped. |
+| `VICTORY_SCREENSHOT_KEY` | on (=0 turns off) | flag |  |  |  | (feat/svc1) F12, with a window of ours in front, saves the frame being presented as a PNG in the `screenshots` folder beside the title's storage (the data directory, never C:); the console's capture call (`XAppCaptureTakeScreenshot`) saves into the same folder. Works in every build. |
 | `VICTORY_SECTION_WINDOW` | on (=0 turns off) | flag |  |  |  | Writes through a long-lived mapped window of a section instead of a new view per write. |
 | `VICTORY_SEND_BAR` | off | flag |  |  |  | Keeps send memory in the card's memory, written by the CPU across the bus. |
 | `VICTORY_SECTION_MB` | off | number |  |  |  | Makes the physical pages the title asks for (one request of ~6.1 GiB) in sections of at most this many MiB each (2 is the tested value), so that a map or unmap of a page waits for the lock of a small section and not of one with hundreds of thousands of views. Read once; compared between processes, not live. Port of CLHelper's VIctory-NVIDIA #44. |
@@ -849,6 +850,7 @@ translation of shaders.
 | `VICTORY_SHADER_SWITCHES` | n/a | list |  |  |  | Compile-time list of the VICTORY_ names found in translator source, set by build.rs. |
 | `VICTORY_SHOW_AFTER` | on (=0 turns off) | flag |  |  |  | Shows a stand-in texture until the submission with its upload has finished. |
 | `VICTORY_SKIP_BVH_SKINNING` | off | path |  |  |  | Leaves out skinning dispatches listed in a hash file (=1 beside the exe, =@path elsewhere). |
+| `VICTORY_SKIP_BINK` | off (`1` skips the movies that play once, `all` those that loop too) | text |  |  |  | (ext/victory-nvidia, by C-GDev and CuteBooty) The title's own Bink DLL still opens each movie, but a skipped movie is put on its last frame before its first is shown, so the title's own end-of-movie check ends it at once (logos, intros; looping menu backgrounds stay dark with `all`). Unset: no import is rebound. |
 | `VICTORY_SKIP_CPU_CHECK` | off | flag |  |  |  | Bypasses the start-up check that the CPU supports AVX2. |
 | `VICTORY_SKIP_PIPELINES` | off | list |  |  | diag | Skips draws and dispatches of pipelines using the listed 16-digit shader hashes. |
 | `VICTORY_SLOT_CHECK` | off | flag |  |  | diag | Starts a thread that walks the view heap and reports slots left stale. |

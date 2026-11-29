@@ -6,6 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
+use super::census;
 use super::xasync::{self, AsyncBlock};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, add_ref, missing, put, text, token,
@@ -140,6 +141,7 @@ extern "system" fn verify_certificate(
 }
 
 extern "system" fn connectivity_hint(_: This, out: *mut ConnectivityHint) -> HRESULT {
+    census::note("network", "connectivity hint");
     put(out, OFFLINE)
 }
 

@@ -331,6 +331,40 @@ pub(crate) fn log(used: u64) {
         biggest.join("; "),
         rest / MB,
     );
+    // The textures that show a lower mip than the title holds because the card had no room, now (the counters of
+    // the tiles line only grow): the quality price of a line of the texture room that is too low (VRAM3).
+    let tail = crate::tiles::tail_now();
+    tracing::info!(
+        "vram census, textures on the tail: of {} textures made level by level, {} are short (a held level has no tiles,          they lack {} MB of tiles), {} show a mip below level 0, {} show no level yet",
+        tail[0],
+        tail[1],
+        tail[4] / MB,
+        tail[2],
+        tail[3],
+    );
+    if targets_on() {
+        let t = crate::resource::target_overlay_census();
+        tracing::info!(
+            "vram census, targets (VICTORY_VRAM_TARGETS=1): {} host copies of render targets, depth and unordered access              textures with memory of their own ({} MB); {} of them ({} MB) lie in title memory that another one's does, one              allocation for each such cluster would give back {} MB; not asked for in 10 s: {} ({} MB), 30 s: {} ({} MB), 60 s: {} ({} MB)",
+            t.count,
+            t.bytes / MB,
+            t.overlapping,
+            t.overlap_bytes / MB,
+            t.shareable_bytes / MB,
+            t.idle[0].0,
+            t.idle[0].1 / MB,
+            t.idle[1].0,
+            t.idle[1].1 / MB,
+            t.idle[2].0,
+            t.idle[2].1 / MB,
+        );
+    }
+}
+
+/// `VICTORY_VRAM_TARGETS=1`: the census also walks the targets (a few milliseconds every five seconds).
+fn targets_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_TARGETS").is_ok_and(|v| v.trim() == "1"))
 }
 
 #[cfg(test)]

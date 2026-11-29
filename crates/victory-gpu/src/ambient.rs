@@ -277,6 +277,15 @@ fn gain() -> f32 {
     crate::ab::live_value!("VICTORY_AMBIENT_GAIN", f32, parse_gain)
 }
 
+/// Says the gain the stand-in works with, when it begins and each time it changes (the A/B flips it): a run's log then
+/// shows that `VICTORY_AMBIENT_GAIN` took effect, in either mode, whatever the pictures say (EXPO4).
+fn note_gain(times: f32) {
+    static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LAST.swap(times.to_bits(), std::sync::atomic::Ordering::Relaxed) != times.to_bits() {
+        tracing::info!(gain = times, "ambient stand-in: the light it puts in is multiplied by the gain (VICTORY_AMBIENT_GAIN)");
+    }
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -602,6 +611,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
         Set::Constant(level) => (0.0, level, 0.0),
     };
     let times = gain();
+    note_gain(times);
     let (level, constant, base) = (level * times, constant * times, base * times);
     if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
         return Err("the light of the frame before is not kept yet (no program that keeps it ran)");

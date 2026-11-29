@@ -22,6 +22,8 @@ mod background;
 #[cfg(windows)]
 mod lux;
 #[cfg(windows)]
+mod exposure;
+#[cfg(windows)]
 mod bufscan;
 mod asked;
 mod changes;

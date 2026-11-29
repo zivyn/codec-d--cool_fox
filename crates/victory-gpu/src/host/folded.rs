@@ -117,6 +117,22 @@ pub(super) fn put_first<T>(lists: &mut Vec<T>, firsts: &mut [usize], item: T) {
     firsts.iter_mut().for_each(|first| *first += 1);
 }
 
+/// [`put_first`] with what the laps (`VICTORY_CARD_SPANS=2`) keep for each list, one entry a list: `lap_lists` stamps nothing
+/// if `kinds`, `labels` and `lists` are not the same length.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(super) fn put_first_lapped<T>(
+    lists: &mut Vec<T>,
+    firsts: &mut [usize],
+    kinds: &mut Vec<u8>,
+    labels: &mut Vec<u32>,
+    item: T,
+    kind: u8,
+) {
+    put_first(lists, firsts, item);
+    kinds.insert(0, kind);
+    labels.insert(0, 0);
+}
+
 impl HostList {
     /// [`HostList::prelude`], for the list at place `at` of a submission whose preludes are folded.
     pub(super) fn prelude_folding(
@@ -437,5 +453,21 @@ mod tests {
         // The call that holds run 0 is the folded list and run 0 (and what comes before the cut at run 1); the next is the rest.
         assert_eq!(&lists[..firsts[1]], &["ahead", "a0", "a1"]);
         assert_eq!(&lists[firsts[1]..], &["b0", "c0", "c1"]);
+    }
+
+    /// The kinds and labels of the laps stay one for each list when the folded list goes first (they were not: `lap_lists`
+    /// found them different from the lists and stamped nothing with `VICTORY_PRELUDE_FOLD` and `VICTORY_CARD_SPANS=2`).
+    #[test]
+    fn the_folded_list_has_a_kind_and_a_label_like_every_list() {
+        let mut lists = vec!["a0", "b0", "b1"];
+        let mut firsts = vec![0, 1];
+        let mut kinds = vec![1u8, 2, 2];
+        let mut labels = vec![7u32, 8, 9];
+        put_first_lapped(&mut lists, &mut firsts, &mut kinds, &mut labels, "ahead", 5);
+        // (The guard of `Host::lap_lists`.)
+        assert!(kinds.len() == lists.len() && labels.len() == lists.len());
+        assert_eq!(kinds, [5, 1, 2, 2]);
+        assert_eq!(labels, [0, 7, 8, 9]);
+        assert_eq!(firsts, [1, 2]);
     }
 }

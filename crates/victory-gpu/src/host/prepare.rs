@@ -808,9 +808,10 @@ impl Host {
         {
             match runs[donor].fold_record(fold.ahead()) {
                 Some(ahead) => {
-                    folded::put_first(&mut lists, &mut firsts, Some(ahead));
                     #[cfg(feature = "diagnostics")]
-                    kinds.insert(0, spans::lap::PRELUDE);
+                    folded::put_first_lapped(&mut lists, &mut firsts, &mut kinds, &mut labels, Some(ahead), spans::lap::PRELUDE);
+                    #[cfg(not(feature = "diagnostics"))]
+                    folded::put_first(&mut lists, &mut firsts, Some(ahead));
                 }
                 None => fail(format_args!("no host list for the folded state preludes")),
             }

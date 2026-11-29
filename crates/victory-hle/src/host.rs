@@ -103,6 +103,15 @@ impl HostPolicy {
                 return Some(ours);
             }
         }
+        // And the calls that say how many processors there are and where a thread runs, when those are to be said
+        // (`VICTORY_TITLE_STATS`) or answered another way (`VICTORY_TITLE_AFFINITY`).
+        #[cfg(windows)]
+        if let ImportSymbol::Name { name, .. } = symbol {
+            let ours = victory_gpu::titlecpu::import(name, address);
+            if ours != address {
+                return Some(ours);
+            }
+        }
         Some(address)
     }
 }

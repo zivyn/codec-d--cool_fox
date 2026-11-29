@@ -20,6 +20,7 @@
 //! | 3 | 2 + the title's critical threads (`VICTORY_PLACE_TITLE`, 2) each get one core's first logical processor; the sibling stays open to the rest, at the lower priority |
 //! | 4 | 2 + the title's critical threads each get a whole core, the sibling reserved: the rest runs on what is left (6 logical processors of 12 at two critical threads) |
 //! | 5 | 3 + the helpers the lane waits for run at the normal priority and not above it |
+//! | 6 | 3 + the threads of ours that do memory-bound or heavy work (the helpers, the list translators, the pipeline pool) are kept off the processors that share a core with a critical title thread: its sibling is left to the title's own other threads and to the light ones (`keep_off`) |
 //!
 //! The title's critical threads are found by how much processor time they ran (a moving average over ticks, so one
 //! busy second does not move them), and a thread keeps its place until another is clearly busier (1.5 times) or it falls
@@ -111,7 +112,7 @@ pub(crate) fn parse_cores(buf: &[u8]) -> Vec<PhysCore> {
 }
 
 /// The system's cores (none when the call is not there or fails).
-fn os_cores() -> Vec<PhysCore> {
+pub(crate) fn os_cores() -> Vec<PhysCore> {
     use windows_sys::Win32::System::SystemInformation::GetLogicalProcessorInformationEx;
     let mut bytes = 0u32;
     // SAFETY: a size query (the call fails with the size it needs).
@@ -298,6 +299,17 @@ pub(crate) fn layout(
     })
 }
 
+/// The processors the heavy threads of ours keep to in mode 6: `rest` without `siblings` (the other logical processors of
+/// the cores the critical title threads have). `None` when there are no siblings to keep off, or the heavy threads would be
+/// left with fewer than [`LEAST_REST`] processors (they would starve: better the sibling shared than a thread without room).
+pub(crate) fn keep_off(rest: &[u32], siblings: &[u32]) -> Option<Vec<u32>> {
+    if siblings.is_empty() {
+        return None;
+    }
+    let kept: Vec<u32> = rest.iter().copied().filter(|id| !siblings.contains(id)).collect();
+    (kept.len() >= LEAST_REST && kept.len() < rest.len()).then_some(kept)
+}
+
 /// The title's critical threads for the next tick: those of `prev` that are still among the `2 k` busiest and above
 /// `floor` (cores), then the busiest others up to `k`; and a thread more than 1.5 times busier than the weakest member
 /// takes its place. `load` is the moving average of each thread's cores.
@@ -397,7 +409,7 @@ pub(crate) fn class_of(group: &str, kind: Kind) -> Class {
 
 /// `VICTORY_PLACE`'s value: a whole number, 0 when it is not one.
 pub(crate) fn parse_mode(text: Option<&str>) -> u32 {
-    text.and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(5)
+    text.and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(6)
 }
 
 /// The mode now (the A/B may flip it).
@@ -558,7 +570,7 @@ pub(crate) fn busy_between(before: &[(u64, u64)], now: &[(u64, u64)]) -> Vec<f64
 // The system calls.
 
 /// `(idle, kernel + user)` of each logical processor since the boot, 100 ns (`SystemProcessorPerformanceInformation`).
-fn cpu_times() -> Option<Vec<(u64, u64)>> {
+pub(crate) fn cpu_times() -> Option<Vec<(u64, u64)>> {
     const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
     const RECORD: usize = 48;
     let call = switches::query()?;
@@ -651,6 +663,63 @@ impl Drop for Opened {
         // SAFETY: opened in `new`.
         unsafe { CloseHandle(self.0) };
     }
+}
+
+/// What a thread's scheduling is at this moment: its priority and base priority, its affinity mask and its ideal processor
+/// (`None`: the thread is gone or says nothing). For the lines that say what the title does with its threads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Attrs {
+    pub priority: i32,
+    pub base: i32,
+    pub affinity: usize,
+    pub ideal: Option<u8>,
+}
+
+/// `THREAD_BASIC_INFORMATION` (ntddk).
+#[repr(C)]
+struct BasicInfo {
+    exit_status: i32,
+    teb: *const usize,
+    client_id: [usize; 2],
+    affinity: usize,
+    priority: i32,
+    base_priority: i32,
+}
+
+pub(crate) fn thread_attrs(tid: u32) -> Option<Attrs> {
+    // SAFETY: a thread of this process, opened for reading.
+    let handle = unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, tid) };
+    if handle.is_null() {
+        return None;
+    }
+    let t = Opened(handle);
+    let mut info = BasicInfo {
+        exit_status: 0,
+        teb: std::ptr::null(),
+        client_id: [0; 2],
+        affinity: 0,
+        priority: 0,
+        base_priority: 0,
+    };
+    // SAFETY: a thread handle of ours; the call writes one structure of the size given.
+    let status = unsafe {
+        windows_sys::Wdk::System::Threading::NtQueryInformationThread(
+            t.0,
+            0,
+            (&raw mut info).cast(),
+            size_of::<BasicInfo>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    Some(Attrs {
+        priority: t.priority(),
+        base: info.base_priority,
+        affinity: info.affinity,
+        ideal: t.ideal(),
+    })
 }
 
 fn set_process_default(ids: &[u32]) -> bool {
@@ -840,7 +909,7 @@ impl Placer {
             .iter()
             .filter(|r| class_of(&r.group, r.kind) == Class::Helper)
         {
-            let lower = mode >= 5 && !relief;
+            let lower = mode == 5 && !relief;
             if lower && !self.lowered.contains_key(&r.tid) {
                 if let Some(t) = Opened::new(r.tid) {
                     let was = t.priority();
@@ -897,7 +966,34 @@ impl Placer {
                 tracing::warn!(error = %std::io::Error::last_os_error(), "placement: the default sets of the process could not be set");
             }
         }
+        // Mode 6: the heavy threads of ours stay off the siblings of the critical threads' processors.
+        let heavy: Option<Vec<u32>> = if mode >= 6 && !relief {
+            let siblings: Vec<u32> = plan
+                .crit
+                .iter()
+                .flat_map(|(core, sets)| {
+                    self.topo
+                        .iter()
+                        .find(|t| t.index == *core)
+                        .into_iter()
+                        .flat_map(|t| t.ids())
+                        .filter(|id| !sets.contains(id))
+                        .collect::<Vec<u32>>()
+                })
+                .collect();
+            plan.rest.as_ref().and_then(|rest| keep_off(rest, &siblings))
+        } else {
+            None
+        };
         let mut wanted: HashMap<u32, &[u32]> = HashMap::new();
+        if let Some(h) = &heavy {
+            for r in rows
+                .iter()
+                .filter(|r| matches!(class_of(&r.group, r.kind), Class::Helper | Class::Lists | Class::Pipelines))
+            {
+                wanted.insert(r.tid, h.as_slice());
+            }
+        }
         if let Some(r) = lane
             && !plan.lane.1.is_empty()
         {
@@ -1390,13 +1486,45 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_is_a_whole_number_up_to_five() {
+    fn the_mode_is_a_whole_number_up_to_six() {
         assert_eq!(parse_mode(None), 0);
         assert_eq!(parse_mode(Some("3")), 3);
         assert_eq!(parse_mode(Some(" 4 ")), 4);
-        assert_eq!(parse_mode(Some("9")), 5);
+        assert_eq!(parse_mode(Some("6")), 6);
+        assert_eq!(parse_mode(Some("9")), 6);
         assert_eq!(parse_mode(Some("lane")), 0);
         assert_eq!(parse_mode(Some("")), 0);
+    }
+
+    /// Mode 6 takes the siblings of the critical threads' processors away from the heavy threads, and only when they keep
+    /// enough room.
+    #[test]
+    fn the_heavy_threads_keep_off_the_siblings_and_keep_room() {
+        let t = topo6();
+        let plan = layout(&t, 6, 2, Some(5), &[]).expect("a plan");
+        let siblings: Vec<u32> = plan
+            .crit
+            .iter()
+            .flat_map(|(core, sets)| {
+                t.iter()
+                    .find(|c| c.index == *core)
+                    .unwrap()
+                    .ids()
+                    .into_iter()
+                    .filter(|id| !sets.contains(id))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(siblings.len(), 2, "one sibling for each critical thread");
+        let rest = plan.rest.clone().unwrap();
+        let heavy = keep_off(&rest, &siblings).expect("room is left");
+        assert_eq!(heavy.len(), rest.len() - 2);
+        assert!(heavy.iter().all(|id| !siblings.contains(id) && rest.contains(id)));
+        // No siblings (a machine without SMT): nothing to keep off.
+        assert_eq!(keep_off(&rest, &[]), None);
+        // Too little room left: the sibling is shared rather than a thread starved.
+        assert_eq!(keep_off(&[1, 2, 3, 4], &[4]), None);
+        assert_eq!(keep_off(&[1, 2, 3, 4, 5], &[5]).unwrap(), vec![1, 2, 3, 4]);
     }
 
     #[test]

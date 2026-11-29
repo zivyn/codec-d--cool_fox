@@ -198,6 +198,7 @@ switch is read.
 | `VICTORY_FOLD_VIEWS` | off | yes | Folds view heap indexing into raw user data in draws and shaders. |
 | `VICTORY_FUSE_RUNS` (needs `VICTORY_FUSE_DISPATCH=1` at translation) | off | yes | The dispatches of one program that follow one another are one table and one dispatch (integ/validation-26). |
 | `VICTORY_GPU_RO_SKIP` | off | yes | Pages the title asked for GPU-read-only are left out of the ranges shaders are declared to write (integ/validation-26). |
+| `VICTORY_GUARD_HOT` | off | no | Milliseconds a block that a write fault opened in each of the last 3 frames stays open (counted written at each asking), instead of the 3 ms of `VICTORY_GUARD_REST`: fewer write faults of the title's threads, more compare reads. |
 | `VICTORY_GUARD_REST` | on, 3000 (=0 turns off) | no | Microseconds guard takers rest; value must be above 1. |
 | `VICTORY_GUARD_SHARDS` | 0 (one lock) | yes | Number of stripes the write guards are divided in, at most STRIPES. |
 | `VICTORY_HEAPS_EARLY` | off | yes | Asks for a descriptor round ahead of a submission's preparing. |
@@ -242,7 +243,7 @@ switch is read.
 | `VICTORY_PIPELINE_PRIORITY` | on (=0 turns off) | yes | Pipelines the title waits on or touches go first in the queue. |
 | `VICTORY_PIPELINE_RAM_FREE_MB` | 1536 (0: no limit) | no | The free physical memory below which an extra pipeline worker or a ray-tracing resolve starts no new compile. |
 | `VICTORY_PIPELINE_WAIT_ADAPT` | off | yes | Let the per-frame pipeline wait budget follow how the waits end. |
-| `VICTORY_PLACE` | off | yes | Where threads run and at what priority: 1 the lists one level below and the lane highest, 2 the lane alone on a core, 3 the title's two busiest threads each on a core (CPU sets, soft), 4 those cores whole, 5 3 plus the helpers at normal. |
+| `VICTORY_PLACE` | off | yes | Where threads run and at what priority: 1 the lists one level below and the lane highest, 2 the lane alone on a core, 3 the title's two busiest threads each on a core (CPU sets, soft), 4 those cores whole, 5 3 plus the helpers at normal, 6 3 plus our heavy threads (helpers, lists, pipeline pool) kept off the siblings of the critical threads' processors. |
 | `VICTORY_PLACE_DIAG` | on (=0 turns off) | no | The line every 10 s of where the busiest threads run (diagnostics build). |
 | `VICTORY_PLACE_EVERY_MS` | 2000 | no | Milliseconds between the placer's looks (250 to 60000), read once. |
 | `VICTORY_PLACE_TITLE` | 2 | no | How many of the title's threads are critical for `VICTORY_PLACE` 3 and up (0 to 4), read once. |
@@ -512,6 +513,7 @@ translation of shaders.
 | `VICTORY_GUARD_ASK` | off | flag |  |  |  | =1 asks the guard sets every time instead of remembering. |
 | `VICTORY_GUARD_CHUNK` | 0 (off) | number |  |  |  | Blocks per call while a guard lock is held; 0 means one call. |
 | `VICTORY_GUARD_HOLES` | on (=0 turns off) | flag |  |  |  | Guard range walk looks past holes instead of the first address only. |
+| `VICTORY_GUARD_HOT` | off | number |  | live |  | Milliseconds a block that a write fault opened in each of the last 3 frames stays open (counted written at each asking), instead of the 3 ms of `VICTORY_GUARD_REST` (0 to 2000). |
 | `VICTORY_GUARD_REST` | on, 3000 (=0 turns off) | number |  | live |  | Microseconds guard takers rest; value must be above 1. |
 | `VICTORY_GUARD_SHARDS` | 0 (one lock) | number |  | live |  | Number of stripes the write guards are divided in, at most STRIPES. |
 | `VICTORY_HALF_EXIT` | on (=0 turns off) | flag | yes |  |  | Exchanging host waves clear their exchange dword when leaving a loop. |
@@ -694,7 +696,7 @@ translation of shaders.
 | `VICTORY_PIPELINE_WAIT_SHARED` | on (=0 turns off) | flag |  |  |  | Count the pipeline wait budget over all threads together. |
 | `VICTORY_PIPELINE_WIDE` | off | flag |  |  |  | Add extra pipeline workers while a world pass waits for its compute pipeline. |
 | `VICTORY_PIPELINE_WORKERS` | on, 2/3 of logical CPUs | number |  |  |  | Number of threads making host pipelines; clamp 1..64. |
-| `VICTORY_PLACE` | off | number |  | live |  | Where threads run and at what priority: 1 the lists one level below and the lane highest, 2 the lane alone on a core, 3 the title's two busiest threads each on a core (CPU sets, soft), 4 those cores whole, 5 3 plus the helpers at normal. |
+| `VICTORY_PLACE` | off | number |  | live |  | Where threads run and at what priority: 1 the lists one level below and the lane highest, 2 the lane alone on a core, 3 the title's two busiest threads each on a core (CPU sets, soft), 4 those cores whole, 5 3 plus the helpers at normal, 6 3 plus our heavy threads (helpers, lists, pipeline pool) kept off the siblings of the critical threads' processors. |
 | `VICTORY_PLACE_DIAG` | on (=0 turns off) | flag |  |  | diag | The line every 10 s of where the busiest threads run. |
 | `VICTORY_PLACE_EVERY_MS` | 2000 | number |  |  |  | Milliseconds between the placer's looks (250 to 60000), read once. |
 | `VICTORY_PLACE_TITLE` | 2 | number |  |  |  | How many of the title's threads are critical for `VICTORY_PLACE` 3 and up (0 to 4), read once. |
@@ -882,8 +884,11 @@ translation of shaders.
 | `VICTORY_TIMELINE` | off (unset) | path |  |  | diag | Writes a timeline of a few frames to a file, optionally with start times and frame count. |
 | `VICTORY_TIMELINE_AT` | 60 | number |  |  | diag | Seconds after which the timeline recording starts at the next present. |
 | `VICTORY_TIMELINE_FRAMES` | 3 | number |  |  | diag | Number of frames the timeline records. |
+| `VICTORY_TITLE_AFFINITY` | off (`pass`) | text |  |  |  | Answers the title's calls that pin its threads (`SetThreadAffinityMask`, `SetThreadIdealProcessor(Ex)`, `SetThreadGroupAffinity`): `free` does not pin, `spread` maps the console's cores 0-7 onto the host's cores before any core's second processor. Read once; two processes for an A/B. |
 | `VICTORY_TITLE_POOLS` | off | text |  |  |  | Patches the title's start-up so its memory pools are sized as on the bigger console (series-x). |
 | `VICTORY_TITLE_PRIORITIES` | on (=0 turns off) | flag |  |  |  | Remaps the title's thread priorities; =0 passes them through as the title sets them. |
+| `VICTORY_TITLE_STATS` | off | text |  |  |  | `1`, or a path (which also writes `<path>.frames.csv` and `<path>.threads.csv`): where the title's own frame goes (the present thread's run, waits in its imports and the rest; every title thread's run, waits, ready share, wake processors and sibling load; page faults; runnable threads; hypervisor and large-page facts; what the title does with its threads' affinity and priority). Binds wrappers to the title's wait and processor imports. |
+| `VICTORY_TITLE_STATS_HZ` | 20 (1 to 200) | number |  |  |  | How often the table of threads is looked at for `VICTORY_TITLE_STATS`' ready shares. |
 | `VICTORY_TITLE_TAIL` | on (=0 turns off) | flag |  |  |  | Descriptor slots past the table read the title's tail data instead of what a table put there. |
 | `VICTORY_TRAIL` | on (=0 turns off) | flag |  |  |  | Keeps and reports a trail of recent events; =0 keeps and says nothing. |
 | `VICTORY_TRANSLATE_ONLY` | n/a (all containers) | list |  |  | diag | Tool parameter: comma list of hash prefixes, translates only those shader containers. |

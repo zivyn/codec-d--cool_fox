@@ -1900,6 +1900,69 @@ fn rest() -> std::time::Duration {
 thread_local! {
     /// [`rest`], for what this thread asks.
     static REST_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// [`hot_rest`], for what this thread asks.
+    static HOT_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// How long a block the title writes in every frame is left open (`VICTORY_GUARD_HOT=<milliseconds>`, 0 and off unless
+/// given; live in the A/B).
+///
+/// TITLE1. The title takes some 320 write faults a frame, and they are nearly the same blocks every frame: it writes its
+/// constants and list records in arrays, each block once a frame. Each fault costs a change of protection (24 us), the
+/// exception's round trip, and for most of them a wait for a stripe (207-280 us) that is a sleep of a title thread, in which
+/// the thread that waits is not running game code; and every change of protection of a page of this process sends the
+/// processors that run its threads a TLB shootdown. [`rest`] leaves a block open for 3 ms after a fault so that the
+/// askings that come in a burst do not guard it again at once; a block that was opened by a fault in each of the last
+/// [`HOT_STREAK`] frames rests for this long instead, a frame or two, and then the title's writes to it in the following
+/// frames do not fault. What it costs: the block counts as written at every asking in that time (a copy of its 64 KiB is
+/// compared with what the card has, a read of memory that was written in the frame anyway), and it is guarded again at the
+/// first asking after the time is up, so nothing is missed.
+fn hot_rest() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        HOT_IN_TEST.get()
+    }
+    #[cfg(not(test))]
+    {
+        let ms = crate::ab::live_value!("VICTORY_GUARD_HOT", u64, |v| {
+            v.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0).min(2000)
+        });
+        std::time::Duration::from_millis(ms)
+    }
+}
+
+/// Frames in a row that a fault opened a block before it counts as hot.
+const HOT_STREAK: u32 = 3;
+const HOT_FRAME_MASK: u32 = 0x00FF_FFFF;
+
+/// Per block (a slot is its number modulo [`OPENED_SLOTS`]): the frame a fault last opened it, plus one, in the upper 24
+/// bits, and in how many frames in a row, in the lower 8.
+static HOTRUN: [std::sync::atomic::AtomicU32; OPENED_SLOTS] = [const { std::sync::atomic::AtomicU32::new(0) }; OPENED_SLOTS];
+
+/// The entry of a block after a fault opened it in `frame`, given what it was.
+fn hot_after(old: u32, frame: u64) -> u32 {
+    let f = frame.wrapping_add(1) as u32 & HOT_FRAME_MASK;
+    let (was, streak) = (old >> 8, old & 0xFF);
+    let streak = if old == 0 {
+        1
+    } else if f == was {
+        streak.max(1)
+    } else if f == (was + 1) & HOT_FRAME_MASK {
+        (streak + 1).min(0xFF)
+    } else {
+        1
+    };
+    f << 8 | streak
+}
+
+/// Whether an entry says the block was opened by a fault in each of the last [`HOT_STREAK`] frames, the last one `frame` or
+/// the frame before.
+fn hot_in(entry: u32, frame: u64) -> bool {
+    if entry == 0 {
+        return false;
+    }
+    let f = frame.wrapping_add(1) as u32 & HOT_FRAME_MASK;
+    (entry & 0xFF) >= HOT_STREAK && (f.wrapping_sub(entry >> 8) & HOT_FRAME_MASK) <= 1
 }
 
 /// What the guards know of the blocks, a bit each: read by anyone without a
@@ -2022,15 +2085,27 @@ fn opened_block(block: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     put_count(block).store(0, Relaxed);
     OPENED[block % OPENED_SLOTS].store(clock_ns(), Relaxed);
+    if !hot_rest().is_zero() {
+        let slot = &HOTRUN[block % OPENED_SLOTS];
+        slot.store(hot_after(slot.load(Relaxed), crate::frame::current()), Relaxed);
+    }
 }
 
 /// Whether `block` is left open for now: the title has just written it.
 fn rests(block: usize, rest: std::time::Duration) -> bool {
-    if rest.is_zero() {
+    let hot = hot_rest();
+    if rest.is_zero() && hot.is_zero() {
         return false;
     }
     let at = OPENED[block % OPENED_SLOTS].load(std::sync::atomic::Ordering::Relaxed);
-    at != 0 && clock_ns().saturating_sub(at) < rest.as_nanos() as u64
+    if at == 0 {
+        return false;
+    }
+    let age = clock_ns().saturating_sub(at);
+    age < rest.as_nanos() as u64
+        || (!hot.is_zero()
+            && age < hot.as_nanos() as u64
+            && hot_in(HOTRUN[block % OPENED_SLOTS].load(std::sync::atomic::Ordering::Relaxed), crate::frame::current()))
 }
 
 /// The guards' bookkeeping is one set of bits for all of title memory
@@ -5489,6 +5564,57 @@ mod tests {
         assert!(!writable(two) && !writable(one));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// A block is hot when a fault opened it in each of the last three frames, the last one this frame or the one before;
+    /// a gap, or a frame counter that wraps, starts over (`VICTORY_GUARD_HOT`).
+    #[test]
+    fn a_block_that_faulted_in_three_frames_in_a_row_is_hot_for_a_frame_or_two() {
+        let mut entry = 0u32;
+        assert!(!hot_in(entry, 10));
+        for (frame, hot_now) in [(10u64, false), (11, false), (12, true)] {
+            entry = hot_after(entry, frame);
+            assert_eq!(hot_in(entry, frame), hot_now, "frame {frame}");
+        }
+        // Faulting again in the same frame does not count twice; a frame later it is the fourth.
+        assert_eq!(hot_after(entry, 12) & 0xFF, 3);
+        assert_eq!(hot_after(entry, 13) & 0xFF, 4);
+        // Still hot a frame after its last fault, not two.
+        assert!(hot_in(entry, 13) && !hot_in(entry, 14));
+        // A gap starts the streak again.
+        let after_gap = hot_after(entry, 20);
+        assert_eq!(after_gap & 0xFF, 1);
+        assert!(!hot_in(after_gap, 20));
+        // The counter wraps in 24 bits: the streak goes on across the wrap.
+        let top = u64::from(HOT_FRAME_MASK) - 1;
+        let mut e = 0;
+        for f in [top, top + 1, top + 2] {
+            e = hot_after(e, f);
+        }
+        assert!(hot_in(e, top + 2));
+    }
+
+    /// With the switch on, a hot block rests for the long time and an ordinary one for the short; with it off nothing is new.
+    #[test]
+    fn a_hot_block_rests_longer_and_the_others_as_before() {
+        let (hot_block, plain_block) = (0x7_1000usize, 0x7_2000usize);
+        for frame in 100..103 {
+            HOTRUN[hot_block % OPENED_SLOTS].store(hot_after(HOTRUN[hot_block % OPENED_SLOTS].load(std::sync::atomic::Ordering::Relaxed), frame), std::sync::atomic::Ordering::Relaxed);
+        }
+        // Both were opened a moment ago; the clock says so for both.
+        for b in [hot_block, plain_block] {
+            OPENED[b % OPENED_SLOTS].store(clock_ns(), std::sync::atomic::Ordering::Relaxed);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let short = std::time::Duration::from_millis(1);
+        HOT_IN_TEST.set(std::time::Duration::ZERO);
+        assert!(!rests(hot_block, short) && !rests(plain_block, short), "short time over, switch off");
+        HOT_IN_TEST.set(std::time::Duration::from_secs(3600));
+        // (The frame the test sees is the frame counter's: the entry says frames 100-102, so only when it is that near is it hot.)
+        let entry = HOTRUN[hot_block % OPENED_SLOTS].load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(rests(hot_block, short), hot_in(entry, crate::frame::current()));
+        assert!(!rests(plain_block, short));
+        HOT_IN_TEST.set(std::time::Duration::ZERO);
     }
 
     /// What is put in beside a guard is told at every view, once, and the

@@ -117,7 +117,7 @@ fn wanted() -> bool {
     if crate::ab::bit("VICTORY_YIELD_EASE").is_some() {
         return true;
     }
-    env("VICTORY_SYNC_STAT") || env("VICTORY_YIELD_EASE") || crate::crit::on()
+    env("VICTORY_SYNC_STAT") || env("VICTORY_YIELD_EASE") || crate::crit::on() || crate::titlestat::on()
 }
 
 fn stat_on() -> bool {
@@ -134,7 +134,7 @@ fn yielded(count_as: C, real: impl FnOnce()) {
         if sleeps {
             count(C::Eased);
             // SAFETY: a plain call.
-            unsafe { windows_sys::Win32::System::Threading::Sleep(1) };
+            crate::titlestat::timed(crate::titlestat::W::Sleep, || unsafe { windows_sys::Win32::System::Threading::Sleep(1) });
             STREAK.with(|s| {
                 s.set(Streak {
                     count: 0,
@@ -144,7 +144,7 @@ fn yielded(count_as: C, real: impl FnOnce()) {
             return;
         }
     }
-    real();
+    crate::titlestat::timed(crate::titlestat::W::Yield, real);
 }
 
 macro_rules! real {
@@ -184,7 +184,7 @@ unsafe extern "system" fn sleep(ms: u32) {
         count(C::SleepN);
         let began = crate::crit::now();
         // SAFETY: the caller's own call.
-        unsafe { real(ms) };
+        crate::titlestat::timed(crate::titlestat::W::Sleep, || unsafe { real(ms) });
         crate::crit::wait_end(began, crate::crit::WAIT_SLEEP);
     }
 }
@@ -198,8 +198,9 @@ unsafe extern "system" fn sleep_ex(ms: u32, alertable: i32) -> u32 {
     } else {
         count(if ms == 0 { C::Sleep0 } else { C::SleepN });
         let began = if ms == 0 { 0 } else { crate::crit::now() };
+        let kind = if ms == 0 { crate::titlestat::W::Yield } else { crate::titlestat::W::Sleep };
         // SAFETY: the caller's own call.
-        let result = unsafe { real(ms, alertable) };
+        let result = crate::titlestat::timed(kind, || unsafe { real(ms, alertable) });
         crate::crit::wait_end(began, crate::crit::WAIT_SLEEP);
         result
     }
@@ -215,8 +216,8 @@ unsafe extern "system" fn switch_to_thread() -> i32 {
 unsafe extern "system" fn wait_single(object: Handle, ms: u32) -> u32 {
     count(if ms == 0 { C::Poll } else { C::Wait });
     let began = if ms == 0 { 0 } else { crate::crit::now() };
-    // SAFETY: the caller's own call.
-    let result = unsafe { real!(3, unsafe extern "system" fn(Handle, u32) -> u32)(object, ms) };
+    let real = real!(3, unsafe extern "system" fn(Handle, u32) -> u32);
+    let result = blocking(crate::titlestat::W::Object, ms, || unsafe { real(object, ms) });
     crate::crit::wait_end(began, crate::crit::WAIT_OBJ);
     result
 }
@@ -224,8 +225,8 @@ unsafe extern "system" fn wait_single(object: Handle, ms: u32) -> u32 {
 unsafe extern "system" fn wait_single_ex(object: Handle, ms: u32, alertable: i32) -> u32 {
     count(if ms == 0 { C::Poll } else { C::Wait });
     let began = if ms == 0 { 0 } else { crate::crit::now() };
-    // SAFETY: the caller's own call.
-    let result = unsafe { real!(4, unsafe extern "system" fn(Handle, u32, i32) -> u32)(object, ms, alertable) };
+    let real = real!(4, unsafe extern "system" fn(Handle, u32, i32) -> u32);
+    let result = blocking(crate::titlestat::W::Object, ms, || unsafe { real(object, ms, alertable) });
     crate::crit::wait_end(began, crate::crit::WAIT_OBJ);
     result
 }
@@ -233,13 +234,8 @@ unsafe extern "system" fn wait_single_ex(object: Handle, ms: u32, alertable: i32
 unsafe extern "system" fn wait_many(n: u32, objects: *const Handle, all: i32, ms: u32) -> u32 {
     count(C::WaitMany);
     let began = if ms == 0 { 0 } else { crate::crit::now() };
-    // SAFETY: the caller's own call.
-    let result = unsafe {
-        real!(
-            5,
-            unsafe extern "system" fn(u32, *const Handle, i32, u32) -> u32
-        )(n, objects, all, ms)
-    };
+    let real = real!(5, unsafe extern "system" fn(u32, *const Handle, i32, u32) -> u32);
+    let result = blocking(crate::titlestat::W::Object, ms, || unsafe { real(n, objects, all, ms) });
     crate::crit::wait_end(began, crate::crit::WAIT_OBJ);
     result
 }
@@ -253,13 +249,8 @@ unsafe extern "system" fn wait_many_ex(
 ) -> u32 {
     count(C::WaitMany);
     let began = if ms == 0 { 0 } else { crate::crit::now() };
-    // SAFETY: the caller's own call.
-    let result = unsafe {
-        real!(
-            15,
-            unsafe extern "system" fn(u32, *const Handle, i32, u32, i32) -> u32
-        )(n, objects, all, ms, alertable)
-    };
+    let real = real!(15, unsafe extern "system" fn(u32, *const Handle, i32, u32, i32) -> u32);
+    let result = blocking(crate::titlestat::W::Object, ms, || unsafe { real(n, objects, all, ms, alertable) });
     crate::crit::wait_end(began, crate::crit::WAIT_OBJ);
     result
 }
@@ -284,13 +275,8 @@ unsafe extern "system" fn wait_on_address(
 ) -> i32 {
     count(C::WaitAddress);
     let began = if ms == 0 { 0 } else { crate::crit::now() };
-    // SAFETY: the caller's own call.
-    let result = unsafe {
-        real!(
-            8,
-            unsafe extern "system" fn(Handle, Handle, usize, u32) -> i32
-        )(at, compare, size, ms)
-    };
+    let real = real!(8, unsafe extern "system" fn(Handle, Handle, usize, u32) -> i32);
+    let result = blocking(crate::titlestat::W::Address, ms, || unsafe { real(at, compare, size, ms) });
     crate::crit::wait_end(began, crate::crit::WAIT_ADDR);
     result
 }
@@ -310,13 +296,8 @@ unsafe extern "system" fn wake_all(at: Handle) {
 unsafe extern "system" fn cond_wait_srw(at: Handle, lock: Handle, ms: u32, flags: u32) -> i32 {
     count(C::CondWait);
     let began = if ms == 0 { 0 } else { crate::crit::now() };
-    // SAFETY: the caller's own call.
-    let result = unsafe {
-        real!(
-            11,
-            unsafe extern "system" fn(Handle, Handle, u32, u32) -> i32
-        )(at, lock, ms, flags)
-    };
+    let real = real!(11, unsafe extern "system" fn(Handle, Handle, u32, u32) -> i32);
+    let result = blocking(crate::titlestat::W::Cond, ms, || unsafe { real(at, lock, ms, flags) });
     crate::crit::wait_end(began, crate::crit::WAIT_COND);
     result
 }
@@ -324,8 +305,8 @@ unsafe extern "system" fn cond_wait_srw(at: Handle, lock: Handle, ms: u32, flags
 unsafe extern "system" fn cond_wait_cs(at: Handle, lock: Handle, ms: u32) -> i32 {
     count(C::CondWait);
     let began = if ms == 0 { 0 } else { crate::crit::now() };
-    // SAFETY: the caller's own call.
-    let result = unsafe { real!(12, unsafe extern "system" fn(Handle, Handle, u32) -> i32)(at, lock, ms) };
+    let real = real!(12, unsafe extern "system" fn(Handle, Handle, u32) -> i32);
+    let result = blocking(crate::titlestat::W::Cond, ms, || unsafe { real(at, lock, ms) });
     crate::crit::wait_end(began, crate::crit::WAIT_COND);
     result
 }
@@ -340,6 +321,16 @@ unsafe extern "system" fn cond_wake_all(at: Handle) {
     count(C::CondWake);
     // SAFETY: the caller's own call.
     unsafe { real!(14, unsafe extern "system" fn(Handle))(at) }
+}
+
+/// A call that may block: a poll (a timeout of 0) is counted, any other is timed, by `VICTORY_TITLE_STATS`.
+fn blocking<R>(kind: crate::titlestat::W, ms: u32, call: impl FnOnce() -> R) -> R {
+    if ms == 0 {
+        crate::titlestat::polled();
+        call()
+    } else {
+        crate::titlestat::timed(kind, call)
+    }
 }
 
 fn wrapper(index: usize) -> usize {

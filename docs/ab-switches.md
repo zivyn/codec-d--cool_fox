@@ -377,7 +377,7 @@ One switch, `VICTORY_PLACE=<mode>` (`ab/registry.rs` 120 -> 121, a number; the A
 
 | switch | read by | what a flip changes | tests |
 |---|---|---|---|
-| `VICTORY_PLACE` (`=1` priorities, `=2` the lane has a core, `=3` plus the title's critical threads one processor each, `=4` whole cores, `=5` 3 plus the helpers at normal; name it with its value, `VICTORY_AB=10,VICTORY_PLACE=3`) | `place::Placer::tick` (once in 2 s), `sched::lane_sync` (the lane, at each submission: the highest priority from mode 1, and `VICTORY_LANE_CORE` is left to the placer from mode 2), `sched::list_sync` (the list translators, at each recording: one level below from mode 1) | the process's default CPU sets (`SetProcessDefaultCpuSets`), the lane's and the critical threads' own sets (`SetThreadSelectedCpuSets`: soft, a thread is never kept waiting for a processor outside them while none of them is free), the lane's priority, the list translators' priority, and in mode 5 the helpers' priority. Off again (0, or the A phase), every set and priority is put back | `place::tests` (the map of cores and siblings from the system's table, the layout of each mode, the critical threads' choice, starvation, a thread given a set and a priority by its id) |
+| `VICTORY_PLACE` (`=1` priorities, `=2` the lane has a core, `=3` plus the title's critical threads one processor each, `=4` whole cores, `=5` 3 plus the helpers at normal, `=6` 3 plus our heavy threads kept off the siblings of the critical threads' processors; name it with its value, `VICTORY_AB=10,VICTORY_PLACE=3`) | `place::Placer::tick` (once in 2 s), `sched::lane_sync` (the lane, at each submission: the highest priority from mode 1, and `VICTORY_LANE_CORE` is left to the placer from mode 2), `sched::list_sync` (the list translators, at each recording: one level below from mode 1) | the process's default CPU sets (`SetProcessDefaultCpuSets`), the lane's and the critical threads' own sets (`SetThreadSelectedCpuSets`: soft, a thread is never kept waiting for a processor outside them while none of them is free), the lane's priority, the list translators' priority, and in mode 5 the helpers' priority. Off again (0, or the A phase), every set and priority is put back | `place::tests` (the map of cores and siblings from the system's table, the layout of each mode, the critical threads' choice, starvation, a thread given a set and a priority by its id) |
 
 ## What integ/validation-33 adds to the A/B (2026-11-28)
 
@@ -419,3 +419,12 @@ On integ/validation-35 (b0e7bf865) with tools/crit1 (220e40eee) merged for the `
 
 Nothing changes the picture, the translation or the sound. `VICTORY_PLACED_PARTIAL` and `VICTORY_PRESENT_ASIDE` are the only ones that can: PARTIAL by reading a constant from the host copy where a fill read title memory (the same bytes, in the order of the list), ASIDE by moving the call of `Present` off the lane (frame pacing of the display: read the frame times and the DLSS-G line, and the picture of a captured frame).
 
+
+## What perf/title1 adds to the A/B (2026-11-29)
+
+One live switch, `VICTORY_GUARD_HOT=<ms>` (`ab/registry.rs`, a number; the A phase is 0): read by `watch::rests` at each asking and by `watch::opened_block` at each write fault. A flip changes how long a block that faulted in each of the last 3 frames stays open; every block that rests is told written at every asking, so nothing is missed in either arm. `VICTORY_PLACE` gets mode 6 (the same switch). `VICTORY_TITLE_STATS` and `VICTORY_TITLE_AFFINITY` are read once when the title's imports are bound (the first decides whether wrappers exist at all): not live.
+
+| switch | read by | what a flip changes | tests |
+|---|---|---|---|
+| `VICTORY_GUARD_HOT` (`=<ms>`; name it with its value, `VICTORY_AB=10,VICTORY_GUARD_HOT=150`) | `watch::rests`, `watch::opened_block` | the rest of hot blocks: write faults a frame (CPU5's counters), blocks compared at each asking | `a_block_that_faulted_in_three_frames_in_a_row_is_hot_for_a_frame_or_two`, `a_hot_block_rests_longer_and_the_others_as_before` |
+| `VICTORY_PLACE=6` | `place::Placer::apply` | the process's heavy threads leave the siblings of the critical title threads' processors | `the_heavy_threads_keep_off_the_siblings_and_keep_room` |

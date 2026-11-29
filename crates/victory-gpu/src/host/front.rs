@@ -1424,7 +1424,8 @@ mod tests {
         *DONE.lock().unwrap() = Some(straight);
         let straight = take_addresses_with(&[0x80], &[], Some(52), in_line).expect("what was prepared for these lists");
         assert_eq!(straight.parked_read_at(), None);
-        assert!(!plan::parked_stands(line().generation.wrapping_sub(1)), "a line that is not where the steps read says so");
+        let now = line().generation;
+        assert!(!plan::parked_stands(now.wrapping_sub(1)), "a line that is not where the steps read says so");
     }
 
     /// Work whose entry the line let go of will never be taken: it is dropped, its number given up, so that the mark of finished

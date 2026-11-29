@@ -438,7 +438,8 @@ mod tests {
         // The lane sent others first: one writes what the copy reads, and it lands before this entry is taken.
         let flight = line().register_pending_with(vec![(title_at, title_at + 64)], Vec::new());
         let landed = std::cell::Cell::new(Vec::new());
-        let left = repair_in(&runs, id, |_| false, line().written_since(read_at), |ranges| {
+        let since = line().written_since(read_at);
+        let left = repair_in(&runs, id, |_| false, since, |ranges| {
             landed.set(ranges.to_vec());
             // (The flight lands: its bytes are in title memory.)
             title.fill(9);
@@ -453,7 +454,8 @@ mod tests {
         let read_at = line().generation;
         let flight = line().register_pending_with(vec![(elsewhere.as_mut_ptr() as usize, elsewhere.as_mut_ptr() as usize + 64)], Vec::new());
         title.fill(5);
-        let left = repair_in(&runs, id, |_| false, line().written_since(read_at), |_| panic!("nothing it reads is written"));
+        let since = line().written_since(read_at);
+        let left = repair_in(&runs, id, |_| false, since, |_| panic!("nothing it reads is written"));
         line().clear_pending(flight);
         assert!(left.is_empty());
         assert!(upload.iter().all(|&b| b == 9), "not touched");

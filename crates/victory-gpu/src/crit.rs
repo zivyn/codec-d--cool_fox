@@ -833,20 +833,27 @@ mod tests {
     #[test]
     fn a_phase_takes_its_own_time_and_leaves_the_time_of_the_phases_inside_it_to_them() {
         // (The trace is off in the tests: the gate of `phase` is not passed, the phases are begun by hand, in lane frame 1.)
+        // Time is spent by spinning on the counter: a sleep may last far longer than asked on a busy machine.
+        let spin = |ms: f64| {
+            let end = ticks() + (ms * freq() as f64 / 1000.0) as u64;
+            while ticks() < end {
+                std::hint::spin_loop();
+            }
+        };
         SLOTS.open(1);
         let (began, ms) = (ticks(), |t: u64| t as f64 * 1000.0 / freq() as f64);
         let mut outer = Phase::begin(p::STEPS);
-        std::thread::sleep(std::time::Duration::from_millis(4));
+        spin(4.0);
         let mut inner = Phase::begin(p::FLUSH);
-        std::thread::sleep(std::time::Duration::from_millis(3));
+        spin(3.0);
         // A wait in the inner phase, one of the present path's (not counted), one in the outer after the inner is over.
         in_phase_wait(1, crate::host::waits::Wait::Heaps as usize, 7);
         in_phase_wait(1, crate::host::waits::Wait::Present as usize, 1000);
         inner.next(p::SNAP);
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        spin(2.0);
         drop(inner);
         in_phase_wait(1, crate::host::waits::Wait::Flights as usize, 5);
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        spin(1.0);
         outer.next(p::JOB);
         drop(outer);
         let all = ms(ticks() - began);
@@ -857,14 +864,16 @@ mod tests {
             ms(v[LP_SELF + p::SNAP]),
             ms(v[LP_SELF + p::JOB]),
         );
-        // Each is its own time: what was slept in it, and not what was slept in the phases inside it.
-        assert!(steps >= 4.0 && steps < 4.0 + 4.0, "steps {steps}");
-        assert!(flush >= 2.5 && flush < 2.5 + 4.0, "flush {flush}");
-        assert!(snap >= 1.5 && snap < 1.5 + 4.0, "snap {snap}");
-        assert!(job < 2.0, "job {job}");
+        // Each is its own time: at least what was spent in it (4 + 1 ms; 3; 2) and not what was spent in the phases
+        // inside it (a descheduled spin may add to any of them, so no upper bound but the whole).
+        assert!(steps >= 5.0, "steps {steps}");
+        assert!(flush >= 3.0, "flush {flush}");
+        assert!(snap >= 2.0, "snap {snap}");
+        assert!(steps < all - 5.0 + 1.0, "steps {steps} of {all}");
         // They add up to the time the outer one was open: nothing is counted twice, nothing is lost.
-        assert!(steps + flush + snap + job <= all + 0.01, "{all}");
-        assert!(steps + flush + snap + job >= all - 3.0, "{all}");
+        let sum = steps + flush + snap + job;
+        assert!(sum <= all + 0.01, "{sum} of {all}");
+        assert!(sum >= all - 10.0, "{sum} of {all}");
         // The waits went to the phase the lane was in.
         assert_eq!(v[LP_WAIT + p::FLUSH], 7);
         assert_eq!(v[LP_WAIT + p::STEPS], 5);

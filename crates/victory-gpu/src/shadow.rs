@@ -2162,7 +2162,8 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
-    let _joining = crate::host::waits::joining(crate::host::waits::Wait::JoinSnapshots);
+    let _site = crate::host::waits::at(crate::host::waits::Site::Snapshots);
+    crate::host::waits::units(snaps.len(), 0, snaps.iter().map(|s| s.2 as u64).sum());
     wide(copy_jobs(snaps));
 }
 
@@ -2204,7 +2205,7 @@ pub(crate) fn take_snapshots_aside() {
 /// Waits for the snapshots [`take_snapshots_aside`] gave away, if any: at once if they are done or there are none.
 pub(crate) fn snapshots_wait() {
     let aside = SNAPS_ASIDE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let _joining = crate::host::waits::joining(crate::host::waits::Wait::JoinSnapshots);
+    let _site = crate::host::waits::at(crate::host::waits::Site::Snapshots);
     drop(aside);
 }
 
@@ -5495,6 +5496,8 @@ impl Shadow {
             // (Not on the threads of `wide`: the thread that waits there
             // takes whatever work comes, and a landing's takes the lock.)
             if stale.len() > 2 && under_wide() {
+                let _site = crate::host::waits::at(crate::host::waits::Site::Stale);
+                crate::host::waits::units(stale.len(), 0, 0);
                 crate::land::each_under(stale.len(), &one);
             } else {
                 (0..stale.len()).for_each(one);

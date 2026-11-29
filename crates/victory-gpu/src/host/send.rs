@@ -324,6 +324,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     let (bytes, runs) = (moves.iter().map(|m| m.2 as u64).sum::<u64>(), moves.len() as u64);
+    let site = crate::host::waits::at(crate::host::waits::Site::Send);
     STATS[0].fetch_add(bytes, Ordering::Relaxed);
     STATS[1].fetch_add(runs, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
@@ -333,6 +334,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         // submitting thread's own, into memory the card reads and the bus is written through.
         let (cuts, ends) = pieces(moves, MOVE_PIECE);
         let pairs = work.len();
+        crate::host::waits::units(pairs, ends.len(), bytes);
         let begins = |k: usize| if k == 0 { 0 } else { ends[k - 1] };
         crate::land::each_under(pairs + ends.len(), &|i| {
             if i < pairs {
@@ -345,9 +347,11 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         });
     } else {
+        crate::host::waits::units(work.len(), moves.len(), bytes);
         crate::land::each_under(work.len(), &one);
         crate::shadow::copy_all(moves);
     }
+    drop(site);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     // The bus leg on the copy queue, started now: the sync list is recorded
     // while the bytes cross (read once, so that each submission decides

@@ -1025,6 +1025,8 @@ impl Chosen {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
+        let _site = super::waits::at(super::waits::Site::CardSteps);
+        super::waits::units(parts, 0, 0);
         crate::land::each_under(parts, &|part| {
             if lean {
                 // The hold on the buffer is taken once, the look at the heaps once for each heap: not for each of

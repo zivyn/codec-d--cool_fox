@@ -49,6 +49,10 @@ on:
         description: Stress the guards' no-lost-write test (watch::many_askers_tests::stress_guard_modes), counts in the job summaries
         type: boolean
         default: false
+      stress_package:
+        description: Package whose lib test program the suite stress runs (the guards' own stress cases only run for victory-gpu)
+        type: string
+        default: victory-gpu
       stress_n:
         description: Runs of each stress case (at most; each case also stops after stress_secs)
         type: string
@@ -269,8 +273,8 @@ jobs:
           save-if: ${{ env.SAVE_CACHE }}
       - name: Build
         run: |
-          cargo test -p victory-gpu --lib --locked --no-run
-          exe=$(ls -t target/debug/deps/victory_gpu-*.exe | head -1)
+          cargo test -p ${{ inputs.stress_package }} --lib --locked --no-run
+          exe=$(ls -t target/debug/deps/$(echo ${{ inputs.stress_package }} | tr - _)-*.exe | head -1)
           mkdir -p dist
           cp "$exe" dist/victory_gpu_tests.exe
           echo "built $exe"
@@ -283,7 +287,7 @@ jobs:
 
   stress-run:
     needs: stress-build
-    if: ${{ inputs.stress_guards }}
+    if: ${{ inputs.stress_guards && inputs.stress_package == 'victory-gpu' }}
     runs-on: windows-latest
     timeout-minutes: 60
     strategy:
@@ -339,7 +343,7 @@ jobs:
         run: |
           set +e
           exe="$GITHUB_WORKSPACE/dist/victory_gpu_tests.exe"
-          cd crates/victory-gpu
+          cd crates/${{ inputs.stress_package }}
           fails=0
           : > "$RUNNER_TEMP/failed.txt"
           started=$SECONDS

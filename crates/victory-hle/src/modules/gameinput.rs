@@ -1,8 +1,12 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect.
+//! (host slots 0-3) and, in the slots XInput leaves empty, from HID
+//! ([`playstation`]: DualShock 4, DualSense, DualSense Edge) or, last, from
+//! the joystick API ([`joystick`]: generic DirectInput pads); while none is
+//! connected, the keyboard drives one stand-in gamepad (`FALLBACK_BUTTONS`).
+//! The keyboard is a device of its own too, and so is the mouse, when its
+//! capture is asked for (`VICTORY_MOUSE_CAPTURE=1`). A poll thread turns host
+//! state into readings (a new one per change) and runs device callbacks on
+//! connect and disconnect.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -21,6 +25,26 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+// PS5 pads (DualSense, DualSense Edge) read straight from HID, USB or
+// Bluetooth (from AnyXboxX's VIctory copy, via Blitzball996); PS4 pads
+// (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0),
+// both as ported in trustno1-coder's VIctory-NVIDIA; GPL-3.0 like this crate.
+#[cfg(any(windows, test))]
+mod playstation;
+
+#[cfg(any(windows, test))]
+mod joystick;
+
+/// Stops the motors of the PlayStation pads read over HID, before the
+/// process ends (XInput pads stop by themselves when it does).
+pub(crate) fn stop_rumble() {
+    #[cfg(windows)]
+    if playstation::stop_rumble() {
+        // Their readers send it with their next report.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
@@ -30,6 +54,7 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 
 /// Input kinds (bits) our devices have.
 const KEYBOARD_KIND: u32 = 0x10;
+const MOUSE_KIND: u32 = 0x20;
 const GAMEPAD_KIND: u32 = 0x4_0000;
 /// Device status of a connected device: connected, input enabled.
 const STATUS_CONNECTED: u32 = 0x3;
@@ -55,14 +80,17 @@ const RIGHT_STICK: u32 = 0x2000;
 const PADS: usize = 4;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
-const DEVICES: usize = PADS + 2;
+const MOUSE: usize = PADS + 2;
+const DEVICES: usize = PADS + 3;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
-/// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
+/// The keyboard's stand-in gamepad (key, button); README lists it.
+/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C. The letters are
+/// where a US keyboard has them ([`pad_key`]): the same keys under the
+/// fingers on every layout (Z/Q/S/D on AZERTY).
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (0x1B, MENU), // Esc
     (0x09, VIEW), // Tab
@@ -79,6 +107,51 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'F', LEFT_STICK),
     (b'H', RIGHT_STICK),
 ];
+
+/// Where the stand-in pad's letters are on the keyboard: scan code (set 1)
+/// and the letter a US layout prints there (by Mericas77, VIctory-NVIDIA).
+const LETTER_POSITIONS: [(u32, u8); 16] = [
+    (0x10, b'Q'),
+    (0x11, b'W'),
+    (0x12, b'E'),
+    (0x15, b'Y'),
+    (0x17, b'I'),
+    (0x1E, b'A'),
+    (0x1F, b'S'),
+    (0x20, b'D'),
+    (0x21, b'F'),
+    (0x23, b'H'),
+    (0x24, b'J'),
+    (0x25, b'K'),
+    (0x26, b'L'),
+    (0x2C, b'Z'),
+    (0x2D, b'X'),
+    (0x2E, b'C'),
+];
+
+/// The scan code of the stand-in pad's letter `vk` on a US layout.
+fn letter_position(vk: u8) -> Option<u32> {
+    LETTER_POSITIONS
+        .iter()
+        .find(|(_, letter)| *letter == vk)
+        .map(|&(scan, _)| scan)
+}
+
+/// Which of the stand-in pad's keys `key` is. A letter key counts by where
+/// it is, not by what the layout prints on it: with the virtual key, an
+/// AZERTY keyboard had forward on the key marked W, in the bottom row. Other
+/// keys (Esc, Enter, the arrows) are the same key on every layout. 0: a
+/// letter key in none of the pad's places.
+fn pad_key(key: &KeyState) -> u8 {
+    match LETTER_POSITIONS
+        .iter()
+        .find(|(scan, _)| *scan == key.scan_code)
+    {
+        Some(&(_, letter)) => letter,
+        None if key.virtual_key.is_ascii_uppercase() => 0,
+        None => key.virtual_key,
+    }
+}
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -105,8 +178,35 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// GameInput v0: cumulative motion; scroll axes are not sampled. Buttons:
+/// left, right, middle, button 4, button 5 (bits 0 to 4).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MouseState {
+    buttons: u32,
+    position_x: i64,
+    position_y: i64,
+    wheel_x: i64,
+    wheel_y: i64,
+}
+const _: () = assert!(size_of::<MouseState>() == 40);
+
+/// Adds one captured mouse sample (motion since the last, buttons held) to
+/// the cumulative state the title reads (by superboynick and wike1701,
+/// VIctory-NVIDIA).
+fn apply_mouse_sample(mouse: &mut MouseState, (dx, dy): (i64, i64), buttons: u32) -> MouseState {
+    mouse.position_x = mouse.position_x.wrapping_add(dx);
+    mouse.position_y = mouse.position_y.wrapping_add(dy);
+    mouse.buttons = buttons;
+    *mouse
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
+    /// The mouse, `None` while it is not captured.
+    fn mouse(&mut self) -> Option<MouseState> {
+        None
+    }
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
@@ -117,7 +217,7 @@ trait Source: Send {
 
 fn fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
+        if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
         } else {
             0.0
@@ -210,10 +310,10 @@ struct DeviceInfo {
 const _: () = assert!(std::mem::offset_of!(DeviceInfo, id) == 0x20);
 
 fn kind(index: usize) -> u32 {
-    if index == KEYBOARD {
-        KEYBOARD_KIND
-    } else {
-        GAMEPAD_KIND
+    match index {
+        KEYBOARD => KEYBOARD_KIND,
+        MOUSE => MOUSE_KIND,
+        _ => GAMEPAD_KIND,
     }
 }
 
@@ -247,6 +347,7 @@ impl Device {
 
 #[derive(PartialEq)]
 enum Value {
+    Mouse(MouseState),
     Pad(PadState),
     Keys(Vec<KeyState>),
 }
@@ -264,6 +365,7 @@ pub struct Reading {
 impl Reading {
     fn kind(&self) -> u32 {
         match self.value {
+            Value::Mouse(_) => MOUSE_KIND,
             Value::Pad(_) => GAMEPAD_KIND,
             Value::Keys(_) => KEYBOARD_KIND,
         }
@@ -430,12 +532,14 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            (pads, source.keys(), source.mouse())
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self
+            .state()
+            .poll(&self.devices, self.one_pad, pads, keys, mouse);
         self.deliver(events);
     }
 
@@ -481,9 +585,11 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: Option<MouseState>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -884,7 +990,10 @@ extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRES
     }
     // SAFETY: checked non-null; the title passes a device id.
     let id = unsafe { &*id };
-    match hub(this).devices.iter().find(|d| d.info.id == *id) {
+    // A mouse that is not captured is no device.
+    match hub(this).devices.iter().find(|d| {
+        d.info.id == *id && (d.index != MOUSE || hub(this).state().slots[MOUSE].connected)
+    }) {
         Some(device) => {
             // SAFETY: checked non-null.
             unsafe { out.write((device as *const Device).cast()) };
@@ -1074,7 +1183,7 @@ extern "system" fn reading_device(this: *const Reading, out: *mut *const Device)
 extern "system" fn key_count(this: *const Reading) -> u32 {
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
-        Value::Pad(_) => 0,
+        _ => 0,
     }
 }
 extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
@@ -1099,6 +1208,16 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
         _ => false,
     }
 }
+extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bool {
+    if let Value::Mouse(state) = &reading(this).value
+        && !out.is_null()
+    {
+        // SAFETY: the caller supplies room for one v0 mouse state.
+        unsafe { out.write(*state) };
+        return true;
+    }
+    false
+}
 /// Kinds our devices do not have: no count, no state.
 extern "system" fn nothing(_: *const c_void) -> usize {
     0
@@ -1121,7 +1240,7 @@ static READING: Table<25> = Table([
     nothing as *const (),           // 0x68
     key_count as *const (),         // 0x70
     key_state as *const (),         // 0x78
-    nothing as *const (),           // 0x80 mouse
+    mouse_state as *const (),       // 0x80 mouse
     nothing as *const (),           // 0x88 touch
     nothing as *const (),           // 0x90
     nothing as *const (),           // 0x98 motion
@@ -1208,10 +1327,16 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        mouse: MouseState,
+        joysticks: super::joystick::Joysticks,
+        /// The pads read this poll (all slots at once, on the first slot's
+        /// turn) and the HID or joystick connection owning each slot.
+        pads: [Option<PadState>; PADS],
+        hid_slots: [Option<u64>; PADS],
     }
 
-    impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+    impl Host {
+        fn xinput(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1222,8 +1347,47 @@ mod host {
                 return None;
             }
             self.empty_until[slot] = None;
+            Some(convert(&state.Gamepad))
+        }
+    }
+
+    impl Source for Host {
+        fn mouse(&mut self) -> Option<MouseState> {
+            let delta = crate::modules::lifecycle::captured_mouse_delta()?;
+            let buttons = [0x01, 0x02, 0x04, 0x05, 0x06]
+                .into_iter()
+                .enumerate()
+                // SAFETY: virtual-key state query.
+                .fold(0, |bits, (i, vk)| {
+                    bits | u32::from(unsafe { GetAsyncKeyState(vk) } < 0) << i
+                });
+            Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons))
+        }
+
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // XInput first; the slots it leaves free go to PlayStation pads
+            // read over HID and, when there are none, to generic joysticks
+            // (`VICTORY_DUALSENSE`: 0 only XInput, 1 beside XInput's pads;
+            // `VICTORY_JOYSTICK=0`: no generic joysticks).
+            if slot == 0 {
+                let xinput = std::array::from_fn(|slot| self.xinput(slot));
+                let joysticks = &mut self.joysticks;
+                self.pads = super::playstation::slots(
+                    super::playstation::mode(),
+                    xinput,
+                    &mut self.hid_slots,
+                    || {
+                        let pads = super::playstation::pads();
+                        if pads.is_empty() && super::joystick::enabled() {
+                            joysticks.pads()
+                        } else {
+                            pads
+                        }
+                    },
+                );
+            }
             #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
+            let mut pad = self.pads[slot]?;
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1242,6 +1406,7 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
+            let scripted_keys = down.len();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1258,9 +1423,17 @@ mod host {
             let held = modifiers();
             let layout = layout();
             down.into_iter()
-                .map(|vk| {
-                    // SAFETY: plain query.
-                    let scan_code = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+                .enumerate()
+                .map(|(i, vk)| {
+                    // A scripted letter is the stand-in pad's key of that
+                    // name, where a US layout has it (`pad_key`).
+                    let scan_code = Some(vk)
+                        .filter(|_| i < scripted_keys)
+                        .and_then(super::letter_position)
+                        // SAFETY: plain query.
+                        .unwrap_or_else(|| unsafe {
+                            MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX)
+                        });
                     let (code_point, dead_key) = character(vk, scan_code, &held, layout);
                     KeyState {
                         scan_code,
@@ -1273,6 +1446,12 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            // A slot a HID pad has is one XInput left empty (a generic
+            // joystick has no motors: the call is ignored).
+            if let Some(id) = self.hid_slots[slot] {
+                super::playstation::rumble(id, low, high);
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,
@@ -1541,6 +1720,47 @@ mod host {
             (1.0, -1.0, 1.0, 0.0)
         );
     }
+
+    #[test]
+    fn host_pad_ranges_and_buttons_are_complete() {
+        // Every host button reaches its own console button, and no two share one.
+        let mut seen = 0;
+        for &(host, bit) in &BUTTONS {
+            let state = convert(&XINPUT_GAMEPAD {
+                wButtons: host,
+                ..Default::default()
+            });
+            assert_eq!(state.buttons, bit);
+            assert_eq!(seen & bit, 0);
+            seen |= bit;
+        }
+        assert_eq!(seen, 0x3FFF);
+        // Triggers span 0 to 1, sticks -1 to 1, and the sticks' lowest value
+        // is not below -1 (it is one step further than the highest).
+        let state = convert(&XINPUT_GAMEPAD {
+            bLeftTrigger: 0,
+            bRightTrigger: 255,
+            sThumbLX: i16::MAX,
+            sThumbLY: i16::MIN,
+            sThumbRX: i16::MIN + 1,
+            sThumbRY: 0,
+            ..Default::default()
+        });
+        assert_eq!((state.left_trigger, state.right_trigger), (0.0, 1.0));
+        assert_eq!(
+            (state.left_x, state.left_y, state.right_x, state.right_y),
+            (1.0, -1.0, -1.0, 0.0)
+        );
+        // No dead zone here: the title applies its own, so a small push
+        // arrives as it is.
+        let state = convert(&XINPUT_GAMEPAD {
+            sThumbLX: 3277,
+            bLeftTrigger: 25,
+            ..Default::default()
+        });
+        assert!((state.left_x - 0.1).abs() < 1e-3);
+        assert!((state.left_trigger - 25.0 / 255.0).abs() < 1e-6);
+    }
 }
 
 #[cfg(test)]
@@ -1555,6 +1775,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeHost {
+        mouse: Option<MouseState>,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
@@ -1563,6 +1784,9 @@ mod tests {
     struct Fake(Arc<Mutex<FakeHost>>);
 
     impl Source for Fake {
+        fn mouse(&mut self) -> Option<MouseState> {
+            self.0.lock().unwrap().mouse
+        }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             self.0.lock().unwrap().pads[slot]
         }
@@ -1587,7 +1811,7 @@ mod tests {
 
     fn key(virtual_key: u8) -> KeyState {
         KeyState {
-            scan_code: u32::from(virtual_key) + 0x100,
+            scan_code: letter_position(virtual_key).unwrap_or(u32::from(virtual_key) + 0x100),
             virtual_key,
             ..Default::default()
         }
@@ -1801,6 +2025,150 @@ mod tests {
     }
 
     #[test]
+    fn the_stand_in_pad_reads_letters_by_their_place() {
+        // An AZERTY keyboard: the key above S is marked Z, the one left of S is Q.
+        let at = |scan_code, virtual_key| KeyState {
+            scan_code,
+            virtual_key,
+            ..Default::default()
+        };
+        let pad = fallback(&[at(0x11, b'Z'), at(0x1E, b'Q')]);
+        assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (-1.0, 1.0, 0.0));
+        // Its key marked W is in the bottom row, where the left trigger is; the
+        // one marked A is the left shoulder's.
+        let pad = fallback(&[at(0x2C, b'W'), at(0x10, b'A')]);
+        assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (0.0, 0.0, 1.0));
+        assert_eq!(pad.buttons, LEFT_SHOULDER);
+        // A letter in none of the pad's places presses nothing (Dvorak's S, right of L).
+        assert_eq!(fallback(&[at(0x27, b'S')]), PadState::default());
+        // Keys that are no letters are the same on every layout.
+        assert_eq!(fallback(&[at(0x1C, 0x0D)]).buttons, A);
+        assert_eq!(fallback(&[at(0x01, 0x1B)]).buttons, MENU);
+    }
+
+    #[test]
+    fn the_stand_in_pad_has_every_button_and_axis() {
+        // Each key of the table presses exactly its button.
+        for &(vk, button) in &FALLBACK_BUTTONS {
+            let pressed = fallback(&[key(vk)]);
+            assert_eq!(pressed.buttons, button, "key {vk:#x}");
+            assert_eq!(
+                (
+                    pressed.left_x,
+                    pressed.left_y,
+                    pressed.right_x,
+                    pressed.right_y
+                ),
+                (0.0, 0.0, 0.0, 0.0)
+            );
+        }
+        // Opposite keys cancel; the triggers are full or empty.
+        let pad = fallback(&[key(b'A'), key(b'D'), key(b'I'), key(b'K')]);
+        assert_eq!((pad.left_x, pad.right_y), (0.0, 0.0));
+        let pad = fallback(&[key(b'Z'), key(b'C')]);
+        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 1.0));
+        assert_eq!(fallback(&[]), PadState::default());
+    }
+
+    #[test]
+    fn two_pads_merge_by_the_further_push() {
+        let a = PadState {
+            buttons: A,
+            left_trigger: 0.25,
+            left_x: -0.5,
+            right_y: 0.1,
+            ..Default::default()
+        };
+        let b = PadState {
+            buttons: B,
+            left_trigger: 0.75,
+            left_x: 0.25,
+            right_y: -0.9,
+            ..Default::default()
+        };
+        let both = merged(a, b);
+        assert_eq!(both.buttons, A | B);
+        assert_eq!(
+            (both.left_trigger, both.left_x, both.right_y),
+            (0.75, -0.5, -0.9)
+        );
+        assert_eq!(merged(a, PadState::default()), a);
+    }
+
+    #[test]
+    fn rumble_levels_are_clamped_and_folded() {
+        // Levels outside 0 to 1 and NaN are held to the range.
+        assert_eq!(host_motors([2.0, -1.0, 0.0, 0.0], false), (1.0, 0.0));
+        assert_eq!(host_motors([f32::NAN; 4], true), (0.0, 0.0));
+        // A trigger motor drives the main one on its side at half level,
+        // when that is more than the title asks of it.
+        assert_eq!(host_motors([0.0, 0.0, 1.0, 0.5], true), (0.5, 0.25));
+        assert_eq!(host_motors([0.75, 0.0, 1.0, 0.0], true), (0.75, 0.0));
+        assert_eq!(host_motors([0.0, 0.0, 1.0, 1.0], false), (0.0, 0.0));
+    }
+
+    #[test]
+    fn mouse_motion_accumulates_and_buttons_follow_the_sample() {
+        let mut mouse = MouseState::default();
+        let first = apply_mouse_sample(&mut mouse, (12, -5), 0b11);
+        assert_eq!(
+            first,
+            MouseState {
+                position_x: 12,
+                position_y: -5,
+                buttons: 0b11,
+                ..Default::default()
+            }
+        );
+        let second = apply_mouse_sample(&mut mouse, (3, 4), 0b10);
+        assert_eq!(
+            (second.position_x, second.position_y, second.buttons),
+            (15, -1, 0b10)
+        );
+        // No wrap-around panic at the end of the range.
+        mouse.position_x = i64::MAX;
+        assert_eq!(
+            apply_mouse_sample(&mut mouse, (1, 0), 0).position_x,
+            i64::MIN
+        );
+    }
+
+    #[test]
+    fn the_mouse_connects_and_disconnects_with_its_capture() {
+        for one_pad in [false, true] {
+            let (hub, host) = fake_with(one_pad);
+            let log = Log::default();
+            register(hub, MOUSE_KIND, 2, &log);
+            assert!(log.lock().unwrap().is_empty());
+            // Not captured: no mouse reading, and the title cannot find the device.
+            assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
+            let sample = MouseState {
+                position_x: 30,
+                position_y: -12,
+                buttons: 1,
+                ..Default::default()
+            };
+            host.lock().unwrap().mouse = Some(sample);
+            hub.poll();
+            let r = current(hub, MOUSE_KIND, MOUSE).unwrap();
+            let mut got = MouseState::default();
+            let get =
+                slot::<extern "system" fn(*const Reading, *mut MouseState) -> bool, _>(r, 0x80);
+            assert!(get(r, &mut got));
+            assert_eq!(got, sample);
+            assert!(!get(r, std::ptr::null_mut()));
+            release(r);
+            host.lock().unwrap().mouse = None;
+            hub.poll();
+            assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
+            assert_eq!(
+                *log.lock().unwrap(),
+                [(MOUSE, STATUS_CONNECTED, 0), (MOUSE, 0, STATUS_CONNECTED)]
+            );
+        }
+    }
+
+    #[test]
     fn a_host_pad_feeds_the_one_pad_which_never_goes() {
         let (hub, host) = fake_with(true);
         let log = Log::default();
@@ -1808,7 +2176,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
         let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
             Value::Pad(p) => *p,
-            Value::Keys(_) => unreachable!(),
+            _ => unreachable!(),
         };
         host.lock().unwrap().keys = vec![key(b'D')];
         hub.poll();

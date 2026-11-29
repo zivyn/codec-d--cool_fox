@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
@@ -95,6 +96,128 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
+
+/// The mouse capture is asked for (`=1`); left unset, the pointer stays as
+/// it was and the title sees no mouse.
+fn enabled(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
+/// The captured window and where the pointer was last seen in it.
+#[derive(Default)]
+struct MouseCapture {
+    window: usize,
+    center: (i32, i32),
+    reference: Option<(i32, i32)>,
+    hidden: i32,
+}
+static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
+    std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
+
+/// `VICTORY_MOUSE_CAPTURE=1`: while the title's window has focus the pointer
+/// is hidden and kept inside it, and its motion and buttons reach the title
+/// as a mouse device (`gameinput`). Off by default. From superboynick's
+/// change in VIctory-NVIDIA (GPL-3.0), without its fullscreen and keyboard
+/// layout parts.
+fn capture_mouse(hwnd: HWND, active: bool) {
+    if !enabled("VICTORY_MOUSE_CAPTURE") {
+        return;
+    }
+    let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: runs on the window thread; local geometry, balanced cursor count.
+    unsafe {
+        if active && !wm::GetParent(hwnd).is_null() {
+            return;
+        }
+        let active = active && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
+        if !active {
+            if state.window == hwnd as usize {
+                wm::ClipCursor(std::ptr::null());
+                for _ in 0..state.hidden {
+                    wm::ShowCursor(1);
+                }
+                *state = MouseCapture::default();
+            }
+            return;
+        }
+        if state.window != 0 && state.window != hwnd as usize {
+            return;
+        }
+        let (mut area, mut origin) = (RECT::default(), POINT::default());
+        if wm::GetClientRect(hwnd, &mut area) == 0
+            || ClientToScreen(hwnd, &mut origin) == 0
+            || area.right <= 0
+            || area.bottom <= 0
+        {
+            return;
+        }
+        let center = (origin.x + area.right / 2, origin.y + area.bottom / 2);
+        area.left += origin.x;
+        area.right += origin.x;
+        area.top += origin.y;
+        area.bottom += origin.y;
+        if wm::ClipCursor(&area) == 0 {
+            return;
+        }
+        if state.window == 0 {
+            state.hidden = 1 + (wm::ShowCursor(0) + 1).max(0);
+            for _ in 1..state.hidden {
+                wm::ShowCursor(0);
+            }
+        }
+        if state.center != center {
+            state.reference = None;
+        }
+        state.window = hwnd as usize;
+        state.center = center;
+    }
+}
+
+/// The pointer's motion since the last call while the capture holds the
+/// title's window with focus, `None` otherwise. `VICTORY_MOUSE_WARP=1`
+/// puts the pointer back to the window's centre after each sample, for a
+/// camera that never meets the window's edge.
+pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
+    if !enabled("VICTORY_MOUSE_CAPTURE") {
+        return None;
+    }
+    let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: sampling and warping serialize with capture/focus messages.
+    unsafe {
+        if state.window == 0 || wm::GetForegroundWindow() as usize != state.window {
+            return None;
+        }
+        let mut point = POINT::default();
+        if wm::GetCursorPos(&mut point) == 0 {
+            state.reference = None;
+            return None;
+        }
+        let point = (point.x, point.y);
+        let warp = std::env::var_os("VICTORY_MOUSE_WARP").is_some_and(|v| v == "1");
+        let warped =
+            (warp && wm::SetCursorPos(state.center.0, state.center.1) != 0).then_some(state.center);
+        Some(mouse_motion(&mut state.reference, point, warped))
+    }
+}
+
+/// Motion from the last place seen to `point`; the first sample after a
+/// reset (focus gained, window moved) has none, so that coming back from
+/// another application is no jump. `warped`: where the pointer was put
+/// after the sample, the next one's starting place.
+fn mouse_motion(
+    reference: &mut Option<(i32, i32)>,
+    point: (i32, i32),
+    warped: Option<(i32, i32)>,
+) -> (i64, i64) {
+    let delta = reference.map_or((0, 0), |(x, y)| {
+        (
+            i64::from(point.0) - i64::from(x),
+            i64::from(point.1) - i64::from(y),
+        )
+    });
+    *reference = Some(warped.unwrap_or(point));
+    delta
+}
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
@@ -237,6 +360,7 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        capture_mouse(hwnd, true);
     }
 }
 
@@ -246,6 +370,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    match message {
+        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
+        wm::WM_ACTIVATE => capture_mouse(hwnd, wparam & 0xffff != wm::WA_INACTIVE as usize),
+        wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => capture_mouse(hwnd, true),
+        _ => {}
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -377,6 +507,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // A pad left rumbling would run on until it is switched off.
+    crate::modules::gameinput::stop_rumble();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
@@ -405,6 +537,26 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_reference_handles_focus_reset_and_warp() {
+        let mut reference = None;
+        assert_eq!(mouse_motion(&mut reference, (480, 390), None), (0, 0));
+        assert_eq!(mouse_motion(&mut reference, (500, 400), None), (20, 10));
+        // Refocus never reports motion from another application.
+        reference = None;
+        assert_eq!(
+            mouse_motion(&mut reference, (500, 400), Some((960, 540))),
+            (0, 0)
+        );
+        assert_eq!(
+            mouse_motion(&mut reference, (970, 535), Some((960, 540))),
+            (10, -5)
+        );
+        assert_eq!(mouse_motion(&mut reference, (960, 540), None), (0, 0));
+        // A failed or disabled warp uses the sample.
+        assert_eq!(reference, Some((960, 540)));
+    }
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
 

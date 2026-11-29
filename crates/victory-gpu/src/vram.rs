@@ -41,6 +41,7 @@ use windows::core::Interface;
 
 pub(crate) mod census;
 mod os;
+pub(crate) mod pace;
 
 const MB: u64 = 1 << 20;
 

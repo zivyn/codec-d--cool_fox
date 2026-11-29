@@ -638,11 +638,23 @@ mod tests {
         }
         // The 6 s and 16 s dumps of the stand that does not end are routine (budget spent): the 26 s one is made.
         assert_eq!(real.len(), 1, "{real:?}");
-        assert!(real[0].0 >= 26_000 && real[0].1.contains("26 s"), "{real:?}");
+        assert!(
+            real[0].0 >= 26_000 && real[0].1.contains("26 s"),
+            "{real:?}"
+        );
         // A Present in its call and a Streamline timeout are not routine.
-        assert_eq!(dumps(&watch.poll(now + 250, frame + 1, Some((9, 4000)), 0)).len(), 1);
-        assert_eq!(dumps(&watch.poll(now + 500, frame + 1, Some((9, 4250)), 1)).len(), 0);
-        assert_eq!(dumps(&watch.poll(now + 1600, frame + 1, Some((9, 5350)), 1)).len(), 1);
+        assert_eq!(
+            dumps(&watch.poll(now + 250, frame + 1, Some((9, 4000)), 0)).len(),
+            1
+        );
+        assert_eq!(
+            dumps(&watch.poll(now + 500, frame + 1, Some((9, 4250)), 1)).len(),
+            0
+        );
+        assert_eq!(
+            dumps(&watch.poll(now + 1600, frame + 1, Some((9, 5350)), 1)).len(),
+            1
+        );
     }
 
     #[test]

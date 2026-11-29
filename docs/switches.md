@@ -785,6 +785,7 @@ translation of shaders.
 | `VICTORY_SCRATCH_POOL` | on (=0 turns off) | flag |  |  |  | Keeps scratch chunks in a shared pool instead of per list (4 MiB chunks). |
 | `VICTORY_SCRATCH_SPARE_MB` | 1024 on a PC of more than 32 GiB (when keep_freed), else 128; lean 128 | number |  |  |  | Megabytes of scratch chunks kept while no list holds them. |
 | `VICTORY_SCREEN_WAIT_MS` | 10000 | number |  |  |  | Longest wait in ms for screen-size compute passes to compile before they are skipped. |
+| `VICTORY_SCREENSHOT_KEY` | on (=0 turns off) | flag |  |  |  | (feat/svc1) F12, with a window of ours in front, saves the frame being presented as a PNG in the `screenshots` folder beside the title's storage (the data directory, never C:); the console's capture call (`XAppCaptureTakeScreenshot`) saves into the same folder. Works in every build. |
 | `VICTORY_SECTION_WINDOW` | on (=0 turns off) | flag |  |  |  | Writes through a long-lived mapped window of a section instead of a new view per write. |
 | `VICTORY_SEND_BAR` | off | flag |  |  |  | Keeps send memory in the card's memory, written by the CPU across the bus. |
 | `VICTORY_SECTION_MB` | off | number |  |  |  | Makes the physical pages the title asks for (one request of ~6.1 GiB) in sections of at most this many MiB each (2 is the tested value), so that a map or unmap of a page waits for the lock of a small section and not of one with hundreds of thousands of views. Read once; compared between processes, not live. Port of CLHelper's VIctory-NVIDIA #44. |

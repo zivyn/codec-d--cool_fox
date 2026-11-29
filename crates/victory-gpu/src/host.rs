@@ -6803,6 +6803,9 @@ impl Host {
             let read_now = wanted_frame || crate::capture::listed(frame) || ab_shot.is_some();
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
+            // A screenshot asked for (the capture service, F12): this frame is read back at once too.
+            let shot = crate::screenshot::take_request();
+            let read_now = read_now || shot.is_some();
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -6913,6 +6916,27 @@ impl Host {
                     }
                 })
                 .flatten();
+            let shot_read = shot
+                .is_some()
+                .then(|| {
+                    if composed {
+                        list.ResourceBarrier(&[transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        let res = crate::screenshot::read_back(&self.device, list, &back);
+                        list.ResourceBarrier(&[transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        res
+                    } else {
+                        crate::screenshot::read_back(&self.device, list, texture)
+                    }
+                })
+                .flatten();
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() || composed {
                 None
@@ -6973,6 +6997,12 @@ impl Host {
                 // `VICTORY_AB_SHOTS`: the frame of a phase's end, named by the phase and its arm.
                 if let Some(name) = &ab_shot {
                     crate::capture::save_read_back_as(name, &buffer, &footprint);
+                }
+            }
+            if let Some(request) = shot {
+                match &shot_read {
+                    Some((buffer, footprint)) => crate::screenshot::finish(request, buffer, footprint),
+                    None => crate::screenshot::fail(request, crate::screenshot::Failure::NoFrame),
                 }
             }
             #[cfg(feature = "diagnostics")]

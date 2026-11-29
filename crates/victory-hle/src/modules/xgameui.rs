@@ -9,6 +9,7 @@
 
 use std::ffi::{c_char, c_void};
 
+use super::census;
 use super::xasync::{self, AsyncBlock, E_ABORT};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text,
@@ -43,12 +44,123 @@ extern "system" fn profile_card_async(
     _user: *const c_void,
     xuid: u64,
 ) -> HRESULT {
+    census::note("game ui", "profile card");
     tracing::info!(xuid, "profile card: nothing to show");
     xasync::finished(block, (&raw const PROFILE).cast(), S_OK)
 }
 extern "system" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
     xasync::XAsyncGetResult(block, (&raw const PROFILE).cast(), 0, none, none.cast())
+}
+
+static MESSAGE: u8 = 0;
+static ERROR_DIALOG: u8 = 0;
+static ACHIEVEMENTS: u8 = 0;
+static INVITE: u8 = 0;
+
+/// A message dialog (title, text, up to three buttons) is answered with its
+/// default button, at once: nobody is shown a dialog on a parked window, and
+/// the default is the safe choice a title marks. The text goes to the log.
+/// Like every `XGameUi` call, the block comes first.
+#[allow(clippy::too_many_arguments)]
+extern "system" fn message_dialog_async(
+    _: This,
+    block: *mut AsyncBlock,
+    title: *const c_char,
+    content: *const c_char,
+    first: *const c_char,
+    second: *const c_char,
+    third: *const c_char,
+    default_button: u32,
+    _cancel_button: u32,
+) -> HRESULT {
+    census::note("game ui", "message dialog");
+    let [title, content, first, second, third] =
+        [title, content, first, second, third].map(|t| text(t).unwrap_or_default());
+    tracing::info!(
+        title,
+        content,
+        first,
+        second,
+        third,
+        default_button,
+        "message dialog: answered with the default button"
+    );
+    xasync::finished_with(
+        block,
+        (&raw const MESSAGE).cast(),
+        Ok(xasync::bytes(default_button)),
+    )
+}
+extern "system" fn message_dialog_result(
+    _: This,
+    block: *mut AsyncBlock,
+    out: *mut u32,
+) -> HRESULT {
+    xasync::result(block, (&raw const MESSAGE).cast(), out)
+}
+
+/// An error dialog is shown to nobody: the code and context go to the log.
+extern "system" fn error_dialog_async(
+    _: This,
+    block: *mut AsyncBlock,
+    error: HRESULT,
+    context: *const c_char,
+) -> HRESULT {
+    census::note("game ui", "error dialog");
+    tracing::info!(
+        error = format_args!("{:#010x}", error as u32),
+        context = text(context).unwrap_or_default(),
+        "error dialog: nothing to show"
+    );
+    xasync::finished(block, (&raw const ERROR_DIALOG).cast(), S_OK)
+}
+extern "system" fn error_dialog_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(
+        block,
+        (&raw const ERROR_DIALOG).cast(),
+        0,
+        none,
+        none.cast(),
+    )
+}
+
+/// There is no achievements page, as there is no Xbox profile behind the
+/// offline user: the call is over as soon as it is made, as when a player
+/// closes the page at once.
+extern "system" fn achievements_async(_: This, block: *mut AsyncBlock) -> HRESULT {
+    census::note("game ui", "achievements page");
+    tracing::info!("achievements page: nothing to show");
+    xasync::finished(block, (&raw const ACHIEVEMENTS).cast(), S_OK)
+}
+extern "system" fn achievements_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(
+        block,
+        (&raw const ACHIEVEMENTS).cast(),
+        0,
+        none,
+        none.cast(),
+    )
+}
+
+/// Invites go through the service: the page closes at once.
+extern "system" fn send_invite_async(_: This, block: *mut AsyncBlock) -> HRESULT {
+    census::note("game ui", "send invite page");
+    tracing::info!("send invite page: nothing to show");
+    xasync::finished(block, (&raw const INVITE).cast(), S_OK)
+}
+extern "system" fn send_invite_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(block, (&raw const INVITE).cast(), 0, none, none.cast())
+}
+
+/// Where the system's notifications appear: nothing appears.
+extern "system" fn notification_position(_: This, hint: u32) -> HRESULT {
+    census::note("game ui", "notification position");
+    tracing::debug!(hint, "notification position hint");
+    S_OK
 }
 
 /// The title treats `E_ABORT` as cancelled and goes on; any
@@ -66,6 +178,7 @@ extern "system" fn text_entry_async(
         [title, description, default].map(|t| text(t).unwrap_or_default());
     let max_length = max_length_for(scope, max_length);
     let password = scope == PASSWORD;
+    census::note("game ui", "text entry");
     tracing::info!(title, description, max_length, password, "text entry");
     xasync::pending_with(block, (&raw const TEXT).cast(), move || {
         match ask(&title, &description, &default, max_length, password) {
@@ -350,23 +463,23 @@ static VTABLE: Methods<20> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),        // 0x18 message dialog
-    missing::<4> as *const (),        // 0x20
-    missing::<5> as *const (),        // 0x28 send invite
-    missing::<6> as *const (),        // 0x30
-    profile_card_async as *const (),  // 0x38
-    profile_card_result as *const (), // 0x40
-    missing::<9> as *const (),        // 0x48 achievements
-    missing::<10> as *const (),       // 0x50
-    missing::<11> as *const (),       // 0x58 player picker
-    missing::<12> as *const (),       // 0x60
-    missing::<13> as *const (),       // 0x68
-    missing::<14> as *const (),       // 0x70 error dialog
-    missing::<15> as *const (),       // 0x78
-    missing::<16> as *const (),       // 0x80 notification position
-    text_entry_async as *const (),    // 0x88
-    text_entry_size as *const (),     // 0x90
-    text_entry_result as *const (),   // 0x98
+    message_dialog_async as *const (),  // 0x18
+    message_dialog_result as *const (), // 0x20
+    send_invite_async as *const (),     // 0x28
+    send_invite_result as *const (),    // 0x30
+    profile_card_async as *const (),    // 0x38
+    profile_card_result as *const (),   // 0x40
+    achievements_async as *const (),    // 0x48
+    achievements_result as *const (),   // 0x50
+    missing::<11> as *const (),         // 0x58 player picker
+    missing::<12> as *const (),         // 0x60
+    missing::<13> as *const (),         // 0x68
+    error_dialog_async as *const (),    // 0x70
+    error_dialog_result as *const (),   // 0x78
+    notification_position as *const (), // 0x80
+    text_entry_async as *const (),      // 0x88
+    text_entry_size as *const (),       // 0x90
+    text_entry_result as *const (),     // 0x98
 ]);
 
 #[cfg(test)]
@@ -561,5 +674,69 @@ mod tests {
                 "scope {scope}"
             );
         }
+    }
+
+    /// The page calls the title may make complete at once, with the result
+    /// each is documented to have.
+    #[test]
+    fn dialogs_without_a_screen_complete_on_their_own() {
+        type Message = extern "system" fn(
+            This,
+            *mut AsyncBlock,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            u32,
+            u32,
+        ) -> HRESULT;
+        type MessageResult = extern "system" fn(This, *mut AsyncBlock, *mut u32) -> HRESULT;
+        type Error = extern "system" fn(This, *mut AsyncBlock, HRESULT, *const c_char) -> HRESULT;
+        type Page = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
+        let this: This = &OBJECT;
+
+        let mut b = block();
+        let none = std::ptr::null();
+        let begin = method::<Message>(&OBJECT, 0x18);
+        let hr = begin(
+            this,
+            &mut b,
+            c"Save".as_ptr(),
+            c"Retry?".as_ptr(),
+            c"Yes".as_ptr(),
+            c"No".as_ptr(),
+            none,
+            1,
+            1,
+        );
+        assert_eq!(hr, S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+        let mut button = 9;
+        assert_eq!(
+            method::<MessageResult>(&OBJECT, 0x20)(this, &mut b, &mut button),
+            S_OK
+        );
+        assert_eq!(button, 1, "the default button");
+
+        let mut b = block();
+        let error = method::<Error>(&OBJECT, 0x70);
+        assert_eq!(
+            error(this, &mut b, 0x8007_0005_u32 as i32, c"loading".as_ptr()),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+        assert_eq!(method::<Page>(&OBJECT, 0x78)(this, &mut b), S_OK);
+
+        for (begin, done) in [(0x28, 0x30), (0x48, 0x50)] {
+            let mut b = block();
+            assert_eq!(method::<Page>(&OBJECT, begin)(this, &mut b), S_OK);
+            assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+            assert_eq!(method::<Page>(&OBJECT, done)(this, &mut b), S_OK);
+        }
+
+        type Position = extern "system" fn(This, u32) -> HRESULT;
+        assert_eq!(method::<Position>(&OBJECT, 0x80)(this, 3), S_OK);
+        assert!(census::count("game ui", "message dialog") >= 1);
     }
 }

@@ -137,6 +137,7 @@ mod echo;
 mod tdr;
 #[cfg(windows)]
 mod texture;
+pub mod screenshot;
 pub mod timeline;
 #[cfg(windows)]
 pub mod syncshim;

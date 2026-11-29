@@ -5,6 +5,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 
+use super::census;
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text, token,
 };
@@ -166,7 +167,12 @@ const AVAILABLE: [u32; 20] = [
 ];
 
 extern "system" fn is_feature_available(_: This, feature: u32) -> bool {
-    AVAILABLE.contains(&feature)
+    let available = AVAILABLE.contains(&feature);
+    census::note(
+        "feature check",
+        &format!("{feature} {}", if available { "yes" } else { "no" }),
+    );
+    available
 }
 
 /// Nothing raises these events offline, so the callback never runs.
@@ -183,7 +189,7 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
-/// Accepted and dropped; the name goes to the debug log.
+/// Accepted and dropped; the name is counted ([`census`]) and goes to the debug log.
 extern "system" fn write_event(
     _: This,
     _user: *const c_void,
@@ -196,6 +202,7 @@ extern "system" fn write_event(
     if !name.is_null() {
         // SAFETY: a non-null name is a NUL-terminated string.
         let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+        census::note("game event", &name);
         tracing::debug!(%name, "game event dropped");
     }
     S_OK
@@ -311,5 +318,44 @@ mod tests {
             token,
             true
         ));
+    }
+
+    /// Events are accepted, whatever their fields (even none), and counted
+    /// by name, so a run's log shows which events a title writes and how often.
+    #[test]
+    fn game_events_are_accepted_and_counted_by_name() {
+        type Write = extern "system" fn(
+            This,
+            *const c_void,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+        ) -> HRESULT;
+        let write = method::<Write>(&EVENTS_OBJECT, 0x18);
+        let null = std::ptr::null();
+        let name = c"svc1_test_event";
+        for _ in 0..3 {
+            let hr = write(
+                &EVENTS_OBJECT,
+                null,
+                c"config".as_ptr(),
+                c"s".as_ptr(),
+                name.as_ptr(),
+                c"{}".as_ptr(),
+                c"{}".as_ptr(),
+            );
+            assert_eq!(hr, S_OK);
+        }
+        assert_eq!(census::count("game event", "svc1_test_event"), 3);
+        // No name, no dimensions: still accepted, nothing counted for it.
+        let nothing = write(&EVENTS_OBJECT, null, null, null, null, null, null);
+        assert_eq!(nothing, S_OK);
+        let checks = census::count("feature check", "18 yes");
+        type Check = extern "system" fn(This, u32) -> bool;
+        let check = method::<Check>(&FEATURES_OBJECT, 0x18);
+        assert!(check(&FEATURES_OBJECT, 18));
+        assert!(census::count("feature check", "18 yes") > checks);
     }
 }

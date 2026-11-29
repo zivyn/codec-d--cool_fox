@@ -1298,6 +1298,22 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
+/// The batches one private scratch buffer of a list holds: [`BATCHES`], or
+/// four (64 KiB, what the system gives a committed buffer anyway) with
+/// `VICTORY_BATCH_FIT` (VRAM3).
+fn batches_per_buffer() -> u32 {
+    if shared_args::fit() { BATCHES / 2 } else { BATCHES }
+}
+
+/// Where the clamped records of a list's batches go ([`HostList::batch_place`]):
+/// a place for each batch the list has recorded so far (in the buffer and the
+/// offset in it), and how many of them the recording under way has used.
+#[derive(Default)]
+struct BatchArgs {
+    places: Vec<(ID3D12Resource, u64)>,
+    used: u32,
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
@@ -1340,7 +1356,7 @@ pub(crate) struct HostList {
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
-    batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
+    batch_args: Mutex<BatchArgs>,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -3900,6 +3916,7 @@ mod front2;
 mod plan;
 pub(crate) mod relax;
 mod scratch;
+pub(crate) mod shared_args;
 mod send;
 mod stage;
 pub(crate) mod lanes;
@@ -5296,6 +5313,12 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        // The words are zeroed in the list before its first clamp and copied out when it closes, and the
+        // list gives the buffer back in the common state: lists of a group take turns on one set of words
+        // (`VICTORY_SCRATCH_SHARE`, `host::shared_args`).
+        if shared_args::on() {
+            return shared_args::buffer(shared_args::Kind::Budget, self.compute, self.share_group());
+        }
         let buffer = host()?.uav_buffer(256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -5395,30 +5418,58 @@ impl HostList {
     /// of its own: the executions before it may still read theirs.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::{JOBS, SLOT};
+        let slot = u64::from(JOBS * SLOT);
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
-        if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
-            name(&made, || format!("indirect batches {size:#x}"));
-            args.0.push(made);
+        let k = args.used as usize;
+        if k == args.places.len() {
+            // Shared with the lists of the group while the group's buffer has places left
+            // (`VICTORY_SCRATCH_SHARE`), else a buffer of this list's own.
+            let shared = if shared_args::on() && (k as u64 + 1) * slot <= shared_args::BATCH_BYTES {
+                shared_args::buffer(shared_args::Kind::Batch, self.compute, self.share_group())
+            } else {
+                None
+            };
+            if let Some(buffer) = shared {
+                args.places.push((buffer, k as u64 * slot));
+            } else {
+                let per = batches_per_buffer();
+                let size = u64::from(per) * slot;
+                let made = host()?.uav_buffer(size)?;
+                name(&made, || format!("indirect batches {size:#x}"));
+                for j in 0..per {
+                    args.places.push((made.clone(), u64::from(j) * slot));
+                }
+            }
         }
-        args.1 += 1;
-        // (Its first batch finds it as the recording before left it:
-        // `batches_common`.)
-        let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        args.used += 1;
+        let (buffer, at) = args.places[k].clone();
+        // (The first batch of a recording in a buffer finds it as the recording
+        // before left it: `batches_common`; the later ones, as the batch before
+        // them in that buffer left it.)
+        let first = !args.places[..k].iter().any(|(b, _)| b.as_raw() == buffer.as_raw());
+        let state = if first { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+        Some((buffer, at as u32, state))
+    }
+
+    /// The group of lists this one shares scratch with (`VICTORY_SCRATCH_SHARE`).
+    fn share_group(&self) -> usize {
+        shared_args::group_of(self.list.as_raw() as usize)
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
-        let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
-            .iter()
-            .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
-            .collect();
+        let used = std::mem::take(&mut args.used) as usize;
+        let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
+        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        for (buffer, _) in &args.places[..used.min(args.places.len())] {
+            let raw = buffer.as_raw();
+            if !seen.contains(&raw) {
+                seen.push(raw);
+                barriers.push(transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON));
+            }
+        }
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.

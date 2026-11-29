@@ -48,7 +48,21 @@ impl Probe {
     pub(super) fn heat(&mut self, _block: usize, _frame: u64, _before: Option<u32>) {}
     #[inline(always)]
     pub(super) fn at(&mut self, _block: usize) {}
+    #[inline(always)]
+    pub(super) fn partner(&mut self, _at: usize) {}
 }
+
+/// A thread in the handler looked at its block in place of the stripe (`VICTORY_FAULT_WAIT`): another thread opened
+/// the block, or not, in the time given, which took `d`.
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(super) fn waited_open(_opened: bool, _d: std::time::Duration) {}
+
+/// An asking found a block `VICTORY_GUARD_PIN` leaves open and told it written again, or a block was left no more for
+/// being asked about too often (`banned`).
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(super) fn pinned(_banned: bool) {}
 
 /// A look at a stripe that was busy, by a thread in the handler: it looked for `d`, and got it or not.
 #[cfg(not(feature = "diagnostics"))]
@@ -62,7 +76,7 @@ pub(super) fn spun(_got_it: bool, _d: std::time::Duration) {}
 pub(super) fn handed(_got_through: bool, _d: std::time::Duration) {}
 
 #[cfg(feature = "diagnostics")]
-pub(super) use on::{Probe, handed, held, holder, lines, spun, waited_on};
+pub(super) use on::{Probe, handed, held, holder, lines, pinned, spun, waited_open, waited_on};
 
 #[cfg(feature = "diagnostics")]
 mod on {
@@ -142,6 +156,29 @@ mod on {
     /// given, ns waited.
     static HANDOFF: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+    /// A thread in the handler that looked at the block in place of the stripe (`VICTORY_FAULT_WAIT`): found it opened by
+    /// another thread, gave up, ns spent.
+    static WAIT_OPEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// `VICTORY_GUARD_PIN`: askings that found a pinned block left open (each told it written), blocks left no more for
+    /// being asked about too often.
+    static PINNED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// The faults that opened a block with another view, by the region of 16 MiB of the block and the region of 16 MiB of
+    /// the first other view: the two regions as `(region + 1) << 32 | (other + 1)` (0: free), faults, wall ns, ns waiting.
+    const ALIAS: usize = 64;
+    #[allow(clippy::type_complexity)]
+    static ALIASED: [(AtomicU64, AtomicU64, AtomicU64, AtomicU64); ALIAS] = [const {
+        (
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        )
+    }; ALIAS];
+    /// The faults that opened a block of other memory: with no other view, with another.
+    static ALIAS_ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
     fn tid() -> u32 {
         // SAFETY: a question about this thread.
         unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
@@ -181,6 +218,8 @@ mod on {
         blocks: u64,
         /// The block the write was to (0: not known).
         block: usize,
+        /// The address of the first other view of the page of the block, when it had one (0: none).
+        partner: usize,
     }
 
     impl Probe {
@@ -194,7 +233,13 @@ mod on {
                 hold: 0,
                 blocks: 0,
                 block: 0,
+                partner: 0,
             }
+        }
+
+        /// The block the write was to has another view, the first of them at `at`.
+        pub(in crate::watch) fn partner(&mut self, at: usize) {
+            self.partner = at;
         }
 
         /// The write faulted in `block`.
@@ -280,6 +325,28 @@ mod on {
                 by[0].fetch_add(1, Relaxed);
                 by[1].fetch_add(wall, Relaxed);
                 by[2].fetch_add(self.wait, Relaxed);
+                if !heap && self.kind == Kind::Open {
+                    ALIAS_ALL[usize::from(self.partner != 0)].fetch_add(1, Relaxed);
+                    if self.partner != 0 {
+                        let (a, b) = (((self.block * super::super::BLOCK) >> 24) as u64 + 1, (self.partner >> 24) as u64 + 1);
+                        let key = a << 32 | b;
+                        let start = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize % ALIAS;
+                        for step in 0..8 {
+                            let at = &ALIASED[(start + step) % ALIAS];
+                            let there = at.0.load(Relaxed);
+                            if there == key
+                                || (there == 0
+                                    && (at.0.compare_exchange(0, key, Relaxed, Relaxed).is_ok()
+                                        || at.0.load(Relaxed) == key))
+                            {
+                                at.1.fetch_add(1, Relaxed);
+                                at.2.fetch_add(wall, Relaxed);
+                                at.3.fetch_add(self.wait, Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                }
                 if !heap {
                     let key = ((self.block * super::super::BLOCK) >> 24) as u64 + 1;
                     let start = key as usize % REGIONS;
@@ -361,6 +428,19 @@ mod on {
     pub(in crate::watch) fn spun(got_it: bool, d: Duration) {
         SPIN[usize::from(!got_it)].fetch_add(1, Relaxed);
         SPIN[2].fetch_add(d.as_nanos() as u64, Relaxed);
+    }
+
+    /// A thread in the handler looked at its block in place of the stripe for `d` (`VICTORY_FAULT_WAIT`): another thread
+    /// had opened the block, or the time was up.
+    pub(in crate::watch) fn waited_open(opened: bool, d: Duration) {
+        WAIT_OPEN[usize::from(!opened)].fetch_add(1, Relaxed);
+        WAIT_OPEN[2].fetch_add(d.as_nanos() as u64, Relaxed);
+    }
+
+    /// An asking found a block `VICTORY_GUARD_PIN` leaves open and told it written again, or (`banned`) a block was left
+    /// no more for being asked about too often.
+    pub(in crate::watch) fn pinned(banned: bool) {
+        PINNED[usize::from(banned)].fetch_add(1, Relaxed);
     }
 
     /// A thread let go of its stripes and waited `d` for the threads that wanted them.
@@ -505,6 +585,49 @@ mod on {
                 .map(|r| format!("{:#x} {:.1} {:.2}", (r.0 - 1) << 24, r.1 as f64 / frames, ms(r.2)))
                 .collect::<Vec<_>>()
                 .join(", ")
+        ));
+        let mut aliased: Vec<(u64, u64, u64, u64)> = ALIASED
+            .iter()
+            .map(|r| (r.0.load(Relaxed), r.1.swap(0, Relaxed), r.2.swap(0, Relaxed), r.3.swap(0, Relaxed)))
+            .filter(|r| r.1 > 0)
+            .collect();
+        aliased.sort_unstable_by_key(|r| std::cmp::Reverse(r.2));
+        let [alone, shared] = [0, 1].map(|i| ALIAS_ALL[i].swap(0, Relaxed));
+        let aliased_ms: u64 = aliased.iter().map(|r| r.2).sum();
+        out.push(format!(
+            "faults that opened a block of other memory, by whether its page has another view: {:.1} a frame with none, {:.1} with another ({:.2} ms a frame of them, {:.0}% of the opening faults); \
+             the busiest pairs of regions of 16 MiB, the block's and the first other view's (address, address of the other view, faults a frame, ms, ms waiting): {}",
+            alone as f64 / frames,
+            shared as f64 / frames,
+            ms(aliased_ms),
+            100.0 * shared as f64 / (alone + shared).max(1) as f64,
+            aliased
+                .iter()
+                .take(8)
+                .map(|r| format!(
+                    "{:#x} {:#x} {:.1} {:.2} {:.2}",
+                    ((r.0 >> 32) - 1) << 24,
+                    ((r.0 & 0xFFFF_FFFF) - 1) << 24,
+                    r.1 as f64 / frames,
+                    ms(r.2),
+                    ms(r.3)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        let [pinned, banned] = [0, 1].map(|i| PINNED[i].swap(0, Relaxed));
+        let [opened_by_other, gave_up, wait_ns] = [0, 1, 2].map(|i| WAIT_OPEN[i].swap(0, Relaxed));
+        out.push(format!(
+            "blocks left open by VICTORY_GUARD_PIN={}: {:.1} askings a frame found one and told it written again (each a compare of up to 64 KiB for the copies over it), {:.2} blocks a frame left no more for being asked about more than {} times a frame; \
+             faults that waited for the block to be opened in place of the stripe (VICTORY_FAULT_WAIT={}): {:.1} a frame found it opened by another thread, {:.1} gave up, {:.2} ms a frame spent",
+            super::super::pin_frames(),
+            pinned as f64 / frames,
+            banned as f64 / frames,
+            super::super::pin_notes(),
+            super::super::lean::wait_us(),
+            opened_by_other as f64 / frames,
+            gave_up as f64 / frames,
+            wait_ns as f64 / 1e6 / frames
         ));
         let mut codes: Vec<(u32, u64, u64)> = CODE
             .iter()

@@ -710,3 +710,14 @@ integ/validation-41d (a85031742) plus, all `--no-ff`: perf/smt1, perf/title4, pe
 | `VICTORY_TEX_RECHECK_LATE` (`=<frames>`, bare is 120) | `draw::changed::late_every` (the pass's look schedule) | whether a slot found changed late keeps being looked at that often while resident; read at each look, so a flip takes effect at the next look | `ab::registry::tests` |
 
 `VICTORY_TEX_WATCH_PARK` stays read once (not live).
+
+## What perf/title5 adds to the A/B (2026-11-29, tasks	itle5.md)
+
+On integ/validation-42 (cabca70cb). `ab/registry.rs` gets two live switches, both numbers, both off (the A phase is 0). Neither changes what the guards know of a block or what a copy reads: a block that a pin leaves open is told written at every asking, as every block that rests (`VICTORY_GUARD_REST`, `VICTORY_GUARD_HOT`), and a thread that looked at its block and found it open goes on as after any open.
+
+| switch | read by | what a flip changes | tests |
+|---|---|---|---|
+| `VICTORY_FAULT_WAIT` (`=<us>`, up to 2000) | `watch::lean::wait_for_open` (the fault handler, before it takes the stripes to open) | whether a title thread that wrote a block while the stripe of it is busy looks at the block (a few pauses, then its turn given away) for another thread to open it, instead of sleeping on the stripe | `watch::lean::tests::a_fault_that_waits_for_its_block_returns_when_another_thread_opens_it_and_never_runs_past_its_limit`, `the_wait_for_a_block_is_off_without_the_switch_and_outside_the_fault_handler`, `many_askers_tests::faults_that_wait_for_their_block_lose_no_write` |
+| `VICTORY_GUARD_PIN` (`=<frames>`, up to 600; `VICTORY_GUARD_PIN_NOTES` (6) and `VICTORY_GUARD_PIN_ALL=1` are read once) | `watch::rests` (each asking), `watch::opened_block` (each write fault) | how long a block that has another view and that faults in each of the last 3 frames stays open, counted written at each asking; a block asked about more than the cap in one frame is guarded at once and left alone for 30 frames | `watch::tests::a_pin_leaves_a_hot_block_with_another_view_open_for_its_frames_and_bans_one_asked_about_too_often`, `many_askers_tests::pinned_blocks_lose_no_write_and_are_pinned` |
+
+`ab/registry.rs` has two more entries than integ/validation-42's.

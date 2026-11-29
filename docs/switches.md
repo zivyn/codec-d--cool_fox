@@ -202,11 +202,13 @@ switch is read.
 | `VICTORY_EPOCH_TARGETED` | off | yes | A note a list keeps of what it brought up to date for a view (the `VICTORY_TABLE_READY` memo, the records of the list's tables, overlay entries, tables found again) holds while no global change moved (the list's reset, a deferred step or copy of title memory) and no texture it depends on changed (its own host copy, the one it aliases): the first use of another texture or a change of its state no longer ends it. Off: any change in the list ends every note, as before. |
 | `VICTORY_FAULT_AROUND` | 0 (off) | yes | A write fault opens, with its block, up to n-1 hot blocks beside it (opened by a fault this frame or the last) in one change of protection; 1 only batches the blocks an opening has. |
 | `VICTORY_FAULT_SPIN` | 0 (off) | yes | Microseconds a title thread in the write-fault handler looks for a busy guard stripe before it sleeps on it. |
+| `VICTORY_FAULT_WAIT` | 0 (off) | yes | Microseconds a title thread in the write-fault handler looks at its block, in place of the busy guard stripe, for another thread to open it (the faults that find the block open were 58 % of the title's time in faults). |
 | `VICTORY_FOLD_VIEWS` | off | yes | Folds view heap indexing into raw user data in draws and shaders. |
 | `VICTORY_FUSE_RUNS` (needs `VICTORY_FUSE_DISPATCH=1` at translation) | off | yes | The dispatches of one program that follow one another are one table and one dispatch (integ/validation-26). |
 | `VICTORY_GPU_RO_SKIP` | off | yes | Pages the title asked for GPU-read-only are left out of the ranges shaders are declared to write (integ/validation-26). |
 | `VICTORY_GUARD_HANDOFF` | 0 (off) | yes | Microseconds (at most 5,000) a helper thread that lets go of the guards' stripes between two runs of blocks waits for the threads asleep or spinning on them to take them first, before it takes them again (a mutex is not handed over: the helper would take it again before the waiting title thread is awake). |
 | `VICTORY_GUARD_HOT` | off | no | Milliseconds a block that a write fault opened in each of the last 3 frames stays open (counted written at each asking), instead of the 3 ms of `VICTORY_GUARD_REST`: fewer write faults of the title's threads, more compare reads. |
+| `VICTORY_GUARD_PIN` | 0 (off) | no | Frames a block that the title writes in each frame and whose page has another view stays open after its last write fault (counted written at each asking, so nothing is missed), while it is asked about at most `VICTORY_GUARD_PIN_NOTES` times a frame (6; over that it is guarded at once and left alone for 30 frames). `VICTORY_GUARD_PIN_ALL=1` pins blocks with no other view too. |
 | `VICTORY_GUARD_REST` | on, 3000 (=0 turns off) | no | Microseconds guard takers rest; value must be above 1. |
 | `VICTORY_GUARD_SHARDS` | 0 (one lock) | yes | Number of stripes the write guards are divided in, at most STRIPES. |
 | `VICTORY_HEAPS_EARLY` | on (=0 turns off) | yes | Asks for a descriptor round ahead of a submission's preparing (on by default since integ41d: LEV41-SCR frame -1.36 +-1.0 ms, lane -3.39). |
@@ -560,6 +562,7 @@ translation of shaders.
 | `VICTORY_FAULT_BOOK` | off | path |  |  | diag | File that receives the fault book's report of blocks and timing. |
 | `VICTORY_FAULT_BOOK_AT` | 150,210,270 | list |  |  | diag | Seconds after start at which the fault book is written. |
 | `VICTORY_FAULT_SPIN` | 0 (off) | number |  | live |  | Microseconds (at most 1000) a title thread in the write-fault handler looks for a busy guard stripe before it sleeps on it. |
+| `VICTORY_FAULT_WAIT` | 0 (off) | number |  | live |  | Microseconds (at most 2000) a title thread in the write-fault handler looks at its block, in place of the busy guard stripe, for another thread to open it. |
 | `VICTORY_FETCH_CHECK` | off | flag |  |  |  | =1 checks fetched pieces by hash against what a flight ended with. |
 | `VICTORY_FETCH_TRIM` | off (on when VICTORY_RAM_LEAN is 1 or 2) | flag |  |  |  | Shrinks the fetch buffers again when a minute never needed a quarter. |
 | `VICTORY_FILL_TITLE` | off | flag |  |  |  | =1 treats small fills of title memory as title data. |
@@ -590,6 +593,7 @@ translation of shaders.
 | `VICTORY_GUARD_HOLES` | on (=0 turns off) | flag |  |  |  | Guard range walk looks past holes instead of the first address only. |
 | `VICTORY_GUARD_HANDOFF` | 0 (off) | number |  | live |  | Microseconds (at most 5,000) a helper that lets go of the guards' stripes between two runs of blocks waits for the threads that want them to take them first. |
 | `VICTORY_GUARD_HOT` | off | number |  | live |  | Milliseconds a block that a write fault opened in each of the last 3 frames stays open (counted written at each asking), instead of the 3 ms of `VICTORY_GUARD_REST` (0 to 2000). |
+| `VICTORY_GUARD_PIN` | 0 (off) | number |  | live |  | Frames (at most 600) a block that a write fault opened in each of the last 3 frames, and whose page has another view, stays open after its last fault, while it is asked about at most `VICTORY_GUARD_PIN_NOTES` (6, read once) times a frame; `VICTORY_GUARD_PIN_ALL=1` (read once) pins blocks with no other view too. |
 | `VICTORY_GUARD_REST` | on, 3000 (=0 turns off) | number |  | live |  | Microseconds guard takers rest; value must be above 1. |
 | `VICTORY_GUARD_SHARDS` | 0 (one lock) | number |  | live |  | Number of stripes the write guards are divided in, at most STRIPES. |
 | `VICTORY_HALF_EXIT` | on (=0 turns off) | flag | yes |  |  | Exchanging host waves clear their exchange dword when leaving a loop. |

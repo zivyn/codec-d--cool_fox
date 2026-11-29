@@ -180,6 +180,8 @@ switch is read.
 | `VICTORY_ASYNC_SUBMIT` | on (via VICTORY_THIN default 1) | no | Prepares and sends submissions on a separate thread of ours instead of the title's thread. |
 | `VICTORY_BUFFER_SNAP` | on (=0 turns off) | yes | The asks that find a title buffer's copy made already are answered from a flat sorted copy of the table of buffers, with no lock (the walk of the map for the buffer, nearest of 64 first); same copy. |
 | `VICTORY_CARD_AWAKE` | on, 1 (`=0` off; named in `VICTORY_AB` it is off in the phases without its bit) | yes | Keeps the card's clocks up between submissions (integ/validation-26: live). |
+| `VICTORY_CARD_AWAKE_IDLE` | off | yes | With `VICTORY_AB` only: in the phases with its bit the awake loop is sent only while the card has run everything sent to it (as `VICTORY_CARD_AWAKE=idle`, but flipped inside one process). |
+| `VICTORY_CARD_AWAKE_ITERS` | 400000 (about 2 ms a dispatch) | yes | How long one dispatch of the awake loop runs (1 to 40,000,000 iterations): a longer one is sent less often, so the loop costs fewer `ExecuteCommandLists`, signals and waits for the same time on the card (perf/bg1). |
 | `VICTORY_CARD_BIG_FIRST` | on (=0 turns off) | no | Big title buffer copies come first: the texture queue keeps room free for them. |
 | `VICTORY_CLOSED_IDLE` | on (=0 turns off) | yes | Whether an idle host command list is kept closed instead of open as a reset leaves it. |
 | `VICTORY_COPY_BESIDE` | off | no | Copies of title memory put bytes beside the write guards. |
@@ -195,6 +197,7 @@ switch is read.
 | `VICTORY_GUARD_REST` | on, 3000 (=0 turns off) | no | Microseconds guard takers rest; value must be above 1. |
 | `VICTORY_GUARD_SHARDS` | 0 (one lock) | yes | Number of stripes the write guards are divided in, at most STRIPES. |
 | `VICTORY_HEAPS_EARLY` | off | yes | Asks for a descriptor round ahead of a submission's preparing. |
+| `VICTORY_HEAP_ROUND` | 16 | yes | Passes after which every buffer slot of the view heap is looked at again for no write (1 to 1,024): each pass looks at the written slots and a 1/round of the others; a longer round is less work a pass and leaves a stale view for longer (perf/bg1). |
 | `VICTORY_HEAP_SYNC_BACKOFF` | 2 | yes | Doublings of the wait between early sync rounds after quiet rounds. |
 | `VICTORY_HOLDER_INDEX` | off | yes | Finds the writers meeting a copy range through an address index instead of scanning. |
 | `VICTORY_INDIRECT_FOLD` | off | yes | Folds a run of indirect executions into one job. |
@@ -257,6 +260,7 @@ switch is read.
 | `VICTORY_SEND_COPYQ` | off | yes | Sends submission bytes over the bus on a copy queue. |
 | `VICTORY_SHAPE_CACHE` | off | yes | A thread keeps the numbers of the shapes of placed views it asked for (128 places), so a view of placed memory is named without the table's lock and its tree (perf/hle1). Off: asked of the table each time. |
 | `VICTORY_SNAP_ASIDE` | on (=0 turns off) | yes | Gives snapshots to kept threads and waits for them before sending, saving about 3.5 ms. |
+| `VICTORY_SPANS_RUN` | off | yes | The heap pass joins runs of slots that show one host copy before it makes the copies' spans, one table lookup a run instead of one a slot; same spans (perf/bg1). |
 | `VICTORY_STAGE_A` | off | yes | Offers the next submission's refreshes before the steps of the one being prepared. |
 | `VICTORY_STAGE_A_DEEP` | off | yes | (integ/validation-23) Also refreshes the copies of the entry after the next while the next is prepared. |
 | `VICTORY_STAGE_A_LOOKAHEAD` (with `VICTORY_STAGE_A_STEPS`) | off | yes | (integ/validation-27) Stage A prepares the oldest submission of the line whatever its queue, past the signals and met waits that stand before it on its own queue (it used to look only at the first of the line). |
@@ -390,6 +394,8 @@ translation of shaders.
 | `VICTORY_CARD_ACCOUNTING` | off | flag |  |  |  | Logs an accounting line of the card's memory use when the texture queue finds no room. |
 | `VICTORY_CARD_ALL` | off | flag |  |  |  | Makes every title buffer's host copy live in the card's memory, with no minimum size. |
 | `VICTORY_CARD_AWAKE` | on, 1 (turns = by turns, idle = only while the card has nothing of ours to run) | text |  | live |  | Keeps the card's clocks up between submissions; turns alternates on and off for comparison; idle sends the loop only while the card is idle by its clock; in `VICTORY_AB` it is a switch of its own. |
+| `VICTORY_CARD_AWAKE_IDLE` | off | flag |  | live |  | With `VICTORY_AB`: the awake loop is sent only while the card has run everything sent to it, in the phases with its bit. |
+| `VICTORY_CARD_AWAKE_ITERS` | 400000 | number |  | live |  | Iterations of one dispatch of the awake loop (about 2 ms at 400,000); longer dispatches are sent less often. |
 | `VICTORY_CARD_BIG_FIRST` | on (=0 turns off) | flag |  | live |  | Big title buffer copies come first: the texture queue keeps room free for them. |
 | `VICTORY_CARD_BUFFERS` | on (=0 turns off) | flag |  |  |  | Keeps host copies of big title buffers in the card's own memory instead of the PC's. |
 | `VICTORY_CARD_BUFFERS_MB` | derived from VRAM budget (512, 2048 or a quarter of it up to 8192) | number |  |  |  | Most MiB of title buffer copies kept in the card's memory. |
@@ -499,6 +505,7 @@ translation of shaders.
 | `VICTORY_HEAP_RECHECK_EVERY` | off | number |  |  |  | Frames between looks at an uploaded texture; diagnostic. |
 | `VICTORY_HEAP_SPARSE` | off | flag |  |  |  | Per-slot arrays of host view heaps take memory only for used slots. |
 | `VICTORY_HEAP_SPREAD` | on (=0 turns off) | flag |  |  |  | Spreads the looks at heap slots over passes, each slot every sixteenth. |
+| `VICTORY_HEAP_ROUND` | 16 | number |  | live |  | Passes after which every buffer slot of the view heap is looked at again for no write. |
 | `VICTORY_HEAP_SYNC` | on (=0 turns off) | text |  |  |  | Whether descriptor heaps are synced; =all mirrors every new record at once. |
 | `VICTORY_HEAP_SYNC_ASIDE` | on (=0 turns off) | flag |  |  |  | Heap sync is done beside the rest of the preparing. |
 | `VICTORY_HEAP_SYNC_BACKOFF` | 2 | number |  | live |  | Doublings of the wait between early sync rounds after quiet rounds. |
@@ -776,6 +783,7 @@ translation of shaders.
 | `VICTORY_SLOT_HOLDS` | on (=0 turns off) | flag |  |  |  | Has a constant-buffer view slot hold its buffer and scratch memory, not only the list. |
 | `VICTORY_SNAPSHOT_POOL` | 1024 | number |  |  |  | How many snapshot buffers are kept for reuse. |
 | `VICTORY_SNAP_ASIDE` | on (=0 turns off) | flag |  | live |  | Gives snapshots to kept threads and waits for them before sending, saving about 3.5 ms. |
+| `VICTORY_SPANS_RUN` | off | flag |  | live |  | The heap pass joins runs of slots that show one host copy before making the copies' spans. |
 | `VICTORY_SPLIT_BLOCKED` | off | number |  |  |  | Sends the parts before the first part that waits on flights first (1); 2 only counts. |
 | `VICTORY_SPLIT_LISTS` | off | flag |  |  |  | Lets a split cut also fall inside lists, with at least VICTORY_SPLIT_MIN of them. |
 | `VICTORY_SPLIT_MIN` | 2 | number |  |  |  | Least number of lists the second part must have for VICTORY_SPLIT_LISTS to cut. |

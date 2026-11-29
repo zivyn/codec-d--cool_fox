@@ -787,7 +787,9 @@ impl<W: Work> Lane<W> {
         AHEAD.with(|a| *a.borrow_mut() = ahead);
         DOING.set(true);
         entry.what.seen(entry.queue);
+        let stamped = crate::crit::lane_job();
         entry.what.go(forced);
+        crate::crit::lane_job_end(stamped);
         DOING.set(false);
         AHEAD.with(|a| a.borrow_mut().take());
         ROUND.set(0);
@@ -1127,6 +1129,7 @@ impl Work for Job {
             }
             Job::Present(texture, overlay, shown, called) => {
                 ramp_reset();
+                crate::crit::lane_present(shown.frame, false);
                 STATS[LAG].fetch_add(called.elapsed().as_micros() as u64, Relaxed);
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
@@ -1142,6 +1145,7 @@ impl Work for Job {
                 }
                 // (A frame of the lane is over: what it waited for in it goes to the percentiles.)
                 crate::host::waits::frame_done();
+                crate::crit::lane_present(shown.frame, true);
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
@@ -1398,13 +1402,16 @@ pub(super) fn drain() {
         return;
     }
     let began = Instant::now();
+    let blocked_from = crate::crit::now();
     LANE.drain();
     STATS[DRAINING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     STATS[DRAINS].fetch_add(1, Relaxed);
+    crate::crit::blocked(crate::crit::DRAIN, blocked_from);
 }
 
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
+    let _stamp = crate::crit::submit();
     let queue = this as usize;
     if crate::list::thin::on() {
         let recordings = crate::list::thin::submitted(lists);
@@ -1432,9 +1439,11 @@ pub(super) fn submit(this: This, lists: &[This]) {
 fn room(queued: u64) {
     if queued > runs_most() as u64 {
         let began = Instant::now();
+        let blocked_from = crate::crit::now();
         let _waiting = crate::timeline::span("a submission waits for room in the line");
         LANE.wait_runs(runs_most());
         STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        crate::crit::blocked(crate::crit::ROOM, blocked_from);
     }
 }
 
@@ -1500,11 +1509,15 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
+    let frame = shown.frame;
+    crate::crit::title_present(frame);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown, Instant::now())]);
     let began = Instant::now();
+    let waiting_from = crate::crit::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    crate::crit::title_present_ret(frame, if waiting_from == 0 { 0 } else { crate::crit::ticks().saturating_sub(waiting_from) });
 }
 
 /// The values the lists' bottom-of-pipe writes put in memory, as (address,

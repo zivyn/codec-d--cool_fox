@@ -8,7 +8,7 @@
 //! for that long; the tiles do not wait.
 //!
 //! Two things here, both counted for `VICTORY_MOSAIC` (`crate::mosaic`):
-//! - a ledger of the tiles let go (when, which submissions had begun, how many had finished, and whether the texture
+//! - a ledger of the tiles let go (when, which submissions had begun, and whether the texture
 //!   went or a level was taken out of a live one), checked when the tiles are taken again: tiles taken again within
 //!   [`YOUNG_MS`] while a submission begun before their release has not finished is the hazard of the pool's rest, and
 //!   is logged with the texture that took them;
@@ -50,7 +50,6 @@ pub(crate) enum Kind {
 struct Released {
     at_ms: u64,
     begun: u64,
-    finished: u64,
     kind: Kind,
 }
 
@@ -83,7 +82,6 @@ impl Ledger {
         runs: &[(u32, u32)],
         now: u64,
         begun: u64,
-        finished: u64,
         kind: Kind,
     ) {
         for &(first, tiles) in runs {
@@ -93,7 +91,6 @@ impl Ledger {
                     Released {
                         at_ms: now,
                         begun,
-                        finished,
                         kind,
                     },
                 );
@@ -244,9 +241,9 @@ mod tests {
     fn tiles_taken_again_are_counted_by_age_and_by_what_was_in_the_air() {
         let mut ledger = Ledger::default();
         // Heap 0, tiles 4..8 let go with their texture at 1000 ms when submissions up to 50 had begun and 45 finished.
-        ledger.release(0, &[(4, 4)], 1000, 50, 45, Kind::Drop);
+        ledger.release(0, &[(4, 4)], 1000, 50, Kind::Drop);
         // Tiles 10..12 taken out of a live texture at 1500 ms, submissions up to 52 begun and 46 finished.
-        ledger.release(0, &[(10, 2)], 1500, 52, 46, Kind::Unmap);
+        ledger.release(0, &[(10, 2)], 1500, 52, Kind::Unmap);
         assert_eq!(ledger.len(), 6);
         // Taken at 1800 ms with 47 finished: tiles 4 and 5 were let go 800 ms ago with submissions 48..50 not
         // finished (3 in the air), tile 10 300 ms ago with 48..52 (5).
@@ -271,8 +268,8 @@ mod tests {
     #[test]
     fn a_heap_that_went_is_forgotten() {
         let mut ledger = Ledger::default();
-        ledger.release(1, &[(0, 4)], 0, 1, 0, Kind::Drop);
-        ledger.release(2, &[(0, 4)], 0, 1, 0, Kind::Drop);
+        ledger.release(1, &[(0, 4)], 0, 1, Kind::Drop);
+        ledger.release(2, &[(0, 4)], 0, 1, Kind::Drop);
         ledger.forget_heap(1);
         assert_eq!(ledger.len(), 4);
         assert_eq!(ledger.take(1, &[(0, 4)], 10, 0).known, 0);

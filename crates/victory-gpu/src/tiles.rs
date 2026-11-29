@@ -308,10 +308,10 @@ fn note_released(index: usize, runs: &[(u32, u32)], release: bool, kind: crate::
     if rest == 0 && crate::mosaic::level() == 0 {
         return false;
     }
-    let (now, (begun, finished)) = (crate::host::now_ms(), crate::host::submissions());
+    let (now, begun) = (crate::host::now_ms(), crate::host::submissions().0);
     crate::tilerest::with(|ledger, quarantine| {
         if crate::mosaic::level() != 0 {
-            ledger.release(index, runs, now, begun, finished, kind);
+            ledger.release(index, runs, now, begun, kind);
         }
         if rest == 0 {
             return false;

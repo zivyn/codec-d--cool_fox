@@ -28,9 +28,10 @@ mod current;
 use current::Current;
 mod overlap;
 mod own;
+pub(crate) mod patch;
 mod snap;
 pub(crate) mod zero;
-pub(crate) use overlap::{OverlapIndex, overlap_index};
+pub(crate) use overlap::{OverlapIndex, overlap_index, overlap_index_if};
 pub(crate) use own::{CLASSES, OwnClass};
 
 /// A title buffer's host copy.
@@ -146,6 +147,10 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     /// With `crate::land::own`: how many landings of this copy's kept pieces our own readers forced.
     own_forced: std::sync::atomic::AtomicU32,
+    /// With `VICTORY_LAND_PATCH` ([`patch`]): whether a refresh of this copy ever took pages a landing wrote (0: never),
+    /// and the frame (plus one) a refresh was last asked about it.
+    landed_taken: AtomicU64,
+    looked: AtomicU64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4712,6 +4717,8 @@ impl Shadow {
             mapped: false,
             place: None,
             own_forced: std::sync::atomic::AtomicU32::new(0),
+            landed_taken: AtomicU64::new(0),
+            looked: AtomicU64::new(0),
         }
     }
 
@@ -5567,6 +5574,7 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        self.looked.store(crate::frame::current() + 1, Ordering::Relaxed);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5620,6 +5628,7 @@ impl Shadow {
         if self.place.is_some() {
             return true;
         }
+        self.looked.store(crate::frame::current() + 1, Ordering::Relaxed);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -6324,6 +6333,9 @@ impl Shadow {
             if n > 0 {
                 counted.fetch_add(n, Ordering::Relaxed);
             }
+        }
+        if cause[1] > 0 {
+            self.learn_landed();
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);

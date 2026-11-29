@@ -24,6 +24,11 @@ pub(crate) struct OverlapIndex {
 /// The index of the copies there are now. A copy made after is taken whole by its first refresh, from title memory, which
 /// lands what is owed there first: it is not missed.
 pub(crate) fn overlap_index() -> OverlapIndex {
+    overlap_index_if(|_| true)
+}
+
+/// [`overlap_index`] of the copies `keep` says yes to.
+pub(crate) fn overlap_index_if(keep: impl Fn(&Shadow) -> bool) -> OverlapIndex {
     let mut copies: Vec<(u64, u64, Arc<Shadow>)> = Vec::new();
     {
         let map = super::buffers_read();
@@ -48,6 +53,7 @@ pub(crate) fn overlap_index() -> OverlapIndex {
                 .map(|(&(start, len), (s, _))| (start, start + len, s.clone())),
         );
     }
+    copies.retain(|c| keep(&c.2));
     copies.sort_by_key(|c| (c.0, c.1, c.2.id()));
     let spans: Vec<(u64, u64, u64)> = copies.iter().map(|c| (c.0, c.1, c.2.id())).collect();
     let mut index = OverlapIndex::of(spans);

@@ -133,6 +133,20 @@ pub(crate) fn unwatch_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_UNWATCH").is_some_and(|v| v == "1"))
 }
 
+/// Whether the pages a landing put beside the guards are taken into the other copies over them by the thread that
+/// landed them, while they are in the cache (`VICTORY_LAND_PATCH`: 0 off, the default; 1 on; 2 only counted:
+/// everything is looked at and nothing is taken or stamped). Live in the A/B. See [`crate::shadow::patch`].
+pub(crate) fn patch_mode() -> u8 {
+    fn of(text: Option<&str>) -> u8 {
+        match text.map(str::trim) {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        }
+    }
+    crate::ab::live_value!("VICTORY_LAND_PATCH", u8, of)
+}
+
 /// Whether pieces an earlier fetch holds as they are now are left out
 /// ([`Had`]; `VICTORY_LAND_SKIP=1`, off by default: counted either way).
 pub(crate) fn skip_on() -> bool {
@@ -242,6 +256,7 @@ pub(crate) fn log(frames: f64) {
         crate::propcount::line(frames, &peek);
     }
     own::line(frames);
+    crate::shadow::patch::line(frames);
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if t[0] > 0.0 {
         tracing::info!(
@@ -822,6 +837,17 @@ static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
+        self.flush_with(0);
+    }
+
+    /// [`Notes::flush`], and the other copies over what was written are brought up to date as
+    /// [`patch_mode`] says. Only for the threads that land (never the one a guard's fault brought here).
+    pub(crate) fn flush_patching(&mut self) {
+        self.flush_with(patch_mode());
+    }
+
+    /// [`Notes::flush`] with the patch in `mode` (see [`patch_mode`]).
+    pub(crate) fn flush_with(&mut self, mode: u8) {
         self.tally.flush();
         if self.pages.is_empty() {
             return;
@@ -838,19 +864,28 @@ impl Notes {
         }
         let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
+        // The copies told they hold a block: not patched.
+        let mut told: Vec<*const crate::shadow::Shadow> = Vec::new();
         if taken() {
-            for (block, before) in blocks {
+            for &(block, before) in &blocks {
                 let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
                 let Some(copy) = through.next() else {
                     continue;
                 };
                 if !copy.is_null() && through.all(|other| other == copy) {
                     // SAFETY: the job holds its copies until this is done.
-                    let copy = unsafe { &*copy };
+                    let copy_ref = unsafe { &*copy };
                     let clean = self.clean.contains(&block);
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now, clean)), Ordering::Relaxed);
+                    let held = copy_ref.landed(block, before, now, clean);
+                    TAKEN[1].fetch_add(u64::from(held), Ordering::Relaxed);
+                    if held {
+                        told.push(copy);
+                    }
                 }
             }
+        }
+        if mode != 0 {
+            self.patch(mode, now, &blocks, &told);
         }
         self.pages.clear();
         self.spans.clear();
@@ -858,6 +893,49 @@ impl Notes {
         self.reset.clear();
         self.clean.clear();
         spent(stat::NOTES, noting);
+    }
+
+    /// The other copies over the blocks this job noted take the pages (see [`crate::shadow::patch`]).
+    fn patch(&self, mode: u8, now: u64, blocks: &[(usize, u64)], told: &[*const crate::shadow::Shadow]) {
+        use crate::shadow::patch::{self as p, Patched};
+        let patching = std::time::Instant::now();
+        let index = p::index();
+        let per_page = BLOCK / PAGE;
+        let mut done: Vec<usize> = Vec::with_capacity(blocks.len());
+        for &(block, before) in blocks {
+            // (A block can come twice: the second `before` is the first note's number.)
+            if done.contains(&block) {
+                continue;
+            }
+            done.push(block);
+            p::add(p::BLOCKS, 1);
+            let pages: Vec<usize> = self.pages.iter().copied().filter(|page| page / per_page == block).collect();
+            let clean = self.clean.contains(&block);
+            let others = index.others_over(0, (block * BLOCK) as u64, ((block + 1) * BLOCK) as u64);
+            for copy in others {
+                if told.contains(&std::sync::Arc::as_ptr(&copy)) {
+                    continue;
+                }
+                p::add(p::OVER, 1);
+                match copy.patch_landed(block, &pages, before, now, clean, mode == 2) {
+                    Patched::Done(n, bytes) if mode == 2 => {
+                        p::add(p::WOULD, 1);
+                        p::add(p::WOULD_PAGES, n);
+                        p::add(p::WOULD_BYTES, bytes);
+                    }
+                    Patched::Done(n, bytes) => {
+                        p::add(p::PATCHED, 1);
+                        p::add(p::PAGES, n);
+                        p::add(p::BYTES, bytes);
+                    }
+                    Patched::NotLearned => p::add(p::NOT_LEARNED, 1),
+                    Patched::Ineligible => p::add(p::INELIGIBLE, 1),
+                    Patched::Busy => p::add(p::BUSY, 1),
+                    Patched::NotHeld => p::add(p::NOT_HELD, 1),
+                }
+            }
+        }
+        p::add(p::US, patching.elapsed().as_micros() as u64);
     }
 }
 

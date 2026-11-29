@@ -1261,12 +1261,14 @@ fn lod_floor(start: u64, texture: &std::sync::Arc<HostTexture>, tiled: &Tiled) {
         Verdict::Keep => {}
         Verdict::Demote(target) => {
             if let Some(below) = tiled.set_floor(target) {
+                crate::resource::note_floor(start, tiled.floor());
                 begin_retire(start, texture, below, false);
                 lodfeed::STATS[1].fetch_add(1, Ordering::Relaxed);
             }
         }
         Verdict::Promote(target) => {
             if tiled.set_floor(target).is_some() {
+                crate::resource::note_floor(start, tiled.floor());
                 *texture.holds.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 crate::resource::restage_at(start);
                 lodfeed::STATS[2].fetch_add(1, Ordering::Relaxed);

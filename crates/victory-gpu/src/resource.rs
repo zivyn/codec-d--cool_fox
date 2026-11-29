@@ -1665,9 +1665,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // texture shows a lower mip, where a whole one took all of its
             // chain or was refused (a black texture).
             let squeezed = level_cap_lately() != u64::MAX;
+            // A floor `crate::lodfeed` asked for: level by level whatever the size and the memory.
+            let floor = floor_wanted(start);
             let partly = readable
-                && bytes >= if squeezed { crate::tiles::SQUEEZED_FLOOR } else { crate::tiles::floor() }
+                && (floor.is_some()
+                    || bytes >= if squeezed { crate::tiles::SQUEEZED_FLOOR } else { crate::tiles::floor() })
                 && (squeezed
+                    || floor.is_some()
                     || !crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
@@ -1681,6 +1685,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             if cut.is_some() {
                 tiled = cut;
                 texture = reserved;
+                if let (Some(t), Some(floor)) = (tiled.as_ref(), floor) {
+                    let _ = t.set_floor(floor);
+                }
             }
         }
         // The levels views show ([`held_only`]), those of the slots shaders
@@ -2533,15 +2540,19 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// The placed textures at title address `start`: their address as resources of the title and their description.
+#[cfg(windows)]
+fn placed_here(start: u64) -> Vec<(usize, [u32; 14])> {
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.range((start, [0u32; 14])..=(start, [u32::MAX; 14])).map(|(&(_, desc), &this)| (this, desc)).collect()
+}
+
 /// The placed textures at title address `start` are to be filled again from title memory with everything it holds
 /// (their staging state goes; the caller forgets what the host copy holds, [`HostTexture::holds`]), and the slots
 /// that view them are due: `crate::lodfeed` gives levels back that it took away. Returns how many textures.
 #[cfg(windows)]
 pub(crate) fn restage_at(start: u64) -> usize {
-    let found: Vec<(usize, [u32; 14])> = {
-        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        map.range((start, [0u32; 14])..=(start, [u32::MAX; 14])).map(|(&(_, desc), &this)| (this, desc)).collect()
-    };
+    let found = placed_here(start);
     let mut bytes = 0u64;
     for &(this, desc) in &found {
         crate::texture::unstage(this as This);
@@ -2551,6 +2562,108 @@ pub(crate) fn restage_at(start: u64) -> usize {
         crate::descriptor::host::remapped(start as usize, bytes as usize);
     }
     found.len()
+}
+
+/// Floors (`crate::lodfeed`, VRAM4) asked for the placed textures at these title addresses: the first level the
+/// next host copy is given tiles for. A copy made for one of them is made level by level (`crate::tiles`) whatever
+/// its size and however much of its memory is mapped, and starts at its floor; it keeps it through the copies made
+/// after it (a texture let go as idle, a block emptied by the compaction).
+#[cfg(windows)]
+static FLOORS: std::sync::Mutex<std::collections::BTreeMap<u64, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The floor asked for the placed texture at `start`, if one is.
+#[cfg(windows)]
+pub(crate) fn floor_wanted(start: u64) -> Option<u32> {
+    FLOORS.lock().unwrap_or_else(|e| e.into_inner()).get(&start).copied()
+}
+
+/// The floor of the texture at `start` is `floor` now (0: none): the copies made after this one keep it.
+#[cfg(windows)]
+pub(crate) fn note_floor(start: u64, floor: u32) {
+    let mut floors = FLOORS.lock().unwrap_or_else(|e| e.into_inner());
+    if floor == 0 {
+        floors.remove(&start);
+    } else {
+        floors.insert(start, floor);
+    }
+}
+
+/// Whether a host copy of a texture of description `desc` can be made level by level with a floor: the shape
+/// `hosted` makes so (a two-dimensional texture of one layer and several levels, filled by the title, one the
+/// upload can read).
+#[cfg(windows)]
+fn floorable(desc: &ResourceDesc) -> bool {
+    const TEXTURE_2D: u32 = 3;
+    fills(desc)
+        && desc.dimension == TEXTURE_2D
+        && desc.depth_or_array_size == 1
+        && desc.mip_levels > 1
+        && desc.sample_count <= 1
+        && texture_layout(desc).is_some_and(|t| detilable(&t.planes[0].layout))
+}
+
+/// The bytes of title memory the levels below `level` of the placed texture at `start` take, if it can have a
+/// floor ([`floorable`]): what a floor of `level` gives back of a copy that is whole.
+#[cfg(windows)]
+pub(crate) fn bytes_below_level(start: u64, level: u32) -> Option<u64> {
+    let (this, _) = *placed_here(start).first()?;
+    let r = resource(this as This);
+    if !floorable(&r.desc) {
+        return None;
+    }
+    let layout = texture_layout(&r.desc)?;
+    let l = &layout.planes[0].layout;
+    Some(l.size.saturating_sub(l.bytes_from(level)))
+}
+
+/// Whether the host copy of the placed texture at `start` is made level by level (`Some(true)`), whole
+/// (`Some(false)`), or not made (`None`), without counting as a use of it.
+#[cfg(windows)]
+pub(crate) fn copy_is_tiled(start: u64) -> Option<bool> {
+    placed_here(start).into_iter().find_map(|(this, _)| {
+        let made = resource(this as This).host.made.lock().unwrap_or_else(|e| e.into_inner());
+        made.as_ref().map(|(host, _)| host.tiled.is_some())
+    })
+}
+
+/// The host copy of the placed texture at `start` is whole, and the shaders were seen not to sample it above level
+/// `floor` (`crate::lodfeed`): it is taken out, as the compaction does ([`remake_for_compaction`]: the slots go on
+/// showing it until the next is filled), and the next copy is made level by level and starts at the floor
+/// ([`FLOORS`]). Returns the bytes of the copies taken; 0 if none was (not floorable, not whole, written by the
+/// host), and then nothing is asked of the next copy.
+#[cfg(windows)]
+pub(crate) fn remake_with_floor(start: u64, floor: u32) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut bytes = 0u64;
+    let mut taken = Vec::new();
+    for (this, _) in placed_here(start) {
+        let r = resource(this as This);
+        if !floorable(&r.desc) {
+            continue;
+        }
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = made.as_ref().is_some_and(|(host, _)| host.tiled.is_none() && host.filled);
+        if !whole || crate::texture::host_wrote(this) || alias_of(this as This).is_some() {
+            continue;
+        }
+        // Under the lock, as in `let_go_idle` and `remake_for_compaction`.
+        crate::texture::unstage(this as This);
+        let Some(old) = made.take() else { continue };
+        r.host.wanted.store(u32::MAX, Relaxed);
+        r.host.grown.store(true, Relaxed);
+        bytes += old.0.bytes;
+        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        taken.push((r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size) as usize));
+    }
+    if bytes > 0 {
+        note_floor(start, floor);
+        for (at, len) in taken {
+            // The slots at its memory are due from the next frame, as when the runtime maps memory under them.
+            crate::descriptor::host::remapped(at, len);
+        }
+    }
+    bytes
 }
 
 /// `VICTORY_TEXTURE_DEAD_SWEEP=1` (off by default; `VICTORY_VRAM_LEAN=1` turns it on): the sweep of
@@ -5839,5 +5952,45 @@ float4 lit() : SV_Target { return 1.0; }
         dead_round(4_000_000, &only_mine);
         dead_round(4_000_000 + DEAD_GRACE_MS, &only_mine);
         assert!(made_copy(texture).is_none());
+    }
+    /// A whole host copy is taken out when `crate::lodfeed` asks for a floor, and the next is made level by level
+    /// and starts at it; a copy made so is not taken again for another.
+    #[cfg(windows)]
+    #[test]
+    fn a_whole_copy_is_made_again_level_by_level_from_its_floor() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !crate::tiles::wanted() {
+            return;
+        }
+        // 2048x2048 BC7, twelve levels.
+        let desc = [3u32, 0, 0, 0, 2048, 0, 2048, 0xC_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let start = at as u64;
+        let texture = texture_at(start, &desc).unwrap();
+        let first = host_copy(texture).unwrap();
+        if first.tiled.is_some() {
+            // (Made level by level from the start: the card is short of room in this process.)
+            return;
+        }
+        assert_eq!(copy_is_tiled(start), Some(false));
+        let gain = bytes_below_level(start, 2).unwrap();
+        assert!(gain > (4 << 20), "levels 0 and 1 of 2048x2048 take 5 MB of BC7: {gain}");
+        assert_eq!(bytes_below_level(start, 0), Some(0));
+        assert_eq!(remake_with_floor(start, 2), first.bytes);
+        assert!(made_copy(texture).is_none(), "the copy is taken at once");
+        assert_eq!(floor_wanted(start), Some(2));
+        let second = host_copy(texture).unwrap();
+        let tiled = second.tiled.as_ref().expect("the next copy is made level by level");
+        assert_eq!(tiled.floor(), 2);
+        assert_eq!(copy_is_tiled(start), Some(true));
+        assert!(second.serial != first.serial);
+        assert!(second.grown.load(std::sync::atomic::Ordering::Relaxed), "the slots wait for it");
+        // One that is level by level already is left alone.
+        assert_eq!(remake_with_floor(start, 3), 0);
+        note_floor(start, 0);
+        assert_eq!(floor_wanted(start), None);
     }
 }

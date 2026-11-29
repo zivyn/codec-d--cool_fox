@@ -18,6 +18,10 @@
 //!   when a window finds a sample within the margin of the floor it moves it down at once, and the texture is
 //!   uploaded again.
 //!
+//! A texture whose host copy is whole (not made level by level) is judged as one with floor 0 when a window is
+//! read ([`whole_floors`]); the one the rule would raise a floor of is made again level by level starting at its
+//! floor (`resource::remake_with_floor`), which is what brings the 1.6 GB the 64 MB blocks hold into reach.
+//!
 //! A texture no note names is never judged: shaders that pick textures in a way the translation cannot note (a
 //! texture chosen by control flow) say nothing, and silence is no proof (`crate::priority` has the same rule).
 //! Without the second switch only the line of the census is made (what the shaders sample at, how many textures
@@ -116,8 +120,9 @@ static LEVELS: Mutex<BTreeMap<u64, Entry>> = Mutex::new(BTreeMap::new());
 static WINDOWS: AtomicU64 = AtomicU64::new(0);
 
 /// Since the start: windows read, floors raised, floors lowered (levels given back), slots noted, microseconds of
-/// the threads that read, the most slots one window noted, textures noted (a texture each window it is noted in).
-pub(crate) static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// the threads that read, the most slots one window noted, textures noted (a texture each window it is noted in),
+/// whole host copies made again level by level for a floor, and their bytes.
+pub(crate) static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// Records the least levels (`per_texture`: the start of the texture and its level) of window `window`.
 fn record(window: u64, per_texture: &BTreeMap<u64, u8>) {
@@ -358,12 +363,45 @@ fn harvest() {
     let per_texture = textures_of(&notes);
     record(window, &per_texture);
     WINDOWS.store(window, Ordering::Relaxed);
+    if acting() {
+        whole_floors(&per_texture);
+    }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     STATS[3].fetch_add(notes.len() as u64, Ordering::Relaxed);
     STATS[4].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     STATS[5].fetch_max(notes.len() as u64, Ordering::Relaxed);
     STATS[6].fetch_add(per_texture.len() as u64, Ordering::Relaxed);
     STATE.store(IDLE, Ordering::Release);
+}
+
+/// Copies made again level by level for one floor at most this many times: a copy the card will not cut into
+/// tiles comes back whole, and the rule would ask again.
+const REMAKES: u8 = 2;
+
+/// The textures a window noted whose host copy is whole (the 64 MB blocks hold 1.6 GB of them in the fluid mode,
+/// where the textures made level by level hold 0.6 to 1.2 GB): the rule judges them as a texture with floor 0, and
+/// the one it would raise a floor of is made again level by level, starting at the floor
+/// (`resource::remake_with_floor`; the slots go on showing the old copy until the new one is filled).
+fn whole_floors(per_texture: &BTreeMap<u64, u8>) {
+    static MADE: Mutex<BTreeMap<u64, u8>> = Mutex::new(BTreeMap::new());
+    for &start in per_texture.keys() {
+        if crate::resource::copy_is_tiled(start) != Some(false) {
+            continue;
+        }
+        if MADE.lock().unwrap_or_else(|e| e.into_inner()).get(&start).is_some_and(|&n| n >= REMAKES) {
+            continue;
+        }
+        let gain = |target: u32| crate::resource::bytes_below_level(start, target).unwrap_or(0);
+        if let Verdict::Demote(target) = decide(start, 0, MAX_FLOOR, gain) {
+            let bytes = crate::resource::remake_with_floor(start, target);
+            if bytes > 0 {
+                *MADE.lock().unwrap_or_else(|e| e.into_inner()).entry(start).or_insert(0) += 1;
+                STATS[1].fetch_add(1, Ordering::Relaxed);
+                STATS[7].fetch_add(1, Ordering::Relaxed);
+                STATS[8].fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// The slots a window noted and the eighths of a level they were sampled at, from the buffer's dwords.
@@ -388,8 +426,11 @@ fn textures_of(notes: &[(u32, u32)]) -> BTreeMap<u64, u8> {
     let eighths: std::collections::HashMap<u32, u32> = notes.iter().copied().collect();
     let mut per_texture: BTreeMap<u64, u8> = BTreeMap::new();
     for (slot, start, title_first) in crate::descriptor::host::placed_slots(&slots) {
-        let Some(first) = crate::tiles::view_first(start, title_first) else {
-            continue;
+        // A copy made level by level starts its view at the first level with memory; a whole one at the title's.
+        let first = match crate::tiles::view_first(start, title_first) {
+            Some(first) => first,
+            None if crate::resource::copy_is_tiled(start) == Some(false) => title_first,
+            None => continue,
         };
         let level = level_of(first, eighths.get(&slot).copied().unwrap_or(0));
         per_texture.entry(start).and_modify(|least| *least = (*least).min(level)).or_insert(level);

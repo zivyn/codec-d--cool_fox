@@ -353,7 +353,7 @@ pub(crate) fn log(used: u64) {
     if crate::lodfeed::on() {
         let s: Vec<u64> = crate::lodfeed::STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
         tracing::info!(
-            "vram census, lod feedback: {} windows read ({} us each on its own thread, the most noted {} slots), {} textures noted              a window on average ({} slots in all); floors raised {} times, lowered {} times (levels given back)",
+            "vram census, lod feedback: {} windows read ({} us each on its own thread, the most noted {} slots), {} textures noted              a window on average ({} slots in all); floors raised {} times, lowered {} times (levels given back) {} whole host copies ({} MB) made again level by level for a floor",
             s[0],
             s[4].checked_div(s[0]).unwrap_or(0),
             s[5],
@@ -361,6 +361,8 @@ pub(crate) fn log(used: u64) {
             s[3],
             s[1],
             s[2],
+            s[7],
+            s[8] / MB,
         );
     }
     if crate::resource::dead_sweep_on() {

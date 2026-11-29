@@ -1543,7 +1543,9 @@ fn alias_range(physical: &mut Physical, to: usize, from: usize, len: usize) -> b
 /// unmapped and mapped (the others are left as they are, as `VICTORY_ALIAS_FAST` does in the grouped path: a page
 /// that shows what it is to show, or is unmapped and to be unmapped, needs nothing from the host, nothing told to
 /// the GPU side and no wait for the readers), and then the lock is let go and handed to whoever waits for it
-/// ([`hand_over`]).
+/// ([`hand_over`]). In the grouped path (`VICTORY_MAP_THREADS` above 1, or `VICTORY_REMAP_BATCH`) the switch does the
+/// same of its groups of 64 pages: pages that show what they are to show are left alone as with `VICTORY_ALIAS_FAST`,
+/// and the lock is handed over between groups.
 fn alias_slice() -> usize {
     #[cfg(test)]
     {
@@ -1580,6 +1582,8 @@ fn sliceable(to: usize, from: usize, len: usize) -> bool {
 
 /// [`map_alias`] a slice of `pages` pages at a time.
 fn alias_in_slices(to: usize, from: usize, len: usize, pages: usize) -> bool {
+    // As `map_aliases` does for a batch: the title's streaming thread runs below normal priority.
+    lift_thread();
     let mut done = 0;
     while done < len {
         let n = (pages * PAGE).min(len - done);
@@ -1679,7 +1683,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             let slice = from.map(|from| physical.slice_at(from));
             ok &= !matches!(slice, Some(None));
             at += 1;
-            if (alias_fast() || noop_ok()) && shows_already(&physical, to, slice.as_ref()) {
+            if (alias_fast() || noop_ok() || slices) && shows_already(&physical, to, slice.as_ref()) {
                 left += 1;
                 continue;
             }

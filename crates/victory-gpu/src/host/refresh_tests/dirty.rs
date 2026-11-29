@@ -7,10 +7,16 @@
 //! the test) is checked by the walk itself: `copy_stale` asks the journal, which does not share the ledger's facts,
 //! whenever the index says `Skip`, and counts a refresh that takes pages where the index said `Skip` (both end up in
 //! `dirtylane::missed_ids`, which must hold none of these copies).
+//!
+//! LANE9 stage 2 (`VICTORY_DIRTY_LANE=2`, forced on the test's thread): the same model with the lane ACTING, where a span the
+//! record says clean and covered is left out of the front flush and nothing refreshes it: the copies must still hold title
+//! memory byte for byte at every submission whose asking the title does not write through (the model's exact rounds); and the
+//! rules of stage 2: a span a title copy of the submission writes is never left out, the audited flush leaves nothing out, and
+//! a take where the record said clean puts the lane back to the shadow.
 
 use super::alias::many_views;
 use super::{Batch, Carded, ONE, PAGE, Random, memory, title};
-use crate::dirtylane::{self, Why};
+use crate::dirtylane::{self, Act, Why};
 use crate::shadow::Shadow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,12 +38,19 @@ impl Driven {
         crate::refresh1::force_inline(Some(u64::MAX));
         Driven
     }
+
+    /// The same, and the lane acts (`VICTORY_DIRTY_LANE=2`) with the audit every `every`th flush (0: never).
+    fn acting(every: u64) -> Driven {
+        dirtylane::force_acting(Some(every));
+        Driven::on()
+    }
 }
 
 impl Drop for Driven {
     fn drop(&mut self) {
         crate::pagedrive::force_mode(None);
         crate::refresh1::force_inline(None);
+        dirtylane::force_acting(None);
     }
 }
 
@@ -49,8 +62,24 @@ fn bytes(at: usize, len: usize) -> &'static [u8] {
 
 #[test]
 fn the_index_skips_only_what_a_copy_holds_through_aliases_and_writers() {
+    model(false);
+}
+
+/// The same model with the lane acting: what the index says clean is left out of the flush, and after each submission of the
+/// exact rounds every copy still holds title memory in all of the spans.
+#[test]
+fn the_acting_lane_leaves_out_only_what_a_copy_holds_through_aliases_and_writers() {
+    model(true);
+}
+
+fn model(acting: bool) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let _driven = Driven::on();
+    let _driven = if acting {
+        Driven::acting(0)
+    } else {
+        Driven::on()
+    };
+    let left_out_before = dirtylane::acted_totals().0;
     const LEN: usize = 16 * PAGE;
     let rounds: usize = std::env::var("VICTORY_TEST_ROUNDS")
         .ok()
@@ -204,6 +233,12 @@ fn the_index_skips_only_what_a_copy_holds_through_aliases_and_writers() {
         stats[1] > 0,
         "the index never found a copy dirty: the test proves nothing"
     );
+    if acting {
+        assert!(
+            dirtylane::acted_totals().0 > left_out_before,
+            "the lane never left a span out: the test proves nothing"
+        );
+    }
     let (ids, missed) = (
         copies
             .iter()
@@ -215,6 +250,168 @@ fn the_index_skips_only_what_a_copy_holds_through_aliases_and_writers() {
         ids.iter().all(|id| !missed.contains(id)),
         "the index said nothing was to be taken where the walk took pages, or the journal says a copy was stale: {missed:?}"
     );
+}
+
+/// A copy of private write-watched memory taken whole until its record says nothing is to be taken, with the submission's
+/// asking left standing over it.
+fn settled(region: usize, len: usize) -> Carded {
+    let c = Carded::new(region, len, 3);
+    let slot = c.shadow.dirty_slot();
+    // (The first looks at fresh write-watched memory find its pages written: the kernel zeroed them.)
+    for round in 0..8 {
+        crate::watch::ask_once(&[(region, region + len)]);
+        crate::pagedrive::drain();
+        if dirtylane::decide_covered(slot, region + 100, region + len - 100) == Why::Skip {
+            return c;
+        }
+        Batch::default().front_go(
+            vec![(c.shadow.clone(), region, region + len)],
+            Vec::new(),
+            None,
+            false,
+        );
+        crate::watch::ask_once_end();
+        assert!(round < 7, "the record never said nothing is to be taken");
+    }
+    unreachable!()
+}
+
+/// A span that a title copy of the submission writes (a page of it) is never left out, whatever the record says; the
+/// others of the copy are.
+#[test]
+fn a_span_a_title_copy_writes_is_never_left_out_whatever_the_record_says() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _driven = Driven::acting(0);
+    const LEN: usize = 8 * PAGE;
+    let region = title(LEN, false);
+    let c = settled(region, LEN);
+    let spans = |from: usize, to: usize| vec![(c.shadow.clone(), from, to)];
+    // Nothing is written: the record says clean and the asking covers it, so it is left out.
+    let mut act = Act::begin(&[]).expect("the lane acts");
+    let mut left = spans(region + 100, region + LEN - 100);
+    act.retain(&mut left);
+    assert!(left.is_empty(), "a clean, covered span is left out");
+    drop(act);
+    // A title copy of the submission writes eight bytes of the third page: every span that shares that page stays, the others
+    // go.
+    let mut act =
+        Act::begin(&[(region + 2 * PAGE + 8, region + 2 * PAGE + 16)]).expect("the lane acts");
+    let mut kept = spans(region + 100, region + LEN - 100);
+    act.retain(&mut kept);
+    assert_eq!(kept.len(), 1, "the span the copy writes in is kept");
+    let mut kept = spans(region + 2 * PAGE, region + 3 * PAGE);
+    act.retain(&mut kept);
+    assert_eq!(kept.len(), 1, "the page the copy writes in is kept");
+    let mut left = spans(region + 3 * PAGE, region + LEN);
+    act.retain(&mut left);
+    assert!(left.is_empty(), "the pages after it are clean: left out");
+    let mut left = spans(region, region + 2 * PAGE);
+    act.retain(&mut left);
+    assert!(left.is_empty(), "the pages before it are clean: left out");
+    drop(act);
+    // The flush takes what the steps write from the batch (a copy at its place writes where the span is).
+    let mut batch = Batch::default();
+    batch.front_written = vec![(region + 5 * PAGE, region + 6 * PAGE)];
+    batch.front_go(
+        spans(region + 5 * PAGE + 4, region + 5 * PAGE + 400),
+        Vec::new(),
+        None,
+        false,
+    );
+    assert!(
+        batch.front_written.is_empty(),
+        "the flush took the list of what the steps write"
+    );
+    crate::watch::ask_once_end();
+    assert!(!dirtylane::missed_ids().contains(&c.shadow.ledger().id()));
+}
+
+/// The audited flush leaves nothing out, and a take where the record says nothing is to be taken (a record that lost its bit:
+/// made here) puts the lane back to the shadow, with a WARN and the copy named among the misses.
+#[test]
+fn the_audit_leaves_nothing_out_and_a_take_where_the_record_said_clean_puts_the_lane_back_to_the_shadow()
+ {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _driven = Driven::acting(1);
+    const LEN: usize = 8 * PAGE;
+    let region = title(LEN, false);
+    let c = settled(region, LEN);
+    let slot = c.shadow.dirty_slot();
+    let mut act = Act::begin(&[]).expect("the lane acts");
+    assert!(act.audited(), "every flush is audited");
+    let mut kept = vec![(c.shadow.clone(), region + 100, region + LEN - 100)];
+    act.retain(&mut kept);
+    assert_eq!(kept.len(), 1, "an audited flush leaves nothing out");
+    drop(act);
+    // The title writes a dword; the next submission's asking finds it and the ledger holds the page; the record's bit is lost.
+    // SAFETY: a dword of the test's own memory.
+    unsafe { ((region + 3 * PAGE + 8) as *mut u32).write_volatile(0x5151) };
+    crate::watch::ask_once(&[(region, region + LEN)]);
+    crate::pagedrive::drain();
+    assert_eq!(
+        dirtylane::decide(slot, region + 100, region + LEN - 100),
+        Why::Dirty
+    );
+    dirtylane::clear(slot, dirtylane::DIRTY);
+    assert_eq!(
+        dirtylane::decide_covered(slot, region + 100, region + LEN - 100),
+        Why::Skip,
+        "the lost bit says nothing is to be taken"
+    );
+    assert!(dirtylane::acting());
+    Batch::default().front_go(
+        vec![(c.shadow.clone(), region, region + LEN)],
+        Vec::new(),
+        None,
+        false,
+    );
+    crate::watch::ask_once_end();
+    assert!(
+        !dirtylane::acting(),
+        "the walk took a page the record said was clean: back to the shadow"
+    );
+    assert!(Act::begin(&[]).is_none(), "the shadow does not act");
+    assert!(dirtylane::missed_ids().contains(&c.shadow.ledger().id()));
+    // (The copy holds the title's bytes: the audited flush walked it.)
+    assert!(
+        bytes(c.data, LEN) == bytes(region, LEN),
+        "the audited flush took the page"
+    );
+}
+
+/// The table of the asking runs says what the journal says of a span, for private memory (asked) and a section view (known
+/// by the guards' bits), over many spans.
+#[test]
+fn the_table_of_the_asking_runs_says_what_the_journal_says() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    const LEN: usize = 16 * PAGE;
+    let mut random = Random(0xC0FE_C0FE_1234_5678);
+    for view in [false, true] {
+        let region = title(LEN, view);
+        crate::watch::ask_once(&[
+            (region + PAGE + 5, region + 4 * PAGE),
+            (region + 6 * PAGE, region + 7 * PAGE + 100),
+            (region + 12 * PAGE + 7, region + 13 * PAGE),
+        ]);
+        let mut table = crate::watch::Coverage::default();
+        table.take();
+        let mut said = [0usize; 2];
+        for _ in 0..4000 {
+            let from = region + random.below(LEN);
+            let to = (from + 1 + random.below(5 * PAGE)).min(region + LEN);
+            let (a, b) = (table.covers(from, to), crate::watch::covered(from, to));
+            assert_eq!(
+                a, b,
+                "view {view}: the table and the journal differ at {from:#x}..{to:#x}"
+            );
+            said[usize::from(a)] += 1;
+        }
+        assert!(
+            view || (said[0] > 0 && said[1] > 0),
+            "the spans never fell on both sides ({view}): {said:?}"
+        );
+        crate::watch::ask_once_end();
+    }
 }
 
 /// A copy in the card's memory: the record says "not known watched" until its first refresh, the flight declared to its

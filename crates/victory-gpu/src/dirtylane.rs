@@ -1,4 +1,5 @@
-//! LANE9, stage 1: the lane driven by the pages the title wrote, in SHADOW (`VICTORY_DIRTY_LANE=1`, off by default).
+//! LANE9: the lane driven by the pages the title wrote. Stage 1: SHADOW (`VICTORY_DIRTY_LANE=1`, off by default). Stage 2:
+//! ACTING (`VICTORY_DIRTY_LANE=2`, or `=1` with `VICTORY_DIRTY_LANE_ACT` turned on in the A/B), see [`Act`].
 //!
 //! What a submission's refresh walk spends its time on is deciding, for each of the ~19,000 refresh steps a frame (4,500
 //! copies), that a copy holds nothing new. The facts that decide it are all known when the submission's asking ends:
@@ -29,6 +30,20 @@
 //! something to take where the index says nothing is. With a record that says `Skip` the journal is also asked
 //! (independently of the ledger) whether the copy is stale by its rule. The per-frame line says all of it.
 //! Stage 2, acting on the records, comes only after the pilot shows 0 would-be misses (tasks/lane9.md).
+//!
+//! STAGE 2 (`Act`, in `Batch::front_go` and `Batch::refresh_front_pass`): the spans of a submission's front flush whose
+//! record says `Skip` and that are covered are left out of the flush (they stay in what is "refreshed ahead", so the steps
+//! that name them do not refresh them again: the same as the walk's own prune leaves them). The obligations:
+//! - coverage is read from ONE table of the asking runs made at the start of the flush ([`crate::watch::Coverage`]: one
+//!   look at the journal, then a bisection for each span), not by a look at the journal for each span;
+//! - a span that a title copy of the same submission writes (`Step::Copy`, a copy at its place) is never skipped
+//!   ([`Written`]), whatever the record says;
+//! - a span whose coverage is open (a section view's block the title wrote, not yet noted: `Why::Open`) is always walked.
+//!   The design's push fact (the guard fault marking the copies) is NOT built: it would only save the read of the blocks'
+//!   bits for the copies that are dirty anyway, and every span that is not `Open` is safe by `published`;
+//! - the safety net: every `VICTORY_DIRTY_LANE_AUDIT`th flush (64; 0: never) does not leave anything out and the walk's own
+//!   takes are checked as in the shadow (`took`): a take where the record said `Skip` is a would-be miss, which WARNs and
+//!   puts the process back to the shadow (`=1`) for the rest of its life.
 
 use std::sync::Mutex;
 use std::sync::atomic::{
@@ -52,15 +67,98 @@ pub(crate) const FLIGHT: u32 = 2;
 /// The copy is not known to be write-watched (new, `rearm`, or no answer from the write watch).
 pub(crate) const UNWATCHED: u32 = 4;
 
-/// Whether the shadow runs (`VICTORY_DIRTY_LANE=1`; always in the library's tests).
-pub(crate) fn on() -> bool {
-    if cfg!(test) {
-        return true;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_DIRTY_LANE").is_ok_and(|v| !matches!(v.trim(), "" | "0"))
+/// The mode the variable asks for: 0 off, 1 shadow, 2 acting.
+fn env_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DIRTY_LANE") {
+        Ok(v) => match v.trim() {
+            "" | "0" => 0,
+            "2" => 2,
+            _ => 1,
+        },
+        Err(_) => 0,
     })
+}
+
+/// Whether the records are kept (`VICTORY_DIRTY_LANE=1` or `2`; always in the library's tests).
+pub(crate) fn on() -> bool {
+    cfg!(test) || env_mode() > 0
+}
+
+/// The process is back to the shadow: the audit found a span the index skipped that the walk took.
+#[cfg(not(test))]
+static FELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own: whether the thread acts (`force_acting`), the audit's period, and whether it fell back.
+    static TEST: std::cell::Cell<(bool, Option<u64>, bool)> = const { std::cell::Cell::new((false, None, false)) };
+}
+
+/// A test's acting mode for its thread only: `Some(every)` acts with the audit on every `every`th flush (0: never).
+#[cfg(test)]
+pub(crate) fn force_acting(every: Option<u64>) {
+    TEST.with(|t| t.set((every.is_some(), every, false)));
+}
+
+/// Whether the lane acts on the records (stage 2): `VICTORY_DIRTY_LANE=2`, or `=1` with `VICTORY_DIRTY_LANE_ACT` on (live
+/// in the A/B, diagnostics builds), and the audit has not put the process back to the shadow.
+pub(crate) fn acting() -> bool {
+    #[cfg(test)]
+    {
+        TEST.with(|t| t.get().0 && !t.get().2)
+    }
+    #[cfg(not(test))]
+    {
+        let mode = env_mode();
+        mode > 0
+            && !FELL.load(Relaxed)
+            && (mode == 2 || crate::ab::live_flag!("VICTORY_DIRTY_LANE_ACT"))
+    }
+}
+
+/// Every how many flushes the audit runs (`VICTORY_DIRTY_LANE_AUDIT`, 64; 0: never).
+fn audit_every() -> u64 {
+    #[cfg(test)]
+    {
+        TEST.with(|t| t.get().1).unwrap_or(64)
+    }
+    #[cfg(not(test))]
+    {
+        static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *EVERY.get_or_init(|| {
+            std::env::var("VICTORY_DIRTY_LANE_AUDIT")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(64)
+        })
+    }
+}
+
+/// The audit puts the process back to the shadow: says so once.
+fn fall_back(what: &str) {
+    #[cfg(test)]
+    let first = TEST.with(|t| {
+        let (acting, every, fell) = t.get();
+        t.set((acting, every, true));
+        !fell
+    });
+    #[cfg(not(test))]
+    let first = !FELL.swap(true, Relaxed);
+    if first {
+        count(FALLBACKS, 1);
+        tracing::warn!(
+            "dirty lane: the audit found {what}: back to the shadow (VICTORY_DIRTY_LANE=1) for the rest of the process; the spans the index left out since the last audited flush may have been stale"
+        );
+    }
+}
+
+/// How many audited flushes are under way (their takes are checked as in the shadow).
+static AUDITING: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the walk's takes are checked against the records: the shadow, or an audited flush.
+fn watching() -> bool {
+    on() && (!acting() || AUDITING.load(Relaxed) > 0)
 }
 
 /// One copy's record.
@@ -276,7 +374,20 @@ const TAKE_NS: usize = 27;
 const NO_SLOT: usize = 28;
 const COVER_CHECKS: usize = 29;
 const COVER_NS: usize = 30;
-const N: usize = 31;
+// (Stage 2.)
+const ACT_FLUSHES: usize = 31;
+const ACT_SPANS: usize = 32;
+const ACT_SKIPPED: usize = 33;
+/// 7 slots: the spans of acting flushes by what the record said (the order of [`Why`]); a span a title copy writes that the
+/// record would have skipped is counted in `ACT_WRITTEN` besides.
+const ACT_WHY: usize = 34;
+const ACT_WRITTEN: usize = 41;
+const ACT_NS: usize = 42;
+const AUDITS: usize = 43;
+const AUDIT_SKIPS: usize = 44;
+const FALLBACKS: usize = 45;
+const ACT_RUNS: usize = 46;
+const N: usize = 47;
 
 static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -304,6 +415,11 @@ fn missed(id: u64, what: &str, from: usize, to: usize, why: Why, cause: &[u64; 4
         if ids.len() < 256 {
             ids.push(id);
         }
+    }
+    if acting() {
+        fall_back(&format!(
+            "copy #{id} {from:#x}..{to:#x}: {what} (the index said {why:?})"
+        ));
     }
     // (The first few say where; the line's counts say how many.)
     if total(MISS_STALE) + total(MISS_FIRST) + total(MISS_JOURNAL) <= 8 {
@@ -390,9 +506,9 @@ pub(crate) fn flush_left(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize,
 }
 
 /// A refresh of `[from, to)` of a copy begins (`Shadow::copy_stale`, the copy's lock held): what the index says. `None` with
-/// the switch off.
+/// the switch off, and when the lane acts, outside the audited flushes.
 pub(crate) fn entry(slot: u32, from: usize, to: usize) -> Option<Why> {
-    on().then(|| decide_covered(slot, from, to))
+    watching().then(|| decide_covered(slot, from, to))
 }
 
 /// A refresh of `[from, to)` of the copy `id` is done. `why` is what [`entry`] said, `cause` the pages it took by cause
@@ -459,9 +575,209 @@ pub(crate) fn took(
     count(TAKE_NS, began.elapsed().as_nanos() as u64);
 }
 
+/// The title memory a submission's steps write (`Step::Copy`, a copy at its place), as page ranges, sorted and joined: a span
+/// that touches one is never left out by the records, whatever they say (our own write is noted only if an asking stands,
+/// `watch::wrote`, and the steps that follow the write forget what was refreshed ahead).
+#[derive(Default)]
+pub(crate) struct Written(Vec<(usize, usize)>);
+
+impl Written {
+    /// `raw`: the ranges `(from, to)` in title addresses, in any order.
+    pub(crate) fn new(raw: &[(usize, usize)]) -> Written {
+        let page = crate::watch::PAGE;
+        let mut ranges: Vec<(usize, usize)> = raw
+            .iter()
+            .copied()
+            .filter(|r| r.0 < r.1)
+            .map(|(from, to)| (from / page * page, to.div_ceil(page) * page))
+            .collect();
+        ranges.sort_unstable();
+        let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (from, to) in ranges {
+            match joined.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => joined.push((from, to)),
+            }
+        }
+        Written(joined)
+    }
+
+    /// Whether `[from, to)` shares a page with what is written.
+    pub(crate) fn overlaps(&self, from: usize, to: usize) -> bool {
+        let at = self.0.partition_point(|r| r.1 <= from);
+        self.0.get(at).is_some_and(|r| r.0 < to)
+    }
+}
+
+/// What one flush of a submission's refreshes does with the records when the lane acts (stage 2). Made at the start of the
+/// flush ([`Act::begin`]: the notes of the asking are put in the ledgers, the table of the asking runs is made, the audit is
+/// decided); it says span by span whether the flush may leave it out ([`Act::skips`]), and counts what it did when dropped.
+pub(crate) struct Act {
+    audit: bool,
+    written: Written,
+    cover: crate::watch::Coverage,
+    by: [u64; 7],
+    kept_written: u64,
+    spans: u64,
+    skipped: u64,
+    ns: u64,
+    /// The caller has left the skipped spans out already (`Batch::refresh_front_pass`, before it held the copies).
+    pub(crate) filtered: bool,
+}
+
+impl Act {
+    /// The flush of a submission begins and the lane acts: `None` otherwise. `written`: the title memory the submission's
+    /// steps write (`(from, to)`, any order).
+    pub(crate) fn begin(written: &[(usize, usize)]) -> Option<Act> {
+        if !acting() {
+            return None;
+        }
+        let began = Instant::now();
+        // (The notes of the asking are in the ledgers when this returns, as the walk's own looks need.)
+        crate::pagedrive::drain();
+        static FLUSHES_SEEN: AtomicU64 = AtomicU64::new(0);
+        let every = audit_every();
+        let audit = every > 0 && FLUSHES_SEEN.fetch_add(1, Relaxed) % every == 0;
+        if audit {
+            AUDITING.fetch_add(1, SeqCst);
+        }
+        let mut cover = crate::watch::Coverage::default();
+        cover.take();
+        count(ACT_RUNS, cover.len() as u64);
+        // (A title copy into a section view writes the pages other views show at their own addresses too.)
+        let written = if written.is_empty() {
+            Written::default()
+        } else {
+            let mut all = written.to_vec();
+            for &(from, to) in written.iter().filter(|r| r.0 < r.1) {
+                all.extend(crate::watch::shown_elsewhere_pages(from, to - from));
+            }
+            Written::new(&all)
+        };
+        Some(Act {
+            audit,
+            written,
+            cover,
+            by: [0; 7],
+            kept_written: 0,
+            spans: 0,
+            skipped: 0,
+            ns: began.elapsed().as_nanos() as u64,
+            filtered: false,
+        })
+    }
+
+    /// Whether the flush leaves out the span `[from, to)` of the copy whose record is `slot`: the record says nothing is to be
+    /// taken, no title copy of the submission writes the span, and the asking runs (or the guards, for views) cover it. In an
+    /// audited flush nothing is left out (it is counted as the flush that would have).
+    pub(crate) fn skips(&mut self, slot: u32, from: usize, to: usize) -> bool {
+        self.spans += 1;
+        let mut why = decide(slot, from, to);
+        if why == Why::Skip {
+            if self.written.overlaps(from, to) {
+                self.kept_written += 1;
+                self.by[Why::Open as usize] += 1;
+                return false;
+            }
+            if !self.cover.covers(from, to) {
+                why = Why::Open;
+            }
+        }
+        self.by[why as usize] += 1;
+        if why != Why::Skip {
+            return false;
+        }
+        self.skipped += 1;
+        !self.audit
+    }
+
+    /// Leaves out of `spans` what [`Act::skips`] says.
+    pub(crate) fn retain(
+        &mut self,
+        spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    ) {
+        let began = Instant::now();
+        spans.retain(|(shadow, from, to)| !self.skips(shadow.dirty_slot(), *from, *to));
+        self.ns += began.elapsed().as_nanos() as u64;
+    }
+
+    /// Adds the time of work done on the flush's behalf outside [`Act::retain`].
+    pub(crate) fn timed(&mut self, began: Instant) {
+        self.ns += began.elapsed().as_nanos() as u64;
+    }
+
+    /// Whether this flush is the audit's (tests).
+    #[cfg(test)]
+    pub(crate) fn audited(&self) -> bool {
+        self.audit
+    }
+}
+
+impl Drop for Act {
+    fn drop(&mut self) {
+        count(ACT_FLUSHES, 1);
+        count(ACT_SPANS, self.spans);
+        count(ACT_NS, self.ns);
+        count(ACT_WRITTEN, self.kept_written);
+        for (i, n) in self.by.into_iter().enumerate() {
+            count(ACT_WHY + i, n);
+        }
+        if self.audit {
+            count(AUDITS, 1);
+            count(AUDIT_SKIPS, self.skipped);
+            AUDITING.fetch_sub(1, SeqCst);
+        } else {
+            count(ACT_SKIPPED, self.skipped);
+        }
+    }
+}
+
+/// What the acting lane did since the start (tests): spans left out, audited flushes, spans kept because a title copy writes
+/// them.
+#[cfg(test)]
+pub(crate) fn acted_totals() -> (u64, u64, u64) {
+    (total(ACT_SKIPPED), total(AUDITS), total(ACT_WRITTEN))
+}
+
 /// What the shadow has found since the start: (stale, first touch, by the journal). All three must stay 0.
 pub(crate) fn missed_total() -> [u64; 3] {
     [MISS_STALE, MISS_FIRST, MISS_JOURNAL].map(total)
+}
+
+/// The frame line of the lane that acts (stage 2): the flushes it left spans out of, what the records said of their spans, the
+/// audit and its findings.
+fn act_line(frames: f64) {
+    let flushes = take(ACT_FLUSHES);
+    if flushes == 0 {
+        return;
+    }
+    let per = |n: u64| n as f64 / frames;
+    let spans = take(ACT_SPANS);
+    let why = [0, 1, 2, 3, 4, 5, 6].map(|i| per(take(ACT_WHY + i)));
+    let (skipped, audits, audit_skips) = (take(ACT_SKIPPED), take(AUDITS), take(AUDIT_SKIPS));
+    let (written, runs, ns) = (take(ACT_WRITTEN), take(ACT_RUNS), take(ACT_NS));
+    let [stale, first, journal] = missed_total();
+    tracing::info!(
+        "dirty lane, ACTING (VICTORY_DIRTY_LANE=2, or =1 with VICTORY_DIRTY_LANE_ACT), per frame: {:.1} flushes of {:.0} spans: left out {:.0} ({:.0} %); the others by what the record said: dirty {:.0}, flight {:.0}, unwatched {:.0}, uncovered {:.0}, open (a write waits in the guards, or no asking covers it) {:.0}, no record {:.0}, of them {:.0} that a title copy of the submission writes; the audit ran in {audits} of {flushes} flushes (left nothing out, {audit_skips} spans it would have); the asking runs read {:.0} a flush; the index's own work {:.3} ms; audit findings so far (all must be 0): {stale} stale, {first} first touch, {journal} by the journal; fell back to the shadow: {}",
+        per(flushes),
+        per(spans),
+        per(skipped),
+        if spans > 0 {
+            skipped as f64 / spans as f64 * 100.0
+        } else {
+            0.0
+        },
+        why[1],
+        why[2],
+        why[3],
+        why[4],
+        why[5],
+        why[6],
+        per(written),
+        runs as f64 / flushes as f64,
+        per(ns) / 1e6,
+        if acting() { "no" } else { "YES" },
+    );
 }
 
 /// The frame line.
@@ -469,6 +785,7 @@ pub(crate) fn line(frames: f64) {
     if !on() || cfg!(test) {
         return;
     }
+    act_line(frames);
     let per = |i: usize| take(i) as f64 / frames;
     let flushes = per(FLUSHES);
     let (spans, copies, touched) = (per(SPANS), per(COPIES), per(COPIES_TOUCH));
@@ -575,6 +892,37 @@ mod tests {
             "the ranges of the copy before are forgotten"
         );
         free(again);
+    }
+
+    /// The title memory a submission writes, as page ranges: a span that shares a page with it overlaps; a page next to it does
+    /// not; ranges that touch or cross are one.
+    #[test]
+    fn what_a_submission_writes_is_found_by_the_pages_it_shares() {
+        let page = crate::watch::PAGE;
+        let written = Written::new(&[
+            (10 * page + 5, 10 * page + 9),
+            (3 * page, 4 * page),
+            (4 * page, 4 * page + 1),
+            (20 * page + 100, 20 * page + 100),
+            (30 * page - 1, 30 * page + 1),
+        ]);
+        assert_eq!(
+            written.0,
+            vec![
+                (3 * page, 5 * page),
+                (10 * page, 11 * page),
+                (29 * page, 31 * page)
+            ]
+        );
+        assert!(written.overlaps(10 * page, 10 * page + 1));
+        assert!(written.overlaps(11 * page - 1, 12 * page));
+        assert!(!written.overlaps(11 * page, 12 * page));
+        assert!(!written.overlaps(9 * page, 10 * page));
+        assert!(written.overlaps(0, 100 * page));
+        assert!(written.overlaps(30 * page + 5, 30 * page + 6));
+        assert!(!written.overlaps(31 * page, 32 * page));
+        assert!(!Written::default().overlaps(0, usize::MAX));
+        assert!(!Written::new(&[]).overlaps(0, 1));
     }
 
     /// A reader never sees a pair of numbers that no state held: the writer alternates two states whose ranges are far

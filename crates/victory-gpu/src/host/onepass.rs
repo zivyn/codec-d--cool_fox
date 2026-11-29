@@ -386,6 +386,9 @@ pub(super) struct Pass {
     ranges: Vec<(usize, usize)>,
     /// What [`Pass::front_spans`] found: (number of the copy, from, to).
     pub(super) spans: Vec<(u32, usize, usize)>,
+    /// The title memory the lists' steps write (a title buffer copy, a copy at its place), `(from, to)`: what the lane driven
+    /// by the pages written never leaves out (`crate::dirtylane::Written`).
+    pub(super) written: Vec<(usize, usize)>,
 }
 
 impl Reset for Pass {
@@ -408,6 +411,7 @@ impl Reset for Pass {
         self.next.reset();
         self.ranges.reset();
         self.spans.reset();
+        self.written.reset();
     }
 }
 
@@ -454,6 +458,16 @@ impl Pass {
                 (copies.len() - 1) as u32
             });
             self.map.push(number);
+        }
+        for (_, op) in summary.ops() {
+            match *op {
+                Op::Copy { dst, len, .. } => self.written.push((dst, dst + len)),
+                Op::Placed { dst, src, len } => {
+                    self.written.push((dst, dst + len));
+                    self.written.push((src, src + len));
+                }
+                _ => {}
+            }
         }
         let textures = self.textures.len();
         self.textures.extend(summary.textures.iter().cloned());

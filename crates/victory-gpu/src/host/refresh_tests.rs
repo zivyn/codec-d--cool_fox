@@ -105,6 +105,17 @@ fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
     let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
     crate::watch::ask_once(&asked);
     let mut batch = Batch::default();
+    if crate::dirtylane::acting() {
+        // With the lane driven by the pages written acting (`VICTORY_DIRTY_LANE=2`, on this thread): the front flush of the
+        // submission, whose spans a copy's record says clean are left out of it and not refreshed by the steps below, which
+        // find them among what is ahead.
+        let spans: Vec<_> = ranges.iter().map(|(shadow, at, len)| (shadow.clone(), *at, *at + *len)).collect();
+        for (shadow, from, to) in &spans {
+            batch.put_ahead(Arc::as_ptr(shadow) as usize, *from, *to);
+        }
+        batch.front = true;
+        batch.front_go(spans, Vec::new(), None, false);
+    }
     for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
         for (shadow, at, len) in part {
             batch.add(shadow, *at, *len);
@@ -460,7 +471,16 @@ impl Carded {
 /// `VICTORY_TEST_ROUNDS`, if what is landed is noted before it is in.)
 #[test]
 fn landings_title_writes_and_light_refreshes_at_once() {
-    at_once(false);
+    at_once(false, false);
+}
+
+/// The same with the lane driven by the pages written acting (`VICTORY_DIRTY_LANE=2`) on the submitting thread, in the driven
+/// page mode: each submission's refreshes are the front flush of the lane, which leaves out the spans of copies its records say
+/// hold nothing new, and nothing else refreshes them; the copies must still hold title memory (and the card's side the
+/// card's) at every still moment, and the audit's takes (every fifth flush) find nothing where a record said clean.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_when_the_lane_acts() {
+    at_once(false, true);
 }
 
 /// The same with the thread that lands also taking the landed pages into the copies shaders never write
@@ -469,13 +489,33 @@ fn landings_title_writes_and_light_refreshes_at_once() {
 /// threads did patch.
 #[test]
 fn landings_title_writes_and_patching_refreshes_at_once() {
-    at_once(true);
+    at_once(true, false);
 }
 
-fn at_once(patch: bool) {
+/// The patching variant with the lane acting.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_when_the_lane_acts() {
+    at_once(true, true);
+}
+
+fn at_once(patch: bool, acting: bool) {
     use super::merge_under_try_first;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     assert!(crate::safecopy::on());
+    /// The lane acts on this thread, with an audit every fifth flush; undone at the end, also by a panic.
+    struct Acts;
+    impl Drop for Acts {
+        fn drop(&mut self) {
+            crate::dirtylane::force_acting(None);
+            crate::refresh1::force_inline(None);
+        }
+    }
+    let _acts = acting.then(|| {
+        crate::dirtylane::force_acting(Some(5));
+        crate::refresh1::force_inline(Some(u64::MAX));
+        Acts
+    });
+    let left_out_before = crate::dirtylane::acted_totals().0;
     const LEN: usize = 24 * PAGE;
     let rounds: usize = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
     let region = title(LEN, true);
@@ -617,7 +657,15 @@ fn at_once(patch: bool) {
                 };
                 ranges.push((shadow.clone(), start + from, n));
             }
+            // (The lane that acts needs the ledgers settled by the refreshes: the driven mode.)
+            crate::pagedrive::force_mode(acting.then_some(2));
             submission(&ranges, 1 + random.below(3));
+            if acting && quiet {
+                // (Nothing writes, no flight is in the air: a second submission of the same ranges finds the copies clean and the
+                // lane leaves them out; the copies must still hold title memory when the test looks.)
+                submission(&ranges, 1);
+            }
+            crate::pagedrive::force_mode(None);
             carded.iter().for_each(Carded::send);
         };
         let mut value = 1u32;
@@ -706,6 +754,13 @@ fn at_once(patch: bool) {
         let ids: Vec<u64> = carded.iter().map(|c| c.shadow.ledger().id()).chain(plains.iter().map(|p| p.0.ledger().id())).collect();
         let missed = crate::dirtylane::missed_ids();
         assert!(ids.iter().all(|id| !missed.contains(id)), "the dense index disagreed with the walk: {missed:?}");
+    }
+    if acting {
+        assert!(
+            crate::dirtylane::acted_totals().0 > left_out_before,
+            "the lane never left a span out: the test proves nothing"
+        );
+        assert!(crate::dirtylane::acting(), "the audit never put the lane back to the shadow");
     }
     if patch {
         use crate::shadow::patch::{COUNT, OVER, PATCHED};

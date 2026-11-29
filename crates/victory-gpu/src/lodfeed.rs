@@ -386,7 +386,7 @@ pub(crate) fn notes_of(words: &[u32]) -> Vec<(u32, u32)> {
 fn textures_of(notes: &[(u32, u32)]) -> BTreeMap<u64, u8> {
     let slots: Vec<u32> = notes.iter().map(|n| n.0).collect();
     let eighths: std::collections::HashMap<u32, u32> = notes.iter().copied().collect();
-    let mut per_texture = BTreeMap::new();
+    let mut per_texture: BTreeMap<u64, u8> = BTreeMap::new();
     for (slot, start, title_first) in crate::descriptor::host::placed_slots(&slots) {
         let Some(first) = crate::tiles::view_first(start, title_first) else {
             continue;

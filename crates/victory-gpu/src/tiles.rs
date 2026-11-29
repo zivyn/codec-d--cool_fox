@@ -1026,7 +1026,7 @@ impl Tiled {
             .iter()
             .zip(&given.levels)
             .take(floor as usize)
-            .filter(|(_, &has)| has)
+            .filter(|(_, has)| **has)
             .map(|(&n, _)| u64::from(n) * TILE)
             .sum()
     }
@@ -2361,6 +2361,7 @@ void look() {
             given_at: AtomicU64::new(0),
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
+            floor: AtomicU32::new(0),
         }
     }
 
@@ -2590,6 +2591,7 @@ void look() {
             given_at: AtomicU64::new(0),
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
+            floor: AtomicU32::new(0),
         };
         assert_eq!(tiled.claim(1 << 0), 1 << 0);
         let changed = tiled.card_wrote_on(host.queue(), &host.device, &tex, 1 << 0);

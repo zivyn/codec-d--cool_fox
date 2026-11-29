@@ -12,8 +12,16 @@
 //! A pad that numbers its buttons otherwise is mapped wrongly; there is no
 //! way to tell from here. `VICTORY_JOYSTICK=0` leaves these pads out.
 //!
-//! Written for this fork; the pure part ([`convert`]) is tested, the reading
-//! of real pads has not been tried on hardware.
+//! Looking for pads is slow (`winmm` takes its time over an empty id), so it
+//! is not done on the thread that polls the pads for the title: a scan thread
+//! of its own looks every [`SCAN`] and keeps the pads it found in a [`Roster`];
+//! the poll reads the pads of that list and never scans. The scan thread
+//! only works while the poll is asking (no PlayStation pad open).
+//!
+//! Written for this fork; the pure part ([`convert`], [`Roster`]) is tested,
+//! the reading of real pads has not been tried on hardware.
+
+use std::time::{Duration, Instant};
 
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
@@ -118,25 +126,94 @@ pub(super) fn known_vendor(vendor: u16) -> bool {
     matches!(vendor, 0x045E | 0x054C)
 }
 
+/// Asking about an empty joystick id is slow; look for new pads this often.
+const SCAN: Duration = Duration::from_secs(2);
+
+/// The scan thread sleeps through its turns once the poll has not asked for
+/// this long (a PlayStation pad took over, or the title stopped polling).
+const IDLE_AFTER: Duration = Duration::from_secs(6);
+
+/// A pad found by the scan: its `winmm` id and the range of each axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Found {
+    pub id: u32,
+    pub ranges: [Range; 4],
+}
+
+/// The pads the scan found, shared between the scan thread (which adds) and
+/// the poll (which reads the list and drops a pad that stopped answering).
+#[derive(Debug, Default)]
+pub(super) struct Roster {
+    found: Vec<Found>,
+    /// When the poll last asked for the list.
+    polled: Option<Instant>,
+}
+
+impl Roster {
+    pub const fn new() -> Roster {
+        Roster {
+            found: Vec::new(),
+            polled: None,
+        }
+    }
+
+    /// The poll asks for the list at `now`.
+    pub fn touch(&mut self, now: Instant) {
+        self.polled = Some(now);
+    }
+
+    /// Whether the scan should look for pads at `now`: the poll asked
+    /// lately.
+    pub fn wanted(&self, now: Instant) -> bool {
+        self.polled
+            .is_some_and(|at| now.saturating_duration_since(at) <= IDLE_AFTER)
+    }
+
+    pub fn has(&self, id: u32) -> bool {
+        self.found.iter().any(|f| f.id == id)
+    }
+
+    /// Adds a pad; false when that id is listed already (the list is
+    /// unchanged).
+    pub fn add(&mut self, found: Found) -> bool {
+        if self.has(found.id) {
+            return false;
+        }
+        self.found.push(found);
+        true
+    }
+
+    /// Drops pad `id`; false when it was not listed.
+    pub fn lose(&mut self, id: u32) -> bool {
+        let before = self.found.len();
+        self.found.retain(|f| f.id != id);
+        self.found.len() != before
+    }
+
+    /// Replaces what `out` holds with the list, in the order found; `out`'s
+    /// room is reused.
+    pub fn copy_to(&self, out: &mut Vec<Found>) {
+        out.clear();
+        out.extend_from_slice(&self.found);
+    }
+}
+
 #[cfg(windows)]
 pub(super) use host::{Joysticks, enabled};
 
 #[cfg(windows)]
 mod host {
-    use std::time::{Duration, Instant};
+    use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+    use std::time::Instant;
 
     use windows_sys::Win32::Media::Multimedia::{
         JOYCAPSW, JOYERR_NOERROR, JOYINFOEX, joyGetDevCapsW, joyGetNumDevs, joyGetPosEx,
     };
 
-    use super::{PadState, Range, convert, known_vendor};
+    use super::{Found, PadState, Range, Roster, SCAN, convert, known_vendor};
 
     /// `JOY_RETURNALL`: every axis, the hat and the buttons.
     const RETURN_ALL: u32 = 0xFF;
-
-    /// Asking about an empty joystick id is slow; look for new pads this
-    /// often.
-    const SCAN: Duration = Duration::from_secs(2);
 
     /// Joystick ids start here in the connection ids a pad gets, apart from
     /// the PlayStation pads' (which count up from 0).
@@ -150,15 +227,19 @@ mod host {
         *ON
     }
 
-    struct Found {
-        id: u32,
-        ranges: [Range; 4],
+    /// The pads found, for the poll and the scan thread.
+    static ROSTER: Mutex<Roster> = Mutex::new(Roster::new());
+
+    fn roster() -> MutexGuard<'static, Roster> {
+        ROSTER.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The poll's side: the title's input thread reads the pads the scan
+    /// thread listed, with the list copied into a buffer of its own, and
+    /// never looks for pads itself.
     #[derive(Default)]
     pub(in super::super) struct Joysticks {
         found: Vec<Found>,
-        next_scan: Option<Instant>,
     }
 
     fn read(id: u32) -> Option<JOYINFOEX> {
@@ -171,58 +252,85 @@ mod host {
         (unsafe { joyGetPosEx(id, &mut info) } == JOYERR_NOERROR).then_some(info)
     }
 
-    impl Joysticks {
-        fn scan(&mut self) {
-            // SAFETY: plain query.
-            let count = unsafe { joyGetNumDevs() }.min(16);
-            for id in 0..count {
-                if self.found.iter().any(|f| f.id == id) || read(id).is_none() {
-                    continue;
+    /// Looks at every joystick id (slow for the empty ones: only the scan
+    /// thread does it) and lists the pads not listed yet.
+    fn scan() {
+        // SAFETY: plain query.
+        let count = unsafe { joyGetNumDevs() }.min(16);
+        for id in 0..count {
+            if roster().has(id) || read(id).is_none() {
+                continue;
+            }
+            let mut caps = JOYCAPSW::default();
+            // SAFETY: room for the capabilities, sized as `winmm` wants.
+            let ok =
+                unsafe { joyGetDevCapsW(id as usize, &mut caps, size_of::<JOYCAPSW>() as u32) }
+                    == JOYERR_NOERROR;
+            // Packed fields are read by value.
+            let (vendor, product) = (caps.wMid, caps.wPid);
+            if ok && known_vendor(vendor) {
+                continue;
+            }
+            let range = |min: u32, max: u32| {
+                if ok && max > min {
+                    Range { min, max }
+                } else {
+                    Range::DEFAULT
                 }
-                let mut caps = JOYCAPSW::default();
-                // SAFETY: room for the capabilities, sized as `winmm` wants.
-                let ok =
-                    unsafe { joyGetDevCapsW(id as usize, &mut caps, size_of::<JOYCAPSW>() as u32) }
-                        == JOYERR_NOERROR;
-                // Packed fields are read by value.
-                let (vendor, product) = (caps.wMid, caps.wPid);
-                if ok && known_vendor(vendor) {
-                    continue;
-                }
-                let range = |min: u32, max: u32| {
-                    if ok && max > min {
-                        Range { min, max }
-                    } else {
-                        Range::DEFAULT
-                    }
-                };
-                let (xmin, xmax, ymin, ymax) = (caps.wXmin, caps.wXmax, caps.wYmin, caps.wYmax);
-                let (zmin, zmax, rmin, rmax) = (caps.wZmin, caps.wZmax, caps.wRmin, caps.wRmax);
+            };
+            let (xmin, xmax, ymin, ymax) = (caps.wXmin, caps.wXmax, caps.wYmin, caps.wYmax);
+            let (zmin, zmax, rmin, rmax) = (caps.wZmin, caps.wZmax, caps.wRmin, caps.wRmax);
+            let found = Found {
+                id,
+                ranges: [
+                    range(xmin, xmax),
+                    range(ymin, ymax),
+                    range(zmin, zmax),
+                    range(rmin, rmax),
+                ],
+            };
+            if roster().add(found) {
                 tracing::info!(id, vendor, product, "generic gamepad connected");
-                self.found.push(Found {
-                    id,
-                    ranges: [
-                        range(xmin, xmax),
-                        range(ymin, ymax),
-                        range(zmin, zmax),
-                        range(rmin, rmax),
-                    ],
-                });
             }
         }
+    }
 
-        /// The pads listed now, with connection ids; one that stopped
-        /// answering is forgotten, and a new one is found within [`SCAN`].
-        pub(in super::super) fn pads(&mut self) -> Vec<(u64, PadState)> {
-            if self.next_scan.is_none_or(|at| Instant::now() >= at) {
-                self.scan();
-                self.next_scan = Some(Instant::now() + SCAN);
+    /// The scan thread: looks every [`SCAN`] while the poll is asking.
+    fn scan_loop() {
+        loop {
+            if roster().wanted(Instant::now()) {
+                scan();
             }
+            std::thread::sleep(SCAN);
+        }
+    }
+
+    impl Joysticks {
+        /// The pads listed now, with connection ids; one that stopped
+        /// answering is forgotten, and a new one is listed by the scan
+        /// thread within [`SCAN`]. The first call starts that thread.
+        pub(in super::super) fn pads(&mut self) -> Vec<(u64, PadState)> {
+            static STARTED: LazyLock<()> = LazyLock::new(|| {
+                if let Err(error) = std::thread::Builder::new()
+                    .name("victory-joystick-scan".into())
+                    .spawn(scan_loop)
+                {
+                    tracing::warn!(%error, "the generic gamepad scan thread did not start");
+                }
+            });
+            {
+                let mut roster = roster();
+                roster.touch(Instant::now());
+                roster.copy_to(&mut self.found);
+            }
+            LazyLock::force(&STARTED);
             let mut pads = Vec::new();
-            self.found.retain(|f| {
+            for f in &self.found {
                 let Some(info) = read(f.id) else {
-                    tracing::info!(id = f.id, "generic gamepad disconnected");
-                    return false;
+                    if roster().lose(f.id) {
+                        tracing::info!(id = f.id, "generic gamepad disconnected");
+                    }
+                    continue;
                 };
                 // Packed fields are read by value.
                 let (x, y, z, r) = (info.dwXpos, info.dwYpos, info.dwZpos, info.dwRpos);
@@ -233,8 +341,7 @@ mod host {
                     hat,
                 };
                 pads.push((ID_BASE + u64::from(f.id), convert(&joy, &f.ranges)));
-                true
-            });
+            }
             pads
         }
     }
@@ -361,5 +468,82 @@ mod tests {
         assert!(known_vendor(0x054C));
         assert!(!known_vendor(0x046D));
         assert!(!known_vendor(0x0079));
+    }
+
+    fn found(id: u32) -> Found {
+        Found {
+            id,
+            ranges: [Range::DEFAULT; 4],
+        }
+    }
+
+    #[test]
+    fn the_roster_lists_each_pad_once_in_the_order_found() {
+        let mut roster = Roster::new();
+        let mut out = vec![found(9)];
+        roster.copy_to(&mut out);
+        assert!(out.is_empty(), "the copy replaces what the buffer held");
+        assert!(roster.add(found(3)));
+        assert!(roster.add(found(1)));
+        // A second scan finding the same id changes nothing.
+        let other_ranges = Found {
+            id: 3,
+            ranges: [Range { min: 0, max: 255 }; 4],
+        };
+        assert!(!roster.add(other_ranges));
+        assert!(roster.has(1) && roster.has(3) && !roster.has(2));
+        roster.copy_to(&mut out);
+        assert_eq!(out, vec![found(3), found(1)]);
+    }
+
+    #[test]
+    fn a_pad_that_stopped_answering_is_dropped_and_can_come_back() {
+        let mut roster = Roster::new();
+        roster.add(found(0));
+        roster.add(found(1));
+        assert!(roster.lose(0));
+        // Dropping it twice (the poll and the scan both noticed) is fine.
+        assert!(!roster.lose(0));
+        assert!(!roster.lose(7));
+        let mut out = Vec::new();
+        roster.copy_to(&mut out);
+        assert_eq!(out, vec![found(1)]);
+        // The next scan lists it again.
+        assert!(roster.add(found(0)));
+        roster.copy_to(&mut out);
+        assert_eq!(out, vec![found(1), found(0)]);
+    }
+
+    #[test]
+    fn the_copy_reuses_the_buffers_room() {
+        let mut roster = Roster::new();
+        (0..4).for_each(|id| _ = roster.add(found(id)));
+        let mut out = Vec::new();
+        roster.copy_to(&mut out);
+        let room = out.capacity();
+        let at = out.as_ptr();
+        roster.lose(2);
+        roster.copy_to(&mut out);
+        assert_eq!((out.capacity(), out.as_ptr()), (room, at));
+        assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn the_scan_works_only_while_the_poll_is_asking() {
+        let mut roster = Roster::new();
+        let t0 = Instant::now();
+        // Nobody asked yet: nothing to look for.
+        assert!(!roster.wanted(t0));
+        roster.touch(t0);
+        assert!(roster.wanted(t0));
+        assert!(roster.wanted(t0 + SCAN * 2));
+        assert!(roster.wanted(t0 + IDLE_AFTER));
+        // The poll went quiet (a PlayStation pad took the slots).
+        assert!(!roster.wanted(t0 + IDLE_AFTER + Duration::from_millis(1)));
+        // It asks again: the scan wakes.
+        roster.touch(t0 + Duration::from_secs(60));
+        assert!(roster.wanted(t0 + Duration::from_secs(61)));
+        // A clock reading from before the last ask is not an overflow.
+        assert!(roster.wanted(t0));
     }
 }

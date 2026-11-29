@@ -423,7 +423,10 @@ pub(crate) fn admit_buffer(bytes: u64, speculative: bool, baking: bool) -> bool 
 /// later starts it too).
 pub(crate) fn ensure_started() {
     static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.load(Relaxed) || !(on() || idle_on() || flush_mib() > 0) || STARTED.swap(true, Relaxed) {
+    if STARTED.load(Relaxed)
+        || !(on() || idle_on() || flush_mib() > 0 || crate::host::pools::wants_tick())
+        || STARTED.swap(true, Relaxed)
+    {
         return;
     }
     let _ = std::thread::Builder::new()
@@ -485,6 +488,8 @@ fn run() {
         if idle {
             IDLE_MS.fetch_add(tick, Relaxed);
         }
+        // (PRELUDE1: the pools of command lists let go of what nobody took for a while, once a second at most.)
+        crate::host::pools::tick(now);
         if flush_mib() > 0 && flush.feed(now, crate::pool::staging_blocks_now(), crate::host::MADE[0].load(Relaxed)) {
             flush_upload(flush_mib());
         }

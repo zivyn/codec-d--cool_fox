@@ -236,10 +236,12 @@ switch is read.
 | `VICTORY_LANE_ALLOC` | off | yes | (perf/lane7) A thread cache in front of the process heap for the lane and its helper threads: a block under 4 KiB that one lets go of is the next of its size it asks for (the heap was 10 % of the lane's CPU). Blocks of every thread are made in the size of their class whether it is on or not. |
 | `VICTORY_LANE_CORE` | off | yes | Pins the lane thread to one logical processor of one core and moves others off it. |
 | `VICTORY_LANE_HIGH` | off | yes | Gives the lane thread the highest priority of the process. |
+| `VICTORY_LAZY_LIST` | off | yes | PRELUDE1: a title list whose host side a submission took gets no closed one in its place; it gets one when the title resets it (the title keeps ~2,000 lists, a frame uses ~200). Off by default (perf/prelude1). |
 | `VICTORY_LEAN_CARD` | on (=0 turns off) | yes | Finds copies whose CPU side changed through a queue instead of looking at all of them. |
 | `VICTORY_LEAN_STEPS` | on (=0 turns off) | yes | Holds each buffer once for all steps of a table instead of once per step. |
 | `VICTORY_LEVELS_RETRY` | on (=0 turns off) | yes | Lets a level-capped texture retry upload when room appears; =0 brings the old rule back. |
 | `VICTORY_LIST_NICE` | off | yes | Runs list-translating threads this many priority levels below the guest's; 0 is normal. |
+| `VICTORY_LIST_TRIM` | off | yes | PRELUDE1: the pool of host lists that ran lets go of the lists nobody took for `VICTORY_POOL_TRIM_S` seconds, oldest first, down to 32 (perf/prelude1). |
 | `VICTORY_LIST_VIEWS` | on (=0 turns off) | no | Makes a view its tables hold once per list instead of once per table. |
 | `VICTORY_LOCK_ASIDE` | off | yes | The tables the recording threads read all at once (loose windows of shadow memory, staging buffers of textures, placed textures) are made to grow with their lock let go, a claim on the key in its place; the queue of retired host resources is one per thread. Off: made under the lock, one queue. |
 | `VICTORY_LOCK_STATS` | off | no | Counts how often each global lock was taken and waited for, and for how long, in a line every 5 s (with the memory calls'). |
@@ -275,6 +277,7 @@ switch is read.
 | `VICTORY_PRECISE_LOOK` | off | yes | Make and keep precise write ranges beside the declarations. |
 | `VICTORY_PRECISE_WRITES` | off | yes | Declare buffer views as the precise ranges a shader writes. |
 | `VICTORY_PRELUDE_FOLD` | off | yes | The state preludes of the lists of a submission sent ahead are one list ahead of all of them for the textures no earlier list of the submission names (the rest stay in the list's own prelude): fewer allocator and list resets, closes and entries in the call of `ExecuteCommandLists` (perf/driver1). |
+| `VICTORY_PRELUDE_POOL` | off | yes | PRELUDE1: a prelude pair (command allocator and list) is leased for each submission from one pool of the host and handed back when the list's submission has run (its reset), not made for each list and kept for its life; the pool is capped (1024 a type) and trimmed (`VICTORY_POOL_TRIM_S`). Off by default: about -0.8 to -1.1 GB of RAM expected (perf/prelude1). |
 | `VICTORY_PRESENT_ASIDE` | off | yes | The swap chain's Present, and the markers Streamline is told after it, are made by a thread of its own; the next present waits for it (perf/lane6). |
 | `VICTORY_PROP_COUNT` | off | yes | Counts per frame the bytes landed GPU to title memory, refreshed title memory to copies and their overlap, with CPU estimates (a diagnostics line). |
 | `VICTORY_QUICK_FIND` | on (=0 turns off) | no | Keep the table of found buffers. |
@@ -695,6 +698,7 @@ translation of shaders.
 | `VICTORY_LANE_ALLOC` | off | flag |  | live |  | (perf/lane7) A thread cache in front of the process heap for the lane and its helper threads: a block under 4 KiB that one lets go of is the next of its size it asks for. |
 | `VICTORY_LANE_CORE` | off | flag |  | live |  | Pins the lane thread to one logical processor of one core and moves others off it. |
 | `VICTORY_LANE_HIGH` | off | flag |  | live |  | Gives the lane thread the highest priority of the process. |
+| `VICTORY_LAZY_LIST` | off | flag |  | live |  | PRELUDE1: a title list whose host side a submission took gets no closed one in its place; it gets one when the title resets it (the title keeps ~2,000 lists, a frame uses ~200). Off by default (perf/prelude1). |
 | `VICTORY_LATE_WAIT` | on, 3 | number |  |  |  | Late-wait stage 0 to 3: when to settle flights; 1 and 2 are earlier stages, 3 is on top. |
 | `VICTORY_LATE_WAITS` | off | flag |  |  |  | Makes timed waits sleep to the next tick, as before. |
 | `VICTORY_LATE_WAIT_LISTS` | 256 | number |  |  |  | Most lists a late wait may leave in flight. |
@@ -718,6 +722,7 @@ translation of shaders.
 | `VICTORY_LINES_ASIDE` | on (=0 turns off) | flag |  |  |  | Writes the copy statistics lines on a worker thread; =0 writes them on the present thread. |
 | `VICTORY_LIST_LIFETIMES` | off | number |  |  |  | A descriptor slot holds no COM reference, lock or retire of its own: it is one word (the address of what it shows), the process holds one reference for each resource shown anywhere and lets it go to the retire queue when a sweep (every `VICTORY_LIFETIMES_MS`, 250) finds no slot showing it. `=1` on, `=2` also validates (a let-go resource waits for its fence in a limbo and a slot found pointing at it is logged as an error; always on in debug builds). Read once, when a heap is made (process pairs, not the A/B); see `descriptor/lifetimes.rs`. |
 | `VICTORY_LIST_NICE` | off | number |  | live |  | Runs list-translating threads this many priority levels below the guest's; 0 is normal. |
+| `VICTORY_LIST_TRIM` | off | flag |  | live |  | PRELUDE1: the pool of host lists that ran lets go of the lists nobody took for `VICTORY_POOL_TRIM_S` seconds, oldest first, down to 32 (perf/prelude1). |
 | `VICTORY_LIST_POOL` | on (=0 turns off) | flag |  |  |  | Reuses command lists from a pool instead of making and dropping each. |
 | `VICTORY_LIST_SLOTS` | off | list |  |  | diag | Hash prefixes of pixel shaders whose draws get their slots listed in the frame listing. |
 | `VICTORY_LIST_OPS` | off | number |  |  |  | Diagnostics: per frame, how often and how long each operation of the list translators ran (view_at, shadow lookup, hosted, keep, make_listed, make_twinned, readable, tables, bind, make_resident, loose, placed_at, staging, retire); `=2` also says, from one call in sixteen, how much of that time the thread was on a processor and how much it was blocked. |
@@ -818,6 +823,7 @@ translation of shaders.
 | `VICTORY_POOL_COMPACT` | off; on in the fluid mode (`=0` off) | flag |  |  |  | (integ/validation-27; checked only with frame generation, so on only with it) Keeps the blocks of textures dense (VRAM2): pieces are cut from the fullest block with room, and while the card is under pressure the blocks with the fewest bytes in use are emptied once a second (`VICTORY_POOL_COMPACT_MB` of textures each), their textures made again in the others and shown after their upload ran; a block that stays after a minute is left alone for two. Gives back the 1.2 to 1.9 GB the blocks hold free at the window spot. |
 | `VICTORY_POOL_COMPACT_MB` | 48 | number |  |  |  | MB of textures the compaction makes again each second (`VICTORY_POOL_COMPACT=1`). |
 | `VICTORY_POOL_FIT` | off (on with `VICTORY_POOL_COMPACT`) | text |  |  |  | `best`: a piece of a texture block is cut from the fullest block that has room, not from the first. |
+| `VICTORY_POOL_TRIM_S` | 30 | number |  |  |  | Seconds a pooled host list or prelude pair may sit unused before the trim lets it go (default 30; 0: never trim), read once (perf/prelude1). |
 | `VICTORY_POOL_SLACK_MB` | 256 | number |  |  |  | MB the blocks of textures keep free (the empty spare blocks among them) before the compaction empties one more block. |
 | `VICTORY_POP_ALL` | off | flag |  |  | diag | Compare every frame for popping textures instead of the asked time ranges. |
 | `VICTORY_POP_FOLDER` | off | path |  |  | diag | Folder for the pictures around a frame where a texture pops. |
@@ -828,6 +834,7 @@ translation of shaders.
 | `VICTORY_PRECISE_WAITS` | n/a | flag |  |  |  | Names a stage of the precise barrier model. |
 | `VICTORY_PRECISE_WRITES` | off | flag |  | live |  | Declare buffer views as the precise ranges a shader writes. |
 | `VICTORY_PRELUDE_FOLD` | off | flag |  | live |  | The state preludes of a submission are one list ahead for the textures no earlier list of it names (perf/driver1). |
+| `VICTORY_PRELUDE_POOL` | off | flag |  | live |  | PRELUDE1: a prelude pair (command allocator and list) is leased for each submission from one pool of the host and handed back when the list's submission has run (its reset), not made for each list and kept for its life; the pool is capped (1024 a type) and trimmed (`VICTORY_POOL_TRIM_S`). Off by default: about -0.8 to -1.1 GB of RAM expected (perf/prelude1). |
 | `VICTORY_PROP_COUNT` | off | flag |  |  | diag | Counts per frame the bytes landed GPU to title memory, refreshed title memory to copies and their overlap (landed to be taken by another copy), with the CPU of each from the landing stamps; one line with the frame line. |
 | `VICTORY_PRECOMPILED` | off | text |  |  |  | Answer pipelines from precompiled pieces: 1, fsr or upscaler for the upscaler, all for any. |
 | `VICTORY_PRECOMPILED_CALLER` | n/a | text |  |  |  | Module name (lower case) that marks a call as coming from the upscaler. |

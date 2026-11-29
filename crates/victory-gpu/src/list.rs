@@ -274,10 +274,11 @@ impl Detached {
 }
 
 /// A host list that has run and waits to be used again, the bytes of
-/// upload memory it keeps, and whether it was closed when it was put away
-/// (`VICTORY_CLOSED_IDLE`; else it is open, as a reset leaves it).
+/// upload memory it keeps, whether it was closed when it was put away
+/// (`VICTORY_CLOSED_IDLE`; else it is open, as a reset leaves it) and when it was put away (milliseconds, for the trim of
+/// `VICTORY_LIST_TRIM`).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64, bool);
+struct Idle(crate::host::HostList, u64, bool, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -302,6 +303,67 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+
+/// The host lists the pool keeps and the bytes of their scratch memory, for the memory line.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn idle_now() -> (usize, u64) {
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    (idle.0.len(), idle.1)
+}
+
+/// `VICTORY_LIST_TRIM`: lets go of the host lists that were put away `idle` milliseconds ago or more and nobody took,
+/// oldest first, keeping `keep`. The pool gives out the newest first, so the oldest are the ones the last `idle`
+/// milliseconds did not need. How many went.
+#[cfg(windows)]
+pub(crate) fn trim_idle(now: u64, idle: u64, keep: usize) -> usize {
+    let gone: Vec<Idle> = {
+        let mut pool = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = crate::host::pools::stale_prefix(pool.0.len(), |i| pool.0[i].3, now, idle, keep);
+        let gone: Vec<Idle> = pool.0.drain(..n).collect();
+        pool.1 = pool.1.saturating_sub(gone.iter().map(|i| i.1).sum::<u64>());
+        gone
+    };
+    // (Let go outside the lock: the driver frees the command memory.)
+    gone.len()
+}
+
+/// Takes the host side of a title list that a submission takes: a closed one in its place, or, with
+/// `VICTORY_LAZY_LIST=1`, none until the title resets the list ([`unpark`]). `None` if there is no host list or no
+/// closed one to give in its place.
+#[cfg(windows)]
+fn swap_host(list: &mut List) -> Option<crate::host::HostList> {
+    if crate::host::pools::lazy_list_on() {
+        let host = list.host.take();
+        if host.is_some() {
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::host::pools::PARKED[0].fetch_add(1, Relaxed);
+            crate::host::pools::PARKED[1].fetch_add(1, Relaxed);
+        }
+        return host;
+    }
+    let fresh = fresh_list(true, list.kind)?;
+    list.host.replace(fresh)
+}
+
+/// A title list that has no host side (`VICTORY_LAZY_LIST`) is given one, closed, as a submission gives it: the reset
+/// that follows opens it. Nothing else of the title records into a list before its reset.
+#[cfg(windows)]
+fn unpark(this: This) {
+    // SAFETY: the title passes one of our lists and neither records into it nor submits it during its reset.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.host.is_some() || crate::host::host().is_none() {
+        return;
+    }
+    list.host = fresh_list(true, list.kind);
+    if list.host.is_some() {
+        let parked = &crate::host::pools::PARKED[0];
+        let _ = parked.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |n| Some(n.saturating_sub(1)),
+        );
+    }
+}
 
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
@@ -361,13 +423,13 @@ fn fresh_list(closed: bool, kind: u32) -> Option<crate::host::HostList> {
             }
             idle.0.extend(other);
         }
-        if let Some(Idle(_, bytes, _)) = &taken {
+        if let Some(Idle(_, bytes, ..)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     let (list, is_closed) = match idle {
-        Some(Idle(list, _, is_closed)) => (list, is_closed),
+        Some(Idle(list, _, is_closed, _)) => (list, is_closed),
         None => (crate::host::host().and_then(|h| h.new_list_of(compute).ok())?, false),
     };
     match (closed, is_closed) {
@@ -406,7 +468,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes, closed));
+            idle.0.push(Idle(host, bytes, closed, crate::host::now_ms()));
             idle.1 += bytes;
         }
     }
@@ -525,10 +587,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(fresh) = fresh_list(true, list.kind) else {
-            continue;
-        };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = swap_host(list) else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -592,15 +651,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             continue;
         }
         // The title's next call on its list is a reset, which wants it closed.
-        // SAFETY: one of our lists (see below).
-        let Some(fresh) = fresh_list(true, unsafe { (*this.cast::<List>()).kind }) else {
-            continue;
-        };
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = swap_host(&mut *list) else {
                 continue;
             };
             let uploads =
@@ -800,6 +855,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.earlier.clear();
         list.gate.clear();
     }
+    // (A list a submission took the host side of with `VICTORY_LAZY_LIST=1` gets one now.)
+    #[cfg(windows)]
+    unpark(this);
     #[cfg(windows)]
     with_state(this, |host, state| {
         host.reset();

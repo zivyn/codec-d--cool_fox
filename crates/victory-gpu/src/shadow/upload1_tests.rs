@@ -374,38 +374,48 @@ fn a_placed_copy_over_recorded_bytes_is_sent_from_the_cpu_side() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     assert!(crate::safecopy::on());
-    let at = region(8);
     let _forced = Forced::on(true);
-    let c = held(at, 8 * PAGE, 2, false);
-    // SAFETY: inside the region.
-    unsafe { ((at + PAGE + 5) as *mut u8).write_volatile(7) };
-    crate::watch::ask_once(&[(at, at + 8 * PAGE)]);
-    refresh(&c, at, at + 8 * PAGE);
-    crate::watch::ask_once_end();
+    let mut side = vec![0x11u8; 8 * PAGE];
+    let shadow = Shadow::unbacked(0x4000_0000, side.as_mut_ptr(), side.len() as u64, true);
+    // The refresh copied the whole copy (here: the bytes are in the CPU side), and wrote them ahead as well.
+    shadow.card_copied(0, 8 * PAGE);
+    let placed = (2 * PAGE + 100, 2 * PAGE + 2100);
     // The title's lists copy other bytes to a place in the copy: the CPU side takes them, the records of them must go.
-    let bytes = vec![0xabu8; 2000];
-    c.shadow.placed_copy(at + 2 * PAGE + 100, &bytes);
-    let (ranges, mut recs) = c.shadow.card_take(1);
-    assert!(!ranges.is_empty());
-    assert!(!recs.is_empty(), "the refresh wrote nothing ahead");
+    side[placed.0..placed.1].fill(0xab);
+    shadow.card_unrecord(placed.0, placed.1);
+    let (ranges, mut recs) = shadow.card_take(1);
+    assert_eq!(ranges, vec![(0, 8 * PAGE)]);
+    assert!(
+        !recs.is_empty(),
+        "the copy wrote nothing ahead (direct on: {})",
+        direct::on()
+    );
     let mut chunks = Vec::new();
     let (kept, runs) = direct::sources(&ranges, &mut recs, &mut chunks, |_, _| false);
-    let placed = (2 * PAGE + 100, 2 * PAGE + 2100);
     assert!(
         runs.iter()
             .all(|r| r.at + r.n <= placed.0 || r.at >= placed.1),
         "a run is read from a record over the bytes a placed copy wrote: {runs:?}"
     );
-    assert!(
-        kept.iter().any(|&(a, b)| a <= placed.0 && b >= placed.1),
-        "the placed bytes are sent from the CPU side: {kept:?}"
+    assert_eq!(
+        kept,
+        vec![placed],
+        "the placed bytes, and nothing else, are sent from the CPU side"
     );
+    // What is sent is the CPU side's bytes everywhere.
+    let mut card = vec![0u8; 8 * PAGE];
+    for run in &runs {
+        // SAFETY: a segment written once, and not clipped.
+        card[run.at..run.at + run.n]
+            .copy_from_slice(unsafe { chunks[run.source as usize - 1].read(run.from, run.n) });
+    }
+    for &(a, b) in &kept {
+        card[a..b].copy_from_slice(&side[a..b]);
+    }
+    assert!(card == side);
     for rec in recs {
         direct::pool().release(rec.chunk);
     }
-    crate::pagedrive::retire(c.shadow.ledger());
-    // SAFETY: the region made above.
-    unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
 }
 
 /// A range shorter than the least (or one that is a few words, which the sends make pairs of) is no record: the CPU side

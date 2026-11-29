@@ -640,6 +640,8 @@ mod tests {
             std::collections::VecDeque::new();
         let mut completed = 0u64;
         let mut distinct = std::collections::HashSet::new();
+        let mut last_chunk = 0usize;
+        let mut moved_on = 0;
         let mut wrapped = 0;
         for fence in 1..=3000u64 {
             // A submission: segments written by refreshes, then taken by it.
@@ -654,6 +656,10 @@ mod tests {
                 // SAFETY: a segment cut here.
                 unsafe { chunk.write(at, fill.as_ptr(), n) };
                 distinct.insert(chunk.address());
+                if chunk.address() != last_chunk {
+                    moved_on += 1;
+                    last_chunk = chunk.address();
+                }
                 segments.push(Segment { chunk, at, n, byte });
             }
             in_air.push_back((fence, segments));
@@ -693,15 +699,15 @@ mod tests {
             wrapped > 100,
             "the pool never had a chunk spare to cut again: {wrapped}"
         );
-        // Chunks were made again and again, but not one for each submission: some are reused.
+        // The pool went on to another chunk again and again (the test cuts some 28 MB from chunks of 64 KiB), and made few: the
+        // chunks it went on to were, for the most part, chunks given back.
         assert!(
-            distinct.len() < 100,
-            "{} chunks for 3000 submissions",
-            distinct.len()
+            moved_on > 200,
+            "the test did not wrap around ({moved_on} moves on to another chunk)"
         );
         assert!(
-            distinct.len() > 3,
-            "the test did not wrap around ({} chunks)",
+            distinct.len() * 10 < moved_on,
+            "{} chunks made for {moved_on} moves on to one",
             distinct.len()
         );
     }

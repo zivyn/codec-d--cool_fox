@@ -6922,7 +6922,11 @@ impl Host {
                 let stamped = crate::pace::mark();
                 // (Inside the block of unsafe above: our swap chain, whose back buffer's copy was sent before this call.)
                 // (`VICTORY_FG_SYNC=1`: one vertical blank between frames while frame generation runs; 0 otherwise.)
-                let _ = swap_chain.Present(crate::streamline::present_interval(), DXGI_PRESENT(0));
+                // (The call is timed for the watch of `crate::stuck`: a Present that does not come back is dumped and helped.)
+                let _ = {
+                    let _in_call = crate::stuck::PRESENT.enter();
+                    swap_chain.Present(crate::streamline::present_interval(), DXGI_PRESENT(0))
+                };
                 let returned = crate::pace::mark();
                 crate::crit::host_present(frame, 2);
                 crate::streamline::present_returned(called);

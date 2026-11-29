@@ -191,6 +191,13 @@ impl Shadow {
         true
     }
 
+    /// For the tests of own-landed pages: the asking each 64 KiB block (numbers `first..last`) was taken at.
+    #[cfg(test)]
+    pub(crate) fn taken_stamps(&self, first: usize, last: usize) -> Vec<u64> {
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        (first..last).map(|b| copied[b - self.start as usize / PAGE]).collect()
+    }
+
     /// A reader of ours (not the title's) made a kept piece of this copy land.
     pub(crate) fn note_own_forced(&self) {
         self.own_forced.fetch_add(1, Ordering::Relaxed);

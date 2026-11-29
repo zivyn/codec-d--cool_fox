@@ -1136,8 +1136,17 @@ fn an_own_landed_page_is_skipped_only_if_no_write_of_the_titles_came_between() {
     land_block(&memory, &copy, at, first + 1, &now, true, || write(first + 1));
     land_block(&memory, &copy, at, first + 2, &now, true, || {});
     write(first + 2);
-    let took = refresh(&copy, &memory, &[]);
-    assert_eq!(took, [false, true, true], "block 0 is held by the copy, 1 and 2 hold a write of the title's");
+    let stamps = copy.taken_stamps(first, first + 3);
+    let (own, taken_counts) = (OWN.each_ref().map(|o| o.load(Ordering::Relaxed)), TAKEN.each_ref().map(|o| o.load(Ordering::Relaxed)));
+    let (asked, written) = crate::watch::writes(memory.at, memory.at + 3 * BLOCK, false).expect("watched");
+    let took: Vec<bool> = (first..first + 3)
+        .map(|b| copy.model_take(b, written.iter().find(|w| w.0 == b).map_or(0, |w| w.1), asked))
+        .collect();
+    assert_eq!(
+        took,
+        [false, true, true],
+        "block 0 is held by the copy, 1 and 2 hold a write of the title's (taken at {stamps:?}, the journal {written:?} at {asked}, blocks from {first}, OWN {own:?}, TAKEN {taken_counts:?})"
+    );
     assert!(held == memory.bytes(), "the copy's CPU side is title memory");
     assert_eq!(memory.bytes()[BLOCK + PAGE + 8], 0xEE);
     assert_eq!(memory.bytes()[2 * BLOCK + PAGE + 8], 0xEE);

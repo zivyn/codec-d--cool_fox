@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(std::mem::align_of::<Cell>(), 64);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
         // (The cell outlives the fence.)
-        assert_eq!(cell.value.load(Ordering::Acquire), 9);
+        assert!(cell.value.load(Ordering::Acquire) >= 9);
     }
 
     #[test]

@@ -18,11 +18,11 @@ unsafe extern "system" {
     fn QueryPerformanceCounter(n: *mut i64) -> i32;
     fn QueryPerformanceFrequency(n: *mut i64) -> i32;
     fn CreateFileMappingW(file: Handle, attrs: *mut c_void, protect: u32, hi: u32, lo: u32, name: *const u16) -> Handle;
-    fn UnmapViewOfFile2(process: Handle, base: *mut c_void, flags: u32) -> i32;
 }
 
 type VirtualAlloc2 = unsafe extern "system" fn(Handle, *mut c_void, usize, u32, u32, *mut c_void, u32) -> *mut c_void;
 type MapViewOfFile3 = unsafe extern "system" fn(Handle, Handle, *mut c_void, u64, usize, u32, u32, *mut c_void, u32) -> *mut c_void;
+type UnmapViewOfFile2 = unsafe extern "system" fn(Handle, *mut c_void, u32) -> i32;
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
@@ -47,6 +47,7 @@ fn main() {
         let k = LoadLibraryA(c"kernelbase.dll".as_ptr().cast());
         let va2: VirtualAlloc2 = std::mem::transmute(GetProcAddress(k, c"VirtualAlloc2".as_ptr().cast()));
         let mv3: MapViewOfFile3 = std::mem::transmute(GetProcAddress(k, c"MapViewOfFile3".as_ptr().cast()));
+        let unmap2: UnmapViewOfFile2 = std::mem::transmute(GetProcAddress(k, c"UnmapViewOfFile2".as_ptr().cast()));
         let me = GetCurrentProcess();
         let mut freq = 0;
         QueryPerformanceFrequency(&mut freq);
@@ -123,7 +124,7 @@ fn main() {
             if !v.is_null() {
                 *(v as *mut u8) = 9;
                 println!("Q4 GetWriteWatch over a view (want refusal): {:?}", ww_count(p, B, false));
-                UnmapViewOfFile2(me, v, MEM_PRESERVE_PLACEHOLDER);
+                unmap2(me, v, MEM_PRESERVE_PLACEHOLDER);
             }
         }
 
@@ -164,7 +165,7 @@ fn main() {
             let v = mv3(sec, me, p6 as *mut c_void, 0, B, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
             t_map += now() - t;
             let t = now();
-            UnmapViewOfFile2(me, v, MEM_PRESERVE_PLACEHOLDER);
+            unmap2(me, v, MEM_PRESERVE_PLACEHOLDER);
             t_unmap += now() - t;
             rounds += 1;
         }

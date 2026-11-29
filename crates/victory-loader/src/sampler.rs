@@ -2026,6 +2026,14 @@ mod tests {
     #[inline(never)]
     fn spin_here(stop: &AtomicBool) {
         INSIDE_SPIN.store(here(), Ordering::SeqCst);
+        // (The loop is in a function of its own, so that `spin_here` is a caller on the stack, named as a function
+        // entry, as a thread's callers are.)
+        spin_pauses(stop);
+        std::hint::black_box(());
+    }
+
+    #[inline(never)]
+    fn spin_pauses(stop: &AtomicBool) {
         let flag = std::ptr::from_ref(stop).cast::<u8>();
         // SAFETY: only reads the flag, a byte (an atomic bool is one), which is valid for the whole call.
         unsafe {

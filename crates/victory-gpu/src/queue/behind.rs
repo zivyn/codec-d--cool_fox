@@ -1709,6 +1709,9 @@ fn started() -> bool {
         };
         match std::thread::Builder::new().name("victory-submit".into()).spawn(worker) {
             Ok(_) => {
+                // The thread that looks for a title that stops beginning frames (HANG41: the stacks of every thread, and a way out of a
+                // Present that does not come back).
+                crate::stuck::start();
                 tracing::info!(
                     frames = frames_most(),
                     runs = runs_most(),

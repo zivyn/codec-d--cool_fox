@@ -6615,7 +6615,30 @@ impl Host {
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         // The call of the present before this one, if a thread of its own makes them (`VICTORY_PRESENT_ASIDE`), is over
         // before the swap chain is looked at again: its back buffer's index, its size, its release.
-        present_aside::PRESENT.join();
+        // (With the bounded present ([`present_aside::bounded`], `VICTORY_PRESENT_BOUND`): for a while only. A call that has not come
+        // back by then leaves this frame's present out, and the lane goes on: the title is not held by a Present that does not return.)
+        present_aside::escalate_if(crate::streamline::pacer_troubles());
+        if present_aside::bounded() {
+            if !present_aside::PRESENT.join_within(present_aside::bound_wait()) {
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let now = now_ms() + 1;
+                let last = SAID.load(std::sync::atomic::Ordering::Relaxed);
+                if (last == 0 || now >= last + 2000)
+                    && SAID
+                        .compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+                        .is_ok()
+                {
+                    tracing::warn!(
+                        frame,
+                        waited_s = present_aside::bound_wait().as_secs(),
+                        "the swap chain's Present of an earlier frame has not come back: this frame is not shown, and the ones after it until it does (VICTORY_PRESENT_BOUND)"
+                    );
+                }
+                return None;
+            }
+        } else {
+            present_aside::PRESENT.join();
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -6927,7 +6950,11 @@ impl Host {
                 let stamped = crate::pace::mark();
                 // (Inside the block of unsafe above: our swap chain, whose back buffer's copy was sent before this call.)
                 // (`VICTORY_FG_SYNC=1`: one vertical blank between frames while frame generation runs; 0 otherwise.)
-                let _ = swap_chain.Present(crate::streamline::present_interval(), DXGI_PRESENT(0));
+                // (The call is timed for the watch of `crate::stuck`: a Present that does not come back is dumped and helped.)
+                let _ = {
+                    let _in_call = crate::stuck::PRESENT.enter();
+                    swap_chain.Present(crate::streamline::present_interval(), DXGI_PRESENT(0))
+                };
                 let returned = crate::pace::mark();
                 crate::crit::host_present(frame, 2);
                 crate::streamline::present_returned(called);
@@ -6959,7 +6986,8 @@ impl Host {
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
-        present_aside::PRESENT.join();
+        // (At most 5 s: a Present that does not come back must not keep the process from ending.)
+        present_aside::PRESENT.join_within(std::time::Duration::from_secs(5));
         settle_now(WHY_SYNC);
         crate::pace::detach();
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;

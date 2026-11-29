@@ -144,7 +144,7 @@ mod tests {
             x as u32
         };
         (
-            seed % 3 == 0,
+            seed.is_multiple_of(3),
             std::array::from_fn(|_| next()),
             std::array::from_fn(|_| next()),
         )

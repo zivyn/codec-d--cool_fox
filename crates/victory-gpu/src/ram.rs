@@ -55,6 +55,7 @@ pub(crate) enum Level {
 }
 
 impl Level {
+    #[cfg(any(test, all(windows, feature = "diagnostics")))]
     fn of(n: u8) -> Level {
         match n {
             0 => Level::Plenty,
@@ -182,6 +183,7 @@ pub(crate) fn sampled() {
 static LEVEL: AtomicU8 = AtomicU8::new(0);
 
 /// The level now (`Plenty` while the governor is off).
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
 pub(crate) fn level() -> Level {
     Level::of(LEVEL.load(Relaxed))
 }

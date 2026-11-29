@@ -282,6 +282,7 @@ switch is read.
 | `VICTORY_REFRESH_INLINE` | off | yes | (perf/refresh1) A flush of a submission's refreshes that is expected to take at most that many microseconds (`=1`: 150), with no texture due, is done by the submitting thread alone instead of waking the kept threads. |
 | `VICTORY_REFRESH_NARROW` | off | yes | Splits each copy's refreshes into narrow spans separated by gaps (1 = 64 KiB, else that many KiB). |
 | `VICTORY_REFRESH_NOTES` | on (=0 turns off) | no | Skips re-looking at ranges whose write stamps stand and whose bits are set. |
+| `VICTORY_REFRESH_PIECES` | off | yes | (perf/ahead1) The refreshes in front of the steps go to the threads in pieces, costliest first: a copy's spans in runs of about 80 microseconds, a span expected to take 300 or more cut at page lines into up to 8 pieces, a texture one piece; at most `=<n>` pieces of one copy run at once (`=1`: 3). The lane takes the largest piece left instead of waiting for the one long job. |
 | `VICTORY_REMAKE_NAMED` | off (0) | yes | A table made afresh for a program that reads it by the descriptors it names alone (no computed index, no overlay) makes only those (1: the tables that reach past the host's slots; 2: all); the key says which were named. |
 | `VICTORY_RESIDENT_BATCH` | on (=0 turns off) | yes | Makes residency calls for a batch of objects together instead of one call or round trip each. |
 | `VICTORY_RESOLVE_ASYNC` | on (`=0` or `VICTORY_COLD_START=0` off) | no | The ray-tracing resolves (`CS_RaytracingResolve`, made only with `VICTORY_RT_RESOLVE=1` and no structure builder) are made in a lane of their own and a dispatch of one is dropped, never waited for, while its pipeline is made. Not with the structure builder. |
@@ -861,6 +862,7 @@ translation of shaders.
 | `VICTORY_REFRESH_INLINE` | off | number |  | live |  | (perf/refresh1) A flush of a submission's refreshes expected to take at most that many microseconds (`=1`: 150), with no texture due, is done by the submitting thread alone instead of waking the kept threads. |
 | `VICTORY_REFRESH_NARROW` | off | number |  | live |  | Splits each copy's refreshes into narrow spans separated by gaps (1 = 64 KiB, else that many KiB). |
 | `VICTORY_REFRESH_NOTES` | on (=0 turns off) | flag |  | live |  | Skips re-looking at ranges whose write stamps stand and whose bits are set. |
+| `VICTORY_REFRESH_PIECES` | off | number |  | live |  | (perf/ahead1) The refreshes in front of the steps go to the threads in pieces, costliest first: a copy's spans in runs of about 80 microseconds, a span expected to take 300 or more cut at page lines into up to 8 pieces, a texture one piece; at most `=<n>` pieces of one copy run at once (`=1`: 3). |
 | `VICTORY_REFRESH_SIZING` | off | flag |  |  |  | Sizes each refresh to the span the touches of a flush refer to instead of by address. |
 | `VICTORY_RELAUNCHED_FROM` | n/a | text |  |  |  | Internal hand-off: handle number of the old process, set in the environment of a relaunched copy. |
 | `VICTORY_RELAY` | on (stage 2; =1 stage 1; =0 off) | number |  |  |  | Lands what shaders wrote back to title memory on a thread of its own. |

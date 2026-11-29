@@ -1118,23 +1118,39 @@ impl Batch {
             FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
             Self::lap(&mut lap, crate::copystat::C::FlushAskNs);
         }
+        // In pieces (`VICTORY_REFRESH_PIECES`): the spans of a copy in runs, a long span cut, the costliest first.
+        let piece_cap = pieces::cap();
+        let mut plan = (piece_cap > 0).then(pieces::Plan::take);
+        if let Some(plan) = plan.as_mut() {
+            plan.build(&spans, &due, many, piece_cap);
+        }
         // A job for each copy: its spans one after the other.
-        let mut groups = spans_by_copy(spans.iter().map(|s| std::sync::Arc::as_ptr(&s.0) as usize));
-        if wait_order() {
+        let mut groups = if plan.is_some() { Vec::new() } else { spans_by_copy(spans.iter().map(|s| std::sync::Arc::as_ptr(&s.0) as usize)) };
+        if plan.is_none() && wait_order() {
             let cost: Vec<u64> = spans.iter().map(|(shadow, from, to)| predicted_us(shadow, *from, *to)).collect();
             costliest_first(&mut groups, &cost);
         }
         let _site = waits::at(waits::Site::Front);
         if waits::lane() {
-            waits::units(groups.len(), due.len(), spans.iter().map(|s| (s.2 - s.1) as u64).sum());
+            let units = plan.as_ref().map_or(groups.len(), |plan| plan.pieces.len() - due.len());
+            waits::units(units, due.len(), spans.iter().map(|s| (s.2 - s.1) as u64).sum());
         }
         // `VICTORY_REFRESH_INLINE`: a flush that is expected to take less than a kept thread takes to wake is done here.
         let limit = crate::refresh1::inline_us();
         let expected_us: u64 = if limit > 0 { spans.iter().map(|(shadow, from, to)| predicted_us(shadow, *from, *to)).sum() } else { 0 };
         let inlined = limit > 0 && due.is_empty() && expected_us <= limit;
-        let (jobs, textures) = (groups.len(), due.len());
+        let (jobs, textures) = (plan.as_ref().map_or(groups.len(), |plan| plan.pieces.len() - due.len()), due.len());
         let pool_began = std::time::Instant::now();
-        if inlined {
+        if let Some(plan) = plan.take() {
+            if inlined {
+                pieces::inline(&spans, many);
+                crate::refresh1::job(pool_began.elapsed().as_nanos() as u64);
+            } else {
+                // (The lane's wait here is counted by `_site`: [`waits::Site::Front`] is a `JoinRefresh`.)
+                pieces::run(&plan, &spans, &due, many);
+            }
+            plan.give();
+        } else if inlined {
             for group in &groups {
                 Self::refresh_group(&spans, group, many);
             }

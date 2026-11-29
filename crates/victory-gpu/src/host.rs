@@ -44,6 +44,8 @@ mod spare;
 #[cfg(test)]
 mod by_copy_tests;
 #[cfg(test)]
+mod pieces_tests;
+#[cfg(test)]
 mod refresh_tests;
 #[cfg(test)]
 mod batch;
@@ -4043,6 +4045,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod onepass;
+mod pieces;
 mod place;
 mod present_aside;
 pub(crate) use place::{copy_ordered, enhanced_barriers};

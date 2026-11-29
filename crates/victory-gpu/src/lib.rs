@@ -140,13 +140,15 @@ pub mod streamline;
 mod heat;
 #[cfg(windows)]
 mod hotkeys;
+#[cfg(windows)]
+mod pace;
 mod switch;
 pub use switch::on as env_on;
 #[cfg(windows)]
 pub mod ab;
 mod opcost;
 #[cfg(windows)]
-mod pace;
+mod texpace;
 mod viewat;
 #[cfg(windows)]
 mod echo;

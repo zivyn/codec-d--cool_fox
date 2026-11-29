@@ -1120,12 +1120,15 @@ extern "system" fn present(
             .filter(|&over_res| base_res != Some(over_res))
             .and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
+        // (`VICTORY_FG_MARKERS`: the frame's simulation ends here, and the next one begins when the present returns.)
+        crate::streamline::title_sim_end(frame);
         behind::present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
             Shown { frame, resource },
         );
+        crate::streamline::title_sim_start(frame + 1);
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();

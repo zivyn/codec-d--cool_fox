@@ -6854,11 +6854,15 @@ impl Host {
             let present = present_aside::Later(move || {
                 let called = crate::streamline::present_called(&presenting);
                 crate::crit::host_present(frame, 1);
+                let stamped = crate::pace::mark();
                 // (Inside the block of unsafe above: our swap chain, whose back buffer's copy was sent before this call.)
-                let _ = swap_chain.Present(0, DXGI_PRESENT(0));
+                // (`VICTORY_FG_SYNC=1`: one vertical blank between frames while frame generation runs; 0 otherwise.)
+                let _ = swap_chain.Present(crate::streamline::present_interval(), DXGI_PRESENT(0));
+                let returned = crate::pace::mark();
                 crate::crit::host_present(frame, 2);
                 crate::streamline::present_returned(called);
                 crate::streamline::present_ends(presenting);
+                crate::pace::host_present(frame, stamped, returned, crate::streamline::shown_per_frame());
             });
             if present_aside::on() {
                 if let Err(job) = present_aside::PRESENT.run("victory-present", Box::new(move || present.call())) {
@@ -6887,6 +6891,7 @@ impl Host {
     pub(crate) fn drop_presenter(&self) {
         present_aside::PRESENT.join();
         settle_now(WHY_SYNC);
+        crate::pace::detach();
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -6948,6 +6953,7 @@ impl Host {
             };
             let copy = self.new_list()?;
             copy.close();
+            crate::pace::attach(&swap_chain);
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {

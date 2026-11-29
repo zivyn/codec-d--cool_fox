@@ -612,7 +612,7 @@ translation of shaders.
 | `VICTORY_LIST_NICE` | off | number |  | live |  | Runs list-translating threads this many priority levels below the guest's; 0 is normal. |
 | `VICTORY_LIST_POOL` | on (=0 turns off) | flag |  |  |  | Reuses command lists from a pool instead of making and dropping each. |
 | `VICTORY_LIST_SLOTS` | off | list |  |  | diag | Hash prefixes of pixel shaders whose draws get their slots listed in the frame listing. |
-| `VICTORY_LIST_OPS` | off | flag |  |  |  | Diagnostics: per frame, how often and how long each operation of the list translators ran (view_at, shadow lookup, hosted, keep, make_listed, make_twinned, readable, tables, bind). |
+| `VICTORY_LIST_OPS` | off | number |  |  |  | Diagnostics: per frame, how often and how long each operation of the list translators ran (view_at, shadow lookup, hosted, keep, make_listed, make_twinned, readable, tables, bind, make_resident, loose, placed_at, staging, retire); `=2` also says, from one call in sixteen, how much of that time the thread was on a processor and how much it was blocked. |
 | `VICTORY_LIST_URGENT` | off | flag |  | live |  | The lane, idle at lists not translated yet, has the recordings no translator thread has taken go first in the queue (perf/lanewait1). |
 | `VICTORY_LIST_VIEWS` | on (=0 turns off) | flag |  | live |  | Makes a view its tables hold once per list instead of once per table. |
 | `VICTORY_LOCK_ASIDE` | off | flag |  | live |  | Tables grown by one thread are made with their lock let go (claims); retired host resources queue per thread. |

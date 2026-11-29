@@ -441,6 +441,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     if !wait_resident() {
         return Ok(());
     }
+    let _time = crate::opcost::time(crate::opcost::Op::Resident);
     let started = std::time::Instant::now();
     let object: ID3D12Pageable = object.cast()?;
     let made = if batch_residency() {
@@ -613,6 +614,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
+    let _time = crate::opcost::time(crate::opcost::Op::Retire);
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {

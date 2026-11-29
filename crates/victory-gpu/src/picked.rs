@@ -295,7 +295,7 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
             .filter_map(|(id, at, len)| Some((state.shown.get(&id)?.copy.upgrade()?, at as usize, len as usize)))
             .collect()
     };
-    Ranges { written: of(written, 0), looked: of(looked, 1) }
+    Ranges { written: of(written, 0), looked: of(looked, 1), wide: Vec::new() }
 }
 
 /// The compare found a piece changed (it begins at offset `at` of `copy`)

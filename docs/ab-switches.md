@@ -285,6 +285,7 @@ Evidence: the pilot's ALL-LANE bundle of all seven on against all seven off, in 
 | `VICTORY_ASK_ASIDE` | **on** (`=0` is off) | 2026-11-28 |
 | `VICTORY_ASK_MERGE` | **on** (`=0` is off) | 2026-11-28 |
 | `VICTORY_METER_ASIDE` | **on** (`=0` is off); evidence: CRIT2-M1 on the game, display -2.31 +-0.86 ms/frame, 95th percentile -12 ms | 2026-11-29 (integ/validation-37) |
+| `VICTORY_STAGE_A_SWEEP_DUE` | **on** (`=0` is the old rule); evidence: a bug fix, not a measurement: stage A declined every submission for the lane's sweep, so it never completed in the game (L6-SCR-b2: 7.35 of 7.55 asks a frame declined by the sweep, +4.5 ms of lane wait); the pilot row S7-0 measures what it does now | 2026-11-29 (integ/validation-38) |
 
 The others from the same branches (`VICTORY_ONE_PASS`, `VICTORY_UNDER_TRY`, `VICTORY_WAIT_ORDER`, `VICTORY_PRECISE_*`,
 `VICTORY_JOIN_WAITS`, `VICTORY_FOLD_VIEWS`, `VICTORY_VIEW_INDEX`, `VICTORY_ASYNC_COMPUTE`, `VICTORY_QUIET_COMPARE`,
@@ -551,3 +552,30 @@ changes hands is told written at the next asking whole (`watch/private.rs`, `tit
 ## What fix/expo4 adds to the A/B (2026-11-29)
 
 One live entry in `ab/registry.rs` (`LIVE`): `VICTORY_EXPOSURE_BIAS=<stops, -4 to 4>` (`exposure::bias`, read at each draw of the title's exposure pass; A is the unset variable, no bias; B is the value, so name it with one: `VICTORY_AB=12,VICTORY_EXPOSURE_BIAS=0.35`). It adds the stops to both limits of the exposure value in the constants the pass reads (the title pins both at -5.5 in the cell), from the title's own value each time, never to its own earlier result. To flip it together with the ambient gain use the bundle: `VICTORY_AB=12,VICTORY_EXPOSURE_BIAS=0.35,VICTORY_AMBIENT_GAIN=1.2` with `VICTORY_AB_BUNDLE=1` (A: no bias and gain 1.6, B: both). The stand-in also says its gain in the log (`ambient stand-in: the light it puts in is multiplied by the gain`) at the start and at each change, so a run's log shows the gain that applied, in either mode.
+
+## What integ/validation-38 adds to the A/B (2026-11-29, tasks\integ38.md)
+
+integ/validation-37 (aff203487) plus, all `--no-ff`, in this order: perf/stage7 (9be337c6b; holds perf/stage6, which integ/validation-37 has), perf/title2 (5e16d0be8), perf/map1 (66aeeb8b1, holds title2), perf/watch2 (502210f16), perf/refresh1 (56ffbd8aa), perf/cut6 (ae0861c88), fix/aud4 (492586145) and fix/expo4 (15abe8790).
+
+`ab/registry.rs` has **161 entries** (integ/validation-37's 147 plus `VICTORY_ALIAS_FAST`, `VICTORY_EXPOSURE_BIAS`, `VICTORY_MAPPING_STRIPES`, `VICTORY_MAP_FRESH`, `VICTORY_MAP_NOOP`, `VICTORY_MAP_TELL`, `VICTORY_REFRESH_FASTGATE`, `VICTORY_REFRESH_INLINE`, `VICTORY_REMAP_BATCH`, `VICTORY_STAGE_A_PICK`, `VICTORY_STAGE_A_SWEEP_DUE`, `VICTORY_TEXTURE_PACE_MS`, `VICTORY_WATCH2`, `VICTORY_XMA_MMCSS`; no repeats, sorted). `VICTORY_STAGE_A_SWEEP_DUE` is `OnByDefault`; the rest are `Flag`, `Count` or `Float`. The sections of each branch above and below hold the rows of its switches.
+
+**Defaults that move against integ/validation-37 (rule 14): one switch and one numeric fix.** `VICTORY_STAGE_A_SWEEP_DUE` is on (`=0` is the old rule): the fix of the bug that kept stage A from ever completing (it only matters when stage A is on: `VICTORY_STAGE_A*` stay off). fix/aud4's denormal flush (`audio/denormal.rs`, floor 1e-18 = -360 dB, so a product of two floats above it is still normal) is unconditional: the Opus resampler flushes its input and kept history, the convolution (off by default) its input, response and output; it changes only values below -360 dB. The always-on audio counters add fields to the `XMA decoder: last 5 s` and `audio stats` lines and nothing else. Everything else of the eight branches is off.
+
+**Semantic merges.**
+- `host/prepare.rs` (stage7 x lane6): lane6 made the forced sweep's time `VICTORY_SWEEP_FORCE_MS` (live, 1500 ms, at least 100); stage7 moved the `SWEPT` clock to the module and made `sweep_due()` with a constant 1500. Merged: `sweep_due()` is `now_ms() > SWEPT + sweep_force_ms()`, so the due test of stage A and of the lane's forced sweep are the same time.
+- `syncshim.rs` (title2 x title1/crit2): each wait hook keeps title1's `titlestat::timed`/`blocking` and takes title2's `wait_more`/`wait_more_end` (the other handles of a wait for several) and `wait_begin(ms, 0)` for the sleeps; the new `SignalObjectAndWait` hook is also under `blocking`.
+- `host.rs` x `host/meter.rs` (refresh1's one line `crate::refresh1::line(frames)` is carried into `meter.rs`; the old Meter block in `host.rs` stays dropped).
+- **watch2 x map1, the four entry points of `xmem.rs`** (`XMemMapPhysicalPages`, `map_alias`, `map_aliases`, `scatter`): map1's `VICTORY_MAP_NOOP` answers a call as nothing when `no_view` (an unmapping where no view of ours is) or the pages show what they are to show; watch2 makes hot runs private memory, which is not a view, so an unmapping over a private run would have been answered as nothing and the run left mapped. Resolved by BOTH of the two rules map1's note named: `xmem::private_runs()` is `private::any()` (so `noop_ok()` is false while any run is private; runs are made and put back only under `PHYSICAL`, which every call holds), and `map_alias` calls `private::prepare` before its skip. Test: `an_unmapping_over_a_private_run_is_not_answered_as_nothing` (makes a run private with `VICTORY_MAP_NOOP` forced on, unmaps one page of it through each of the four entry points, and checks the run is back to views, the page is unmapped and the rest keeps its bytes). Cost: with WATCH2 on and a run standing, `VICTORY_MAP_NOOP` answers nothing as nothing; a finer rule (prepare before every skip) is open.
+- `docs/ab-switches.md`, `docs/switches.md`, `ab/registry.rs`: both sides kept, sorted.
+
+| switch | branch | default | read by | note |
+|---|---|---|---|---|
+| `VICTORY_STAGE_A_SWEEP_DUE` | stage7 | **on** (`=0`) | `front::sweep_only_when_due` | live |
+| `VICTORY_STAGE_A_PICK` | stage7 | off | `queue` (the lane's choice), with `VICTORY_STAGE_A_LOOKAHEAD` | live |
+| `VICTORY_CRIT` (events 10-15: the title's own memory calls, wakes and objects) | title2 | off | `crit::on` | the trace |
+| `VICTORY_MAPPING_STRIPES`, `VICTORY_MAP_NOOP`, `VICTORY_MAP_TELL`, `VICTORY_ALIAS_FAST`, `VICTORY_REMAP_BATCH`, `VICTORY_MAP_FRESH` (and `VICTORY_MAP_THREADS`, `VICTORY_SECTION_MB`, not live) | map1 | off | `xmem.rs`, `watch.rs`, `inplace.rs` | `VICTORY_AB_SCREEN=1` screen of seven; MAP_NOOP is off while a WATCH2 run stands |
+| `VICTORY_WATCH2` (`=<n>`) | watch2 | off | `watch::private::level` | hot, unaliased view blocks become write-watched private memory |
+| `VICTORY_REFRESH_INLINE` (`=<us>`), `VICTORY_REFRESH_FASTGATE` (with `VICTORY_PAGE_REFRESH=2`) | refresh1 | off | `Batch::front_go`, `Shadow::nothing_new_noted` | live |
+| `VICTORY_TEXTURE_PACE_MS`, `VICTORY_LIST_OPS=2` | cut6 | off | `pace.rs`, the list translators' counters | `LIST_OPS` is read once |
+| `VICTORY_XMA_MMCSS` | aud4 | off | the XMA decoder thread | live |
+| `VICTORY_EXPOSURE_BIAS` (`=<stops>`) | expo4 | off (the title's own exposure) | `exposure::bias`, at each draw | live |

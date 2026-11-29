@@ -290,7 +290,9 @@ switch is read.
 | `VICTORY_STAGE_A` | off | yes | Offers the next submission's refreshes before the steps of the one being prepared. |
 | `VICTORY_STAGE_A_DEEP` | off | yes | (integ/validation-23) Also refreshes the copies of the entry after the next while the next is prepared. |
 | `VICTORY_STAGE_A_LOOKAHEAD` (with `VICTORY_STAGE_A_STEPS`) | off | yes | (integ/validation-27) Stage A prepares the oldest submission of the line whatever its queue, past the signals and met waits that stand before it on its own queue (it used to look only at the first of the line). |
+| `VICTORY_STAGE_A_PICK` (with `VICTORY_STAGE_A_LOOKAHEAD`) | off | yes | (perf/stage7) When the oldest submission is held by a wait for a memory value that is not met, the one stage A prepares is the submission the lane does next (oldest of a queue that is clear), pinned in the lane's choice. Live in the A/B. |
 | `VICTORY_STAGE_A_RELAX` | 0 (off) | yes | (integ/validation-23) Bits of what stage A's thread may also do: note-only host steps, reads, planes, bounded waits for flights. |
+| `VICTORY_STAGE_A_SWEEP_DUE` | **on** (`=0` turns off) since integ/validation-38 | yes | (perf/stage7) Stage A declines a submission for the lane's own sweep only when the sweep is due (`prepare::sweep_due`), not always: before this, stage A never completed in the game. The lane leaves a due sweep to the next submission when stage A prepared this one. Live in the A/B. |
 | `VICTORY_STAGE_A_STEPS` | off | yes | Has a thread of ours prepare the next submission's whole front part while the previous one is sent. |
 | `VICTORY_STAGE_A_WHOLE` (with `VICTORY_STAGE_A_FRONT2`, `VICTORY_STAGE_A_LOOKAHEAD`, `VICTORY_ASK_TOKENS=1`) | off | yes | (perf/stage6) The second thread of stage A does the whole stage A of the entry after the next (ask, refreshes, steps, number) when its footprint leaves the next's alone, by grain; the thread of stage A is not asked for it. |
 | `VICTORY_STAGE_A_WHOLE_GPU` (with `VICTORY_STAGE_A_WHOLE`) | off | yes | (perf/stage6) Also for entries that declare what shaders write or place on a copy. |
@@ -896,7 +898,9 @@ translation of shaders.
 | `VICTORY_STAGE_A` | off | flag |  | live |  | Offers the next submission's refreshes before the steps of the one being prepared. |
 | `VICTORY_STAGE_A_DEEP` | off | flag |  | live |  | (integ/validation-23) Also refreshes the copies of the entry after the next while the next is prepared. |
 | `VICTORY_STAGE_A_LOOKAHEAD` | off | flag |  | live |  | (integ/validation-27) Stage A prepares the oldest submission of the line whatever its queue, past the signals and met waits that stand before it on its own queue. Needs `VICTORY_STAGE_A_STEPS`. |
+| `VICTORY_STAGE_A_PICK` | off | flag |  | live |  | (perf/stage7) Names and pins the submission the lane does next while the oldest is held by an unmet wait for a memory value (with `VICTORY_STAGE_A_LOOKAHEAD`). |
 | `VICTORY_STAGE_A_RELAX` | 0 (off) | number |  | live |  | (integ/validation-23) Bits of what stage A's thread may also do: note-only host steps, reads, planes, bounded waits for flights. |
+| `VICTORY_STAGE_A_SWEEP_DUE` | on since integ/validation-38 (`=0` off) | flag |  | live |  | (perf/stage7) Stage A declines a submission for the lane's sweep only when the sweep is due. |
 | `VICTORY_STAGE_A_STEPS` | off | flag |  | live |  | Has a thread of ours prepare the next submission's whole front part while the previous one is sent. |
 | `VICTORY_STAGE_A_WHOLE` | off | flag |  | live |  | (perf/stage6) The second thread of stage A does the whole stage A of the entry after the next when its footprint leaves the next's alone. |
 | `VICTORY_STAGE_A_WHOLE_GPU` | off | flag |  | live |  | (perf/stage6) Also for entries that declare what shaders write. |

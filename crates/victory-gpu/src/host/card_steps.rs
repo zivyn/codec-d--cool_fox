@@ -837,16 +837,21 @@ fn record(
             READS[0].fetch_add(reads.len() as u64, Ordering::Relaxed);
             READS[1].fetch_add(copies.len() as u64, Ordering::Relaxed);
             READS[2].fetch_add(copies.iter().map(|c| c.1).sum::<u64>() - reads.iter().map(|r| r.3).sum::<u64>(), Ordering::Relaxed);
+            crate::drvcall::count(crate::drvcall::K::CopyBuffer, copies.len() as u64);
             for (first, len) in copies {
                 let (buffer, offset, at, _) = reads[first];
                 list.CopyBufferRegion(between, at, buffer, offset, len);
             }
         } else {
+            crate::drvcall::count(crate::drvcall::K::CopyBuffer, reads.len() as u64);
             for &(buffer, offset, at, len) in reads {
                 list.CopyBufferRegion(between, at, buffer, offset, len);
             }
         }
         list.ResourceBarrier(&barriers);
+        crate::drvcall::count(crate::drvcall::K::CopyBuffer, writes.len() as u64);
+        crate::drvcall::count(crate::drvcall::K::BarrierCall, 2 + u64::from(!done.is_empty()));
+        crate::drvcall::count(crate::drvcall::K::Barrier, (1 + barriers.len() + done.len()) as u64);
         for &(buffer, offset, at, len) in writes {
             list.CopyBufferRegion(buffer, offset, between, at, len);
         }
@@ -856,11 +861,100 @@ fn record(
     }
 }
 
+/// Whether the slots a plan makes are made with the buffers they showed retired in batches by the threads that make
+/// them (`VICTORY_STEP_VIEWS=1`; off by default): the lock of the line of retired objects is taken for thirty-two
+/// buffers, not for each of the 5,800 to 7,300 slots a frame, six threads at it (LANEMAP1, STEPS1).
+fn views_on() -> bool {
+    // (May change while the title runs, `VICTORY_AB`: read once by each commit.)
+    crate::ab::live_flag!("VICTORY_STEP_VIEWS")
+}
+
+/// Whether the planning is the leaner one (`VICTORY_STEP_PLAN=1`; off by default): [`plan_fills`] for a submission with
+/// no copy among its steps, and the lists of the fills found by their addresses.
+fn plan_on() -> bool {
+    crate::ab::live_flag!("VICTORY_STEP_PLAN")
+}
+
+/// Whether the tables of a planning keep their room from one planning to the next on the thread (`VICTORY_STEP_ARENA=1`;
+/// off by default).
+fn arena_on() -> bool {
+    crate::ab::live_flag!("VICTORY_STEP_ARENA")
+}
+
+/// Since the last frame line: slots made with batched retiring, plans made by [`plan_fills`], plans made by [`plan`]
+/// while the switch was on, plans that took their tables from the thread's.
+static FAST: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`plan`] for the commonest submission: no copy and no copy at its place among its steps. Nothing of it writes, so every
+/// step is of level 0 and what is taken is exactly the fills that are asked for (the rounds of [`plan`] that add steps
+/// that touch what a taken one writes find nothing to add, there being nothing written); the refusals are the same
+/// ones in the same order. `None`: a copy is among the steps, and [`plan`] decides.
+fn plan_fills(does: &[Does]) -> Option<Result<Vec<(usize, u32)>, &'static str>> {
+    let mut asked = 0usize;
+    for d in does {
+        match *d {
+            Does::Copy { .. } | Does::Placed { .. } => return None,
+            Does::Run => return Some(Err("a step of ours runs")),
+            Does::Read { asked: true, .. } => return Some(Err("a texture reads it")),
+            Does::Fill { asked: true, .. } => asked += 1,
+            _ => {}
+        }
+    }
+    let mut out = Vec::with_capacity(asked);
+    for (i, d) in does.iter().enumerate() {
+        if let Does::Fill { asked: true, to, .. } = *d {
+            if !to {
+                return Some(Err("a fill of memory the card cannot be given the bytes of"));
+            }
+            out.push((i, 0));
+        }
+    }
+    if out.len() > MOST {
+        return Some(Err("too many steps depend on it"));
+    }
+    Some(Ok(out))
+}
+
+/// The pages found readable, in a planning ([`mapped`]).
+type Room = HashMap<usize, ()>;
+
+/// The tables of a planning: the places read, what holds each fill's bytes, and the pages found readable.
+#[derive(Default)]
+struct Tables {
+    places: HashMap<(usize, usize, usize, u32), u64>,
+    held: HashMap<(usize, usize), Arc<Shadow>>,
+    room: Room,
+}
+
+thread_local! {
+    /// The tables the last planning of this thread left (emptied, their room kept: `VICTORY_STEP_ARENA`).
+    static TABLES: std::cell::RefCell<Option<Tables>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A thread's tables for a planning, given back emptied when it ends (also when it refuses: the room is the point, and
+/// nothing a planning put in them, the host copies it held least of all, outlives it).
+struct Kept(Tables);
+
+impl Kept {
+    fn take() -> Kept {
+        Kept(TABLES.try_with(|kept| kept.borrow_mut().take()).ok().flatten().unwrap_or_default())
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        let mut tables = std::mem::take(&mut self.0);
+        tables.places.clear();
+        tables.held.clear();
+        tables.room.clear();
+        let _ = TABLES.try_with(|kept| *kept.borrow_mut() = Some(tables));
+    }
+}
+
 /// Whether copies that continue each other, in the buffer and in the one
 /// between, are one copy (`VICTORY_STEP_MERGE=1`, off by default).
 fn merge_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STEP_MERGE").is_some_and(|v| v == "1"))
+    crate::ab::live_flag!("VICTORY_STEP_MERGE")
 }
 
 /// Since the last frame line: the copies recorded as planned, and as joined.
@@ -1021,7 +1115,15 @@ impl Chosen {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
+        let _site = super::waits::at(super::waits::Site::CardSteps);
+        super::waits::units(parts, 0, 0);
+        let batched = views_on();
+        if batched {
+            FAST[0].fetch_add(ops.len() as u64, Ordering::Relaxed);
+        }
         crate::land::each_under(parts, &|part| {
+            // (What a slot gives up is retired by the batch: its last, with the part.)
+            let _retiring = batched.then(super::retire_scope);
             if lean {
                 // The hold on the buffer is taken once, the look at the heaps once for each heap: not for each of
                 // thousands of slots, by threads that all do it on the same counter of the same buffer.
@@ -1161,7 +1263,15 @@ impl Host {
         } else {
             does_of(written, runs, lean)
         };
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let fast = plan_on();
+        let fills = if fast { plan_fills(&does) } else { None };
+        if fast {
+            FAST[if fills.is_some() { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+        }
+        let chosen = match fills {
+            Some(chosen) => chosen?,
+            None => plan(&does, stage(), placed_order(), &mut None)?,
+        };
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -1186,7 +1296,8 @@ impl Host {
             None => holder(writers, from, to),
         };
         // (The first list of each address: a submission may name a list twice.)
-        let run_at: HashMap<usize, usize> = if summarized {
+        let indexed = summarized || fast;
+        let run_at: HashMap<usize, usize> = if indexed {
             let mut at = HashMap::default();
             for (n, list) in runs.iter().enumerate() {
                 at.entry(std::ptr::from_ref::<HostList>(*list) as usize).or_insert(n);
@@ -1201,11 +1312,26 @@ impl Host {
         // (With `VICTORY_LEAN_STEPS` made with room for what the steps will put in: the tables grow by doubling otherwise,
         // each doubling a new allocation and every entry put in again.)
         let (places_room, held_room) = if lean { (chosen.len().min(BETWEEN as usize / 256), chosen.len().min(1024)) } else { (0, 0) };
-        let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::with_capacity_and_hasher(places_room, Default::default());
-        // Some 2,800 fills a frame, of a few hundred places: what holds each
-        // is looked for once, as long as no copy is added to the writers.
-        let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::with_capacity_and_hasher(held_room, Default::default());
-        let mut room = HashMap::with_capacity_and_hasher(held_room, Default::default());
+        // (With `VICTORY_STEP_ARENA` the thread's own, with the room the plannings before this one made.)
+        let reuse = arena_on();
+        if reuse {
+            FAST[3].fetch_add(1, Ordering::Relaxed);
+        }
+        let mut kept;
+        let mut made;
+        let Tables { places, held, room } = if reuse {
+            kept = Kept::take();
+            &mut kept.0
+        } else {
+            made = Tables {
+                places: HashMap::with_capacity_and_hasher(places_room, Default::default()),
+                // Some 2,800 fills a frame, of a few hundred places: what holds each
+                // is looked for once, as long as no copy is added to the writers.
+                held: HashMap::with_capacity_and_hasher(held_room, Default::default()),
+                room: HashMap::with_capacity_and_hasher(held_room, Default::default()),
+            };
+            &mut made
+        };
         let mut end = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
@@ -1232,7 +1358,7 @@ impl Host {
                     if end + len as u64 > BETWEEN {
                         return Err("too much at once");
                     }
-                    if !mapped(src, src + len, &mut room) {
+                    if !mapped(src, src + len, room) {
                         return Err("not all of what it reads is mapped");
                     }
                     let at = end;
@@ -1247,7 +1373,7 @@ impl Host {
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) || elsewhere_in(&refreshed, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
-                    if !mapped(dst, dst + len, &mut room) {
+                    if !mapped(dst, dst + len, room) {
                         return Err("not all of what it writes is mapped");
                     }
                     // What the steps behind it read of it is in that host
@@ -1261,7 +1387,7 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match if summarized { fill_to_at(runs, &run_at, steps[i]) } else { fill_to(runs, steps[i]) } {
+                _ => match if indexed { fill_to_at(runs, &run_at, steps[i]) } else { fill_to(runs, steps[i]) } {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
@@ -1329,7 +1455,14 @@ impl Host {
         spent.end();
         Ok(Some(Chosen {
             own: Some(own),
-            steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
+            steps: if fast {
+                // (With its room made once: it grew by doubling, each doubling putting every entry in again.)
+                let mut set = std::collections::HashSet::with_capacity_and_hasher(chosen.len(), Default::default());
+                set.extend(chosen.iter().map(|&(i, _)| steps[i]));
+                set
+            } else {
+                chosen.iter().map(|&(i, _)| steps[i]).collect()
+            },
             copied,
             ops,
             lean,
@@ -1413,6 +1546,17 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    if views_on() || plan_on() || arena_on() {
+        let f: Vec<f64> = FAST.iter().map(|f| f.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "card steps per frame (VICTORY_STEP_VIEWS/PLAN/ARENA): {:.0} steps committed with batched retiring, {:.1} plans of fills only (fast), \
+             {:.1} plans with copies among them (general), {:.1} plans with the thread's tables",
+            f[0],
+            f[1],
+            f[2],
+            f[3],
+        );
+    }
     if merge_on() {
         let j: Vec<f64> = JOINED.iter().map(|j| j.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -2274,5 +2418,99 @@ mod beside_tests {
         }
         assert!(same > 20 && shrunk > 20 && taken > 5, "the stress had its cases: {same} same, {shrunk} landed, {taken} with steps taken, {refused} refused");
         assert!(missed > 0, "a plan made without the registered writers found another host copy now and then ({missed} rounds): that is why they are registered");
+    }
+}
+
+/// STEPS1: the leaner planning (`VICTORY_STEP_PLAN`, `VICTORY_STEP_ARENA`).
+#[cfg(test)]
+mod lean_plan_tests {
+    use super::*;
+
+    /// [`plan_fills`] gives what [`plan`] gives, refusals included, in every submission without a copy among its steps;
+    /// and says nothing (`None`) for one with a copy or a copy at its place.
+    #[test]
+    fn the_plan_of_fills_alone_is_the_plan() {
+        let mut seed = 4242u32;
+        let mut random = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let (mut taken, mut refused, mut left_to_plan, mut empty) = (0, 0, 0, 0);
+        for round in 0..6000 {
+            let many = if round % 50 == 0 { 40 } else { 9 };
+            let does: Vec<Does> = (0..random(many))
+                .map(|_| {
+                    let (at, other, len) = (random(80) as usize, random(80) as usize, 1 + random(12) as usize);
+                    let asked = random(3) == 0;
+                    match random(14) {
+                        0..5 => Does::Fill { src: at, len, asked, to: true },
+                        5 => Does::Fill { src: at, len, asked, to: false },
+                        6..8 => Does::Read { from: at, to: at + len, asked: random(10) == 0 },
+                        8..10 => Does::Refresh { shadow: 1 + random(3) as usize, from: at, to: at + len },
+                        10 if random(6) == 0 => Does::Run,
+                        10 => Does::Read { from: at, to: at + len, asked: false },
+                        11 => Does::Copy { dst: at, src: other, len, asked },
+                        12 if random(3) == 0 => Does::Placed { dst: at, src: other, len },
+                        _ => Does::Fill { src: at, len, asked: false, to: true },
+                    }
+                })
+                .collect();
+            let Some(fast) = plan_fills(&does) else {
+                // Only a copy, or a copy at its place, leaves it to [`plan`].
+                assert!(does.iter().any(|d| matches!(d, Does::Copy { .. } | Does::Placed { .. })), "round {round}: {does:?}");
+                left_to_plan += 1;
+                continue;
+            };
+            for stage in [1, 2] {
+                for by_order in [true, false] {
+                    let mut behind = None;
+                    let general = plan(&does, stage, by_order, &mut behind);
+                    assert_eq!(fast, general, "round {round}, stage {stage}, by order {by_order}: {does:?}");
+                    assert_eq!(behind, None, "round {round}: a plan of fills puts nothing behind a copy at its place");
+                }
+            }
+            match fast {
+                Ok(chosen) if chosen.is_empty() => empty += 1,
+                Ok(_) => taken += 1,
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(taken > 300 && refused > 300 && left_to_plan > 300 && empty > 100, "{taken} taken, {refused} refused, {empty} empty, {left_to_plan} left to plan");
+        // Too many steps depend on the asked ones: the same refusal.
+        let many: Vec<Does> = (0..MOST + 1).map(|i| Does::Fill { src: i * 8, len: 8, asked: true, to: true }).collect();
+        assert_eq!(plan_fills(&many), Some(Err("too many steps depend on it")));
+        assert_eq!(plan_fills(&many), Some(plan(&many, 2, true, &mut None)));
+        let most: Vec<Does> = (0..MOST).map(|i| Does::Fill { src: i * 8, len: 8, asked: true, to: true }).collect();
+        assert_eq!(plan_fills(&most), Some(plan(&most, 2, true, &mut None)));
+        assert_eq!(plan_fills(&most).and_then(Result::ok).map(|c| c.len()), Some(MOST));
+    }
+
+    /// A thread's tables come back empty with their room, and the next planning of the thread finds them.
+    #[test]
+    fn the_tables_of_a_planning_keep_their_room_and_nothing_else() {
+        // (A thread of its own: the others of the test run may plan too.)
+        std::thread::spawn(|| {
+            let first = Kept::take();
+            assert!(first.0.places.is_empty() && first.0.room.is_empty() && first.0.held.is_empty());
+            let mut first = first;
+            for i in 0..5000usize {
+                first.0.places.insert((i, i, 8, 0), i as u64);
+                first.0.room.insert(i, ());
+            }
+            let room = (first.0.places.capacity(), first.0.room.capacity());
+            assert!(room.0 >= 5000 && room.1 >= 5000);
+            drop(first);
+            let again = Kept::take();
+            assert!(again.0.places.is_empty() && again.0.room.is_empty() && again.0.held.is_empty(), "nothing a planning put in them stays");
+            assert_eq!((again.0.places.capacity(), again.0.room.capacity()), room, "the room does");
+            // Taken twice in a row without a give back: the second is made new.
+            let other = Kept::take();
+            assert_eq!(other.0.places.capacity(), 0);
+            drop(other);
+            drop(again);
+            assert_eq!(Kept::take().0.places.capacity(), room.0);
+        })
+        .join()
+        .unwrap();
     }
 }

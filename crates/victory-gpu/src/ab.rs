@@ -421,6 +421,35 @@ macro_rules! live_flag {
 }
 pub(crate) use live_flag;
 
+/// Whether a switch that is on unless its variable says `0` is on: `value` is the variable's text, `None` when it is not set.
+pub(crate) fn on_unless_zero(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// [`live_flag`] for a switch that became the default (rule 14: it won its screen): on unless its variable is `0`. With
+/// `VICTORY_AB` naming it (diagnostics builds) the A phase is still off and the B phase on, so the A/B can turn it off as an arm.
+macro_rules! live_flag_on {
+    ($name:literal) => {{
+        #[cfg(feature = "diagnostics")]
+        {
+            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+            match BIT.get_or_init(|| match $crate::ab::bit($name) {
+                Some(bit) => Err(bit),
+                None => Ok($crate::ab::on_unless_zero(std::env::var_os($name).as_deref())),
+            }) {
+                Ok(on) => *on,
+                Err(bit) => $crate::ab::on(*bit),
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| $crate::ab::on_unless_zero(std::env::var_os($name).as_deref()))
+        }
+    }};
+}
+pub(crate) use live_flag_on;
+
 /// A switch with a value of type `$ty` that `$parse` (a `fn(Option<&str>) -> $ty`, the text of the variable or `None`
 /// when it is not set) makes of its text; with `VICTORY_AB` naming it (diagnostics builds), the value of the unset
 /// variable in the phases without its bit, and in those with it the value of `<switch>=<value>` (of `1` if none).
@@ -790,6 +819,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_switch_that_is_the_default_is_on_unless_its_variable_is_zero() {
+        use std::ffi::OsStr;
+        assert!(on_unless_zero(None));
+        assert!(on_unless_zero(Some(OsStr::new(""))));
+        assert!(on_unless_zero(Some(OsStr::new("1"))));
+        assert!(!on_unless_zero(Some(OsStr::new("0"))));
+    }
+
+    #[test]
     fn a_phase_with_frame_generation_says_what_the_screen_got() {
         // 40 ms a rendered frame is 25 fps; two shown for each one is 50.
         assert_eq!(
@@ -893,7 +931,7 @@ mod tests {
         let note = |name: &str| {
             a.notes.iter().find(|n| n.starts_with(name)).unwrap_or_else(|| panic!("no note for {name}: {:?}", a.notes))
         };
-        assert!(note("VICTORY_PAGE_REFRESH=3").contains("not one of 1, 2") && note("VICTORY_PAGE_REFRESH=3").ends_with("dropped"));
+        assert!(note("VICTORY_PAGE_REFRESH=3").contains("not one of 0, 1, 2") && note("VICTORY_PAGE_REFRESH=3").ends_with("dropped"));
         assert!(note("VICTORY_REFRESH_NARROW=wide").contains("not a whole number"));
         assert!(note("VICTORY_MAKE_ASIDE").contains("both arms are on") && note("VICTORY_MAKE_ASIDE").contains("VICTORY_MAKE_ASIDE=0"));
         assert!(note("VICTORY_HOLDER_INDEX=").contains("empty value"));
@@ -955,7 +993,7 @@ mod tests {
         let lines = some.lines("the world is found");
         assert!(lines.iter().all(|(warn, _)| *warn));
         let text = all(&some, "the world is found");
-        assert!(text.contains("VICTORY_AB entry VICTORY_PAGE_REFRESH=3: not one of 1, 2"), "{text}");
+        assert!(text.contains("VICTORY_AB entry VICTORY_PAGE_REFRESH=3: not one of 0, 1, 2"), "{text}");
         assert!(text.contains("will flip 1 switch(es): [bit0 VICTORY_ONE_PASS]; DROPPED 1 of the entries: [VICTORY_PAGE_REFRESH=3]"), "{text}");
         // A build without the A/B says it does not run.
         let release = Setup::read(&env(&[("VICTORY_AB", PILOT)]), false);

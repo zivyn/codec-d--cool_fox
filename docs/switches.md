@@ -39,6 +39,7 @@ How to read it:
 | the fluid mode (`VICTORY_FRAMEGEN` unset; feat/fgdef1) | **on** when Super Resolution is on by the automatic choice, NVIDIA's frame generation files are in place, the card's memory budget is at least 6,500 MB and Streamline says the GPU runs frame generation (RTX 40 and later); `VICTORY_FRAMEGEN=0` turns the whole mode off | On the RTX 4060: 11.4 fps rendered, 22.8 displayed, 2.00 frames shown for each one rendered in every on phase, no rendered-ms cost, peak 6.8 to 7.0 GB of a 7.2 GB budget, 0 out-of-VRAM answers (tasks nv3, nv5). The mode sets, as defaults for the run only, `VICTORY_POOL_COMPACT=1`, `VICTORY_BETWEEN_FIT=1`, `VICTORY_TEXTURE_ROOM_PERCENT=80` and (automatic) the frame generation budget, each with its own `=0`; Ctrl+Shift+F5 toggles frame generation. The main-gate rows are in tasks/fgdef1.md. |
 | `VICTORY_FRAME_BUDGET` (`VICTORY_FRAME_BUDGET_MS`, 5000) | **on** (integ/validation-34, fix/wdog2; `=0` off) | CHANGES BEHAVIOUR, not measured on the game: a title frame waits for host pipelines for 5 s in all (every thread and kind together), then a draw or dispatch whose pipeline is not made is dropped and its pipeline stays queued for the next frame. Meant to end the title's watchdog kills on cold caches (one frame of 972 s in the cold run COLD2-B). A one-shot dispatch dropped by the window is lost: if a `frame proceeded without pipeline ... kind=dispatch` line matches a missing image detail, raise the milliseconds or turn the switch off. Tests in CI only (synthetic slow compiles); the pilot rows are WDOG2-C and WDOG2-R1 of tasks/wdog2.md. |
 | `VICTORY_ROOM_BOUND` (`VICTORY_ROOM_WAIT_MS`, 500; `VICTORY_SYNC_WAIT_MS`, 2000) | **on** (fix/hang1-vram; `=0` the unbounded waits as before) | CHANGES BEHAVIOUR, not measured on the game: the waits a title thread makes for room or for our own threads end in a degraded answer instead of never (G35-2: the card at its budget, the title's frame frozen 30 s, ended by its own watchdog). New card memory is made resident with `EnqueueMakeResident` and a bounded wait (500 ms), and the round trip through the mapping queue is bounded the same way: past it the memory is not made (a title buffer has no copy, a texture block is not made, the answers a failed allocation already has). The lane's line (a present, room for a submission, a drain before a synchronous submission) and the waits for landings end after 2 s and the thread goes on. A wait that ran out opens a breaker for the site: the next ones are refused at once for a while and one probe (a quarter of the bound) finds out whether the cause is gone. One WARN line a second per site with the counts (`... waits ran out ... were refused at once`). The pilot rows are in tasks/hang1-vram.md.
+| `VICTORY_ROOM_GOVERN` (fix/vram2) | **on** (`=0` off) | Changes nothing while the card has room: it acts only after a wait for new card memory ran out (the bound above) or a `MakeResident` took 300 ms or more, and only while the card's use is at 90 % of its budget or more (a slow call with room on the card is the PC's memory, not the card's, and is only counted). Then the budget the layer counts against is lowered by a step (3 %, 128 MB at least, once a second, 25 % at most; given back after 20 s without trouble, 128 MB every 5 s), and everything that decides by that number degrades by the rules it already had: new textures get the tail of their levels (the tail zone moves with the budget, so blurred, not black), the least recently used host copies of textures go at once, card copies of title buffers are not made (the buffer is read from its copy in the PC's memory over the bus), wholly free heaps of tiles and empty blocks go back, no new heap of tiles is made past the lowered budget, the heaps of tiles are asked to be moved first by the system (`SetResidencyPriority`), and a budget notification that shows room coming back closes the breakers of the waits at once. `VICTORY_VRAM_CLAMP_MB` and `VICTORY_VRAM_HOG_MB` starve the card on purpose. Pilot rows: tasks/vram2-room.md. |
 | `VICTORY_TEXTURE_TAIL_MB` (1024; `=0` the old 128 MB step) | **on** (integ/validation-34, fix/texres1) | CHANGES PICTURE, not measured on the game: the fluid mode's dark state was textures with no level on the card (the texture room line 80 % of the budget, the card past it by 100-400 MB: cap 0, no tile, black). A texture short of room now keeps the packed tail of its chain (a blurred mip) until the card stands 1024 MB past the line (at most 97 % of the budget), and the larger levels come when room returns. Pilot rows TR-1..TR-4 of tasks/texres1.md; `VICTORY_ROOM_ENTRY_PERCENT` (off) is TR-3. |
 | `VICTORY_CLEAR_UAV` | on (`=0` off) | `ClearUnorderedAccessViewUint` and `...Float`, which the upscaler uses, were "not implemented" in 186 of 212 runs. A correctness fix. It did not remove the white-out (a run with it on and one with it off both whited out). |
 | the pipeline library keeps no pipeline with static samplers (`VICTORY_LIBRARY_STATIC_SAMPLERS=1` restores the old behaviour) | **on** (integ/validation-28) | The cause of the white-out, the red spot on the hair and the orange hair. The NVIDIA driver bakes the place of each static sampler in its own table into a stored pipeline, and the table differs between processes, so a pipeline stored by one process (`victory warm` seeds about 1,000) and loaded by the game sampled through the wrong samplers. On one build and one cache copy: old behaviour white (red bloom at 60 s, 36 to 39 % white from 130 s), fix clean in 5 of 5 pictures out to 300 s with brown hair; runs with an empty library or the library file removed clean in 15 of 15 pictures; the cache with its library whited out in 3 of 3 runs of the build before. Cost: those pipelines (about 1,300 of 2,100, 62 % of the compute and 70 % of the pixel shaders have static samplers) are compiled at every start, about 110 to 130 s of CPU-time spread over the workers; `VICTORY_SAMPLER_TABLE=1` (off until measured) removes the cost by making the static samplers sampler-heap tables. |
@@ -177,6 +178,8 @@ switch is read.
 | `VICTORY_AMBIENT_DIRECTION` | 1.2 | no | The weight of the directional term of the stand-in's estimate (0 leaves the mean alone). |
 | `VICTORY_AMBIENT_GAIN` | **1.6** (`=1` is the light of integ/validation-31 and before) | no | Scales the light the indirect-light stand-in puts in (share, floor and constant). Default 1.6 from integ/validation-32: measured by EXPO-A1, EXPO3-C1 (closes about half the gap of walls and posters to the console) and EXPO3-N1 (gate passed: +3 to 5 % in the dayroom, no overshoot, no white). |
 | `VICTORY_APU_ASYNC` | off | yes | The title's `XApuEnqueueCommand` queues the command to a thread of ours (`victory-apu`) and returns; the Opus packets are decoded there, in order, and a dequeue that finds no result with commands in the air waits up to `VICTORY_APU_ASYNC_WAIT_US` (300) for one. Off: decoded in the title's call, as before (perf/hle1). |
+| `VICTORY_ASK_AHEAD` | off | yes | A thread asks the write watch every few milliseconds about the ranges submissions asked about lately; a submission does not ask again about a range such a run held that was asked after the submission came into the line. |
+| `VICTORY_ASK_AHEAD_MS` | 6 | yes | Milliseconds the thread of `VICTORY_ASK_AHEAD` rests between askings (read once). |
 | `VICTORY_ASK_ASIDE` | on (=0 turns off) | yes | Offers the write-watch asking to a side thread and joins it where it used to ask. |
 | `VICTORY_ASK_CACHE` | off | yes | Lets a thread remember more write-watch answers, including windows outside buffers. |
 | `VICTORY_ASK_EARLY` | off | yes | Milliseconds between rounds that ask early about pages the title wrote lately; unset is off. |
@@ -202,10 +205,12 @@ switch is read.
 | `VICTORY_FOLD_VIEWS` | off | yes | Folds view heap indexing into raw user data in draws and shaders. |
 | `VICTORY_FUSE_RUNS` (needs `VICTORY_FUSE_DISPATCH=1` at translation) | off | yes | The dispatches of one program that follow one another are one table and one dispatch (integ/validation-26). |
 | `VICTORY_GPU_RO_SKIP` | off | yes | Pages the title asked for GPU-read-only are left out of the ranges shaders are declared to write (integ/validation-26). |
+| `VICTORY_GUARD_HANDOFF` | 0 (off) | yes | Microseconds (at most 5,000) a helper thread that lets go of the guards' stripes between two runs of blocks waits for the threads asleep or spinning on them to take them first, before it takes them again (a mutex is not handed over: the helper would take it again before the waiting title thread is awake). |
 | `VICTORY_GUARD_HOT` | off | no | Milliseconds a block that a write fault opened in each of the last 3 frames stays open (counted written at each asking), instead of the 3 ms of `VICTORY_GUARD_REST`: fewer write faults of the title's threads, more compare reads. |
 | `VICTORY_GUARD_REST` | on, 3000 (=0 turns off) | no | Microseconds guard takers rest; value must be above 1. |
 | `VICTORY_GUARD_SHARDS` | 0 (one lock) | yes | Number of stripes the write guards are divided in, at most STRIPES. |
-| `VICTORY_HEAPS_EARLY` | off | yes | Asks for a descriptor round ahead of a submission's preparing. |
+| `VICTORY_HEAPS_EARLY` | on (=0 turns off) | yes | Asks for a descriptor round ahead of a submission's preparing (on by default since integ41d: LEV41-SCR frame -1.36 +-1.0 ms, lane -3.39). |
+| `VICTORY_HEAP_FENCE` | off | yes | The card's queue, not the submitting thread, waits for the heaps' records of a submission sent ahead (a fence the heap-sync thread signals); a round is also asked for as the submission comes into the line. |
 | `VICTORY_HEAP_ROUND` | 16 | yes | Passes after which every buffer slot of the view heap is looked at again for no write (1 to 1,024): each pass looks at the written slots and a 1/round of the others; a longer round is less work a pass and leaves a stale view for longer (perf/bg1). |
 | `VICTORY_HEAP_SYNC_BACKOFF` | 2 | yes | Doublings of the wait between early sync rounds after quiet rounds. |
 | `VICTORY_HEAT` | off | yes | Moves copies of title memory between the PC's memory and the card's at run time by what the lists bind of them (perf/gpu6): a thread looks every `VICTORY_HEAT_EVERY_MS` at the bytes each copy was bound for per frame, makes a copy with a card side of the hottest copies that have none (buffers left out by the cap, windows outside buffers), fills it from title memory ahead in the ranges bound and swaps it into the tables, and gives back cold ones. Only copies no shader is declared to write move. A governor decides every move: the card's use may not pass `VICTORY_HEAT_LINE` percent of the layer's budget (the system's less what DLSS and frame generation keep) less `VICTORY_HEAT_MARGIN_MB`, the textures keep `VICTORY_HEAT_TEX_KEEP_MB` over the floor under which they get no level, and the promoted bytes stay under `VICTORY_HEAT_MB`; a refused move is counted. Live in the A/B: off, the next pass puts back what it promoted. The heat line (every ~5 s) says moves, refusals by reason, the card's use against the line, and what is hot and cannot move (pair with `VICTORY_BUS_USE=1`). |
@@ -216,12 +221,14 @@ switch is read.
 | `VICTORY_JOIN_WAITS` | off | yes | Takes along a part behind a wait met in a way not seen before. |
 | `VICTORY_JOIN_WIDE_MB` | off | yes | Joins parts whose upload fills read up to this many MiB; 0 refuses such parts. |
 | `VICTORY_KEEP_SHOWN` | 1 | no | When a slot gets a view of another texture: 0 show nothing, 1 keep a similar one, 2 any same-dimension one. |
+| `VICTORY_KEPT_PARTIAL_FLUSH` | off | yes | A title copy of a submission's steps does first only the pending refreshes of copies that read a page it writes; the others stay pending for the next flush that needs them (a copy over them, a copy given to shaders, a step that writes title memory where is not known, the end of the steps). |
 | `VICTORY_KEY_LANES` | on (=0 turns off) | yes | A table's key (the hash of its descriptors' records, per draw) is hashed apart for each record, four at a time, not as one chain of multiplications; same tables found. |
 | `VICTORY_LAND_AHEAD` | on (=0 turns off) | yes | The landing merge asks for its bytes ahead (the card's, the copy's, title memory: 1 KiB in front, and the head of the next piece); same bytes, fewer stalls. |
 | `VICTORY_LAND_ASIDE` | on (=0 turns off) | yes | Lands a submission's lists aside, on another thread, saving time on the submitting thread. |
 | `VICTORY_LAND_ECHO` | on (=0 turns off) | no | Compares pages 4 KiB at a time and sends up only those that differ from what landed. |
 | `VICTORY_LAND_OWN` | off | yes | Leaves the pieces of shader-written copies that nothing but the title's CPU can read on the card: guarded, landed only when something reads or writes them (integ card propagation, perf/card-propagate). |
 | `VICTORY_LAND_OWN_UNTAKEN` | off | yes | With VICTORY_LAND_OWN, also keeps pieces that other copies lie over when none of those copies ever took their bytes. |
+| `VICTORY_LAND_PATCH` | off | yes | The landing threads take landed pages into the other copies over them (`=2` counts only). |
 | `VICTORY_LAND_TAIL_THREADS` | off | yes | Threads for the tail of a landing; 0 uses the ordinary landing threads (max 16). |
 | `VICTORY_LANE_ALLOC` | off | yes | (perf/lane7) A thread cache in front of the process heap for the lane and its helper threads: a block under 4 KiB that one lets go of is the next of its size it asks for (the heap was 10 % of the lane's CPU). Blocks of every thread are made in the size of their class whether it is on or not. |
 | `VICTORY_LANE_CORE` | off | yes | Pins the lane thread to one logical processor of one core and moves others off it. |
@@ -244,7 +251,7 @@ switch is read.
 | `VICTORY_OPEN_ONE_VIEW` | on (=0 turns off) | no | Open only the guarded block a write faults on instead of all views of it. |
 | `VICTORY_OPUS_PITCH` | off | no | Resample audio packets to the pitch the title asks for. The title sends its pitch as a rate (48000.0 is unity; a value above 64 is Hz over 48000, a smaller one a ratio). |
 | `VICTORY_OVERLAY_HOST` | off | no | The host serves overlay tables: a base table for each group of a list and, for each call, only the entries whose record differs, in a delta table (the programs must have been translated with `VICTORY_TABLE_OVERLAY=1`). |
-| `VICTORY_PAGE_REFRESH` | off | yes | Refreshes driven by pages the title wrote: 1 shadow mode, 2 driven mode. |
+| `VICTORY_PAGE_REFRESH` | 2 (driven; `=0` the old walk, `=1` shadow) | yes | Refreshes driven by pages the title wrote: 0 the old walk, 1 shadow mode, 2 driven mode (the default since integ/validation-40: R1-AB1, 19 pairs, frame -1.15 +-0.77 ms, `MISSED` 0 over 6,175 spans). In `VICTORY_AB` name it with its off value (`VICTORY_PAGE_REFRESH=0`): arm A is the default, 2. |
 | `VICTORY_PIPELINE_BOOST` | off | yes | Raise the level of pipelines being made, per pipeline at its time. |
 | `VICTORY_PIPELINE_NOW_FIRST` | on (`=0` or `VICTORY_COLD_START=0` off) | yes | Of the requested pipelines a worker takes first one a draw of this frame or the one before asked for (also in the resolves' lane); else the oldest. |
 | `VICTORY_PIPELINE_PREPARE` | off | yes | Begin the next submission refreshes on another thread while the current one is sent. |
@@ -264,6 +271,7 @@ switch is read.
 | `VICTORY_PRECISE_BARRIERS` | off | yes | Hold the title UAV waits as precise barriers. |
 | `VICTORY_PRECISE_LOOK` | off | yes | Make and keep precise write ranges beside the declarations. |
 | `VICTORY_PRECISE_WRITES` | off | yes | Declare buffer views as the precise ranges a shader writes. |
+| `VICTORY_PRELUDE_FOLD` | off | yes | The state preludes of the lists of a submission sent ahead are one list ahead of all of them for the textures no earlier list of the submission names (the rest stay in the list's own prelude): fewer allocator and list resets, closes and entries in the call of `ExecuteCommandLists` (perf/driver1). |
 | `VICTORY_PRESENT_ASIDE` | off | yes | The swap chain's Present, and the markers Streamline is told after it, are made by a thread of its own; the next present waits for it (perf/lane6). |
 | `VICTORY_PROP_COUNT` | off | yes | Counts per frame the bytes landed GPU to title memory, refreshed title memory to copies and their overlap, with CPU estimates (a diagnostics line). |
 | `VICTORY_QUICK_FIND` | on (=0 turns off) | no | Keep the table of found buffers. |
@@ -275,6 +283,7 @@ switch is read.
 | `VICTORY_REFRESH_INLINE` | off | yes | (perf/refresh1) A flush of a submission's refreshes that is expected to take at most that many microseconds (`=1`: 150), with no texture due, is done by the submitting thread alone instead of waking the kept threads. |
 | `VICTORY_REFRESH_NARROW` | off | yes | Splits each copy's refreshes into narrow spans separated by gaps (1 = 64 KiB, else that many KiB). |
 | `VICTORY_REFRESH_NOTES` | on (=0 turns off) | no | Skips re-looking at ranges whose write stamps stand and whose bits are set. |
+| `VICTORY_REFRESH_PIECES` | off | yes | (perf/ahead1) The refreshes in front of the steps go to the threads in pieces, costliest first: a copy's spans in runs of about 80 microseconds, a span expected to take 300 or more cut at page lines into up to 8 pieces, a texture one piece; at most `=<n>` pieces of one copy run at once (`=1`: 3). The lane takes the largest piece left instead of waiting for the one long job. |
 | `VICTORY_REMAKE_NAMED` | off (0) | yes | A table made afresh for a program that reads it by the descriptors it names alone (no computed index, no overlay) makes only those (1: the tables that reach past the host's slots; 2: all); the key says which were named. |
 | `VICTORY_RESIDENT_BATCH` | on (=0 turns off) | yes | Makes residency calls for a batch of objects together instead of one call or round trip each. |
 | `VICTORY_RESOLVE_ASYNC` | on (`=0` or `VICTORY_COLD_START=0` off) | no | The ray-tracing resolves (`CS_RaytracingResolve`, made only with `VICTORY_RT_RESOLVE=1` and no structure builder) are made in a lane of their own and a dispatch of one is dropped, never waited for, while its pipeline is made. Not with the structure builder. |
@@ -298,8 +307,12 @@ switch is read.
 | `VICTORY_STAGE_A_WHOLE_GPU` (with `VICTORY_STAGE_A_WHOLE`) | off | yes | (perf/stage6) Also for entries that declare what shaders write or place on a copy. |
 | `VICTORY_STAGING_HOLD_MS` | 0 (off) | yes | Milliseconds an empty texture-staging block is held before being let go. |
 | `VICTORY_STEPS_MERGE_READS` | off | yes | Records each list's reads in one go, whole or joined. |
+| `VICTORY_STEP_ARENA` | off | no | The tables of a card-steps planning (places read, what holds each fill, pages found readable) keep their room from one planning to the next on the thread (perf/steps1). |
+| `VICTORY_STEP_PLAN` | off | no | A submission with no copy among its steps is planned in one pass over them (`plan_fills`: the fills asked for, level 0), its fills' lists are found by address, the set of its steps has its room made once (perf/steps1). |
+| `VICTORY_STEP_VIEWS` | off | no | The threads that make the descriptor slots of the card's steps retire the buffers the slots gave up in batches of 32, not one lock of the line of retired objects for each slot (perf/steps1). |
 | `VICTORY_STORE_BESIDE` | off | no | Writes title stores to a second place beside the title memory. |
 | `VICTORY_SUBMIT_FRAMES` | 1 | yes | How many presents may be in the line when a present returns. |
+| `VICTORY_SWEEP_SLICE` (`VICTORY_SWEEP_SLICE_US`, 1500) | off | yes | The sweep that lets go of idle host objects is made in slices, a bit at each submission with flights in the air (about 1.5 ms of the lane a frame), and no submission settles every flight for it (perf/sweep1).
 | `VICTORY_TABLE_READY` | off | yes | A list does not bring a shader view of a table entry up to date again for the same record while nothing in the list changed (the entries of the title's tables are ~80 % the records of the call before). |
 | `VICTORY_TAKE_PARTS` | on (=0 turns off) | no | Takes only the parts of a page written since last taken instead of the whole page. |
 | `VICTORY_TEXTURE_PACE_MS` | off | yes | The texture catch-up (the pass that makes and uploads the textures shaders pick by index) takes a share of its budget that follows the frame time against this target in ms (20 to 5000): slower frames take the share down, faster ones give it back (CUT6). |
@@ -381,6 +394,8 @@ translation of shaders.
 | `VICTORY_AMBIENT_SHADE` | 1.0,0.6 | list |  |  |  | Strength and radius in metres of the creases' shade in the stand-in light. |
 | `VICTORY_AMBIENT_TRUST` | 4 | number |  | live |  | Bounds what the title's own program left by this multiple of the estimate; 0 drops it (the light is the estimate alone). Live in the A/B (`VICTORY_AB=12,VICTORY_AMBIENT_TRUST=0`: A the built-in 4, B the estimate alone), read at each dispatch of the resolve. |
 | `VICTORY_AMBIENT_WATCH` | off | number |  |  | diag | Seconds between lines that say what the stand-in works from (the 64x36 cells of light: mean, least, largest, black count, slow mean) and what the title's diffuse-light image holds after it (mean luma in an 8x4 grid, share of zero texels); 0 is off (FDDARK1). |
+| `VICTORY_ASK_AHEAD` | off | flag |  | live |  | A thread asks the write watch every few milliseconds about the ranges submissions asked about lately; a submission does not ask again about a range such a run held that was asked after the submission came into the line (stamped as it comes in, none behind a wait of its queue or after a wait for flights). |
+| `VICTORY_ASK_AHEAD_MS` | 6 | number |  |  |  | Milliseconds the thread of `VICTORY_ASK_AHEAD` rests between askings (read once). |
 | `VICTORY_ASK_ASIDE` | on (=0 turns off) | flag |  | live |  | Offers the write-watch asking to a side thread and joins it where it used to ask. |
 | `VICTORY_ASK_CACHE` | off | flag |  | live |  | Lets a thread remember more write-watch answers, including windows outside buffers. |
 | `VICTORY_ASK_EARLY` | off | number |  | live |  | Milliseconds between rounds that ask early about pages the title wrote lately; unset is off. |
@@ -465,6 +480,8 @@ translation of shaders.
 | `VICTORY_CARD_REHASH_RUNS` | on, 1 | flag |  |  |  | Hashes pieces sent up to a card copy in runs of touching pieces, once each. |
 | `VICTORY_CARD_ROOM_FOR_BUFFERS` | on (=0 turns off) | flag |  |  |  | Keeps room in the card's budget for title buffer copies and gives up room of copies turned down. |
 | `VICTORY_CARD_ROOM_FOR_TARGETS_MB` | 3072 (at most a quarter of the VRAM budget) | number |  |  |  | MiB of card memory the texture queue leaves free for render targets not yet made. |
+| `VICTORY_CARD_SMALL_KB` | 256 (from 64 to 16384) | number |  |  |  | (perf/card1) With `VICTORY_CARD_SMALL_MB`: the largest title buffer, in KiB, whose card copy counts in the small buffers' budget. |
+| `VICTORY_CARD_SMALL_MB` | 0 (off) | number |  |  |  | (perf/card1) A card budget of its own, in MiB, for the small title buffers' copies (up to `VICTORY_CARD_SMALL_KB`), added to the cap of `VICTORY_CARD_BUFFERS_MB` and not counted against it: the big copies that come first take the cap, and the 3,312 buffers of 64 KiB (207 MB, the title's tables and job lists, read by ~2,700 tiny dispatches a frame) no longer stay in the PC's memory for want of it. The texture queue keeps room for both. Decided once per buffer when its copy is made: read once, a process pair (not the in-process A/B). Off: the old check, bit for bit. |
 | `VICTORY_CARD_SPANS` | off | text |  |  |  | Times the card's work on our submissions with timestamps around each submission (`1`); `2` adds a stamp behind every list of a submission (the card's time by kind of list: card steps, preludes, title lists, compare) and counts our own full waits by site. With `VICTORY_ASYNC_COMPUTE=2` the compute queue's submissions are stamped too (lists of the compute type, a ring of their own) and a line tells, per 100 ms, how long each queue worked and how long both at once (perf/gpu4). |
 | `VICTORY_CARD_STEPS` | on, 2 (0 off, 1 constant buffers only) | number |  |  |  | Does submission steps that read title memory on the card in the flights' order, not on the CPU. |
 | `VICTORY_CARD_WINDOWS_LINE` | 80 | number |  |  |  | Hundredths of the card's budget up to which a memory window's card side is made. |
@@ -547,6 +564,7 @@ translation of shaders.
 | `VICTORY_FRAME_BUDGET` | on (=0 turns off) | flag |  | live |  | The most a title frame waits for host pipelines, all threads and kinds together (`VICTORY_FRAME_BUDGET_MS`): past it the draw or dispatch whose pipeline is not made is dropped at once and the frame goes on (log line `frame proceeded without pipeline`). Added by `fix/wdog2`. |
 | `VICTORY_FRAME_BUDGET_MS` | 5000 | number |  |  |  | Length of that window in ms, from the first wait of a title frame (`0`: as the switch off). |
 | `VICTORY_ROOM_BOUND` | on (=0 turns off) | flag |  |  |  | Bounds the waits for new card memory and for our own threads (see the first table). |
+| `VICTORY_ROOM_GOVERN` | on (=0 turns off) | flag |  |  |  | Lowers the budget the layer counts against while a wait for new card memory runs out or a `MakeResident` takes 300 ms or more (see the first table). |
 | `VICTORY_ROOM_WAIT_MS` | 500 | number |  |  |  | The bound of a wait for new card memory (`MakeResident`, the mapping round trip), in ms; `0`: unbounded. |
 | `VICTORY_SYNC_WAIT_MS` | 2000 | number |  |  |  | The bound of a wait of a title thread for the lane's line (a present, room, a drain) and for landings, in ms; `0`: unbounded. |
 | `VICTORY_FRAME_STATS` | on (=0 turns off; a file name also writes every frame there) | text |  |  |  | Says the time of each presented frame every 5 s: p50, p95, p99, max, the frames over 100, 200 and 500 ms; given a file, also one line of time (ms since 1970) and frame time for every frame. |
@@ -564,16 +582,18 @@ translation of shaders.
 | `VICTORY_GUARD_ASK` | off | flag |  |  |  | =1 asks the guard sets every time instead of remembering. |
 | `VICTORY_GUARD_CHUNK` | 0 (off) | number |  |  |  | Blocks per call while a guard lock is held; 0 means one call. |
 | `VICTORY_GUARD_HOLES` | on (=0 turns off) | flag |  |  |  | Guard range walk looks past holes instead of the first address only. |
+| `VICTORY_GUARD_HANDOFF` | 0 (off) | number |  | live |  | Microseconds (at most 5,000) a helper that lets go of the guards' stripes between two runs of blocks waits for the threads that want them to take them first. |
 | `VICTORY_GUARD_HOT` | off | number |  | live |  | Milliseconds a block that a write fault opened in each of the last 3 frames stays open (counted written at each asking), instead of the 3 ms of `VICTORY_GUARD_REST` (0 to 2000). |
 | `VICTORY_GUARD_REST` | on, 3000 (=0 turns off) | number |  | live |  | Microseconds guard takers rest; value must be above 1. |
 | `VICTORY_GUARD_SHARDS` | 0 (one lock) | number |  | live |  | Number of stripes the write guards are divided in, at most STRIPES. |
 | `VICTORY_HALF_EXIT` | on (=0 turns off) | flag | yes |  |  | Exchanging host waves clear their exchange dword when leaving a loop. |
-| `VICTORY_HEAPS_EARLY` | off | flag |  | live |  | Asks for a descriptor round ahead of a submission's preparing. |
+| `VICTORY_HEAPS_EARLY` | on (=0 turns off) | flag |  | live |  | Asks for a descriptor round ahead of a submission's preparing (on by default since integ41d, LEV41-SCR; in `VICTORY_AB` the A phase is off and the B phase on). |
 | `VICTORY_HEAP_PASS_ASIDE` | on (=0 turns off) | flag |  |  |  | Heap pass is done aside where possible instead of where needed. |
 | `VICTORY_HEAP_RECHECK` | on (=0 turns off) | flag |  |  |  | Uploaded textures are looked at again for changes. |
 | `VICTORY_HEAP_RECHECK_EVERY` | off | number |  |  |  | Frames between looks at an uploaded texture; diagnostic. |
 | `VICTORY_HEAP_SPARSE` | off | flag |  |  |  | Per-slot arrays of host view heaps take memory only for used slots. |
 | `VICTORY_HEAP_SPREAD` | on (=0 turns off) | flag |  |  |  | Spreads the looks at heap slots over passes, each slot every sixteenth. |
+| `VICTORY_HEAP_FENCE` | off | flag |  | live |  | The card's queue, not the submitting thread, waits for the heaps' records of a submission sent ahead (a fence the heap-sync thread signals); a round is also asked for as the submission comes into the line. |
 | `VICTORY_HEAP_ROUND` | 16 | number |  | live |  | Passes after which every buffer slot of the view heap is looked at again for no write. |
 | `VICTORY_HEAP_SYNC` | on (=0 turns off) | text |  |  |  | Whether descriptor heaps are synced; =all mirrors every new record at once. |
 | `VICTORY_HEAP_SYNC_ASIDE` | on (=0 turns off) | flag |  |  |  | Heap sync is done beside the rest of the preparing. |
@@ -627,6 +647,7 @@ translation of shaders.
 | `VICTORY_KEEP_LOOP_SKIPS` | on (=0 turns off) | flag | yes |  |  | Keeps the early-outs and skips over loops in the translated shader. |
 | `VICTORY_KEEP_REMARK` | on (=0 turns off) | flag |  |  |  | Re-marks snapshot copies as current again after they are used; =0 turns that off. |
 | `VICTORY_KEEP_SHOWN` | 1 | number |  | live |  | When a slot gets a view of another texture: 0 show nothing, 1 keep a similar one, 2 any same-dimension one. |
+| `VICTORY_KEPT_PARTIAL_FLUSH` | off | flag |  | live |  | A title copy flushes only the pending refreshes that read a page it writes; the others stay pending. |
 | `VICTORY_KEEP_SNAPSHOTS` | on (=0 turns off) | flag |  |  |  | Keeps snapshots of declared memory ranges between submissions instead of taking each afresh. |
 | `VICTORY_KEEP_SNAPSHOTS_MB` | 1024 | number |  |  |  | Megabytes of snapshots kept between submissions. |
 | `VICTORY_KEEP_VIEWS` | on (=0 turns off) | flag |  |  |  | Keeps a replaced view alive until its use ends instead of nulling it at once. |
@@ -650,13 +671,14 @@ translation of shaders.
 | `VICTORY_LAND_OWN_FORCED` | 8 | number |  |  |  | How many landings of a copy's kept pieces our own readers may force before the copy lands eagerly for good. |
 | `VICTORY_LAND_OWN_MB` | 384 | number |  |  |  | Megabytes of kept pieces' bytes; over it, pieces land as before. |
 | `VICTORY_LAND_OWN_UNTAKEN` | off | flag |  | live |  | With VICTORY_LAND_OWN, also keeps pieces that other copies lie over when none of those copies ever took their bytes. |
+| `VICTORY_LAND_PATCH` | off | 1, 2 |  | live |  | The thread that landed pages beside the guards takes them into the other copies over them (copies shaders never write, seen to take landed pages), while the pages are in the cache, and stamps them; `=2` only counts. |
 | `VICTORY_LAND_QUIET` | off | flag |  |  |  | Leaves large copies out of landings. |
 | `VICTORY_LAND_QUIET_MIN_KB` | 1024 | number |  |  |  | Smallest copy in KiB that quiet landing leaves out. |
 | `VICTORY_LAND_SKIP` | off | flag |  |  |  | Skips landing blocks the guest already had (counted either way). |
 | `VICTORY_LAND_TAIL_THREADS` | off | number |  | live |  | Threads for the tail of a landing; 0 uses the ordinary landing threads (max 16). |
 | `VICTORY_LAND_TAKEN` | on (=0 turns off) | flag |  |  |  | Counts a block with one landed copy as taken so the next refresh does not copy it again. |
 | `VICTORY_LAND_THREADS` | cores/4, 1 to 4 | number |  |  |  | Number of landing threads (1 to 16). |
-| `VICTORY_LAND_UNWATCH` | off | flag |  | live |  | (perf/landown2) Takes the pages a landing wrote through the title's address off the kernel's write watch, in the journal's hold, and tells the copy it holds them only after comparing its CPU side with title memory: the refresh then reads none of them. A write of the title's before the reset is found by the compare, one after it by the bit. |
+| `VICTORY_LAND_UNWATCH` | on (=0 turns off) | flag |  | live |  | (perf/landown2; on by default since integ41d, LEV41-SCR lane -2.43 ms; in `VICTORY_AB` the A phase is off and the B phase on) Takes the pages a landing wrote through the title's address off the kernel's write watch, in the journal's hold, and tells the copy it holds them only after comparing its CPU side with title memory: the refresh then reads none of them. A write of the title's before the reset is found by the compare, one after it by the bit. |
 | `VICTORY_LANE_ALLOC` | off | flag |  | live |  | (perf/lane7) A thread cache in front of the process heap for the lane and its helper threads: a block under 4 KiB that one lets go of is the next of its size it asks for. |
 | `VICTORY_LANE_CORE` | off | flag |  | live |  | Pins the lane thread to one logical processor of one core and moves others off it. |
 | `VICTORY_LANE_HIGH` | off | flag |  | live |  | Gives the lane thread the highest priority of the process. |
@@ -738,7 +760,7 @@ translation of shaders.
 | `VICTORY_OVERLAY_HOST` | off | flag |  | live |  | The host side of `VICTORY_TABLE_OVERLAY`: the list keeps a base table for each overlaid group and a call makes only the entries that differ from it. |
 | `VICTORY_OWED_CHECK` | off | flag |  |  |  | Compare what a lazy landing wrote with what was fetched. |
 | `VICTORY_PAGE_PARTS` | on (=0 turns off) | flag |  |  |  | Check written pages in smaller parts than the 64 KiB page. |
-| `VICTORY_PAGE_REFRESH` | off | text |  | live |  | Refreshes driven by pages the title wrote: 1 shadow mode, 2 driven mode. |
+| `VICTORY_PAGE_REFRESH` | 2 (=0 old walk, =1 shadow) | text |  | live |  | Refreshes driven by pages the title wrote: 0 the old walk, 1 shadow mode, 2 driven mode (default 2 since integ/validation-40). |
 | `VICTORY_PAGE_WRITES` | on, 1 | text |  |  |  | What to do with writes the guards miss: 0 count only, 1 bits 1 and 2, slots, all; default bit 1. |
 | `VICTORY_PAIRS` | n/a | list |  |  |  | Tool parameter: shader label substrings (vs+ps,vs+gs+ps) to translate in the victory tool. |
 | `VICTORY_PAIR_CLAMP` | on (=0 turns off) | flag | yes |  |  | Bound the shared-memory access of paired host waves with a clamp. |
@@ -792,6 +814,7 @@ translation of shaders.
 | `VICTORY_PRECISE_LOOK` | off | flag |  | live |  | Make and keep precise write ranges beside the declarations. |
 | `VICTORY_PRECISE_WAITS` | n/a | flag |  |  |  | Names a stage of the precise barrier model. |
 | `VICTORY_PRECISE_WRITES` | off | flag |  | live |  | Declare buffer views as the precise ranges a shader writes. |
+| `VICTORY_PRELUDE_FOLD` | off | flag |  | live |  | The state preludes of a submission are one list ahead for the textures no earlier list of it names (perf/driver1). |
 | `VICTORY_PROP_COUNT` | off | flag |  |  | diag | Counts per frame the bytes landed GPU to title memory, refreshed title memory to copies and their overlap (landed to be taken by another copy), with the CPU of each from the landing stamps; one line with the frame line. |
 | `VICTORY_PRECOMPILED` | off | text |  |  |  | Answer pipelines from precompiled pieces: 1, fsr or upscaler for the upscaler, all for any. |
 | `VICTORY_PRECOMPILED_CALLER` | n/a | text |  |  |  | Module name (lower case) that marks a call as coming from the upscaler. |
@@ -841,6 +864,7 @@ translation of shaders.
 | `VICTORY_REFRESH_INLINE` | off | number |  | live |  | (perf/refresh1) A flush of a submission's refreshes expected to take at most that many microseconds (`=1`: 150), with no texture due, is done by the submitting thread alone instead of waking the kept threads. |
 | `VICTORY_REFRESH_NARROW` | off | number |  | live |  | Splits each copy's refreshes into narrow spans separated by gaps (1 = 64 KiB, else that many KiB). |
 | `VICTORY_REFRESH_NOTES` | on (=0 turns off) | flag |  | live |  | Skips re-looking at ranges whose write stamps stand and whose bits are set. |
+| `VICTORY_REFRESH_PIECES` | off | number |  | live |  | (perf/ahead1) The refreshes in front of the steps go to the threads in pieces, costliest first: a copy's spans in runs of about 80 microseconds, a span expected to take 300 or more cut at page lines into up to 8 pieces, a texture one piece; at most `=<n>` pieces of one copy run at once (`=1`: 3). |
 | `VICTORY_REFRESH_SIZING` | off | flag |  |  |  | Sizes each refresh to the span the touches of a flush refer to instead of by address. |
 | `VICTORY_RELAUNCHED_FROM` | n/a | text |  |  |  | Internal hand-off: handle number of the old process, set in the environment of a relaunched copy. |
 | `VICTORY_RELAY` | on (stage 2; =1 stage 1; =0 off) | number |  |  |  | Lands what shaders wrote back to title memory on a thread of its own. |
@@ -919,7 +943,10 @@ translation of shaders.
 | `VICTORY_STALE_TEXTURES` | on (start-of-block rule; =0 off) | text |  |  |  | Rule for when a view the title writes makes older views of other memory stale. |
 | `VICTORY_STATE_FILTER` | off | number |  | live |  | Skips telling the host list state it already has (1); 2 tells it always but counts. |
 | `VICTORY_STEPS_MERGE_READS` | off | flag |  | live |  | Records each list's reads in one go, whole or joined. |
-| `VICTORY_STEP_MERGE` | off | flag |  |  |  | Merges neighbouring copies with nothing between into one copy. |
+| `VICTORY_STEP_ARENA` | off | flag |  | live |  | The tables of a card-steps planning keep their room from one planning to the next on the thread (perf/steps1). |
+| `VICTORY_STEP_MERGE` | off | flag |  | live |  | Merges neighbouring copies with nothing between into one copy (live since perf/driver1: read at each list of the card's steps). |
+| `VICTORY_STEP_PLAN` | off | flag |  | live |  | A submission with no copy among its steps is planned in one pass (`plan_fills`), its fills' lists found by address (perf/steps1). |
+| `VICTORY_STEP_VIEWS` | off | flag |  | live |  | The slots of the card's steps retire the buffers they gave up in batches (perf/steps1). |
 | `VICTORY_STORE_BESIDE` | off | flag |  | live |  | Writes title stores to a second place beside the title memory. |
 | `VICTORY_STREAM_NOTICE` | on (=0 turns off) | flag |  |  |  | Tells the GPU side which pages a storage read wrote so earlier texture uploads are redone. |
 | `VICTORY_STREAM_PRIORITY` | on (=0 turns off) | flag |  |  |  | Raises a below-normal streaming thread to above-normal priority. |
@@ -928,6 +955,8 @@ translation of shaders.
 | `VICTORY_STRICT_JOINS` | off | flag | yes |  |  | Marks joins read through other joins strictly when lowering, instead of the shortcut. |
 | `VICTORY_SUBMIT_DEPTH` | 64 | number |  |  |  | How many submissions may be in the line when a submit call returns. |
 | `VICTORY_SUBMIT_FRAMES` | 1 | number |  | live |  | How many presents may be in the line when a present returns. |
+| `VICTORY_SWEEP_SLICE` | off | flag |  | live |  | The sweep is made in slices (steps: memory, pool, library, shadow, texture, resource, compaction; a part of each table a call, paced by a bucket of `VICTORY_SWEEP_SLICE_US` microseconds a frame, 1500, at least 100, grown up to four times as a round ages), with flights in the air and no settle; staging buffers go through `retire` (perf/sweep1).
+| `VICTORY_SWEEP_SLICE_US` | 1500 | number |  |  |  | Microseconds of the sweep's work a frame with `VICTORY_SWEEP_SLICE` (not live; at least 100).
 | `VICTORY_SWEEP` | on (=0 turns off) | flag |  |  |  | Once a second lets go of host objects that nothing names any more. |
 | `VICTORY_SWEEP_FORCE_MS` | 1500 | number |  | live |  | Milliseconds after the last sweep that a submission behind flights stops everything to make another (perf/lane6). |
 | `VICTORY_SYNC_STAT` | off | flag |  |  | diag | Counts the title's waits and wakes (`Sleep`, `SwitchToThread`, `WaitFor*`, `SetEvent`, `WaitOnAddress`, the condition variables) and says the rate a second every 5 s (not live: it decides which imports are bound). |
@@ -1002,7 +1031,9 @@ translation of shaders.
 | `VICTORY_VIEW_INLINE` | on (=0 turns off) | flag |  |  |  | Views stay inline in their records rather than each becoming a table entry. |
 | `VICTORY_VIEW_LIMIT` | n/a (host probes the heap limit) | number | yes |  |  | Tool parameter: translates as on a host whose view heap has this null slot. |
 | `VICTORY_VIEW_THREADS` | 4 (6 for the records pool; clamped 1 to 16) | number |  |  |  | Threads that make descriptors and records. |
+| `VICTORY_VRAM_CLAMP_MB` | off | number |  |  |  | A budget of this many MB in every place the layer reads the card's budget, if it is lower than the system's: starves the layer's accounting on purpose (the system is not starved). |
 | `VICTORY_VRAM_HOLD` | off | flag |  |  |  | Keeps the hot allocations in the card's memory: residency priorities on every hot allocation (maximum for render targets and depth, high for the other textures made whole and the card buffers), the trim of heaps with no tile, and the limit of the card's whole use past the budget (`VICTORY_VRAM_OVER_MB`, 400 here). |
+| `VICTORY_VRAM_HOG_MB` | off | number |  |  |  | Holds this many MB of the card's own memory from the first submission, at maximum priority: another application's share, which the system really lacks (starves the card on purpose). |
 | `VICTORY_VRAM_OS` | on (=0 turns off) | flag |  |  |  | Reads the kernel's statistics of this process's video memory (demoted bytes by priority class, allocations in a segment they do not prefer, evictions) and says them in the `vram os` line every 5 s; asks the system for budget change events. |
 | `VICTORY_VRAM_OVER_MB` | off (400 with `VICTORY_VRAM_HOLD`) | number |  |  |  | How far past the system's budget the card's whole use may stand, in MB, before the texture room says no (free room inside blocks and heaps does not count against it). |
 | `VICTORY_WAIT_ADDR` | off | flag |  | live |  | Blocks the title's wait loops on the address they watch (`WaitOnAddress`) after a few passes. |

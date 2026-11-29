@@ -324,6 +324,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     let (bytes, runs) = (moves.iter().map(|m| m.2 as u64).sum::<u64>(), moves.len() as u64);
+    let site = crate::host::waits::at(crate::host::waits::Site::Send);
     STATS[0].fetch_add(bytes, Ordering::Relaxed);
     STATS[1].fetch_add(runs, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
@@ -333,6 +334,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         // submitting thread's own, into memory the card reads and the bus is written through.
         let (cuts, ends) = pieces(moves, MOVE_PIECE);
         let pairs = work.len();
+        crate::host::waits::units(pairs, ends.len(), bytes);
         let begins = |k: usize| if k == 0 { 0 } else { ends[k - 1] };
         crate::land::each_under(pairs + ends.len(), &|i| {
             if i < pairs {
@@ -345,9 +347,11 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         });
     } else {
+        crate::host::waits::units(work.len(), moves.len(), bytes);
         crate::land::each_under(work.len(), &one);
         crate::shadow::copy_all(moves);
     }
+    drop(site);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     // The bus leg on the copy queue, started now: the sync list is recorded
     // while the bytes cross (read once, so that each submission decides
@@ -388,6 +392,7 @@ impl Own {
             last.push(transition(staged.buffer(), source_states, D3D12_RESOURCE_STATE_COMMON));
         }
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+            crate::drvcall::count(crate::drvcall::K::CopyBuffer, copy.runs.len() as u64);
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
@@ -412,6 +417,8 @@ impl Own {
             // (`VICTORY_CARD_SPANS=1`: the copies are over, the scatter and the barriers follow.)
             host.pass_stamp(list, stamps, 5);
             if !first.is_empty() {
+                crate::drvcall::count(crate::drvcall::K::BarrierCall, 1);
+                crate::drvcall::count(crate::drvcall::K::Barrier, first.len() as u64);
                 list.ResourceBarrier(&first);
             }
             if let Some(pass) = pass(host)
@@ -435,6 +442,8 @@ impl Own {
                 }
             }
             if !last.is_empty() {
+                crate::drvcall::count(crate::drvcall::K::BarrierCall, 1);
+                crate::drvcall::count(crate::drvcall::K::Barrier, last.len() as u64);
                 list.ResourceBarrier(&last);
             }
         }

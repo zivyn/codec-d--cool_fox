@@ -29,6 +29,7 @@ mod asked;
 mod changes;
 pub mod defaults;
 mod degrade;
+mod room;
 pub mod lockstat;
 #[cfg(windows)]
 mod claims;
@@ -176,6 +177,8 @@ mod sched;
 mod place;
 #[cfg(windows)]
 mod crit;
+#[cfg(windows)]
+mod drvcall;
 #[cfg(windows)]
 mod readprobe;
 #[cfg(windows)]

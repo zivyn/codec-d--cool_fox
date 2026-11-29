@@ -484,7 +484,7 @@ impl Host {
                 None => ask_spans(runs, lean_steps()),
             };
             if !ranges.is_empty() {
-                aside = askaside::begin(ranges.clone());
+                aside = askaside::begin_since(ranges.clone(), crate::queue::ask_stamp());
                 if aside.is_some() {
                     aside_ranges = ranges;
                 }
@@ -577,7 +577,15 @@ impl Host {
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
-        if !behind {
+        if sweep_slice::on() {
+            // In slices (`VICTORY_SWEEP_SLICE`): a bit of the sweep at each submission, with flights in the air, and no settle;
+            // what is let go of goes through `retire` (see `host/sweep_slice.rs`).
+            if !behind && upcheck::on() {
+                upcheck::at_rest(self);
+            }
+            sweep_slice::step();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -697,7 +705,9 @@ impl Host {
                         crate::watch::ask_more(&own_ranges);
                     }
                 }
-                None => ask_for_submission(&ranges, &mut asking),
+                // (The ticket the submission came into the line with: what a run of the write watch asked ahead after it
+                // holds is not asked again, `VICTORY_ASK_AHEAD`.)
+                None => ask_for_submission_since(&ranges, &mut asking, crate::queue::ask_stamp()),
             }
             #[cfg(feature = "diagnostics")]
             split.part(0);
@@ -750,6 +760,10 @@ impl Host {
         let takes: Option<Vec<Vec<usize>>> = (front_pass && own.is_some()).then(|| own.as_ref().map(|own| own.by_list(runs)).unwrap_or_default());
         // What the lists' preludes ask of the drawing queue when the lists are of the compute type.
         let mut hand: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        // The lists' preludes folded into one list ahead of all of them (`VICTORY_PRELUDE_FOLD`): only for a submission sent
+        // ahead and not routed to the compute queue (read once: the decision is for the whole submission).
+        let mut fold = (late && route.is_none() && crate::ab::live_flag!("VICTORY_PRELUDE_FOLD"))
+            .then(folded::Fold::<D3D12_RESOURCE_BARRIER>::default);
         for (n, list) in runs.iter().enumerate() {
             if staged_number.is_none() {
                 let cursor = if front_pass { pass.as_ref().and_then(|pass| pass.cursor(n)) } else { None };
@@ -761,7 +775,14 @@ impl Host {
                 }
             }
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&mut hand) {
+            let prelude = match fold.as_mut() {
+                Some(fold) => match list.prelude_folding(n, &mut hand, fold) {
+                    folded::Pre::List(prelude) => Some(prelude),
+                    folded::Pre::Folded | folded::Pre::Nothing => None,
+                },
+                None => list.prelude(&mut hand),
+            };
+            if let Some(prelude) = prelude {
                 lists.push(Some(prelude));
                 #[cfg(feature = "diagnostics")]
                 {
@@ -780,6 +801,20 @@ impl Host {
             });
             #[cfg(feature = "diagnostics")]
             labels.push(if spans::laps_wanted() { list.with_pipeline_names(spans::label_of) } else { 0 });
+        }
+        // The moves the folded preludes made ahead, in the one list that goes first.
+        if let Some(fold) = fold.as_ref()
+            && let Some(donor) = fold.donor()
+        {
+            match runs[donor].fold_record(fold.ahead()) {
+                Some(ahead) => {
+                    #[cfg(feature = "diagnostics")]
+                    folded::put_first_lapped(&mut lists, &mut firsts, &mut kinds, &mut labels, Some(ahead), spans::lap::PRELUDE);
+                    #[cfg(not(feature = "diagnostics"))]
+                    folded::put_first(&mut lists, &mut firsts, Some(ahead));
+                }
+                None => fail(format_args!("no host list for the folded state preludes")),
+            }
         }
         if let Some(route) = route.as_mut() {
             route.hand(hand);
@@ -916,7 +951,14 @@ impl Host {
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
         phase.next(crate::crit::p::HEAPS);
-        waits::timed(waits::Wait::Heaps, || drop(heaps_synced));
+        // A submission sent ahead may leave the wait to the card's queue (`VICTORY_HEAP_FENCE`): the records have to be made
+        // before its lists run, not before this thread goes on. The sync submission waits here, as it always did.
+        let heaps_gate = if late && crate::descriptor::fence_on() {
+            heaps_synced.for_the_queue(&self.device)
+        } else {
+            waits::timed(waits::Wait::Heaps, || drop(heaps_synced));
+            None
+        };
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
@@ -995,11 +1037,20 @@ impl Host {
                 sendq::send(Box::new(move || {
                     // SAFETY: closed lists; the fence is ours. (sendq: the sender's own calls, in the order given)
                     let signalled = unsafe {
+                        // (`VICTORY_HEAP_FENCE`: the queue waits for the round of the heaps' records, in the order of the sends.)
+                        if let Some((fence, value)) = &heaps_gate
+                            && let Err(e) = queue.Wait(fence, *value)
+                        {
+                            fail(format_args!("a queue could not be told to wait for the heaps' records ({e})"));
+                        }
                         let mut from = 0;
                         for to in cuts.into_iter().chain([lists.len()]) {
+                            crate::drvcall::count(crate::drvcall::K::ExecuteLists, to.saturating_sub(from) as u64);
+                            let _called = crate::drvcall::time(crate::drvcall::K::Execute);
                             queue.ExecuteCommandLists(&lists[from..to]);
                             from = to;
                         }
+                        let _called = crate::drvcall::time(crate::drvcall::K::Signal);
                         queue.Signal(&fence, value)
                     };
                     let Some(host) = host() else {
@@ -1030,11 +1081,19 @@ impl Host {
                         route.waits(self);
                     }
                     let queue = route.as_ref().map_or(&self.queue, |r| r.queue(self));
+                    if let Some((fence, value)) = &heaps_gate
+                        && let Err(e) = queue.Wait(fence, *value)
+                    {
+                        fail(format_args!("a queue could not be told to wait for the heaps' records ({e})"));
+                    }
                     let mut from = 0;
                     for to in cuts.into_iter().chain([lists.len()]) {
+                        crate::drvcall::count(crate::drvcall::K::ExecuteLists, to.saturating_sub(from) as u64);
+                        let _called = crate::drvcall::time(crate::drvcall::K::Execute);
                         queue.ExecuteCommandLists(&lists[from..to]);
                         from = to;
                     }
+                    let _called = crate::drvcall::time(crate::drvcall::K::Signal);
                     match route.as_mut() {
                         Some(route) => route.signal(self, *submitted),
                         None => self.queue.Signal(&self.fence, *submitted),

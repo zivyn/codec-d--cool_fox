@@ -33,6 +33,7 @@ use std::sync::{Condvar, Mutex, RwLock};
 mod faultstat;
 mod lean;
 mod private;
+pub(crate) mod preask;
 mod stripes;
 
 pub use private::{Frozen, PrivateBacker, freeze_others, set_private_backer, title_memory_private, title_memory_unprivate};
@@ -506,7 +507,20 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if journal().standing_any() {
         return;
     }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_HOLD.with(|h| h.take()) {
+        hook();
+    }
     let _all = Asking::hold_all();
+    // Looked at again with every range held: an asking that stands is made under this same hold (`ask_into`,
+    // `ask_rest`, `ask_standing` set what stands before they let go of it), so what is seen now stays so until this
+    // one is done. The look above, before the wait for the hold, may be older than an asking that was made while this
+    // thread waited; then this asking would put its ranges in the place of the standing one's (`j.ahead`, with `kept`
+    // still set), and `ask_ahead_done` would not take them out: ranges asked once, answered from the journal for
+    // as long as the other asking stands, with no look at what the title wrote since.
+    if journal().standing_any() {
+        return;
+    }
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let gap = ask_gap();
     let mut i = 0;
@@ -675,6 +689,26 @@ fn ask_early(every: std::time::Duration) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test does on this thread between `ask_ahead`'s first look at the standing asking and its wait for the hold,
+    /// where another thread's asking may come in.
+    static BEFORE_HOLD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+/// A test's step for [`BEFORE_HOLD`], once.
+#[cfg(test)]
+pub(crate) fn before_hold(hook: Box<dyn FnOnce()>) {
+    BEFORE_HOLD.with(|h| h.set(Some(hook)));
+}
+
+/// The journal's standing state, for a failing test's message.
+#[cfg(test)]
+pub(crate) fn state_line() -> String {
+    let j = journal();
+    format!("kept {} standing {} ahead {:?} ahead_asked {} asked_so_far {}", j.kept, j.standing.len(), j.ahead, j.ahead_asked, asked_so_far())
+}
+
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
     let mut j = journal_mut();
@@ -710,12 +744,18 @@ pub(crate) fn once() -> bool {
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
 /// [`ask_once_end`].
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
+    ask_once_since(ranges, 0);
+}
+
+/// [`ask_once`] for a submission that came into the line with the ticket `since` ([`preask::stamp`], 0: none): a range
+/// that a run of the thread that asks ahead (`VICTORY_ASK_AHEAD`) held, asked after the ticket, is not asked again.
+pub(crate) fn ask_once_since(ranges: &[(usize, usize)], since: u64) {
     if !once() {
         return;
     }
     ask_once_end();
     if merged() {
-        ask_into(ranges, false);
+        ask_into(ranges, false, since);
         return;
     }
     ask_ahead(ranges);
@@ -745,7 +785,7 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) {
         ask_once(ranges);
         return;
     }
-    ask_into(ranges, true);
+    ask_into(ranges, true, 0);
 }
 
 /// Pages `[first, last)` as a run of `pieces`, asked in one call; by halves if it fails (a run across two
@@ -783,7 +823,7 @@ fn ask_run_each(
 /// call, before the number is taken, is found by the next asking and is newer than any copy that reads under this
 /// number: it is copied again, never skipped. And the whole is under one hold of the ranges
 /// ([`Asking::hold_all`]), so no other thread asks about any of these pages between the calls and the notes.
-fn ask_into(ranges: &[(usize, usize)], more: bool) {
+fn ask_into(ranges: &[(usize, usize)], more: bool, since: u64) {
     let _all = Asking::hold_all();
     let mut held = if more {
         let mut j = journal_mut();
@@ -798,6 +838,11 @@ fn ask_into(ranges: &[(usize, usize)], more: bool) {
         .filter(|&(first, last)| !held.iter().any(|&(a, b)| a <= first && last <= b))
         .collect();
     pieces.sort_unstable();
+    // What a run of the thread that asks ahead holds, asked after the submission came into the line, is held by this
+    // asking too, with no kernel call (`VICTORY_ASK_AHEAD`).
+    let mut seen = Vec::new();
+    let covered = preask::split(&mut pieces, since, &mut seen);
+    let wanted = preask::union_len(&pieces);
     let gap = ask_gap();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut i = 0;
@@ -816,12 +861,18 @@ fn ask_into(ranges: &[(usize, usize)], more: bool) {
         i = k;
     }
     note_hot(&written);
+    preask::count_walk(wanted, asked.iter().map(|&(a, b)| b - a).sum());
+    if preask::on() {
+        seen.extend(asked.iter().copied());
+        preask::remember(&seen);
+    }
     let mut j = journal_mut();
     let now = next_asking();
     j.ahead_asked = now;
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    held.extend(covered);
     held.extend(asked);
     j.kept = !held.is_empty();
     j.ahead = held;
@@ -899,6 +950,11 @@ static STANDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// than its own copy, and copies them again: more, never less, than with one
 /// asking after the other.
 pub(crate) fn ask_standing(ranges: &[(usize, usize)], replace: Option<Standing>) -> Standing {
+    ask_standing_since(ranges, replace, 0)
+}
+
+/// [`ask_standing`] for a submission that came into the line with the ticket `since` ([`ask_once_since`]).
+pub(crate) fn ask_standing_since(ranges: &[(usize, usize)], replace: Option<Standing>, since: u64) -> Standing {
     // One asking at a time holds every range, as `ask_ahead` and `ask_rest`
     // do, so no other thread's asking comes between the two parts.
     let _all = Asking::hold_all();
@@ -908,6 +964,8 @@ pub(crate) fn ask_standing(ranges: &[(usize, usize)], replace: Option<Standing>)
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     let (mut asked, mut found) = (Vec::new(), Vec::new());
+    let mut seen = Vec::new();
+    asked.extend(preask::split(&mut pieces, since, &mut seen));
     if pieces.len() >= 2 {
         pieces.sort_unstable();
         let gap = ask_gap();
@@ -925,6 +983,10 @@ pub(crate) fn ask_standing(ranges: &[(usize, usize)], replace: Option<Standing>)
         }
     }
     note_hot(&found);
+    if preask::on() {
+        seen.extend(asked.iter().copied());
+        preask::remember(&seen);
+    }
     // The first part's pages are noted under a number of their own, the rest
     // under another (as `ask_once`'s two parts).
     if !found.is_empty() {
@@ -1684,6 +1746,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    preask::invalidate(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -2298,9 +2361,11 @@ fn lock_stripe(stripe: usize) -> std::sync::MutexGuard<'static, ()> {
         return g;
     }
     // (`VICTORY_FAULT_SPIN`: a title thread in the fault handler looks for it again for a while first.)
-    if let Some(g) = lean::spin_for(&STRIPE[stripe].0) {
+    if let Some(g) = lean::spin_for(stripe, &STRIPE[stripe].0) {
         return g;
     }
+    // (Known to the threads that let go of stripes for the ones that want them, `VICTORY_GUARD_HANDOFF`, until this one has it.)
+    let _waiting = lean::Waiting::on(stripe);
     #[cfg(feature = "diagnostics")]
     let (holder, began) = (faultstat::holder(stripe), std::time::Instant::now());
     let g = waited(3, || STRIPE[stripe].0.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2396,6 +2461,9 @@ impl Guards {
     fn again(self) -> Guards {
         let (mask, n) = (self.mask, self.n);
         drop(self);
+        // (A mutex is not handed to the thread that waits for it: this one would take it again before that one is awake,
+        // and the waiter, a title thread in the fault handler, would wait for every run of blocks after this one.)
+        lean::hand_off(mask);
         Guards::lock(mask, n, true)
     }
 
@@ -3489,6 +3557,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// ([`views_mapped`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
+    preask::invalidate(at, len);
     quiet_touched(at, len);
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
@@ -4110,6 +4179,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (What the thread that asks ahead asked about there is the old memory's: with no length, all of it is let go.)
+    preask::invalidate(at, len);
     // What is in place there (`crate::inplace`) goes first: it holds the pages, which cannot be freed or guarded
     // while it stands (the lists that hold it let go of it when they have run: `title_memory_unpin_wait`).
     if crate::inplace::any_pinned() {
@@ -4191,6 +4262,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> Guards {
+    preask::invalidate(at, len);
     quiet_touched(at, len);
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
@@ -5368,7 +5440,7 @@ mod tests {
 
     impl LeanFor {
         fn set(around: usize, spin_us: u64, batch: bool) -> LeanFor {
-            lean::LEAN_IN_TEST.set(lean::Lean { around, spin_us, batch });
+            lean::LEAN_IN_TEST.set(lean::Lean { around, spin_us, batch, handoff_us: 0 });
             LeanFor
         }
     }
@@ -6467,11 +6539,24 @@ mod many_askers_tests {
     fn no_write_is_lost_when_faults_open_runs_and_views_are_guarded_in_runs() {
         use super::lean::Lean;
         for (shards, rest) in [(0, 0), (64, 0), (2, 50)] {
-            writes_to_views_are_not_lost_lean::<3, 12, 4>(rest, shards, Lean { around: 8, spin_us: 0, batch: true });
-            writes_to_views_are_not_lost_lean::<1, 12, 4>(rest, shards, Lean { around: 4, spin_us: 40, batch: false });
+            writes_to_views_are_not_lost_lean::<3, 12, 4>(rest, shards, Lean { around: 8, spin_us: 0, batch: true, handoff_us: 0 });
+            writes_to_views_are_not_lost_lean::<1, 12, 4>(rest, shards, Lean { around: 4, spin_us: 40, batch: false, handoff_us: 0 });
         }
-        writes_to_views_are_not_lost_lean::<3, 140, 70>(0, 64, Lean { around: 64, spin_us: 20, batch: true });
-        writes_to_views_are_not_lost_lean::<3, 12, 4>(0, MIXED, Lean { around: 3, spin_us: 5, batch: true });
+        writes_to_views_are_not_lost_lean::<3, 140, 70>(0, 64, Lean { around: 64, spin_us: 20, batch: true, handoff_us: 0 });
+        writes_to_views_are_not_lost_lean::<3, 12, 4>(0, MIXED, Lean { around: 3, spin_us: 5, batch: true, handoff_us: 0 });
+    }
+
+    /// The same with the askers handing the stripes to the threads that wait for them between two runs of blocks
+    /// (`VICTORY_GUARD_HANDOFF`), with the faults spinning for a stripe (which counts them as waiting) or not, in the
+    /// modes of the guards and with blocks that rest: no write is lost.
+    #[test]
+    fn a_helper_that_hands_off_loses_no_write_with_title_threads_faulting() {
+        use super::lean::Lean;
+        for (shards, rest) in [(0, 0), (64, 0), (2, 50)] {
+            writes_to_views_are_not_lost_lean::<3, 12, 4>(rest, shards, Lean { around: 0, spin_us: 0, batch: false, handoff_us: 300 });
+            writes_to_views_are_not_lost_lean::<1, 12, 4>(rest, shards, Lean { around: 4, spin_us: 40, batch: true, handoff_us: 1000 });
+        }
+        writes_to_views_are_not_lost_lean::<3, 12, 4>(0, MIXED, Lean { around: 3, spin_us: 5, batch: false, handoff_us: 200 });
     }
 
     /// The mode of the guards that changes with the round (and goes through the gate).
@@ -6481,7 +6566,7 @@ mod many_askers_tests {
     /// has the switches of `super::lean` on (cpu5: faults opening runs, the spin, the alias batch).
     fn one_case<const VIEWS: usize>(rest: u64, mode: usize, lean_on: bool) {
         let lean = if lean_on {
-            super::lean::Lean { around: 8, spin_us: 40, batch: true }
+            super::lean::Lean { around: 8, spin_us: 40, batch: true, handoff_us: 0 }
         } else {
             super::lean::Lean::OFF
         };
@@ -7172,12 +7257,12 @@ mod ask_pass_tests {
                 }
                 1 => {
                     ask_once_end();
-                    ask_into(&all, false);
+                    ask_into(&all, false, 0);
                 }
                 _ => {
                     let cut = random.below(all.len() + 1);
                     ask_once_end();
-                    ask_into(&all[..cut], false);
+                    ask_into(&all[..cut], false, 0);
                     // The title goes on writing while the rest is not asked yet.
                     memory.write_some(&mut random, 5);
                     ask_more(&all[cut..]);
@@ -7219,9 +7304,9 @@ mod ask_pass_tests {
                 .any(|&(a, b)| a <= start / PAGE && end.div_ceil(PAGE) <= b)
         };
         ask_once_end();
-        ask_into(&[at(0, 4), at(40, 44)], false);
+        ask_into(&[at(0, 4), at(40, 44)], false, 0);
         let first = journal().ahead.clone();
-        ask_into(&[at(0, 2), at(20, 22)], true);
+        ask_into(&[at(0, 2), at(20, 22)], true, 0);
         let both = journal().ahead.clone();
         ask_once_end();
         // (Another test may end the asking in between: then there is nothing to say of it.)

@@ -112,6 +112,9 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// What a refresh of it took lately, in microseconds: a moving mean, 0 until one was timed (the order the
+    /// refreshes of a flush are given to the threads in, `VICTORY_REFRESH_PIECES`).
+    refresh_us: std::sync::atomic::AtomicU32,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -560,6 +563,45 @@ pub(crate) fn let_go_idle() {
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
+}
+
+/// [`let_go_idle`] for the sweep made in slices (`VICTORY_SWEEP_SLICE`), which runs with flights in the air: at most `most`
+/// staging buffers go in a call, and each goes through [`crate::host::retire`] (dropped once every submission that may use
+/// it has finished and the lag of [`crate::host::bury`] has passed) and not at once. Which go is what [`let_go_idle`]
+/// would let go. True when no idle one is left, false when more are (call again).
+pub(crate) fn let_go_idle_slice(most: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    let (gone, more) = {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_mut() else {
+            return true;
+        };
+        if map.is_empty() {
+            return true;
+        }
+        let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
+        let keys: Vec<usize> = map
+            .iter()
+            .filter(|(_, s)| Arc::strong_count(s) == 1 && crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES))
+            .map(|(key, _)| *key)
+            .take(most.saturating_add(1))
+            .collect();
+        let more = keys.len() > most;
+        let gone: Vec<Arc<Staging>> = keys.into_iter().take(most).filter_map(|key| map.remove(&key)).collect();
+        (gone, more)
+    };
+    let bytes: u64 = gone.iter().map(|s| s.bytes).sum();
+    if !gone.is_empty() {
+        LET_GO[0].fetch_add(gone.len() as u64, Relaxed);
+        LET_GO[1].fetch_add(bytes, Relaxed);
+        let went = gone.len();
+        crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+    }
+    for staging in gone {
+        crate::host::retire(staging);
+    }
+    !more
 }
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
@@ -1314,8 +1356,29 @@ impl Staging {
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
         let preparing = &crate::host::PREPARING;
-        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        let us = started.elapsed().as_micros() as u64;
+        preparing[2].fetch_add(us, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        self.note_refresh_cost(us);
+    }
+
+    /// A refresh took `us` microseconds: the moving mean (three parts of what it was, one of this) follows. Not atomic
+    /// as a whole: it only orders work.
+    fn note_refresh_cost(&self, us: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let us = us.min(u64::from(u32::MAX)) as u32;
+        let was = self.refresh_us.load(Relaxed);
+        let now = if was == 0 { us.max(1) } else { ((u64::from(was) * 3 + u64::from(us)) / 4).max(1) as u32 };
+        self.refresh_us.store(now, Relaxed);
+    }
+
+    /// What a refresh of it is expected to take, in microseconds: what the last ones took, or, before one was timed, its
+    /// bytes at about 8 KiB a microsecond.
+    pub(crate) fn refresh_cost(&self) -> u64 {
+        match self.refresh_us.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => (self.read >> 13) as u64 + 1,
+            us => u64::from(us),
+        }
     }
 
     fn movie_plane(&self) -> bool {
@@ -2235,6 +2298,7 @@ fn make_staging(
         waiting: std::sync::atomic::AtomicU64::new(0),
         waiting_cap: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        refresh_us: std::sync::atomic::AtomicU32::new(0),
     });
     Some(s)
 }

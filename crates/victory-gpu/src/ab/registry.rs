@@ -39,6 +39,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_AMBIENT_GAIN", Kind::Float),
     ("VICTORY_AMBIENT_TRUST", Kind::Float),
     ("VICTORY_APU_ASYNC", Kind::Flag),
+    ("VICTORY_ASK_AHEAD", Kind::Flag),
     ("VICTORY_ASK_ASIDE", Kind::OnByDefault),
     ("VICTORY_ASK_CACHE", Kind::Flag),
     ("VICTORY_ASK_EARLY", Kind::Float),
@@ -74,10 +75,12 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_FRONT_HIGH", Kind::Flag),
     ("VICTORY_FUSE_RUNS", Kind::Flag),
     ("VICTORY_GPU_RO_SKIP", Kind::Flag),
+    ("VICTORY_GUARD_HANDOFF", Kind::Count),
     ("VICTORY_GUARD_HOT", Kind::Count),
     ("VICTORY_GUARD_REST", Kind::Flag),
     ("VICTORY_GUARD_SHARDS", Kind::Count),
     ("VICTORY_HEAPS_EARLY", Kind::Flag),
+    ("VICTORY_HEAP_FENCE", Kind::Flag),
     ("VICTORY_HEAP_ROUND", Kind::Count),
     ("VICTORY_HEAP_SYNC_BACKOFF", Kind::Count),
     ("VICTORY_HEAT", Kind::Flag),
@@ -89,12 +92,14 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_JOIN_WIDE_MB", Kind::Count),
     ("VICTORY_KEEP_FAST", Kind::Flag),
     ("VICTORY_KEEP_SHOWN", Kind::Flag),
+    ("VICTORY_KEPT_PARTIAL_FLUSH", Kind::Flag),
     ("VICTORY_KEY_LANES", Kind::OnByDefault),
     ("VICTORY_LAND_AHEAD", Kind::OnByDefault),
     ("VICTORY_LAND_ASIDE", Kind::OnByDefault),
     ("VICTORY_LAND_ECHO", Kind::Flag),
     ("VICTORY_LAND_OWN", Kind::Flag),
     ("VICTORY_LAND_OWN_UNTAKEN", Kind::Flag),
+    ("VICTORY_LAND_PATCH", Kind::Modes(&["1", "2"])),
     ("VICTORY_LAND_TAIL_THREADS", Kind::Count),
     ("VICTORY_LAND_UNWATCH", Kind::Flag),
     ("VICTORY_LANE_ALLOC", Kind::Flag),
@@ -121,7 +126,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_OPEN_ONE_VIEW", Kind::Flag),
     ("VICTORY_OPUS_PITCH", Kind::Flag),
     ("VICTORY_OVERLAY_HOST", Kind::Flag),
-    ("VICTORY_PAGE_REFRESH", Kind::Modes(&["1", "2"])),
+    ("VICTORY_PAGE_REFRESH", Kind::Modes(&["0", "1", "2"])),
     ("VICTORY_PIPELINE_BOOST", Kind::Flag),
     ("VICTORY_PIPELINE_PREPARE", Kind::Flag),
     ("VICTORY_PIPELINE_PRIORITY", Kind::OnByDefault),
@@ -137,6 +142,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_PRECISE_BARRIERS", Kind::Flag),
     ("VICTORY_PRECISE_LOOK", Kind::Flag),
     ("VICTORY_PRECISE_WRITES", Kind::Flag),
+    ("VICTORY_PRELUDE_FOLD", Kind::Flag),
     ("VICTORY_PRESENT_ASIDE", Kind::Flag),
     ("VICTORY_QUICK_FIND", Kind::Flag),
     ("VICTORY_QUIET_COMPARE", Kind::Flag),
@@ -148,6 +154,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_REFRESH_INLINE", Kind::Count),
     ("VICTORY_REFRESH_NARROW", Kind::Count),
     ("VICTORY_REFRESH_NOTES", Kind::Flag),
+    ("VICTORY_REFRESH_PIECES", Kind::Count),
     ("VICTORY_REMAKE_NAMED", Kind::Modes(&["1", "2"])),
     ("VICTORY_REMAP_BATCH", Kind::Flag),
     ("VICTORY_RESIDENT_BATCH", Kind::OnByDefault),
@@ -175,9 +182,14 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_STAGING_HOLD_MS", Kind::Count),
     ("VICTORY_STATE_FILTER", Kind::Modes(&["1", "2"])),
     ("VICTORY_STEPS_MERGE_READS", Kind::Flag),
+    ("VICTORY_STEP_ARENA", Kind::Flag),
+    ("VICTORY_STEP_MERGE", Kind::Flag),
+    ("VICTORY_STEP_PLAN", Kind::Flag),
+    ("VICTORY_STEP_VIEWS", Kind::Flag),
     ("VICTORY_STORE_BESIDE", Kind::Flag),
     ("VICTORY_SUBMIT_FRAMES", Kind::Count),
     ("VICTORY_SWEEP_FORCE_MS", Kind::Count),
+    ("VICTORY_SWEEP_SLICE", Kind::Flag),
     ("VICTORY_TABLE_READY", Kind::Flag),
     ("VICTORY_TAKE_PARTS", Kind::Flag),
     ("VICTORY_TEXTURE_PACE_MS", Kind::Count),
@@ -298,8 +310,9 @@ mod tests {
     /// by text (so that a switch made live and left out of [`LIVE`], or the other way round, fails here and not in a
     /// pilot's run).
     fn names_in_sources() -> BTreeSet<String> {
-        const WAYS: [&str; 8] = [
+        const WAYS: [&str; 9] = [
             "live_flag!(",
+            "live_flag_on!(",
             "live_value!(",
             "toggled!(",
             "asked_for!(",
@@ -379,7 +392,7 @@ mod tests {
     fn a_switch_is_found_by_its_name_and_a_mistyped_one_by_the_nearest() {
         assert_eq!(
             kind_of("VICTORY_PAGE_REFRESH"),
-            Some(Kind::Modes(&["1", "2"]))
+            Some(Kind::Modes(&["0", "1", "2"]))
         );
         assert_eq!(kind_of("VICTORY_ONE_PASS"), Some(Kind::Flag));
         assert_eq!(kind_of("VICTORY_NONE_SUCH"), None);

@@ -25,6 +25,7 @@ use meter::Meter;
 mod batches;
 mod landing;
 mod prepare;
+mod sweep_slice;
 mod card_sync;
 #[cfg(test)]
 mod tests;
@@ -43,11 +44,15 @@ mod spare;
 #[cfg(test)]
 mod by_copy_tests;
 #[cfg(test)]
+mod pieces_tests;
+#[cfg(test)]
 mod refresh_tests;
 #[cfg(test)]
 mod batch;
 #[cfg(test)]
 mod join_tests;
+#[cfg(test)]
+mod ask_ahead_race_tests;
 use self::frame_line::{card_clock_line, late_line};
 #[cfg(feature = "diagnostics")]
 use self::frame_line::{lines_aside, split_line};
@@ -506,6 +511,10 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
         bounded::make_resident(device, &[Some(object)])
     };
     let us = started.elapsed().as_micros() as u64;
+    if us >= crate::room::SLOW_MS * 1000 {
+        // It came back, but the card is in trouble all the same (`crate::room`).
+        crate::room::distress(crate::room::Cause::SlowResident);
+    }
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -599,6 +608,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    // The system's budget notifications and the memory `VICTORY_VRAM_HOG_MB` holds, once (`crate::room`).
+    crate::room::start();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -606,7 +617,8 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    // (A step down of the layer's budget, `crate::room`, asks for the sweep at once.)
+    if (now < last + 1000 && !crate::room::take_sweep_now())
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -621,6 +633,12 @@ fn sweep() {
     phase.next(p::SWEEP_POOL);
     if crate::residency::pressured() {
         trim_spare_chunks();
+    }
+    // The layer's budget gives back what trouble took off it, with the calm; the heaps of tiles are the first the
+    // system moves while it is lowered (`crate::room`).
+    crate::room::tick();
+    if let Some(lowered) = crate::room::take_priority_change() {
+        crate::tiles::set_priority(lowered);
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     phase.next(p::SWEEP_LIBRARY);
@@ -744,6 +762,26 @@ pub(crate) fn retire_batching_here() {
 /// What this thread kept to retire is put in the line (a recording has ended).
 pub(crate) fn retire_flush_here() {
     let _ = RETIRE_BATCH.try_with(|batch| batch.borrow_mut().flush());
+}
+
+/// While it lives, what the calling thread retires is kept and put in the line a batch at a time, as the threads that
+/// translate lists do, and what is left of the batch goes to the line when it ends (`VICTORY_STEP_VIEWS`: the parts
+/// of a pool's work that give thousands of slots another buffer each retire the buffer they showed, one lock of the
+/// line of all threads for each, with six threads at it). A thread that already batches stays so after it.
+pub(crate) struct RetireScope {
+    was: bool,
+}
+
+/// [`RetireScope`] for the calling thread.
+pub(crate) fn retire_scope() -> RetireScope {
+    RetireScope { was: RETIRE_HERE.try_with(|here| here.replace(true)).unwrap_or(true) }
+}
+
+impl Drop for RetireScope {
+    fn drop(&mut self) {
+        retire_flush_here();
+        let _ = RETIRE_HERE.try_with(|here| here.set(self.was));
+    }
 }
 
 /// Whether a thread keeps what it retires and puts it in the line a batch at a time (`VICTORY_RETIRE_BATCH`, on unless
@@ -3175,10 +3213,17 @@ fn ask_spans_each<L: onepass::StepList>(
 /// The write watch asked about `ranges` for a submission, in place of its
 /// earlier asking if it had one ([`ask_tokens`]).
 fn ask_for_submission(ranges: &[(usize, usize)], asking: &mut Option<crate::watch::Standing>) {
+    ask_for_submission_since(ranges, asking, 0);
+}
+
+/// [`ask_for_submission`] for a submission that came into the line with the ticket `since` (0: none): what a run of the
+/// write watch asked ahead after it holds is not asked again (`VICTORY_ASK_AHEAD`). Not after a wait for flights, which
+/// land title memory: that asking is made with no ticket.
+fn ask_for_submission_since(ranges: &[(usize, usize)], asking: &mut Option<crate::watch::Standing>, since: u64) {
     if ask_tokens() && crate::watch::once() {
-        *asking = Some(crate::watch::ask_standing(ranges, asking.take()));
+        *asking = Some(crate::watch::ask_standing_since(ranges, asking.take(), since));
     } else {
-        crate::watch::ask_once(ranges);
+        crate::watch::ask_once_since(ranges, since);
     }
 }
 
@@ -4000,6 +4045,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod onepass;
+mod pieces;
 mod place;
 mod present_aside;
 pub(crate) use place::{copy_ordered, enhanced_barriers};
@@ -4009,6 +4055,7 @@ mod front;
 mod front2;
 mod sendq;
 mod whole;
+mod folded;
 mod plan;
 pub(crate) mod relax;
 mod scratch;
@@ -4514,8 +4561,12 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
-        // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        let closed = {
+            let _close = crate::drvcall::time(crate::drvcall::K::Close);
+            // SAFETY: our list.
+            unsafe { self.list.Close() }
+        };
+        if let Err(e) = closed {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -4577,9 +4628,12 @@ impl HostList {
         }
         // SAFETY: the list is not executing.
         let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+            let alloc = crate::drvcall::time(crate::drvcall::K::AllocReset);
+            self.allocator.Reset().and_then(|()| {
+                drop(alloc);
+                let _reset = crate::drvcall::time(crate::drvcall::K::ListReset);
+                self.list.Reset(&self.allocator, None)
+            })
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -4971,11 +5025,21 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        crate::drvcall::count(crate::drvcall::K::Prelude, 1);
+        crate::drvcall::count(
+            crate::drvcall::K::BarrierCall,
+            u64::from(!to_copy.is_empty()) + u64::from(!barriers.is_empty()),
+        );
+        crate::drvcall::count(crate::drvcall::K::Barrier, (to_copy.len() + barriers.len()) as u64);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
+            let alloc = crate::drvcall::time(crate::drvcall::K::AllocReset);
             allocator.Reset().and_then(|()| {
+                drop(alloc);
+                let reset = crate::drvcall::time(crate::drvcall::K::ListReset);
                 list.Reset(allocator, None)?;
+                drop(reset);
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
@@ -4985,6 +5049,7 @@ impl HostList {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
+                let _close = crate::drvcall::time(crate::drvcall::K::Close);
                 list.Close()
             })
         };
@@ -5802,7 +5867,7 @@ impl HostList {
                         copies += 1;
                     }
                     batch.fill();
-                    batch.title_written();
+                    batch.title_written_at(dst, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -7042,7 +7107,8 @@ impl Host {
     /// pool's pressure, the idle sweep and the rest count against.
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let mut memory = self.video_memory_os()?;
-        memory[0] = crate::streamline::effective_budget(memory[0]);
+        // (Then what `crate::room` takes off while the card is in trouble: nothing while it is not.)
+        memory[0] = crate::room::govern(crate::streamline::effective_budget(memory[0]));
         Some(memory)
     }
 
@@ -7063,6 +7129,10 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        // (`VICTORY_VRAM_CLAMP_MB`: the budget the layer reads is that if it is lower: a starved accounting on
+        // purpose, `crate::room`.)
+        own.Budget = crate::room::clamped(own.Budget);
+        crate::room::used_seen(own.CurrentUsage);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -7106,7 +7176,10 @@ impl Host {
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
-        Some([all(&own), all(&shared)])
+        let mut own = all(&own);
+        own[0] = crate::room::clamped(own[0]);
+        crate::room::used_seen(own[1]);
+        Some([own, all(&shared)])
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
@@ -7192,6 +7265,7 @@ impl Host {
             Err(e) => {
                 // (Said once a second, with how many more there were: a card at its budget refuses them in bursts.)
                 static SAID: crate::degrade::Limited = crate::degrade::Limited::new();
+                crate::room::none_made();
                 if let Some(more) = SAID.take() {
                     tracing::warn!(error = %e, size, more, "no shared buffer");
                 }
@@ -7346,6 +7420,7 @@ impl Host {
             Err(e) => {
                 // (Said once a second, with how many more there were: a card at its budget refuses them in bursts.)
                 static SAID: crate::degrade::Limited = crate::degrade::Limited::new();
+                crate::room::none_made();
                 if let Some(more) = SAID.take() {
                     tracing::warn!(error = %e, size, more, "no unordered-access buffer");
                 }

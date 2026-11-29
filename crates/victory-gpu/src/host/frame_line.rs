@@ -61,6 +61,7 @@ pub(super) fn late_line(frames: f64) {
     whole::frame_line(frames);
     plan::frame_line(frames);
     askaside::line(frames);
+    crate::watch::preask::line(frames);
     askaside::front_line(frames);
     waits::line(frames);
     onepass::line(frames);

@@ -172,6 +172,26 @@ pub(super) struct Batch {
     /// in place of `first`, `rest` and `memo`.
     pub(super) ahead_idx: onepass::Ahead,
     pub(super) pass_used: bool,
+    /// What the flush that is under way is for (the lane's kept waits are told apart by it: [`waits::Site`]).
+    pub(super) why: Why,
+}
+
+/// What a flush of a batch's pending refreshes is for.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) enum Why {
+    /// The end of the steps, a retired batch, any other.
+    #[default]
+    End,
+    /// A title copy that writes `[from, to)` of title memory.
+    Copy(usize, usize),
+    /// A step of ours that writes title memory where is not known (`Step::Run`, `Step::Placed`).
+    Run,
+}
+
+/// Whether a title copy flushes only the pending refreshes that read pages it writes, the others staying pending for the
+/// next flush that needs them (`VICTORY_KEPT_PARTIAL_FLUSH`, live, off): see [`Batch::flush_over`].
+pub(super) fn kept_partial() -> bool {
+    crate::ab::live_flag!("VICTORY_KEPT_PARTIAL_FLUSH")
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -828,9 +848,88 @@ impl Batch {
     /// Before a step that writes title memory: pending refreshes are done
     /// first, and textures are checked again after it.
     pub(super) fn title_written(&mut self) {
+        self.why = Why::Run;
         self.flush();
+        self.why = Why::End;
         self.forget_ahead(None);
         self.textures.clear();
+    }
+
+    /// [`Batch::title_written`] for a title copy of `len` bytes to `dst`. With `VICTORY_KEPT_PARTIAL_FLUSH` only the
+    /// pending refreshes of pages the copy writes are done first ([`Batch::flush_over`]).
+    pub(super) fn title_written_at(&mut self, dst: usize, len: usize) {
+        if kept_partial() {
+            self.flush_over(dst, len);
+        } else {
+            self.why = Why::Copy(dst, dst.saturating_add(len));
+            self.flush();
+            self.why = Why::End;
+        }
+        self.forget_ahead(None);
+        self.textures.clear();
+    }
+
+    /// Does the pending refreshes that read a page of `[dst, dst + len)`, now, and leaves the others pending, in the order
+    /// they were, for a later flush (a copy that overlaps them, a copy of theirs given to shaders (`flush_one`), a step
+    /// that writes title memory where is not known, the end of the steps).
+    ///
+    /// Why that is the same: a refresh reads title memory in its range and writes its own copy; a title copy reads its
+    /// source and writes `[dst, dst + len)` and the journal's note of it. Two such steps that share no page (one 4 KiB page
+    /// is more than the bytes they touch) read and write nothing of each other's, so their order is of no consequence: the
+    /// refresh that is left reads the bytes the copy did not change, which hold what they held. What the copy changed in
+    /// the pages it shares with a refresh is read by that refresh before the copy, as always. The textures (title memory
+    /// they hash is not known by page) are all done first, as ever, and what is ahead is forgotten by the caller.
+    pub(super) fn flush_over(&mut self, dst: usize, len: usize) {
+        let end = dst.saturating_add(len);
+        self.refresh_textures();
+        if self.refreshes.is_empty() {
+            self.index.clear();
+            return;
+        }
+        let key = |shadow: &std::sync::Arc<crate::shadow::Shadow>| std::sync::Arc::as_ptr(shadow) as usize;
+        let narrow = narrow_on();
+        let mut now = Vec::new();
+        let mut later = Vec::new();
+        for entry in std::mem::take(&mut self.refreshes) {
+            // (With narrowing what the copy's steps refer to, which is less than its range from the lowest to the highest.)
+            let over = match self.parts.get(&key(&entry.0)) {
+                Some(parts) if narrow => parts.iter().any(|&(a, b)| waits::pages_overlap(a, b, dst, end)),
+                _ => waits::pages_overlap(entry.1, entry.2, dst, end),
+            };
+            if over {
+                now.push(entry);
+            } else {
+                later.push(entry);
+            }
+        }
+        if waits::lane() {
+            waits::units_for(waits::Site::FlushCopy, 0, later.len(), 0);
+        }
+        if now.is_empty() {
+            // Nothing is read that the copy writes: all of them stay, as they are.
+            self.refreshes = later;
+            return;
+        }
+        let mut parked = ByCopy::default();
+        if narrow {
+            for entry in &later {
+                if let Some(parts) = self.parts.remove(&key(&entry.0)) {
+                    parked.insert(key(&entry.0), parts);
+                }
+            }
+        }
+        self.refreshes = now;
+        self.why = Why::Copy(dst, end);
+        self.flush();
+        self.why = Why::End;
+        // (The flush took everything it was given and the narrowing's parts of those.)
+        debug_assert!(self.refreshes.is_empty());
+        self.refreshes = later;
+        self.index.clear();
+        for (at, entry) in self.refreshes.iter().enumerate() {
+            self.index.insert(key(&entry.0), at);
+        }
+        self.parts = parked;
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -1019,25 +1118,45 @@ impl Batch {
             FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
             Self::lap(&mut lap, crate::copystat::C::FlushAskNs);
         }
+        // In pieces (`VICTORY_REFRESH_PIECES`): the spans of a copy in runs, a long span cut, the costliest first.
+        let piece_cap = pieces::cap();
+        let mut plan = (piece_cap > 0).then(pieces::Plan::take);
+        if let Some(plan) = plan.as_mut() {
+            plan.build(&spans, &due, many, piece_cap);
+        }
         // A job for each copy: its spans one after the other.
-        let mut groups = spans_by_copy(spans.iter().map(|s| std::sync::Arc::as_ptr(&s.0) as usize));
-        if wait_order() {
+        let mut groups = if plan.is_some() { Vec::new() } else { spans_by_copy(spans.iter().map(|s| std::sync::Arc::as_ptr(&s.0) as usize)) };
+        if plan.is_none() && wait_order() {
             let cost: Vec<u64> = spans.iter().map(|(shadow, from, to)| predicted_us(shadow, *from, *to)).collect();
             costliest_first(&mut groups, &cost);
+        }
+        let _site = waits::at(waits::Site::Front);
+        if waits::lane() {
+            let units = plan.as_ref().map_or(groups.len(), |plan| plan.pieces.len() - due.len());
+            waits::units(units, due.len(), spans.iter().map(|s| (s.2 - s.1) as u64).sum());
         }
         // `VICTORY_REFRESH_INLINE`: a flush that is expected to take less than a kept thread takes to wake is done here.
         let limit = crate::refresh1::inline_us();
         let expected_us: u64 = if limit > 0 { spans.iter().map(|(shadow, from, to)| predicted_us(shadow, *from, *to)).sum() } else { 0 };
         let inlined = limit > 0 && due.is_empty() && expected_us <= limit;
-        let (jobs, textures) = (groups.len(), due.len());
+        let (jobs, textures) = (plan.as_ref().map_or(groups.len(), |plan| plan.pieces.len() - due.len()), due.len());
         let pool_began = std::time::Instant::now();
-        if inlined {
+        if let Some(plan) = plan.take() {
+            if inlined {
+                pieces::inline(&spans, many);
+                crate::refresh1::job(pool_began.elapsed().as_nanos() as u64);
+            } else {
+                // (The lane's wait here is counted by `_site`: [`waits::Site::Front`] is a `JoinRefresh`.)
+                pieces::run(&plan, &spans, &due, many);
+            }
+            plan.give();
+        } else if inlined {
             for group in &groups {
                 Self::refresh_group(&spans, group, many);
             }
             crate::refresh1::job(pool_began.elapsed().as_nanos() as u64);
         } else {
-            let _joining = waits::joining(waits::Wait::JoinRefresh);
+            // (The lane's wait here is counted by `_site`: [`waits::Site::Front`] is a `JoinRefresh`.)
             crate::shadow::wide_each(groups.len() + due.len(), move |g| {
                 let job_began = std::time::Instant::now();
                 // The textures first: they are the longer pieces.
@@ -1126,12 +1245,17 @@ impl Batch {
         let before = PREPARING[0].load(Ordering::Relaxed);
         let copies = due.iter().map(|s| std::sync::Arc::as_ptr(&s.0) as usize).collect::<Vec<_>>();
         let cost = wait_order().then(|| due.iter().map(|(shadow, from, to)| predicted_us(shadow, *from, *to)).collect());
+        let site = waits::at(waits::Site::Ahead);
+        if waits::lane() {
+            waits::units(due.len(), 0, due.iter().map(|s| (s.2 - s.1) as u64).sum());
+        }
         wide_each_by_copy_by(copies.into_iter(), cost, move |i| {
             let (shadow, from, to) = &due[i];
             if !shadow.nothing_new(*from, *to - *from) {
                 Self::update(shadow, *from, *to);
             }
         });
+        drop(site);
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -1158,6 +1282,8 @@ impl Batch {
             }
         } else {
             let fills = std::mem::take(&mut self.fills);
+            let _site = waits::at(waits::Site::Fill);
+            waits::units(fills.len().div_ceil(PART), 0, fills.iter().map(|f| f.2 as u64).sum());
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
                 for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
@@ -1181,6 +1307,8 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
         let due = std::mem::take(&mut self.due);
+        let _site = waits::at(waits::Site::Textures);
+        waits::units(due.len(), 0, 0);
         crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -1205,6 +1333,12 @@ impl Batch {
     }
 
     pub(super) fn flush_all(&mut self) {
+        // (The lane's waits at this flush are counted for what it is for.)
+        let _site = waits::at(match self.why {
+            Why::Copy(..) => waits::Site::FlushCopy,
+            Why::Run => waits::Site::FlushRun,
+            Why::End => waits::Site::FlushEnd,
+        });
         // With narrowing each copy's pending refresh is what its steps refer to.
         if narrow_on() && !self.parts.is_empty() {
             let gap = refresh_narrow_gap();
@@ -1248,6 +1382,18 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         Self::lap(&mut lap, crate::copystat::C::FlushPruneNs);
+        // What is left to do, and whether any of it reads a page the title copy that asked for this flush writes (a flush
+        // that no refresh lies over, and waits, is one a refresh of its pages' own would not have waited at).
+        if waits::lane() {
+            let over = match self.why {
+                Why::Copy(from, to) => self.refreshes.iter().filter(|r| waits::pages_overlap(r.1, r.2, from, to)).count(),
+                _ => self.refreshes.len(),
+            };
+            if matches!(self.why, Why::Copy(..)) {
+                waits::classify(self.refreshes.len(), over);
+            }
+            waits::units(self.refreshes.len(), 0, self.refreshes.iter().map(|r| (r.2 - r.1) as u64).sum());
+        }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
         let ahead = self.refreshes.len() > 1;

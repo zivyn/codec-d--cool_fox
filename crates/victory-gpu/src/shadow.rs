@@ -24,16 +24,19 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod cut;
 mod current;
 use current::Current;
 mod overlap;
 mod own;
+pub(crate) mod patch;
 mod promote;
+mod small;
 mod snap;
 pub(crate) mod zero;
 #[cfg(test)]
 mod refresh1_tests;
-pub(crate) use overlap::{OverlapIndex, overlap_index};
+pub(crate) use overlap::{OverlapIndex, overlap_index, overlap_index_if};
 pub(crate) use promote::heat_pass;
 pub(crate) use own::{CLASSES, OwnClass};
 
@@ -164,6 +167,10 @@ pub(crate) struct Shadow {
     /// A pass of the heat thread replaced this copy in the tables: no list recorded from now on binds it. A write declared
     /// to it then is a coherence incident ([`crate::heat::incident`]).
     superseded: std::sync::atomic::AtomicBool,
+    /// With `VICTORY_LAND_PATCH` ([`patch`]): whether a refresh of this copy ever took pages a landing wrote (0: never),
+    /// and the frame (plus one) a refresh was last asked about it.
+    landed_taken: AtomicU64,
+    looked: AtomicU64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -447,6 +454,8 @@ fn card_limits() -> (u64, u64) {
             vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
             card_buffers_max_mb = max_bytes >> 20,
+            card_small_mb = small::limits().most >> 20,
+            card_small_below_kb = small::limits().below >> 10,
             "card buffer limits"
         );
         (min_bytes, max_bytes)
@@ -519,7 +528,19 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    let kept = card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed));
+    // (The bytes the small budget holds are not in the cap's: `VICTORY_CARD_SMALL_MB`, `small.rs`. Off, `small::held()` is
+    // 0 and the room is what it was.)
+    let small_held = small::held();
+    let kept = small::kept_room(
+        card_limits().1,
+        SEEN,
+        CARD_BYTES[0]
+            .load(Ordering::Relaxed)
+            .saturating_sub(small_held),
+        CARD_REFUSED[1].load(Ordering::Relaxed),
+        small_held,
+        small::limits(),
+    );
     // (The big ones' too, until one comes: the small ones used up all of the
     // rest before it did.)
     if big_first() {
@@ -601,6 +622,10 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (buffer, _) = host.shared_buffer(size)?;
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+    // (Counted out of the budget its size says when it is dropped.)
+    if small::budget_of(size, small::limits()) == small::Budget::Small {
+        small::counted(size);
+    }
     Some(buffer)
 }
 
@@ -640,8 +665,12 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
     let hundredths = copy_line(size, card_room_kept_on(), big_first());
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
+    // (And, while the layer's budget is lowered, `crate::room`: nothing new that takes the card past it. The buffer is
+    // served from its copy in the PC's memory, which the card reads over the bus.)
+    let memory = host.video_memory();
+    if let Some([budget, used, ..]) = memory
+        && (used + size > budget / 100 * hundredths
+            || crate::room::denies(memory, size, crate::room::Kind::CardCopy))
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
@@ -668,19 +697,53 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
+    // Small copies count against a budget of their own with `VICTORY_CARD_SMALL_MB` (`small.rs`); off, every copy is of the
+    // cap's and `general_held` is what it was.
+    let limits = small::limits();
+    let budget = small::budget_of(size, limits);
+    let is_small = budget == small::Budget::Small;
     let held = CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    if !within_cap(held, size, most) {
+    let small_held = if is_small {
+        small::counted(size)
+    } else {
+        small::held()
+    };
+    let general_held = if is_small {
+        0
+    } else {
+        held.saturating_sub(small_held)
+    };
+    // (Off, the very check that was here before.)
+    let admitted = if limits.most == 0 {
+        within_cap(held, size, most)
+    } else {
+        small::admit(size, general_held, small_held, most, big_copy(), limits)
+    };
+    if !admitted {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        if is_small {
+            small::left(size);
+        }
         // Said: with no line, a buffer left in the PC's memory by the cap
         // looks like any other (the first 16, then every 64th).
         CARD_LEFT[0].fetch_add(size, Ordering::Relaxed);
         let n = CARD_CAPPED.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 16 || n.is_multiple_of(64) {
+            let (held_mb, most_mb) = if is_small {
+                (small_held >> 20, limits.most >> 20)
+            } else {
+                (held >> 20, most >> 20)
+            };
             tracing::info!(
-                "no card copy for a title buffer of {} KiB: the copies made hold {} MB of at most {} MB; {} buffers turned down by the limit so far, frame {}",
+                "no card copy for a title buffer of {} KiB: the copies made hold {} MB of at most {} MB{}; {} buffers turned down by the limit so far, frame {}",
                 size >> 10,
-                held >> 20,
-                most >> 20,
+                held_mb,
+                most_mb,
+                if is_small {
+                    " (the small buffers' budget, VICTORY_CARD_SMALL_MB)"
+                } else {
+                    ""
+                },
                 n,
                 crate::frame::current()
             );
@@ -690,8 +753,25 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        if is_small {
+            small::left(size);
+        }
     } else if size >= big_copy() {
         CARD_BIG[0].fetch_add(size, Ordering::Relaxed);
+    } else if is_small {
+        // (The first 8, then every 256th.)
+        small::made();
+        let (n, held_now) = small::stats();
+        if n <= 8 || n.is_multiple_of(256) {
+            tracing::info!(
+                "card copy of a small title buffer ({} KiB) under its own budget: {} copies so far, {} MB held of {} MB (VICTORY_CARD_SMALL_MB), frame {}",
+                size >> 10,
+                n,
+                held_now >> 20,
+                limits.most >> 20,
+                crate::frame::current()
+            );
+        }
     }
     buffer
 }
@@ -2162,7 +2242,8 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
-    let _joining = crate::host::waits::joining(crate::host::waits::Wait::JoinSnapshots);
+    let _site = crate::host::waits::at(crate::host::waits::Site::Snapshots);
+    crate::host::waits::units(snaps.len(), 0, snaps.iter().map(|s| s.2 as u64).sum());
     wide(copy_jobs(snaps));
 }
 
@@ -2204,7 +2285,7 @@ pub(crate) fn take_snapshots_aside() {
 /// Waits for the snapshots [`take_snapshots_aside`] gave away, if any: at once if they are done or there are none.
 pub(crate) fn snapshots_wait() {
     let aside = SNAPS_ASIDE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let _joining = crate::host::waits::joining(crate::host::waits::Wait::JoinSnapshots);
+    let _site = crate::host::waits::at(crate::host::waits::Site::Snapshots);
     drop(aside);
 }
 
@@ -3268,6 +3349,9 @@ impl Drop for Shadow {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                if small::budget_of(card.size, small::limits()) == small::Budget::Small {
+                    small::left(card.size);
+                }
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -4329,24 +4413,55 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let_go_idle_part(None, usize::MAX);
+}
+
+/// The keys of `map` after `after` (none: from the first), at most `scan` of them looked at, that `pick` says yes to; and the
+/// last key looked at when `scan` ran out before the end (where the next part goes on from), none at the end.
+fn part_keys<V>(
+    map: &BTreeMap<(u64, u64), V>,
+    after: Option<(u64, u64)>,
+    scan: usize,
+    mut pick: impl FnMut(&V) -> bool,
+) -> (Vec<(u64, u64)>, Option<(u64, u64)>) {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let from = after.map_or(Unbounded, Excluded);
+    let (mut looked, mut last) = (0usize, None);
+    let picked = map
+        .range((from, Unbounded))
+        .take(scan)
+        .inspect(|(key, _)| {
+            looked += 1;
+            last = Some(**key);
+        })
+        .filter(|(_, v)| pick(v))
+        .map(|(key, _)| *key)
+        .collect();
+    (picked, if looked >= scan { last } else { None })
+}
+
+/// [`let_go_idle`] for at most `scan` windows, those after `after` (none: from the first) in the table's order, so that the
+/// write lock of the table is held for a part of it at a time (`VICTORY_SWEEP_SLICE`). Gives the last window looked at if
+/// there may be more after it, none when the end of the table was reached; a call with that window goes on from there. The
+/// windows are the same ones the whole look would let go (a window that becomes idle behind the cursor goes at the next
+/// round).
+pub(crate) fn let_go_idle_part(after: Option<(u64, u64)>, scan: usize) -> Option<(u64, u64)> {
     const IDLE_FRAMES: u64 = 4;
+    let next;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            return None;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        let (idle, last) = part_keys(&*map, after, scan, |s: &Arc<Shadow>| {
+            Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+        });
+        next = last;
         for key in &idle {
             changed(key.0, key.0 + key.1);
         }
@@ -4378,6 +4493,7 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    next
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -4784,6 +4900,8 @@ impl Shadow {
             heat: crate::heat::Cell::new(),
             promoted: false,
             superseded: std::sync::atomic::AtomicBool::new(false),
+            landed_taken: AtomicU64::new(0),
+            looked: AtomicU64::new(0),
         }
     }
 
@@ -5495,6 +5613,8 @@ impl Shadow {
             // (Not on the threads of `wide`: the thread that waits there
             // takes whatever work comes, and a landing's takes the lock.)
             if stale.len() > 2 && under_wide() {
+                let _site = crate::host::waits::at(crate::host::waits::Site::Stale);
+                crate::host::waits::units(stale.len(), 0, 0);
                 crate::land::each_under(stale.len(), &one);
             } else {
                 (0..stale.len()).for_each(one);
@@ -5652,6 +5772,7 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        self.looked.store(crate::frame::current() + 1, Ordering::Relaxed);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5705,6 +5826,7 @@ impl Shadow {
         if self.place.is_some() {
             return true;
         }
+        self.looked.store(crate::frame::current() + 1, Ordering::Relaxed);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -6450,9 +6572,13 @@ impl Shadow {
                 counted.fetch_add(n, Ordering::Relaxed);
             }
         }
+        if cause[1] > 0 {
+            self.learn_landed();
+        }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
-        if crate::watch::light() {
+        // (A piece of a span cut for the threads, `VICTORY_REFRESH_PIECES`, leaves it to the note of its span: `cut`.)
+        if crate::watch::light() && !cut::noted(from, to, now) {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
             ranged[0] = (from, to, now);
@@ -9603,5 +9729,52 @@ mod gpu_readonly_tests {
         // Clean up both halves.
         title_memory_gpu_writable(base, 0x6_0000);
         assert!(!overlaps_gpu_readonly(base as u64, 0x6_0000));
+    }
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+
+    /// The look at the windows in parts of any size, each from where the last stopped, picks the keys the look at the whole
+    /// table picks, each once, and ends with no cursor.
+    #[test]
+    fn a_look_in_parts_picks_what_a_look_at_the_whole_does() {
+        let map: BTreeMap<(u64, u64), bool> = (0..257u64).map(|i| ((i * 4096, 4096 * (1 + i % 3)), i % 5 == 0 || i % 13 == 0)).collect();
+        let (whole, end) = part_keys(&map, None, usize::MAX, |v| *v);
+        assert_eq!(end, None);
+        assert_eq!(whole.len(), map.values().filter(|v| **v).count());
+        for scan in [1usize, 2, 3, 7, 8, 64, 256, 257, 258, 1000] {
+            let (mut got, mut after, mut calls) = (Vec::new(), None, 0);
+            loop {
+                let (picked, next) = part_keys(&map, after, scan, |v| *v);
+                got.extend(picked);
+                calls += 1;
+                match next {
+                    Some(key) => after = Some(key),
+                    None => break,
+                }
+                assert!(calls <= 300, "no end at scan {scan}");
+            }
+            assert_eq!(got, whole, "scan {scan}");
+            // (A table of 257 in parts of 257 ends one call later: the part was full, the next finds the end.)
+            assert_eq!(calls, 257usize.div_ceil(scan) + usize::from(257 % scan == 0), "scan {scan}");
+        }
+        assert_eq!(part_keys(&BTreeMap::<(u64, u64), bool>::new(), None, 8, |v| *v), (Vec::new(), None));
+    }
+
+    /// A window made after the cursor passed is looked at in the same round, one made before it at the next.
+    #[test]
+    fn a_window_made_behind_the_cursor_waits_for_the_next_round() {
+        let mut map: BTreeMap<(u64, u64), bool> = (0..10u64).map(|i| ((i * 100, 100), false)).collect();
+        let (_, next) = part_keys(&map, None, 5, |v| *v);
+        assert_eq!(next, Some((400, 100)));
+        map.insert((50, 10), true);
+        map.insert((950, 10), true);
+        let (picked, next) = part_keys(&map, next, 8, |v| *v);
+        assert_eq!(picked, [(950, 10)]);
+        assert_eq!(next, None);
+        let (picked, _) = part_keys(&map, None, usize::MAX, |v| *v);
+        assert_eq!(picked, [(50, 10), (950, 10)]);
     }
 }

@@ -24,6 +24,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+mod kept;
+pub(crate) use kept::{Site, classify, pages_overlap, units, units_for};
+
 /// What the lane waits for. The idle kinds are last (see [`Wait::idle`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Wait {
@@ -326,6 +329,28 @@ impl Drop for Joining {
 pub(crate) fn joined(ns: u64) {
     if lane() {
         note(JOIN.get(), ns);
+        kept::waited(ns);
+    }
+}
+
+/// The lane is at a join of work it gave to the kept threads from `site` until this is dropped: its joins are counted as
+/// the site's kind and for the site ([`kept`]), and, with `VICTORY_CRIT`, its time is a phase of the lane.
+pub(crate) struct At {
+    kind: Wait,
+    was: kept::Ctx,
+    _phase: Option<crate::crit::Phase>,
+}
+
+pub(crate) fn at(site: Site) -> At {
+    let kind = JOIN.replace(site.kind());
+    let was = kept::enter(site);
+    At { kind, was, _phase: site.phase().map(crate::crit::phase) }
+}
+
+impl Drop for At {
+    fn drop(&mut self) {
+        JOIN.set(self.kind);
+        kept::leave(self.was);
     }
 }
 
@@ -474,6 +499,7 @@ pub(crate) fn report(frames: f64, worked: f64) {
         return;
     }
     let w = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_else(take_window);
+    kept::report(frames);
     struct Row {
         k: usize,
         ns: u64,

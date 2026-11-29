@@ -65,6 +65,7 @@ mod count {
     pub(super) const CANDIDATES: usize = 5;
     pub(super) const FAULT_ALIASED: usize = 6;
     pub(super) const FAULT_PLAIN: usize = 7;
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(super) const ASK_US: usize = 8;
 }
 
@@ -180,6 +181,7 @@ pub(super) fn any(first: usize, last: usize) -> bool {
 }
 
 /// Blocks in private runs now.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn blocks_now() -> usize {
     RUNS.read()
         .unwrap_or_else(|e| e.into_inner())
@@ -388,23 +390,6 @@ pub(super) fn lines(frames: f64) -> Vec<String> {
         twice,
         by,
     )]
-}
-
-/// Only for tests: forget the runs (the memory is the test's own).
-#[cfg(test)]
-pub(super) fn forget_all() {
-    let all: Vec<(usize, usize)> = RUNS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|(&a, &b)| (a, b))
-        .collect();
-    for (a, b) in all {
-        for block in a..b {
-            PRIVATE.remove(block);
-        }
-    }
-    RUNS.write().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 const _: () = assert!(PAGE == BLOCK && KERNEL_PAGE == 4096);

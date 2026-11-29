@@ -493,6 +493,7 @@ pub(super) fn is_private(at: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use victory_gpu::PrivateBacker as _;
 
     fn allocate(n: usize) -> Vec<usize> {
         let (mut pages, mut given) = (vec![0; n], n);

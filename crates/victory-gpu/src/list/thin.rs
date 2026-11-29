@@ -1052,6 +1052,7 @@ pub(crate) fn runs_line(frames: f64) {
     {
         crate::draw::fold::line(frames);
         crate::draw::fuse::line(frames);
+        crate::draw::known::line(frames);
         crate::draw::overlay::line(frames);
         crate::draw::sparse::line(frames);
     }

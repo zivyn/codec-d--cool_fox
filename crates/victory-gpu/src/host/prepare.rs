@@ -1221,6 +1221,9 @@ impl Host {
             if timing() {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                if super::cmdtrace::on() {
+                    super::cmdtrace::list(crate::queue::presented(), this_submission, i, runs[i].queue_kind(), &runs[i].ordered(frequency));
+                }
                 let slow = runs[i].slowest(frequency, usize::MAX);
                 // (The list's commands added up, by the pipelines it binds: to put beside the laps of an untimed run.)
                 spans::timed_list(runs[i].with_pipeline_names(spans::label_of), slow.iter().map(|(ms, _)| *ms).sum());

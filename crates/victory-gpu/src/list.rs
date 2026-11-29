@@ -957,6 +957,8 @@ const UAV_BARRIER: Barrier = Barrier {
 #[cfg(windows)]
 pub(crate) fn emit_uav_wait(list: &crate::host::HostList) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| "wait held title wait".to_owned());
     // SAFETY: the same layout; no resource named.
     let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
     // SAFETY: an open list.
@@ -1001,6 +1003,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             crate::barrier::EMITTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::barrier::EMITTED[1].fetch_add(host.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("barrier title legacy, {} host barriers", host.len()));
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
@@ -1981,6 +1985,8 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
             crate::barrier::EMITTED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| "wait title pipeline sync".to_owned());
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
@@ -2623,6 +2629,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             true
         };
         if wait {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| "wait title barrier group".to_owned());
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.

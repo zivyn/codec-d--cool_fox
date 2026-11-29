@@ -139,6 +139,8 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_RAM_GOVERN", Kind::Flag),
     ("VICTORY_RANGE_VALID", Kind::Flag),
     ("VICTORY_READY_ONCE", Kind::Flag),
+    ("VICTORY_REFRESH_FASTGATE", Kind::Flag),
+    ("VICTORY_REFRESH_INLINE", Kind::Count),
     ("VICTORY_REFRESH_NARROW", Kind::Count),
     ("VICTORY_REFRESH_NOTES", Kind::Flag),
     ("VICTORY_REMAKE_NAMED", Kind::Modes(&["1", "2"])),

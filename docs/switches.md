@@ -270,6 +270,8 @@ switch is read.
 | `VICTORY_QUIET_COPIES` | on (=0 turns off) | no | Keep working buffers of upscalers from being copied whole at every refresh. |
 | `VICTORY_RANGE_VALID` | off | yes | Validate copies by the log of changes instead of counts. |
 | `VICTORY_READY_ONCE` | on (=0 turns off) | no | Skip entries already found ready instead of going through all of them at every draw. |
+| `VICTORY_REFRESH_FASTGATE` | off | yes | (perf/refresh1) With `VICTORY_PAGE_REFRESH=2`: a copy that holds no page in its ledger, was taken whole once and has no range declared to shaders is told to need no look from its own atomics and one look at the coverage, without the locks of the copy. |
+| `VICTORY_REFRESH_INLINE` | off | yes | (perf/refresh1) A flush of a submission's refreshes that is expected to take at most that many microseconds (`=1`: 150), with no texture due, is done by the submitting thread alone instead of waking the kept threads. |
 | `VICTORY_REFRESH_NARROW` | off | yes | Splits each copy's refreshes into narrow spans separated by gaps (1 = 64 KiB, else that many KiB). |
 | `VICTORY_REFRESH_NOTES` | on (=0 turns off) | no | Skips re-looking at ranges whose write stamps stand and whose bits are set. |
 | `VICTORY_REMAKE_NAMED` | off (0) | yes | A table made afresh for a program that reads it by the descriptors it names alone (no computed index, no overlay) makes only those (1: the tables that reach past the host's slots; 2: all); the key says which were named. |
@@ -818,6 +820,8 @@ translation of shaders.
 | `VICTORY_REFRESH_CHECK` | off | flag |  |  |  | Checks after each refresh that title memory pages match the card copy, reporting differences. |
 | `VICTORY_REFRESH_FRONT` | on (effectively, via VICTORY_JOIN_PARTS default 8; needs >=4 CPUs) | flag |  |  |  | Refreshes everything a submission needs in one go on several threads before its steps. |
 | `VICTORY_REFRESH_LPT` | off | flag |  |  |  | Orders refresh work longest-piece-first so the last piece of work to finish waits less. |
+| `VICTORY_REFRESH_FASTGATE` | off | flag |  | live |  | (perf/refresh1) With `VICTORY_PAGE_REFRESH=2`: a copy that holds no page in its ledger, was taken whole once and has no range declared to shaders is told to need no look from its own atomics and one look at the coverage. |
+| `VICTORY_REFRESH_INLINE` | off | number |  | live |  | (perf/refresh1) A flush of a submission's refreshes expected to take at most that many microseconds (`=1`: 150), with no texture due, is done by the submitting thread alone instead of waking the kept threads. |
 | `VICTORY_REFRESH_NARROW` | off | number |  | live |  | Splits each copy's refreshes into narrow spans separated by gaps (1 = 64 KiB, else that many KiB). |
 | `VICTORY_REFRESH_NOTES` | on (=0 turns off) | flag |  | live |  | Skips re-looking at ranges whose write stamps stand and whose bits are set. |
 | `VICTORY_REFRESH_SIZING` | off | flag |  |  |  | Sizes each refresh to the span the touches of a flush refer to instead of by address. |

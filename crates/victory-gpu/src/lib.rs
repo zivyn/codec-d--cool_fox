@@ -118,6 +118,8 @@ mod bvhres;
 #[cfg(windows)]
 mod pagedrive;
 #[cfg(windows)]
+mod refresh1;
+#[cfg(windows)]
 mod placedcache;
 #[cfg(windows)]
 mod propcount;

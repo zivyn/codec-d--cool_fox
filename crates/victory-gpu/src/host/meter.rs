@@ -283,6 +283,7 @@ impl Lines {
         crate::echo::line(frames);
         crate::shadow::back_line(frames);
         crate::pagedrive::line(frames);
+        crate::refresh1::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         #[cfg(feature = "diagnostics")]

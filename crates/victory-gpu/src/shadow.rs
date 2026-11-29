@@ -31,6 +31,8 @@ mod own;
 mod promote;
 mod snap;
 pub(crate) mod zero;
+#[cfg(test)]
+mod refresh1_tests;
 pub(crate) use overlap::{OverlapIndex, overlap_index};
 pub(crate) use promote::heat_pass;
 pub(crate) use own::{CLASSES, OwnClass};
@@ -59,6 +61,12 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// The latest asking after which a refresh took the whole copy (0: none has), set after `ranged` is: a range of the
+    /// copy that is not in `ranged`'s lock's reach is known to have been taken whole when this is not 0 (perf/refresh1,
+    /// `VICTORY_REFRESH_FASTGATE`). Only grows.
+    whole: AtomicU64,
+    /// How many ranges `pending` holds, kept by whoever changes it under its lock (read without the lock).
+    pending_n: std::sync::atomic::AtomicUsize,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges a look found nothing new in, and still holds
@@ -3546,7 +3554,7 @@ mod narrow_tests {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
     /// The tests ask ahead, which is the process's one.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Refreshing two spans apart, not the range between, loses no write: the
     /// title's write outside them is told by the next refresh that refers to
@@ -4743,6 +4751,8 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            whole: AtomicU64::new(0),
+            pending_n: std::sync::atomic::AtomicUsize::new(0),
             watched: AtomicU8::new(0),
             settled: Settled::default(),
             quiet: Mutex::default(),
@@ -4900,6 +4910,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.pending_n.store(pending.len(), Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -4924,6 +4935,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.pending_n.store(pending.len(), Ordering::Release);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = before.get_or_insert_with(|| pooled(total));
@@ -5222,6 +5234,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.pending_n.store(pending.len(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -5758,6 +5771,11 @@ impl Shadow {
         if from >= to || self.place.is_some() {
             return false;
         }
+        // The commonest answer of the driven mode from the copy's own atomics (`VICTORY_REFRESH_FASTGATE`).
+        if crate::refresh1::fast_gate_on() && crate::pagedrive::mode() == 2 && self.fast_gate(from, to) {
+            crate::pagedrive::gate_hit();
+            return true;
+        }
         let held = settled_on()
             && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
             && self.settled.holds(from, to, self.settled.epoch(), |tick| crate::watch::untouched_since(from, to, tick));
@@ -5806,6 +5824,27 @@ impl Shadow {
                 gate
             }
         }
+    }
+
+    /// [`Shadow::page_gate`] for the copy that holds no page at all in its ledger, was taken whole once, and has no range
+    /// declared to shaders, which is what most of the thousands of copies a frame looks at are: the copy's own atomics and
+    /// the one look at the coverage, none of the locks of the copy (`ranged`, `pending`, the ledger's). Whenever it says
+    /// yes `page_gate` says yes: the ledger holding nothing means no page of the range is noted after any asking, `whole`
+    /// not 0 means a range that holds this one was taken whole (`ranged` is not 0), and no declared range means no flight
+    /// touches it. The coverage is read first, the notes queued drained after it and the ledger last, as in
+    /// [`Shadow::gate_by_ledger`].
+    fn fast_gate(&self, from: usize, to: usize) -> bool {
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+            || self.whole.load(Ordering::Acquire) == 0
+            || self.pending_n.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        if !crate::watch::covered(from, to) {
+            return false;
+        }
+        crate::pagedrive::drain();
+        self.ledger.len() == 0
     }
 
     /// Whether `[from, to)` (inside the copy) needs no look at all, from the copy's ledger alone: the memory is watched,
@@ -6395,6 +6434,9 @@ impl Shadow {
             ranged[0] = (from, to, now);
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
+            }
+            if from <= start && to >= end {
+                self.whole.fetch_max(now, Ordering::Release);
             }
         }
         bytes

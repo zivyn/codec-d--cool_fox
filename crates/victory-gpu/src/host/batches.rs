@@ -981,6 +981,7 @@ impl Batch {
         // many: then beside the others.
         const FEW: usize = 256;
         let mut spans = spans;
+        let spans_in = spans.len();
         #[cfg(feature = "diagnostics")]
         let mut lap = std::time::Instant::now();
         if spans.len() > FEW && !pruned {
@@ -1002,6 +1003,8 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         Self::lap(&mut lap, crate::copystat::C::FlushPruneNs);
+        let prune_ns = started.elapsed().as_nanos() as u64;
+        let spans_left = spans.len();
         REFRESH_SIZE[2].fetch_add(spans.len() as u64, Ordering::Relaxed);
         if refresh_lpt() {
             longest_first(&mut spans);
@@ -1022,22 +1025,38 @@ impl Batch {
             let cost: Vec<u64> = spans.iter().map(|(shadow, from, to)| predicted_us(shadow, *from, *to)).collect();
             costliest_first(&mut groups, &cost);
         }
-        let _joining = waits::joining(waits::Wait::JoinRefresh);
-        crate::shadow::wide_each(groups.len() + due.len(), move |g| {
-            // The textures first: they are the longer pieces.
-            let Some(g) = g.checked_sub(due.len()) else {
-                due[g].refresh();
-                return;
-            };
-            for &i in &groups[g] {
-                let (shadow, from, to) = &spans[i];
-                if many && shadow.nothing_new(*from, *to - *from) {
-                    #[cfg(feature = "diagnostics")]
-                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                Self::update(shadow, *from, *to);
+        // `VICTORY_REFRESH_INLINE`: a flush that is expected to take less than a kept thread takes to wake is done here.
+        let limit = crate::refresh1::inline_us();
+        let expected_us: u64 = if limit > 0 { spans.iter().map(|(shadow, from, to)| predicted_us(shadow, *from, *to)).sum() } else { 0 };
+        let inlined = limit > 0 && due.is_empty() && expected_us <= limit;
+        let (jobs, textures) = (groups.len(), due.len());
+        let pool_began = std::time::Instant::now();
+        if inlined {
+            for group in &groups {
+                Self::refresh_group(&spans, group, many);
             }
+            crate::refresh1::job(pool_began.elapsed().as_nanos() as u64);
+        } else {
+            let _joining = waits::joining(waits::Wait::JoinRefresh);
+            crate::shadow::wide_each(groups.len() + due.len(), move |g| {
+                let job_began = std::time::Instant::now();
+                // The textures first: they are the longer pieces.
+                match g.checked_sub(due.len()) {
+                    None => due[g].refresh(),
+                    Some(g) => Self::refresh_group(&spans, &groups[g], many),
+                }
+                crate::refresh1::job(job_began.elapsed().as_nanos() as u64);
+            });
+        }
+        crate::refresh1::flushed(&crate::refresh1::Flush {
+            spans: spans_in,
+            left: spans_left,
+            jobs,
+            textures,
+            inlined,
+            predicted_us: expected_us,
+            prune_ns,
+            pool_ns: pool_began.elapsed().as_nanos() as u64,
         });
         #[cfg(feature = "diagnostics")]
         Self::lap(&mut lap, crate::copystat::C::FlushEachNs);
@@ -1056,6 +1075,20 @@ impl Batch {
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// The spans of one copy (`group`: their numbers in `spans`), one after the other: those that a look finds nothing new in
+    /// are left (`many`: the caller did not look at them all), the others brought up to date.
+    fn refresh_group(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)], group: &[usize], many: bool) {
+        for &i in group {
+            let (shadow, from, to) = &spans[i];
+            if many && shadow.nothing_new(*from, *to - *from) {
+                #[cfg(feature = "diagnostics")]
+                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            Self::update(shadow, *from, *to);
+        }
     }
 
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills

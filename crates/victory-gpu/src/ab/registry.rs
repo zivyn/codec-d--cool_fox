@@ -116,6 +116,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_LEAN_CARD", Kind::OnByDefault),
     ("VICTORY_LEAN_STEPS", Kind::OnByDefault),
     ("VICTORY_LEVELS_RETRY", Kind::OnByDefault),
+    ("VICTORY_LIST_ACTIVE", Kind::Count),
     ("VICTORY_LIST_NICE", Kind::Count),
     ("VICTORY_LIST_TRIM", Kind::Flag),
     ("VICTORY_LIST_URGENT", Kind::Flag),

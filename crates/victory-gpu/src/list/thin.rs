@@ -29,10 +29,11 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::replay;
+mod active;
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
@@ -155,8 +156,17 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
+            let in_flight = {
+                let mut ready = held(&READY);
+                ready.push_back(recording.clone());
+                ready.len() + TRANSLATING.load(Relaxed)
+            };
             WORK.notify_one();
+            // (Spares sleep only when `VICTORY_LIST_ACTIVE` named a number below the threads: no load otherwise.)
+            let asleep = SPARE_ASLEEP.load(Relaxed);
+            if asleep > 0 && active::wake_spare(asleep, in_flight, active_cap(), TRANSLATORS.load(Relaxed)) {
+                SPARE.notify_one();
+            }
         }
     }
 
@@ -230,6 +240,18 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+/// Where the spare translators sleep (`VICTORY_LIST_ACTIVE`, see [`active`]), how many are asleep there, how many
+/// threads there are, and how many are translating a recording now.
+static SPARE: Condvar = Condvar::new();
+static SPARE_ASLEEP: AtomicUsize = AtomicUsize::new(0);
+static TRANSLATORS: AtomicUsize = AtomicUsize::new(0);
+static TRANSLATING: AtomicUsize = AtomicUsize::new(0);
+
+/// The threads that take work at once: `VICTORY_LIST_ACTIVE` of the translators (0 or unset: all). Live in the A/B.
+fn active_cap() -> usize {
+    let asked = crate::ab::live_value!("VICTORY_LIST_ACTIVE", usize, active::active_of);
+    active::cap(asked, TRANSLATORS.load(Relaxed))
+}
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
@@ -433,6 +455,7 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    TRANSLATORS.store(threads, Relaxed);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
@@ -443,16 +466,34 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
-                            Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                        // (Read at each look: the A/B may change it between two recordings.)
+                        let cap = active_cap();
+                        let spare = active::is_spare(i, cap);
+                        let takes = !spare || active::spare_takes(ready.len() + TRANSLATING.load(Relaxed), cap);
+                        if takes && let Some(r) = ready.pop_front() {
+                            TRANSLATING.fetch_add(1, Relaxed);
+                            break r;
                         }
+                        ready = if spare {
+                            // (A wake meant for an active thread may have reached this one when the switch flipped:
+                            // the recording it did not take is for the others.)
+                            if !ready.is_empty() {
+                                WORK.notify_one();
+                            }
+                            SPARE_ASLEEP.fetch_add(1, Relaxed);
+                            let ready = SPARE.wait(ready).unwrap_or_else(|e| e.into_inner());
+                            SPARE_ASLEEP.fetch_sub(1, Relaxed);
+                            ready
+                        } else {
+                            WORK.wait(ready).unwrap_or_else(|e| e.into_inner())
+                        };
                     }
                 };
                 crate::sched::list_sync();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
+                TRANSLATING.fetch_sub(1, Relaxed);
                 crate::host::retire_flush_here();
             }
         };

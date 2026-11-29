@@ -504,9 +504,10 @@ pub(crate) fn line() {
     let spent = (process.0.saturating_sub(was_process.0) as f64 / 1e4, process.1.saturating_sub(was_process.1) as f64 / 1e4);
     let logical = std::thread::available_parallelism().map_or(0, |n| n.get());
     tracing::info!("{}", text(&by, spent, frames, wall, logical));
-    if let Some(switched) = switched {
-        tracing::info!("{}", switch_text(&switched, frames, wall));
+    if let Some(switched) = &switched {
+        tracing::info!("{}", switch_text(switched, frames, wall));
     }
+    tracing::info!("{}", super::rank::text(&by, switched.as_ref(), frames, wall));
     tracing::info!(
         "CPU census, the busiest threads (thread, name, cores over the interval; the census itself took {took:.2} ms for {} threads): {}",
         rows.len(),

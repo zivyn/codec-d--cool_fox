@@ -90,13 +90,13 @@ fn random_ops(rng: &mut Rng) -> Vec<Op> {
     (0..1 + rng.below(5))
         .map(|_| {
             let pick = |rng: &mut Rng| rng.below(CELLS as u64) as usize;
-            match rng.below(5) {
-                0 => Op::Copy {
+            match rng.below(7) {
+                0 | 1 => Op::Copy {
                     dst: pick(rng),
                     src: pick(rng),
                 },
-                1 => Op::Refresh { at: pick(rng) },
-                2 => Op::Fill { src: pick(rng) },
+                2 | 3 => Op::Refresh { at: pick(rng) },
+                4 | 5 => Op::Fill { src: pick(rng) },
                 // (A few cells: entries that declare the same range are common, which is what the order is for.)
                 _ => Op::Declare { at: rng.below(6) as usize },
             }
@@ -893,6 +893,7 @@ fn the_lane_says_once_when_it_waits_longer_than_the_limit_for_an_entry_of_the_wi
         done: None,
         dirty: true,
         confirmed: false,
+        staged: false,
     };
     let text = describe_wait(std::time::Duration::from_millis(250), &slot);
     for part in ["250 ms", "entry 7", "2 lists", "Running", "Some(33)", "title wrote into it since: true"] {

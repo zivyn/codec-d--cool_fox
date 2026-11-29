@@ -502,7 +502,9 @@ pub(super) fn make_now(start: usize, n: usize) -> bool {
             return true;
         }
         drop(physical);
-        if WHY.load(Ordering::Relaxed) != 1 {
+        // (1: a DirectStorage write under way; 0 and 4: another test's making reset or set it, or no thread could be stopped
+        // this time: both are tried again.)
+        if !matches!(WHY.load(Ordering::Relaxed), 0 | 1 | 4) {
             panic!(
                 "a run could not be made: why {}",
                 WHY.load(Ordering::Relaxed)

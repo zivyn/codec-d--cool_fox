@@ -427,24 +427,38 @@ pub fn freeze_others() -> Option<Frozen> {
     // SAFETY: plain queries of this process.
     let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
     let mut ids: Vec<u32> = Vec::new();
-    // Twice: a thread made while the first was read is in the second.
+    // Twice: a thread made while the first was read is in the second. (A snapshot of threads fails now and then, with
+    // ERROR_BAD_LENGTH, when the threads change while it is made: it is made again.)
     for _ in 0..2 {
-        // SAFETY: a snapshot of the system's threads, closed below; the entry is plain data with its size set.
-        unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot == INVALID_HANDLE_VALUE {
+        let mut tries = 0;
+        loop {
+            // SAFETY: a snapshot of the system's threads, closed below; the entry is plain data with its size set.
+            let done = unsafe {
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if snapshot == INVALID_HANDLE_VALUE {
+                    false
+                } else {
+                    let mut entry: THREADENTRY32 = std::mem::zeroed();
+                    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+                    let mut more = Thread32First(snapshot, &mut entry) != 0;
+                    while more {
+                        if entry.th32OwnerProcessID == pid && entry.th32ThreadID != me {
+                            ids.push(entry.th32ThreadID);
+                        }
+                        more = Thread32Next(snapshot, &mut entry) != 0;
+                    }
+                    CloseHandle(snapshot);
+                    true
+                }
+            };
+            if done {
+                break;
+            }
+            tries += 1;
+            if tries >= 20 {
                 return None;
             }
-            let mut entry: THREADENTRY32 = std::mem::zeroed();
-            entry.dwSize = size_of::<THREADENTRY32>() as u32;
-            let mut more = Thread32First(snapshot, &mut entry) != 0;
-            while more {
-                if entry.th32OwnerProcessID == pid && entry.th32ThreadID != me {
-                    ids.push(entry.th32ThreadID);
-                }
-                more = Thread32Next(snapshot, &mut entry) != 0;
-            }
-            CloseHandle(snapshot);
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
     ids.sort_unstable();

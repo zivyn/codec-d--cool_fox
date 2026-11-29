@@ -1269,6 +1269,36 @@ fn census() -> [(u64, u64, u64); 3] {
     out
 }
 
+/// Live, for the census (VRAM3: how many textures show a mip the title did not choose because the card had no
+/// room): the textures made level by level that are alive, those with a held level that has no tiles ("short":
+/// the cap they were given under was lower than the level), those whose views start above level 0 (a lower mip
+/// shows: the tail), those with no level shown yet, and the bytes the short ones lack (all their tiles less the
+/// ones given). Nothing is counted twice a pass; unlike the cumulative "uploads held levels back" counters it falls
+/// when room comes back.
+pub(crate) fn tail_now() -> [u64; 5] {
+    let all: Vec<_> = {
+        let track = TRACK.lock().unwrap_or_else(|e| e.into_inner());
+        track.values().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let mut out = [0u64; 5];
+    for texture in all {
+        let Some(tiled) = texture.tiled.as_ref() else {
+            continue;
+        };
+        out[0] += 1;
+        if tiled.short.load(Ordering::Relaxed) != 0 {
+            out[1] += 1;
+            out[4] += tiled.full.saturating_sub(tiled.given_bytes());
+        }
+        match tiled.first_shown() {
+            Some(0) => {}
+            Some(_) => out[2] += 1,
+            None => out[3] += 1,
+        }
+    }
+    out
+}
+
 /// What one tiled texture stands at (diagnostics, [`levels_report`]): the
 /// first level a view may show, the levels the title holds, the levels that
 /// have tiles, the cap plus one under which a held level was left without

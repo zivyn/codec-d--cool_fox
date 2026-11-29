@@ -2791,6 +2791,93 @@ pub(crate) fn alive_kinds() -> [(u64, u64); 4] {
     std::array::from_fn(|i| (ALIVE_KINDS[2 * i].load(Relaxed), ALIVE_KINDS[2 * i + 1].load(Relaxed)))
 }
 
+/// What [`target_overlay_census`] found (VRAM3).
+#[cfg(windows)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TargetOverlay {
+    /// Host copies of render targets, depth and unordered access textures that have memory of their own, and their bytes.
+    pub(crate) count: u64,
+    pub(crate) bytes: u64,
+    /// Of them, those whose title memory overlaps another one's, and their bytes.
+    pub(crate) overlapping: u64,
+    pub(crate) overlap_bytes: u64,
+    /// What one allocation for each cluster of overlapping ones (the biggest of it) would give back.
+    pub(crate) shareable_bytes: u64,
+    /// Not asked for by anything for 10, 30 and 60 seconds: how many and their bytes.
+    pub(crate) idle: [(u64, u64); 3],
+}
+
+/// Groups the extents `(start, end, bytes)` into clusters of overlapping ones (an overlap under `slack` bytes does not
+/// count: host sizes are rounded up) and gives the count and bytes of those in a cluster of two or more, and what
+/// the clusters would give back if each shared the allocation of its biggest member.
+#[cfg(any(windows, test))]
+fn overlap_clusters(rows: &mut [(u64, u64, u64)], slack: u64) -> (u64, u64, u64) {
+    rows.sort_unstable();
+    let mut out = (0u64, 0u64, 0u64);
+    let mut add = |count: u64, sum: u64, biggest: u64| {
+        if count >= 2 {
+            out.0 += count;
+            out.1 += sum;
+            out.2 += sum - biggest;
+        }
+    };
+    let (mut count, mut sum, mut biggest, mut end) = (0u64, 0u64, 0u64, 0u64);
+    for &(start, to, size) in rows.iter() {
+        if count > 0 && start + slack < end {
+            count += 1;
+            sum += size;
+            biggest = biggest.max(size);
+            end = end.max(to);
+        } else {
+            add(count, sum, biggest);
+            (count, sum, biggest, end) = (1, size, size, to);
+        }
+    }
+    add(count, sum, biggest);
+    out
+}
+
+/// Diagnostics for the census (`VICTORY_VRAM_TARGETS=1`; walks every title texture, a few milliseconds): the host copies
+/// of targets, depth and unordered access textures, how many of them lie where another one's title memory does (the
+/// title overlays such textures on the console, in time; we give each its own committed memory) and how long they have
+/// gone unused (a target of a scene left behind keeps its memory: only the textures the title fills are let go idle).
+#[cfg(windows)]
+pub(crate) fn target_overlay_census() -> TargetOverlay {
+    use std::sync::atomic::Ordering::Relaxed;
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    let mut out = TargetOverlay::default();
+    let mut rows: Vec<(u64, u64, u64)> = Vec::new();
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: a texture leaves the table before it is freed, under the lock held here (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        if r.desc.dimension == BUFFER || r.desc.flags & TARGET_DEPTH_UNORDERED == 0 {
+            continue;
+        }
+        let bytes = match r.host.made.try_lock() {
+            Ok(made) => made.as_ref().map_or(0, |(host, _)| host.bytes),
+            Err(_) => 0,
+        };
+        if bytes == 0 {
+            continue;
+        }
+        out.count += 1;
+        out.bytes += bytes;
+        let start = r.data() as u64;
+        rows.push((start, start + bytes, bytes));
+        let used = r.host.used.load(Relaxed);
+        for (i, ms) in [10_000u64, 30_000, 60_000].into_iter().enumerate() {
+            if used != 0 && crate::host::long_ago(used, ms, 0) {
+                out.idle[i].0 += 1;
+                out.idle[i].1 += bytes;
+            }
+        }
+    }
+    drop(all);
+    (out.overlapping, out.overlap_bytes, out.shareable_bytes) = overlap_clusters(&mut rows, 64 << 10);
+    out
+}
+
 /// Which of [`ALIVE_KINDS`] a texture with these host flags is.
 #[cfg(any(windows, test))]
 fn kind_of(flags: u32) -> usize {
@@ -3997,6 +4084,28 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Targets whose title memory overlaps are clustered; one allocation for a cluster is the biggest member's.
+    #[test]
+    fn overlapping_targets_form_clusters_whose_sharing_gives_back_all_but_the_biggest() {
+        const MB: u64 = 1 << 20;
+        // Three overlay one range (8 MB, 4 MB at its start, 2 MB inside), one lies alone, two touch only by a rounded size.
+        let mut rows = vec![
+            (100 * MB, 108 * MB, 8 * MB),
+            (100 * MB, 104 * MB, 4 * MB),
+            (105 * MB, 107 * MB, 2 * MB),
+            (200 * MB, 203 * MB, 3 * MB),
+            (300 * MB, 304 * MB + 4096, 4 * MB),
+            (304 * MB, 308 * MB, 4 * MB),
+        ];
+        let (members, bytes, shareable) = overlap_clusters(&mut rows, 64 << 10);
+        assert_eq!((members, bytes, shareable), (3, 14 * MB, 6 * MB));
+        // Without the slack the two that touch by rounding count as one cluster too.
+        let (members, bytes, shareable) = overlap_clusters(&mut rows, 0);
+        assert_eq!((members, bytes, shareable), (5, 22 * MB, 10 * MB));
+        assert_eq!(overlap_clusters(&mut [], 0), (0, 0, 0));
+        assert_eq!(overlap_clusters(&mut [(1, 5, 4)], 0), (0, 0, 0));
+    }
 
     /// Host textures are told apart for the census by their flags: depth before target before unordered access.
     #[test]

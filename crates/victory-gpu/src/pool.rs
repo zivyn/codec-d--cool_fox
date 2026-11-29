@@ -498,7 +498,7 @@ impl<B: Clone> Pool<B> {
             }
         }
         let draining = self.blocks.iter().flatten().filter(|b| b.draining != 0).count();
-        if draining >= most || now.saturating_sub(self.grown_at) < QUIET_MS {
+        if draining >= most || now.saturating_sub(self.grown_at) < quiet_ms() {
             return draining;
         }
         // The room in the blocks that stay, the empty ones too.
@@ -572,6 +572,19 @@ impl<B: Clone> Pool<B> {
 /// How long the pool must have made no block before the compaction begins
 /// to empty one (ms).
 const QUIET_MS: u64 = 10_000;
+/// [`QUIET_MS`], or `VICTORY_POOL_QUIET_S` seconds (VRAM3: at world entry the pool makes a block every few
+/// seconds for a minute and a half, so with the 10 seconds the compaction begins when the textures' peak is over; a
+/// shorter quiet gives back the slack while the card is at its fullest, at the price of remaking textures while more
+/// are still coming).
+fn quiet_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_POOL_QUIET_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(QUIET_MS, |s| s.saturating_mul(1000))
+    })
+}
 /// How long a block is being emptied before it is given up for a while (ms).
 const DRAIN_MS: u64 = 60_000;
 /// How long a block that was given up is left alone (ms).

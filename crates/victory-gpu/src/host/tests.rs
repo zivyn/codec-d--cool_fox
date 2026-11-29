@@ -206,3 +206,45 @@ fn list2_bench_retire() {
         println!("list2_bench_retire: {threads} thread(s), ns an object: one lock each {:.1}, batches of 32 {:.1}", best[0], best[1]);
     }
 }
+
+/// A list's batches take places in order, each its own; the first batch of a recording in a buffer finds the
+/// buffer common and the later ones as the batch before left it; and after the recording the same places come
+/// again from the first (the list keeps them from recording to recording). Whether the buffers are the list's own
+/// (the default) or shared (`VICTORY_SCRATCH_SHARE=1`), and whatever their size (`VICTORY_BATCH_FIT`).
+#[test]
+fn a_lists_batches_take_places_in_order_and_come_back_after_a_recording() {
+    let Some(host) = host() else {
+        return;
+    };
+    let Ok(list) = host.new_list() else {
+        return;
+    };
+    let slot = u64::from(crate::indirect::batch::JOBS * crate::indirect::batch::SLOT);
+    let count = 2 * batches_per_buffer() as usize + 1;
+    let mut taken: Vec<(*mut std::ffi::c_void, u32)> = Vec::new();
+    for i in 0..count {
+        let Some((buffer, at, state)) = list.batch_place() else {
+            return;
+        };
+        assert_eq!(u64::from(at) % slot, 0, "a place starts on a batch");
+        // SAFETY: a live buffer.
+        assert!(u64::from(at) + slot <= unsafe { buffer.GetDesc() }.Width, "a place lies inside its buffer");
+        let raw = buffer.as_raw();
+        assert!(!taken.contains(&(raw, at)), "batch {i} has a place of its own");
+        let fresh = !taken.iter().any(|t| t.0 == raw);
+        assert_eq!(
+            state,
+            if fresh { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT },
+            "batch {i}"
+        );
+        taken.push((raw, at));
+    }
+    // The recording closes (the buffers go back to common) and the next one begins again from the first place.
+    list.close();
+    list.reset();
+    let Some((buffer, at, state)) = list.batch_place() else {
+        return;
+    };
+    assert_eq!((buffer.as_raw(), at), taken[0]);
+    assert_eq!(state, D3D12_RESOURCE_STATE_COMMON);
+}

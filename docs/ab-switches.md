@@ -579,3 +579,7 @@ integ/validation-37 (aff203487) plus, all `--no-ff`, in this order: perf/stage7 
 | `VICTORY_TEXTURE_PACE_MS`, `VICTORY_LIST_OPS=2` | cut6 | off | `texpace.rs` (the module was `pace.rs` in integ38; integ39 has fgpace1's `pace.rs`), the list translators' counters | `LIST_OPS` is read once |
 | `VICTORY_XMA_MMCSS` | aud4 | off | the XMA decoder thread | live |
 | `VICTORY_EXPOSURE_BIAS` (`=<stops>`) | expo4 | off (the title's own exposure) | `exposure::bias`, at each draw | live |
+
+## What fix/sil1 adds to the A/B (2026-11-29)
+
+`VICTORY_AMBIENT_TRUST=<multiple>` is live (`ambient::trust`, read at each dispatch of the title's diffuse-light resolve; A is the unset variable, the built-in 4, B the value named, `0` if none is: with `VICTORY_AB=12,VICTORY_AMBIENT_TRUST=0` the arms are "what the title's own program left, bounded by 4 times the estimate" and "the estimate alone"). `ab/registry.rs` has one more entry. It exists to read, in one process, whether the dark silhouette on the cell's left wall (DEFECT2, EXPO4, tasks/sil1.md) is in the light the stand-in works on or in a term that comes after it.

@@ -25,6 +25,7 @@ use meter::Meter;
 mod batches;
 mod landing;
 mod prepare;
+mod sweep_slice;
 mod card_sync;
 #[cfg(test)]
 mod tests;

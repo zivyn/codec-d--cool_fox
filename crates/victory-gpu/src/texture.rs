@@ -558,6 +558,45 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// [`let_go_idle`] for the sweep made in slices (`VICTORY_SWEEP_SLICE`), which runs with flights in the air: at most `most`
+/// staging buffers go in a call, and each goes through [`crate::host::retire`] (dropped once every submission that may use
+/// it has finished and the lag of [`crate::host::bury`] has passed) and not at once. Which go is what [`let_go_idle`]
+/// would let go. True when no idle one is left, false when more are (call again).
+pub(crate) fn let_go_idle_slice(most: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    let (gone, more) = {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_mut() else {
+            return true;
+        };
+        if map.is_empty() {
+            return true;
+        }
+        let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
+        let keys: Vec<usize> = map
+            .iter()
+            .filter(|(_, s)| Arc::strong_count(s) == 1 && crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES))
+            .map(|(key, _)| *key)
+            .take(most.saturating_add(1))
+            .collect();
+        let more = keys.len() > most;
+        let gone: Vec<Arc<Staging>> = keys.into_iter().take(most).filter_map(|key| map.remove(&key)).collect();
+        (gone, more)
+    };
+    let bytes: u64 = gone.iter().map(|s| s.bytes).sum();
+    if !gone.is_empty() {
+        LET_GO[0].fetch_add(gone.len() as u64, Relaxed);
+        LET_GO[1].fetch_add(bytes, Relaxed);
+        let went = gone.len();
+        crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+    }
+    for staging in gone {
+        crate::host::retire(staging);
+    }
+    !more
+}
+
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);

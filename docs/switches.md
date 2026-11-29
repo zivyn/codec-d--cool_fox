@@ -249,10 +249,12 @@ switch is read.
 | `VICTORY_PLACED_CACHE` | on (=0 turns off) | yes | A thread keeps the resource the table of placed textures gave it for a (address, description), and does not take the table's lock again for it; same resource. |
 | `VICTORY_PLACED_CONSTANTS` (needs `VICTORY_COPIES_IN_PLACE`, on) | off | yes | A constant buffer that reads bytes the list's own placed copy wrote is snapshotted on the card (integ/validation-26). |
 | `VICTORY_PLACED_ORDER` | off | no | Order placed copies by where they stand in title memory. |
+| `VICTORY_PLACED_PARTIAL` (needs `VICTORY_PLACED_CONSTANTS`) | off | yes | A constant that placed copies touch without the most recent covering all of it is also read in place: the card snapshots it from the destination's host copy at its place in the list, after a refresh of the range (perf/lane6). |
 | `VICTORY_PLAN_DENSE` | on (=0 turns off) | yes | A table plan answers which declared resource sits at a descriptor from an array by descriptor number, not by a binary search; same entry. |
 | `VICTORY_PRECISE_BARRIERS` | off | yes | Hold the title UAV waits as precise barriers. |
 | `VICTORY_PRECISE_LOOK` | off | yes | Make and keep precise write ranges beside the declarations. |
 | `VICTORY_PRECISE_WRITES` | off | yes | Declare buffer views as the precise ranges a shader writes. |
+| `VICTORY_PRESENT_ASIDE` | off | yes | The swap chain's Present, and the markers Streamline is told after it, are made by a thread of its own; the next present waits for it (perf/lane6). |
 | `VICTORY_PROP_COUNT` | off | yes | Counts per frame the bytes landed GPU to title memory, refreshed title memory to copies and their overlap, with CPU estimates (a diagnostics line). |
 | `VICTORY_QUICK_FIND` | on (=0 turns off) | no | Keep the table of found buffers. |
 | `VICTORY_QUIET_COMPARE` | off | yes | Compare copies against the CPU side and note only what differs. |
@@ -700,6 +702,7 @@ translation of shaders.
 | `VICTORY_PLACED_CONSTANTS` | off | flag |  | live |  | A constant buffer that reads bytes the list's own placed copy wrote is snapshotted on the card instead of filled from the title's ring behind flights (the 22.7 ms flight wait of the lane). Port of k0ma2k15's VIctory-NVIDIA #34. |
 | `VICTORY_PLACED_FILLER` | off | flag |  |  |  | Keep filler fields of a placed resource description in the lookup key. |
 | `VICTORY_PLACED_ORDER` | off | flag |  | live |  | Order placed copies by where they stand in title memory. |
+| `VICTORY_PLACED_PARTIAL` | off | flag |  | live |  | A constant that placed copies touch without the most recent covering all of it is also read in place (with `VICTORY_PLACED_CONSTANTS`, perf/lane6). |
 | `VICTORY_PLAN_DENSE` | on (=0 turns off) | flag |  | live |  | A table plan answers which declared resource sits at a descriptor from an array by descriptor number, not by a binary search; same entry. |
 | `VICTORY_POKE` | off | list |  |  | diag | Debug aid: write bytes at given RVAs, form rva:byte,... in hex, into title data. |
 | `VICTORY_POOL_COMPACT` | off; on in the fluid mode (`=0` off) | flag |  |  |  | (integ/validation-27; checked only with frame generation, so on only with it) Keeps the blocks of textures dense (VRAM2): pieces are cut from the fullest block with room, and while the card is under pressure the blocks with the fewest bytes in use are emptied once a second (`VICTORY_POOL_COMPACT_MB` of textures each), their textures made again in the others and shown after their upload ran; a block that stays after a minute is left alone for two. Gives back the 1.2 to 1.9 GB the blocks hold free at the window spot. |
@@ -717,6 +720,7 @@ translation of shaders.
 | `VICTORY_PROP_COUNT` | off | flag |  |  | diag | Counts per frame the bytes landed GPU to title memory, refreshed title memory to copies and their overlap (landed to be taken by another copy), with the CPU of each from the landing stamps; one line with the frame line. |
 | `VICTORY_PRECOMPILED` | off | text |  |  |  | Answer pipelines from precompiled pieces: 1, fsr or upscaler for the upscaler, all for any. |
 | `VICTORY_PRECOMPILED_CALLER` | n/a | text |  |  |  | Module name (lower case) that marks a call as coming from the upscaler. |
+| `VICTORY_PRESENT_ASIDE` | off | flag |  | live |  | The swap chain's Present, and the markers Streamline is told after it, are made by a thread of its own; the next present waits for it (perf/lane6). |
 | `VICTORY_PRESSURE_LEGACY` | off | flag |  |  |  | Use the memory bounds of a 32 GiB PC on every PC. |
 | `VICTORY_PROBE_WATCH` | off | number |  |  | diag | Seconds between samples of the host volumes at a present; 0 is off. |
 | `VICTORY_PROCESS_PRIORITY` | on (=normal or 0 turns off) | text |  |  |  | Run the process above normal priority; normal or 0 keeps the starting priority. |
@@ -837,6 +841,7 @@ translation of shaders.
 | `VICTORY_SUBMIT_DEPTH` | 64 | number |  |  |  | How many submissions may be in the line when a submit call returns. |
 | `VICTORY_SUBMIT_FRAMES` | 1 | number |  | live |  | How many presents may be in the line when a present returns. |
 | `VICTORY_SWEEP` | on (=0 turns off) | flag |  |  |  | Once a second lets go of host objects that nothing names any more. |
+| `VICTORY_SWEEP_FORCE_MS` | 1500 | number |  | live |  | Milliseconds after the last sweep that a submission behind flights stops everything to make another (perf/lane6). |
 | `VICTORY_SYNC_STAT` | off | flag |  |  | diag | Counts the title's waits and wakes (`Sleep`, `SwitchToThread`, `WaitFor*`, `SetEvent`, `WaitOnAddress`, the condition variables) and says the rate a second every 5 s (not live: it decides which imports are bound). |
 | `VICTORY_TABLED_TEXTURES` | on (=1 turns off) | flag |  |  |  | Drops slots that draws read through tables from the queue of textures picked by index. |
 | `VICTORY_TABLE_READY` | off | flag |  | live |  | A list does not bring a shader view of a table entry up to date again for the same record (`mirror_known`, the list's epoch, the world of the copies, the tested depth target) while nothing changed; counted in the line "table entries brought up to date per frame". |

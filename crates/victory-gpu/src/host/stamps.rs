@@ -127,6 +127,7 @@ impl Host {
             )?;
             let heap = heap.ok_or_else(windows::core::Error::empty)?;
             let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            crate::owners::allocator(&allocator);
             let mut lists = Vec::with_capacity(2 * MOST);
             for at in 0..2 * MOST as u32 {
                 let list: ID3D12GraphicsCommandList =

@@ -59,6 +59,113 @@ pub(crate) fn idle_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAM_IDLE").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_UPLOAD_FLUSH=<MiB>` (MEMOWN1; off by default, read once; 0 or unset is off): after blocks of staging were let go and
+/// the host has made nothing for a while, one upload buffer of that many MiB is made and dropped at once. RAM1's probe
+/// saw a big make of upload memory make the driver let go of write-combined memory it held for buffers already freed
+/// (a 256 MiB buffer made and dropped: 117 MB in 3 allocations gone). The memory map of the dayroom holds 59 allocations
+/// of 64 MB with none of our buffers in them at rest, after 332 blocks of staging were made and let go; if they are
+/// what the driver keeps of those, this gives them back (the line `memory map, who holds` names them before and after).
+/// A probe: the buffer is a transient commit of its own size, made only while the PC has that much and 3 GiB more free.
+pub(crate) fn flush_mib() -> u64 {
+    static MIB_: OnceLock<u64> = OnceLock::new();
+    *MIB_.get_or_init(|| {
+        std::env::var("VICTORY_UPLOAD_FLUSH").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(2048)
+    })
+}
+
+/// When to flush: fed the blocks of staging alive, the upload buffers made and the time, once a tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Flush {
+    blocks: u64,
+    /// When the blocks fell last, with nothing flushed since (0 for no fall waiting).
+    fell: u64,
+    made: u64,
+    /// When the last upload buffer was made, as seen.
+    busy: u64,
+    last: u64,
+}
+
+/// The pool's blocks must have fallen this long ago, and no upload buffer made for this long, before a flush.
+const FLUSH_AFTER_MS: u64 = 5_000;
+/// At most one flush in this time.
+const FLUSH_EVERY_MS: u64 = 30_000;
+
+impl Flush {
+    /// Whether a flush is due at `now`: the blocks of staging (`None`: the pool was busy, nothing is known) fell since the
+    /// last flush at least [`FLUSH_AFTER_MS`] ago, `made` upload buffers have not moved for as long, and the last flush was
+    /// [`FLUSH_EVERY_MS`] ago or more.
+    pub(crate) fn feed(&mut self, now: u64, blocks: Option<u64>, made: u64) -> bool {
+        if made != self.made {
+            self.made = made;
+            self.busy = now;
+        }
+        if let Some(blocks) = blocks {
+            if blocks < self.blocks {
+                self.fell = now.max(1);
+            }
+            self.blocks = blocks;
+        }
+        let due = self.fell != 0
+            && now.saturating_sub(self.fell) >= FLUSH_AFTER_MS
+            && now.saturating_sub(self.busy) >= FLUSH_AFTER_MS
+            && (self.last == 0 || now.saturating_sub(self.last) >= FLUSH_EVERY_MS);
+        if due {
+            self.fell = 0;
+            self.last = now.max(1);
+        }
+        due
+    }
+}
+
+/// Flushes made, refused for want of memory, and the MiB made and dropped (the memory line).
+static FLUSHES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Makes the upload buffer of `mib` MiB and drops it at once, if the PC has `mib` and 3 GiB more free.
+fn flush_upload(mib: u64) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    let Some(host) = crate::host::host() else { return };
+    if crate::residency::read_memory().is_none_or(|(avail, _, _)| avail < (mib << 20) + 3 * GIB) {
+        FLUSHES[1].fetch_add(1, Relaxed);
+        return;
+    }
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: mib << 20,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of an upload buffer, dropped below without a mapping.
+    let result = unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+            &mut made,
+        )
+    };
+    drop(made);
+    match result {
+        Ok(()) => {
+            FLUSHES[0].fetch_add(1, Relaxed);
+            FLUSHES[2].fetch_add(mib, Relaxed);
+            tracing::info!(mib, "upload memory flush: a buffer made and dropped");
+        }
+        Err(e) => {
+            FLUSHES[1].fetch_add(1, Relaxed);
+            tracing::warn!(error = %e, mib, "upload memory flush: no buffer");
+        }
+    }
+}
+
 /// How long no upload buffer is made before the caches count as idle, in milliseconds (`VICTORY_RAM_IDLE_S`, 20).
 fn idle_after_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
@@ -316,7 +423,7 @@ pub(crate) fn admit_buffer(bytes: u64, speculative: bool, baking: bool) -> bool 
 /// later starts it too).
 pub(crate) fn ensure_started() {
     static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.load(Relaxed) || !(on() || idle_on()) || STARTED.swap(true, Relaxed) {
+    if STARTED.load(Relaxed) || !(on() || idle_on() || flush_mib() > 0) || STARTED.swap(true, Relaxed) {
         return;
     }
     let _ = std::thread::Builder::new()
@@ -356,6 +463,7 @@ fn run() {
     let mut quiet = Quiet::default();
     let mut idle = false;
     let mut idle_trim = 0u64;
+    let mut flush = Flush::default();
     loop {
         // While the system says low memory its event stays signaled, and a wait on it would return at once: it is
         // waited on only while it is not, so that the first signal is met when it comes.
@@ -376,6 +484,9 @@ fn run() {
         idle = idle_on() && quiet.feed(now, crate::host::MADE[0].load(Relaxed), idle_after_ms());
         if idle {
             IDLE_MS.fetch_add(tick, Relaxed);
+        }
+        if flush_mib() > 0 && flush.feed(now, crate::pool::staging_blocks_now(), crate::host::MADE[0].load(Relaxed)) {
+            flush_upload(flush_mib());
         }
         if !on() {
             // Turned off in the A/B: what was capped is let go of its caps.
@@ -501,7 +612,7 @@ pub(crate) fn line() -> String {
 pub(crate) fn line_ram3() -> String {
     let [drained_blocks, drained, drained_bytes] = [0, 1, 2].map(|i| crate::pool::DRAINED[i].load(Relaxed));
     format!(
-        "memory, ram3 (VICTORY_RAM_IDLE={}, VICTORY_STAGING_DRAIN={}): idle {} s, {} idle trims let go {} MB; staging          drain: {} blocks chosen, {} staging buffers let go ({} MB of pieces); staging now {} MB of blocks beside {} MB          of staging buffers alive",
+        "memory, ram3 (VICTORY_RAM_IDLE={}, VICTORY_STAGING_DRAIN={}): idle {} s, {} idle trims let go {} MB; staging          drain: {} blocks chosen, {} staging buffers let go ({} MB of pieces); staging now {} MB of blocks beside {} MB          of staging buffers alive; upload flush (VICTORY_UPLOAD_FLUSH={} MiB): {} made and dropped ({} MiB), {} refused",
         u8::from(idle_on()),
         u8::from(crate::pool::drain_on()),
         IDLE_MS.load(Relaxed) / 1000,
@@ -512,6 +623,10 @@ pub(crate) fn line_ram3() -> String {
         drained_bytes >> 20,
         crate::pool::staging_bytes() >> 20,
         crate::texture::live_staging_bytes() >> 20,
+        flush_mib(),
+        FLUSHES[0].load(Relaxed),
+        FLUSHES[2].load(Relaxed),
+        FLUSHES[1].load(Relaxed),
     )
 }
 
@@ -714,6 +829,40 @@ mod tests {
         assert!(!q.feed(90_250, 13, 20_000));
         assert!(!q.feed(110_000, 13, 20_000));
         assert!(q.feed(110_250, 13, 20_000));
+    }
+
+    #[test]
+    fn a_flush_is_due_once_after_the_blocks_fell_and_the_host_was_quiet() {
+        let mut f = Flush::default();
+        // Eight blocks and buffers being made: nothing falls, nothing is due.
+        assert!(!f.feed(1_000, Some(8), 10));
+        assert!(!f.feed(2_000, Some(8), 12));
+        // Blocks go at 3 s: due 5 s later, if nothing was made since.
+        assert!(!f.feed(3_000, Some(6), 12));
+        assert!(!f.feed(7_999, Some(6), 12));
+        assert!(f.feed(8_000, Some(6), 12));
+        // Once: the fall was answered.
+        assert!(!f.feed(8_250, Some(6), 12));
+        assert!(!f.feed(60_000, Some(6), 12));
+    }
+
+    #[test]
+    fn a_flush_waits_for_a_busy_host_and_for_the_time_since_the_last_one() {
+        let mut f = Flush::default();
+        assert!(!f.feed(1_000, Some(8), 1));
+        // A fall at 2 s while buffers are still being made at 6 s: due 5 s after the last make.
+        assert!(!f.feed(2_000, Some(7), 1));
+        assert!(!f.feed(6_000, Some(7), 2));
+        assert!(!f.feed(10_999, Some(7), 2));
+        assert!(f.feed(11_000, Some(7), 2));
+        // A new fall right after is not answered until 30 s from the flush.
+        assert!(!f.feed(12_000, Some(6), 2));
+        assert!(!f.feed(20_000, Some(6), 2));
+        assert!(!f.feed(40_999, Some(6), 2));
+        assert!(f.feed(41_000, Some(6), 2));
+        // A pool in use (`None`) says nothing: no fall is invented, none is lost.
+        assert!(!f.feed(80_000, None, 2));
+        assert!(!f.feed(80_250, Some(6), 2));
     }
 
     #[test]

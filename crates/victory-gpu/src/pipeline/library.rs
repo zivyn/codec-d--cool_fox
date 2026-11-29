@@ -527,6 +527,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
         match make(blob.bytes()) {
             Ok(library) => {
                 let bytes = blob.bytes().len();
+                crate::owners::library(&library, bytes as u64);
                 BLOB.store(bytes as u64, Ordering::Relaxed);
                 tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
                 if let Blob::Mapped(file) = &blob {
@@ -596,6 +597,7 @@ pub(crate) fn use_shards(files: &[PathBuf]) {
             let blob = Mapped::open(file).map(Blob::Mapped)?;
             // SAFETY: the bytes outlive the library (kept beside it).
             let library = unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(blob.bytes()) }.ok()?;
+            crate::owners::library(&library, blob.bytes().len() as u64);
             Some(std::sync::Arc::new(Shard { library: library.cast().ok()?, _blob: blob }))
         })
         .collect();
@@ -650,7 +652,20 @@ enum Kind {
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
+#[track_caller]
 pub(crate) fn pipeline(
+    name: &str,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let made = pipeline_made(name, load, create);
+    if let Ok(pso) = &made {
+        crate::owners::pipeline(pso);
+    }
+    made
+}
+
+fn pipeline_made(
     name: &str,
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,

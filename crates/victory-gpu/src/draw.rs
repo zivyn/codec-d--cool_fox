@@ -4292,6 +4292,7 @@ impl State {
             fuse::plain();
             // SAFETY: an open list with everything set.
             unsafe { list.list.Dispatch(x, y, z) };
+            list.drew();
         }
         self.buffers_written();
         // What it wrote, scanned for NaN and infinities (`VICTORY_BUFFER_NAN`); that replaces the
@@ -5268,6 +5269,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            list.drew();
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5515,6 +5517,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.drew();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5879,6 +5882,7 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        list.drew();
         if kind == MESH {
             self.mesh_scissor(list, false);
         }

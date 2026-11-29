@@ -435,6 +435,7 @@ pub(crate) fn read_back(
             )
             .ok()?;
         let buffer = buffer?;
+        crate::owners::resource(&buffer);
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&buffer),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,

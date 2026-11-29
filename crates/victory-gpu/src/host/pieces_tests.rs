@@ -404,12 +404,19 @@ struct Knobs {
     extra: bool,
     cut: bool,
     cap: Option<u32>,
+    /// The last copy: where it begins in the region and how long it is.
+    last: (usize, usize),
+    /// The spans refreshed one after the other by this thread with `Batch::update` (no plan, no pieces): the old walk.
+    serial: bool,
 }
 
+const LAST: (usize, usize) = (50 * PAGE + 1, 9 * PAGE);
 const ALL: Knobs = Knobs {
     extra: true,
     cut: true,
     cap: None,
+    last: LAST,
+    serial: false,
 };
 
 fn pieces_keep_what_the_title_wrote(mode: u8, millis: u64, knobs: Knobs) {
@@ -424,7 +431,7 @@ fn pieces_keep_what_the_title_wrote(mode: u8, millis: u64, knobs: Knobs) {
         (3 * PAGE + 123, 40 * PAGE + 9),
         (20 * PAGE, 3 * PAGE),
         (PAGE / 2, 30 * PAGE),
-        (50 * PAGE + 1, 9 * PAGE),
+        knobs.last,
     ];
     let copies: Vec<Held> = shapes
         .iter()
@@ -472,16 +479,24 @@ fn pieces_keep_what_the_title_wrote(mode: u8, millis: u64, knobs: Knobs) {
                     }
                 }
             }
-            let mut plan = Plan::default();
-            plan.build(
-                &spans,
-                &[],
-                false,
-                knobs.cap.unwrap_or(1 + random.below(4) as u32),
-            );
-            check(&plan, &spans);
-            cut_spans += plan.cuts.len();
-            drive(&plan, &spans, 1 + random.below(4), mode);
+            if knobs.serial {
+                crate::pagedrive::force_mode(Some(mode));
+                for (shadow, from, to) in &spans {
+                    super::Batch::update(shadow, *from, *to);
+                }
+                crate::pagedrive::force_mode(None);
+            } else {
+                let mut plan = Plan::default();
+                plan.build(
+                    &spans,
+                    &[],
+                    false,
+                    knobs.cap.unwrap_or(1 + random.below(4) as u32),
+                );
+                check(&plan, &spans);
+                cut_spans += plan.cuts.len();
+                drive(&plan, &spans, 1 + random.below(4), mode);
+            }
             if asking {
                 crate::watch::ask_once_end();
             }

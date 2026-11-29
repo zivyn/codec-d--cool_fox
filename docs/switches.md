@@ -309,6 +309,7 @@ switch is read.
 | `VICTORY_UNWATCHED_FRAMES` | 1 | yes | Refreshes copies of memory that is not write-watched every N frames; 1 is every frame. |
 | `VICTORY_UPLOAD_AHEAD` | on (built-in default 1; =0 turns off) | no | Reads, detiles and copies texture uploads ahead on threads of ours. |
 | `VICTORY_UPLOAD_HELD_ONLY` | off | yes | Upload copies only the texture levels the title holds. |
+| `VICTORY_UPLOAD_RANGES` | off | yes | A texture with levels on demand reads, hashes and detiles only the levels the title holds (not the whole span of its layout), does not zero the levels no copy takes, and counts those bytes against the texture pass's budget; implies `VICTORY_UPLOAD_HELD_ONLY` (TEXUP1). |
 | `VICTORY_VIEW_AT_CACHE` | off | yes | A thread answers the view a record names from a table of its own (live in the A/B). |
 | `VICTORY_VIEW_CACHE` | 0 (off) | yes | Keeps buffer views from one recording to the next; 2 also compares each with one made again. |
 | `VICTORY_WAIT_ADDR` | off | yes | The title's wait loops (`monitorx`/`mwaitx`) block on the address they watch after a few passes instead of spinning; woken at once by our writes (live in the A/B since syscall1). |
@@ -980,6 +981,7 @@ translation of shaders.
 | `VICTORY_UPCOPY_CHECK` | off | flag |  |  |  | Diagnostic that compares what is sent up to a card copy against what the card holds. |
 | `VICTORY_UPLOAD_AHEAD` | on (built-in default 1; =0 turns off) | flag |  | live |  | Reads, detiles and copies texture uploads ahead on threads of ours. |
 | `VICTORY_UPLOAD_HELD_ONLY` | off | flag |  | live |  | Upload copies only the texture levels the title holds. |
+| `VICTORY_UPLOAD_RANGES` | off | flag |  | live |  | Reads, hashes, detiles and uploads only the levels the title holds of a texture with levels on demand: the ranges of its memory those levels take, not the whole span (the opening cutscene read 190 to 375 MB of title memory a frame for textures whose held levels are 7 % of their bytes); the staging buffer's other levels are left untouched, the texture pass counts the bytes read; implies `VICTORY_UPLOAD_HELD_ONLY` (TEXUP1). |
 | `VICTORY_UPLOAD_LOW` | on (=0 turns off) | flag |  |  |  | Upload buffers come from low addresses; =0 uses the process heap. |
 | `VICTORY_VIEW_BYTES` | on (=0 turns off) | flag |  |  |  | Fills in byte sizes of descriptor views; =0 leaves them null. |
 | `VICTORY_VIEW_AT_CACHE` | off | flag |  | live |  | A thread answers the view a record names from a table of its own, which it drops entries from as the title frees or reuses them, instead of through the lock of the table of views. |

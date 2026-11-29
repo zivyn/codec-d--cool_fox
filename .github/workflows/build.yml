@@ -493,6 +493,15 @@ jobs:
           set -o pipefail
           rustc --edition 2024 -O tools/probes/ww.rs -o "$RUNNER_TEMP/ww.exe"
           "$RUNNER_TEMP/ww.exe" 2>&1 | tee "$RUNNER_TEMP/ww.log"
+          mkdir -p dist
+          cp "$RUNNER_TEMP/ww.exe" dist/ww.exe
+      # (The probe itself, to run on the PC, where the account may hold the lock-pages right the runner's does not: Q10.)
+      - uses: actions/upload-artifact@v5
+        with:
+          name: probe-ww
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error
       - name: Summary
         if: ${{ !cancelled() }}
         run: |

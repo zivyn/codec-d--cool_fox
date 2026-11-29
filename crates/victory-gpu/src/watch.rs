@@ -1462,6 +1462,8 @@ pub(crate) fn quiet_mark(start: usize, end: usize) {
 /// title's buffers, memory given up): what a copy noted of the marked blocks
 /// there is void.
 fn quiet_touched(at: usize, len: usize) {
+    // (The entries of the window of stage A that read or wrote it are done again at the lane's turn.)
+    crate::host::window_announce(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len.max(1)).div_ceil(BLOCK));
     if !QUIET.any(first, last) {
         return;

@@ -1054,6 +1054,12 @@ pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
 
+/// The runtime announced title memory `[at, at + len)` written: the entries of the window of stage A (`VICTORY_STAGE_A_DEPTH`) that
+/// were prepared ahead and read or wrote it are marked, and done again when the lane takes them.
+pub(crate) fn window_announce(at: usize, len: usize) {
+    window::announce(at, len);
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
@@ -3899,6 +3905,7 @@ mod front;
 mod front2;
 mod sendq;
 mod whole;
+mod window;
 mod plan;
 pub(crate) mod relax;
 mod scratch;

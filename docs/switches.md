@@ -825,6 +825,7 @@ translation of shaders.
 | `VICTORY_STACKS` | off | list |  |  |  | Prints every thread's stack at each listed time, in seconds from start. |
 | `VICTORY_STAGE_A` | off | flag |  | live |  | Offers the next submission's refreshes before the steps of the one being prepared. |
 | `VICTORY_STAGE_A_DEEP` | off | flag |  | live |  | (integ/validation-23) Also refreshes the copies of the entry after the next while the next is prepared. |
+| `VICTORY_STAGE_A_DEPTH` | 1 (off) | number |  | live | (perf/stage8) How many entries of the line stage A prepares at the same time (the one `victory-front` does and those the window's threads do beside it, against the footprints of everything numbered and not taken); the lane only takes what was prepared, in order. Needs the look ahead, `VICTORY_ASK_TOKENS=1`. 1 is the stage A of one entry. |
 | `VICTORY_STAGE_A_LOOKAHEAD` | off | flag |  | live |  | (integ/validation-27) Stage A prepares the oldest submission of the line whatever its queue, past the signals and met waits that stand before it on its own queue. Needs `VICTORY_STAGE_A_STEPS`. |
 | `VICTORY_STAGE_A_RELAX` | 0 (off) | number |  | live |  | (integ/validation-23) Bits of what stage A's thread may also do: note-only host steps, reads, planes, bounded waits for flights. |
 | `VICTORY_STAGE_A_STEPS` | off | flag |  | live |  | Has a thread of ours prepare the next submission's whole front part while the previous one is sent. |

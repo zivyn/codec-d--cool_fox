@@ -117,6 +117,12 @@ pub(super) struct Foot {
     refreshed: Vec<(usize, usize, usize)>,
     /// A step that may do anything.
     unknown: bool,
+    /// What the steps read and write of title memory, as they name it (not widened), while the footprint is made.
+    raw_reads: Vec<(usize, usize)>,
+    raw_writes: Vec<(usize, usize)>,
+    /// A step reads bytes that a step of the same submission writes, so that doing the steps again over what the title wrote
+    /// meanwhile is not what doing them once makes ([`Foot::redoable`]).
+    selfdep: bool,
 }
 
 /// `[from, to)` widened to whole grains.
@@ -160,9 +166,16 @@ fn overlaps_by_copy(a: &[(usize, usize, usize)], b: &[(usize, usize, usize)]) ->
 impl Foot {
     pub(super) fn push(&mut self, access: Access) {
         match access {
-            Access::Read(from, to) if from < to => self.reads.push(widen(from, to)),
-            Access::Write(from, to) if from < to => self.writes.push(widen(from, to)),
+            Access::Read(from, to) if from < to => {
+                self.reads.push(widen(from, to));
+                self.raw_reads.push((from, to));
+            }
+            Access::Write(from, to) if from < to => {
+                self.writes.push(widen(from, to));
+                self.raw_writes.push((from, to));
+            }
             Access::Refresh(copy, from, to) if from < to => {
+                self.raw_reads.push((from, to));
                 let (from, to) = widen(from, to);
                 self.reads.push((from, to));
                 self.refreshed.push((copy, from, to));
@@ -188,7 +201,38 @@ impl Foot {
             }
         }
         self.refreshed = joined;
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        join_ranges(&mut reads, std::mem::take(&mut self.raw_reads));
+        join_ranges(&mut writes, std::mem::take(&mut self.raw_writes));
+        self.selfdep = overlaps(&reads, &writes);
         self
+    }
+
+    /// Every footprint of `all` in one (what a submission prepared beside several must leave alone).
+    pub(super) fn union_of<'a>(all: impl IntoIterator<Item = &'a Foot>) -> Foot {
+        let mut out = Foot::default();
+        for foot in all {
+            out.reads.extend_from_slice(&foot.reads);
+            out.writes.extend_from_slice(&foot.writes);
+            out.gpu.extend_from_slice(&foot.gpu);
+            out.refreshed.extend_from_slice(&foot.refreshed);
+            out.unknown |= foot.unknown;
+        }
+        out.finish()
+    }
+
+    /// Whether title memory `[at, at + len)` (widened to the grain) is read or written by these steps: what a late write into
+    /// title memory makes stale.
+    pub(super) fn touches(&self, at: usize, len: usize) -> bool {
+        let (from, to) = widen(at, at.saturating_add(len.max(1)));
+        let one = [(from, to)];
+        overlaps(&self.reads, &one) || overlaps(&self.writes, &one) || overlaps(&self.gpu, &one)
+    }
+
+    /// Whether doing the steps again, over title memory some bytes of which changed since, makes what doing them once over the
+    /// changed memory would: no step reads what a step writes, nothing is left to shaders, no step may do anything.
+    pub(super) fn redoable(&self) -> bool {
+        !self.selfdep && self.gpu.is_empty() && !self.unknown
     }
 
     /// What `accesses` do.
@@ -301,6 +345,8 @@ impl Foot {
 pub(super) struct Ctx {
     pub(super) before: Foot,
     pub(super) after: u64,
+    /// The entry is one of the window's (`VICTORY_STAGE_A_DEPTH`, [`window`]): its number and footprint are told to it.
+    pub(super) window: bool,
 }
 
 impl Ctx {
@@ -372,11 +418,10 @@ pub(super) fn named(entry: u64, lists: &[usize], parts: &[usize]) -> bool {
         COMMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
     {
         if *number != entry || !front::same_lists(done_lists, done_parts, lists, parts) {
-            fail(format_args!(
-                "stage A is being done whole for entry {number} ({} lists) and the line names entry {entry} ({} lists): its steps cannot be undone",
-                done_lists.len(),
-                lists.len()
-            ));
+            // (Not this entry: the lane's order is not the one named. Nothing is named for `victory-front` and the lane takes
+            // what was done for the lists it was done for when they come, `front::take`.)
+            STATS[GAVE_BACK].fetch_add(1, Ordering::Relaxed);
+            return false;
         }
         STATS[NAMED].fetch_add(1, Ordering::Relaxed);
         return true;
@@ -388,12 +433,8 @@ pub(super) fn named(entry: u64, lists: &[usize], parts: &[usize]) -> bool {
     if ready.entry != entry
         || !front::same_lists(ready.front.lists(), ready.front.parts(), lists, parts)
     {
-        fail(format_args!(
-            "stage A was done whole for entry {} ({} lists) and the line names entry {entry} ({} lists): its steps are done and cannot be undone",
-            ready.entry,
-            ready.front.lists().len(),
-            lists.len()
-        ));
+        // (Kept for its own turn, `take`.)
+        return false;
     }
     STATS[NAMED].fetch_add(1, Ordering::Relaxed);
     true
@@ -1052,7 +1093,7 @@ mod tests {
     #[test]
     fn a_submission_that_declares_is_refused_unless_the_switch_for_them_is_on() {
         let before = Foot::from_accesses([Access::Read(cell(0), cell(1))]);
-        let ctx = Ctx { before, after: 41 };
+        let ctx = Ctx { before, after: 41, window: false };
         let plain = Foot::from_accesses([Access::Read(cell(5), cell(6))]);
         assert_eq!(ctx.refuse(&plain), None);
         let declares = Foot::from_accesses([Access::Gpu(cell(8), cell(16))]);

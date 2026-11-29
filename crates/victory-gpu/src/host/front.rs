@@ -247,11 +247,13 @@ static OFFERED_EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 struct Hold {
     held: Mutex<bool>,
     changed: std::sync::Condvar,
+    /// Threads waiting in [`Hold::wait`]: the window of stage A starts nothing new while one waits, so that the hold ends.
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 impl Hold {
     const fn new() -> Hold {
-        Hold { held: Mutex::new(false), changed: std::sync::Condvar::new() }
+        Hold { held: Mutex::new(false), changed: std::sync::Condvar::new(), waiting: std::sync::atomic::AtomicUsize::new(0) }
     }
 
     fn set(&self, held: bool) {
@@ -264,6 +266,9 @@ impl Hold {
         let began = std::time::Instant::now();
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let waited = *held;
+        if waited {
+            self.waiting.fetch_add(1, Ordering::AcqRel);
+        }
         while *held {
             let left = most.saturating_sub(began.elapsed());
             if left.is_zero() {
@@ -271,11 +276,20 @@ impl Hold {
             }
             held = self.changed.wait_timeout(held, left).unwrap_or_else(|e| e.into_inner()).0;
         }
+        if waited {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+        }
         waited
     }
 }
 
 static HOLD: Hold = Hold::new();
+
+/// Whether a thread that makes a number of its own waits for the entries that have their number to be taken
+/// ([`lock_quiet`]): the window of stage A then starts no entry.
+pub(super) fn waiting_for_a_number() -> bool {
+    HOLD.waiting.load(Ordering::Acquire) > 0
+}
 
 impl Hold {
     /// Whether stage A of a submission is asked for and not taken.
@@ -415,7 +429,10 @@ pub(super) fn offer() -> bool {
         not_offered(why);
         return false;
     }
-    let Some((entry, lists, parts)) = crate::queue::prefold_next() else {
+    // The window of stage A (`VICTORY_STAGE_A_DEPTH`) names the next entries one after the other, the first is the one offered.
+    let window_on = window::on();
+    let chain: Vec<(u64, Vec<usize>, Vec<usize>)> = if window_on { crate::queue::prefold_chain(window::depth()) } else { crate::queue::prefold_next().into_iter().collect() };
+    let Some((entry, lists, parts)) = chain.first().cloned() else {
         // (Why is counted by the line: `crate::queue::no_next_taken`.)
         not_offered("no submission is next in the line");
         return false;
@@ -438,7 +455,9 @@ pub(super) fn offer() -> bool {
     }
     // Done whole already, by the second thread, beside the submission before it (`VICTORY_STAGE_A_WHOLE`): nothing is asked of
     // this thread; the lane takes what was done when its turn comes ([`take`]).
-    if whole::named(entry, &lists, &parts) {
+    // (Or by a thread of the window, `VICTORY_STAGE_A_DEPTH`, which names the entries after it too.)
+    let done_already = if window_on { window::offer(&chain) == window::Offer::Pool } else { whole::named(entry, &lists, &parts) };
+    if done_already {
         OFFERED_EVER.store(true, Ordering::Release);
         LANE.with(|l| l.set(true));
         HOLD.set(true);
@@ -447,7 +466,10 @@ pub(super) fn offer() -> bool {
     }
     // (The entry after the next, named now: when the thread runs, the line may have moved on. With `VICTORY_STAGE_A_WHOLE` it
     // is named marked prepared, so that its lists are the ones it runs.)
-    let (deeper, deeper_parts) = if whole::on() {
+    let (deeper, deeper_parts) = if window_on {
+        // (The window's threads do the entries after it.)
+        (None, None)
+    } else if whole::on() {
         match crate::queue::prefold_after_next() {
             Some((number, lists, parts)) => (Some((number, lists)), Some(parts)),
             None => (crate::queue::deeper_next_entry(), None),
@@ -499,23 +521,79 @@ pub(super) fn take(runs: &[&HostList], parts: &[usize]) -> Option<Front> {
         return None;
     }
     let at: Vec<usize> = runs.iter().map(|&run| std::ptr::from_ref::<HostList>(run) as usize).collect();
+    take_addresses(&at, parts)
+}
+
+/// [`take`] for the lists as addresses.
+fn take_addresses(at: &[usize], parts: &[usize]) -> Option<Front> {
+    // What was prepared for these lists and was parked when another submission came first.
+    if let Some(parked) = take_parked(at, parts) {
+        STATS[TAKEN].fetch_add(1, Ordering::Relaxed);
+        return Some(parked);
+    }
     let front = DONE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // (The window's slot of these lists is looked at whatever `victory-front` had: it releases what stands before it, and says whether
+    // the title wrote into what was done since.)
     // (Nothing of `victory-front`'s: this may be the entry the second thread did whole.)
-    let front = front.or_else(|| whole::take(&at, parts));
+    let front = front.or_else(|| whole::take(at, parts));
+    let front = window::take(at, parts, front);
     // (Threads that make a number of their own stay held back while an entry that has its number is not taken.)
-    HOLD.set(whole::pending());
+    HOLD.set(whole::pending() || window::pending());
     let front = front?;
-    if !same(&front, &at, parts) {
-        fail(format_args!(
-            "stage A prepared {} lists in {} parts and the submission to run has {} in {} (their steps are done and cannot be undone)",
-            front.lists.len(),
-            front.parts.len() + 1,
-            runs.len(),
-            parts.len() + 1
-        ));
+    if !same(&front, at, parts) {
+        // Another submission than the one prepared comes first (the line was named for an order the lane did not keep). Its steps
+        // are done and cannot be undone, so the prepared work is kept for the lists it was made for ([`take_parked`]), and
+        // this submission is prepared by the lane as when stage A was not asked: never a stop of the process (the S7-AB2 crash).
+        mismatched(&front, at.len(), parts.len());
+        park(front);
+        return None;
     }
     STATS[TAKEN].fetch_add(1, Ordering::Relaxed);
     Some(front)
+}
+
+/// Prepared work whose lists did not come at their turn, kept until they do.
+static PARKED: Mutex<Vec<Front>> = Mutex::new(Vec::new());
+
+/// The most prepared entries kept for a turn that did not come; the oldest is let go beyond it (its steps stay done, its lists
+/// are prepared again by the lane when they come).
+const PARKED_MOST: usize = 8;
+
+pub(super) fn park(front: Front) {
+    let mut parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+    if parked.len() >= PARKED_MOST {
+        parked.remove(0);
+    }
+    parked.push(front);
+}
+
+fn take_parked(runs: &[usize], parts: &[usize]) -> Option<Front> {
+    let mut parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = parked.iter().position(|front| same(front, runs, parts))?;
+    Some(parked.remove(at))
+}
+
+/// Counts and says (once in a while) that prepared work did not meet its submission.
+pub(super) fn mismatched(front: &Front, runs: usize, parts: usize) {
+    let n = MISMATCHED.fetch_add(1, Ordering::Relaxed);
+    if n < 8 || n.is_power_of_two() {
+        tracing::warn!(
+            "stage A prepared {} lists in {} parts and the submission to run has {} in {}: kept for the lists it was made for, this submission is prepared by the lane (mismatch number {})",
+            front.lists.len(),
+            front.parts.len() + 1,
+            runs,
+            parts + 1,
+            n + 1
+        );
+    }
+}
+
+/// Prepared work that did not meet its submission, since the start (and since the last frame line).
+static MISMATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Takes the count of mismatches for the frame line.
+pub(super) fn mismatches_taken() -> u64 {
+    MISMATCHED.swap(0, Ordering::Relaxed)
 }
 
 impl Front {
@@ -631,6 +709,9 @@ impl Host {
         // SAFETY: the entry is the first of the line and nothing takes it, or changes what it holds, before the
         // thread of submissions has called [`join`] (`Host::execute_parts` begins with it): the host lists do not move.
         let runs: Vec<&HostList> = asked.lists.iter().map(|&at| unsafe { &*(at as *const HostList) }).collect();
+        // (The writes into title memory that the steps of this entry announce are not someone else's: the window marks the others.)
+        let _doing = window::doing(asked.entry);
+        let mut own_foot: Option<whole::Foot> = None;
         // What it may do beyond the first version: read once, and what is decided is for this submission alone.
         let bits = relax::bits();
         let mut seen = relax::Seen::default();
@@ -647,9 +728,11 @@ impl Host {
             if !crate::watch::once() || !ask_tokens() {
                 return Err("the asking is not one that stands beside another (VICTORY_ASK_TOKENS)".into());
             }
-            if let Some(why) = beside.refuse(&whole::Foot::of(&runs)) {
+            let foot = whole::Foot::of(&runs);
+            if let Some(why) = beside.refuse(&foot) {
                 return Err(why.into());
             }
+            own_foot = Some(foot);
         }
         if !late() || !relay_exact() || !pending_flights() {
             return Err("the relay is not on as this needs".into());
@@ -891,11 +974,19 @@ impl Host {
         };
         let number = previous + 1;
         crate::shadow::preparing(number);
-        if beside.is_some() {
+        if let Some(beside) = beside {
             // (The second thread has its number: the lane need not wait for it at the submission before, and the threads that
             // make a number of their own wait until the lane has taken this entry, as for the one before it.)
-            whole::committed(asked.entry, &asked.lists, &asked.parts);
+            if beside.window {
+                // (An entry of the window: the entries after it start from its number, against its footprint.)
+                window::committed(asked.entry, &asked.lists, &asked.parts, own_foot.take().unwrap_or_default(), number);
+            } else {
+                whole::committed(asked.entry, &asked.lists, &asked.parts);
+            }
             HOLD.set(true);
+        } else if window::on() {
+            // (The entry `victory-front` does: the entries the window does after it start from its number, beside its footprint.)
+            window::committed(asked.entry, &asked.lists, &asked.parts, whole::Foot::of(&runs), number);
         }
         // The certificate was made for the number before this one: if another submission took one in between (a thread
         // that waited for its number gave up waiting), nothing is taken as done, and the refreshes are made after all (the
@@ -941,6 +1032,33 @@ impl Host {
             taken,
             generation,
         })
+    }
+}
+
+impl Host {
+    /// The stage A of an entry done again, over title memory that changed since it was done (the window: [`window::take`]): the
+    /// asking, the refreshes, the steps, the fills, with the number and the lists it had, and the plan for the card it did not
+    /// make. Only for steps that give the same when done twice ([`whole::Foot::redoable`]).
+    pub(super) fn redo_stage(&self, front: Front) -> Front {
+        // SAFETY: as in `Host::front_with`: the entry is named and prepared, and the lists do not move until the lane takes it.
+        let runs: Vec<&HostList> = front.lists.iter().map(|&at| unsafe { &*(at as *const HostList) }).collect();
+        crate::shadow::preparing(front.number);
+        let mut batch = Batch::new(lean_steps());
+        let ranges = ask_spans_skipping(&runs, batch.lean, &front2::Certified::default());
+        let mut asking: Option<crate::watch::Standing> = None;
+        ask_for_submission(&ranges, &mut asking);
+        let air = line().written.clone();
+        batch.refresh_front_skipping(&runs, &front.parts, None);
+        for list in &runs {
+            list.run_deferred(&mut batch, &air, |_| false, None);
+        }
+        batch.fill();
+        batch.flush();
+        match asking.take() {
+            Some(standing) => crate::watch::end_standing(standing),
+            None => crate::watch::ask_once_end(),
+        }
+        Front { lists: front.lists, parts: front.parts, number: front.number, placed: std::mem::take(&mut batch.placed), taken: None, generation: 0 }
     }
 }
 
@@ -1053,6 +1171,22 @@ mod tests {
         assert!(!same(&front, &[a, b], &[2]), "fewer lists");
         assert!(!same(&front, &[a, b, c], &[1]), "another part");
         assert!(!same(&front, &[a, b, c], &[]), "no part");
+    }
+
+    /// Prepared work that meets another submission than the one it was made for is never a stop of the process: this one is
+    /// prepared by the lane (nothing is returned), and the work waits for its own lists, which take it when they come.
+    #[test]
+    fn prepared_work_that_meets_another_submission_is_kept_for_its_own_and_never_stops() {
+        OFFERED_EVER.store(true, Ordering::Release);
+        let made = |lists: Vec<usize>| Front { lists, parts: Vec::new(), number: 9, placed: Vec::new(), taken: None, generation: 0 };
+        *DONE.lock().unwrap() = Some(made(vec![0x10]));
+        assert!(take_addresses(&[0x20], &[]).is_none(), "another submission goes first: the lane prepares it");
+        assert!(DONE.lock().unwrap().is_none(), "what was prepared is not left to be taken by the next");
+        assert!(mismatches_taken() >= 1);
+        assert!(take_addresses(&[0x30], &[]).is_none(), "nothing is made up for a submission nobody prepared");
+        let own = take_addresses(&[0x10], &[]).expect("the work made for these lists is given to them");
+        assert_eq!((own.number(), own.lists()), (9, &[0x10usize][..]));
+        assert!(take_addresses(&[0x10], &[]).is_none(), "once");
     }
 
     /// While the first half of a cut submission is sent nothing is offered, and the count nests.

@@ -548,6 +548,14 @@ pub(crate) fn prefold_after_next() -> Option<(u64, Vec<usize>, Vec<usize>)> {
     behind::prefold_after()
 }
 
+/// While our thread does an entry: the next `count` submissions of the line named one after the other (`VICTORY_STAGE_A_DEPTH`),
+/// each exactly the one the lane does after the one before it, taken along into and marked prepared: their numbers, host lists
+/// (addresses) and where their parts begin. The first is what [`prefold_next`] names.
+#[cfg(windows)]
+pub(crate) fn prefold_chain(count: usize) -> Vec<(u64, Vec<usize>, Vec<usize>)> {
+    behind::prefold_chain(count)
+}
+
 /// The host lists (addresses) of the submission that comes next after the one
 /// our thread is preparing, asked once ([`behind`]).
 #[cfg(windows)]

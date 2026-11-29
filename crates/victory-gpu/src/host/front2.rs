@@ -492,7 +492,7 @@ fn whole_run(offered: &Offered, parts: &[usize]) -> bool {
     let began = std::time::Instant::now();
     // SAFETY: as in `work`: the lists of the submission before are the first of the line until the lane has joined this thread.
     let runs: Vec<&HostList> = offered.runs.iter().map(|&at| unsafe { &*(at as *const HostList) }).collect();
-    let ctx = whole::Ctx { before: whole::Foot::of(&runs), after: offered.after };
+    let ctx = whole::Ctx { before: whole::Foot::of(&runs), after: offered.after, window: false };
     // (A panic after the number is taken leaves steps that cannot be given back: as on the thread of stage A, it stops the process.)
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         front::whole_stage(offered.entry, offered.next.clone(), parts.to_vec(), &ctx)

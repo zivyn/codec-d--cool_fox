@@ -953,6 +953,8 @@ translation of shaders.
 | `VICTORY_SEND_COPYQ_MB` | 64 | number |  |  |  | Most video memory in MB the copy-queue stages take together. |
 | `VICTORY_SEND_COPYQ_MIN_KB` | 512 | number |  |  |  | Least a submission must send, in KiB, to use a copy-queue stage. |
 | `VICTORY_SEND_THREAD` | off | flag |  | live |  | (perf/stage6) A thread of its own makes the lane's calls that give the card a submission, in the order given; other users of the host queue wait for what was given before them. |
+| `VICTORY_SHADOW_DUMP` | off | list |  |  | diag | (BLOTCH3, with `VICTORY_CAPTURE`) Seconds after the world's first frame (500 draws or more) at which the shadow chain's targets are written to the capture folder, e.g. `95` or `95,180`: depth maps (not the picture's depth) with a ledger of the 64x64 tiles drawn since the first sight and in the frame, single-channel 8/16/32-bit textures dispatches wrote (masks, tile tables, reveal tiles), and small written buffers; `shadow-<frame>.tsv`, small PNGs and the box x 5-50, y 40-300 of the blotch. Chosen by shape, no names. |
+| `VICTORY_SHADOW_DUMP_FRAMES` | 2 | number |  |  | diag | Frames dumped at each `VICTORY_SHADOW_DUMP` second, 1 to 6. |
 | `VICTORY_SHAPE_CACHE` | off | flag |  | live |  | A thread keeps the numbers of placed views' shapes it asked for; no lock, no tree walk for a shape seen. |
 | `VICTORY_SEND_OWN` | on (=0 turns off) | flag |  |  |  | Takes the bytes a submission sends into memory of its own when it is prepared. |
 | `VICTORY_SEND_SPARE_MB` | 768 (256 with VICTORY_SEND_BAR=1); lean 128 | number |  |  |  | Megabytes of send memory kept while no submission holds it. |

@@ -310,8 +310,9 @@ mod tests {
     /// by text (so that a switch made live and left out of [`LIVE`], or the other way round, fails here and not in a
     /// pilot's run).
     fn names_in_sources() -> BTreeSet<String> {
-        const WAYS: [&str; 8] = [
+        const WAYS: [&str; 9] = [
             "live_flag!(",
+            "live_flag_on!(",
             "live_value!(",
             "toggled!(",
             "asked_for!(",

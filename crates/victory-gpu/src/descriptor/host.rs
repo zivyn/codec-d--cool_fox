@@ -1931,6 +1931,16 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        self.dynamic_asked(n, false)
+    }
+
+    /// As [`HostHeap::dynamic`] for a run a list may do without (`VICTORY_DYNAMIC_CHUNK`): when there is none, nothing
+    /// is said or counted as a table that could not be made.
+    pub(crate) fn dynamic_run(&self, n: u32) -> Option<u32> {
+        self.dynamic_asked(n, true)
+    }
+
+    fn dynamic_asked(&self, n: u32, quiet: bool) -> Option<u32> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -1968,12 +1978,16 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            if !quiet {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
+                if !quiet {
+                    add(C::DynamicRefused, 1);
+                }
                 add(C::DynamicNs, started.elapsed().as_nanos() as u64);
             }
             return None;
@@ -1991,6 +2005,13 @@ impl HostHeap {
             tracing::info!(used, of = self.dynamic, "dynamic descriptor slots taken at once, a new most");
         }
         Some(self.count + first as u32)
+    }
+
+    /// Whether the dynamic slots have room to spare: more than an eighth of them free. A list takes a run of them
+    /// for several tables only then (`VICTORY_DYNAMIC_CHUNK`), so the unused end of its runs cannot take the last of
+    /// the room from lists that need exact slots.
+    pub(crate) fn dynamic_roomy(&self) -> bool {
+        self.free.load(std::sync::atomic::Ordering::Relaxed) > self.dynamic / 8
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -6637,6 +6658,23 @@ mod tests {
         heap.release(a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    /// A list takes runs of dynamic slots only while more than an eighth of them are free.
+    #[test]
+    fn dynamic_slots_are_roomy_until_seven_eighths_are_taken() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        assert!(heap.dynamic_roomy());
+        let all = heap.dynamic;
+        let most = heap.dynamic(all - all / 8 - 1).unwrap();
+        assert!(heap.dynamic_roomy(), "an eighth and one are free");
+        let more = heap.dynamic(2).unwrap();
+        assert!(!heap.dynamic_roomy(), "an eighth less one are free");
+        heap.release(more, 2);
+        heap.release(most, all - all / 8 - 1);
+        assert!(heap.dynamic_roomy());
     }
 
     /// A view the title makes by a call of the API at a slot past the title

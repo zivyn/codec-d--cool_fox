@@ -406,3 +406,20 @@ integ/validation-34 (7d48ba76d) plus, all `--no-ff`: feat/input1 (716e8122b), fi
 
 - **`VICTORY_BAKE_ROOM_PERCENT` default 97 -> 0** (the switch and its code stay for the A/B). Reason: REG1 (tasks/reg1.md) showed that the 97 % line of the pass ahead of a decoration bake lets the card's use run past its budget (7.2 to 7.8 GB of 7,189 MB, tile heaps 1,536 MB, 100 to 436 MB demoted by the OS), which gave 2,619 Streamline "out of VRAM (39)" warnings against 0, the frame generation inputs failing and p99 +38 % (median of the 5 s p50 83 -> 96 ms) against the same run without the switch; TR-1a/1b then proved that fix/texres1 alone cures the red jumpsuit, so red1 is not needed (rule 14). A/B: `VICTORY_BAKE_ROOM_PERCENT=97` is the integ/validation-35 behaviour, `=0` (now the default) the old line. fix/reg1 (a gross cap for the bake pass) is not merged.
 - **Generic joystick scan off the title's input-poll thread** (`gameinput/joystick.rs`, no switch; `VICTORY_JOYSTICK=0` still turns the pads off). The scan (`joyGetPosEx` on up to 16 ids, slow on an empty one) ran every 2 s on the poll thread while no PlayStation pad was open; it now runs on its own thread, and the poll reads a cached list (`Roster`). The scan thread sleeps once the poll has not asked for 6 s. No new switch: `ab/registry.rs` unchanged.
+
+## What perf/heap4 adds to the A/B (2026-11-28)
+
+Two live switches, both off by default (name them `=<n>` / `=1` in the A/B: A is the old code), and a counter that is on.
+- `VICTORY_DYNAMIC_CHUNK=<slots>` (`draw/chunk.rs`, `State::tables`): a list takes a run of dynamic slots for several of its tables and hands
+  them out of it; the run is the entry of `State::dynamic`, so it is given back whole, with its unused end, when the list has run. A flip at any
+  instant is safe: a list goes on handing out of the run it has and the next run is taken by the new size (0 takes the table's own slots as
+  before); runs are taken only while more than an eighth of the dynamic slots are free (`HostHeap::dynamic_roomy`), so the unused ends cannot
+  starve a list of exact slots. Tests: `draw::chunk::tests` (tables out of one run do not overlap or leave it, the heap is asked once a run; a
+  big table, another heap and a full heap take their own slots; the size parse).
+- `VICTORY_REMAKE_NAMED=1|2` (`State::tables`): a table made afresh for a program that reads it by the descriptors it names alone (no
+  `RootIndexedView`, no overlay, no index it selects) makes only those slots (the gaps below its highest named descriptor are left as they were)
+  and the table's key says which were named, so another program's draw finds its own table, not this one. 1: the tables that reach past the
+  host's slots only; 2: every table made afresh. Tests: `a_table_made_for_named_descriptors_is_told_from_one_made_for_others`.
+- `VICTORY_REMAKE_PROFILE=1` (read once, not live): the tables read in place are timed too. The `title view heap remakes` line (with
+  `title view heap use`) always says how many tables reached past the host's slots, how many slots they made and how many the program names,
+  and where their time went (key and cache, tables found made before, finding slots, making and copying).

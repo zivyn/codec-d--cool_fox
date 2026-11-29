@@ -193,6 +193,7 @@ switch is read.
 | `VICTORY_DSP_CONVOLVE` | off | no | Computes the audio DSP's mono 1024-frame convolutions (TVs, phone calls, reverb) from the title's own impulse responses; those streams were silence (`VICTORY_DSP_REVERB` stands in only where this does not apply). From VIctory-NVIDIA#77 (Yve), with a faster convolver. |
 | `VICTORY_DSP_REVERB` | off | no | Runs convolution audio streams through a stand-in algorithmic reverb. |
 | `VICTORY_DSP_REVERB_LEVEL` | 1.0 | no | Output level of the stand-in reverb. |
+| `VICTORY_DYNAMIC_CHUNK` | off (0) | yes | A list takes a run of this many dynamic view slots (2 or more, at most 1,024) for several tables it makes afresh and hands them out of it, while the heap has more than an eighth of its dynamic slots free: one search of the heap a run in place of one a table (1.3 us each, 14 ms of all threads a frame). The run is given back with the list. |
 | `VICTORY_FAULT_AROUND` | 0 (off) | yes | A write fault opens, with its block, up to n-1 hot blocks beside it (opened by a fault this frame or the last) in one change of protection; 1 only batches the blocks an opening has. |
 | `VICTORY_FAULT_SPIN` | 0 (off) | yes | Microseconds a title thread in the write-fault handler looks for a busy guard stripe before it sleeps on it. |
 | `VICTORY_FOLD_VIEWS` | off | yes | Folds view heap indexing into raw user data in draws and shaders. |
@@ -261,6 +262,7 @@ switch is read.
 | `VICTORY_READY_ONCE` | on (=0 turns off) | no | Skip entries already found ready instead of going through all of them at every draw. |
 | `VICTORY_REFRESH_NARROW` | off | yes | Splits each copy's refreshes into narrow spans separated by gaps (1 = 64 KiB, else that many KiB). |
 | `VICTORY_REFRESH_NOTES` | on (=0 turns off) | no | Skips re-looking at ranges whose write stamps stand and whose bits are set. |
+| `VICTORY_REMAKE_NAMED` | off (0) | yes | A table made afresh for a program that reads it by the descriptors it names alone (no computed index, no overlay) makes only those (1: the tables that reach past the host's slots; 2: all); the key says which were named. |
 | `VICTORY_RESIDENT_BATCH` | on (=0 turns off) | yes | Makes residency calls for a batch of objects together instead of one call or round trip each. |
 | `VICTORY_RESOLVE_ASYNC` | off | no | The ray-tracing resolves (`CS_RaytracingResolve`) are made in a lane of their own and a dispatch of one is dropped, never waited for, while its pipeline is made. Not with the structure builder. |
 | `VICTORY_RESOLVE_WORKERS` | all but a quarter of the workers | no | How many workers make ray-tracing resolves at once with `VICTORY_RESOLVE_ASYNC` (`0`: every one). |
@@ -471,6 +473,7 @@ translation of shaders.
 | `VICTORY_DUMP_PRECOMPILED_MAX` | 4000 | number |  |  |  | Most dumps written by VICTORY_DUMP_PRECOMPILED. |
 | `VICTORY_DUMP_TARGETS` | off | text |  |  |  | Saves render targets of captured frames; =stats writes only statistics. |
 | `VICTORY_DXIL` | n/a | path |  |  |  | Path of the DXIL validator library used to check emitted shaders. |
+| `VICTORY_DYNAMIC_CHUNK` | off (0) | number |  | live |  | A list takes a run of this many dynamic view slots (2 or more, at most 1,024) for several tables it makes afresh and hands them out of it, while the heap has more than an eighth of its dynamic slots free: one search of the heap a run in place of one a table. The run is given back with the list. |
 | `VICTORY_DYNAMIC_SLOTS` | computed (254976 on a capped host heap, else up to 1<<20) | number |  |  |  | Number of dynamic descriptor slots added to host view heaps. |
 | `VICTORY_EARLY_ALL` | off | flag |  |  |  | =1 starts every title pipeline compiling at creation. |
 | `VICTORY_EARLY_TEXTURES_MS` | 12 | number |  |  |  | Milliseconds per frame the early texture upload pass may take. |
@@ -762,6 +765,8 @@ translation of shaders.
 | `VICTORY_RELAUNCHED_FROM` | n/a | text |  |  |  | Internal hand-off: handle number of the old process, set in the environment of a relaunched copy. |
 | `VICTORY_RELAY` | on (stage 2; =1 stage 1; =0 off) | number |  |  |  | Lands what shaders wrote back to title memory on a thread of its own. |
 | `VICTORY_RELAY_COPY` | on (=0 turns off) | flag |  |  |  | Lands the relay's fetches over the card's copy queue instead of the drawing queue. |
+| `VICTORY_REMAKE_NAMED` | off (0) | number |  | live |  | A table made afresh for a program that reads it by the descriptors it names alone (no computed index, no overlay) makes only those (1: the tables that reach past the host's slots; 2: all); the key says which were named. |
+| `VICTORY_REMAKE_PROFILE` | off | flag |  |  |  | Times the tables the draws read in place too (entries and ns), so the `title view heap remakes` line prices a remake against them. Read once. |
 | `VICTORY_REMAP_BATCH` | off | flag |  |  |  | Does the title's page-mapping calls by groups of 64 pages (whatever `VICTORY_MAP_THREADS` is) and tells the GPU side of each group by runs of pages, its views at once, not page by page. |
 | `VICTORY_REPLAY_COUNT` | off | flag |  |  |  | Counts what reusing recorded lists could save, without reusing anything. |
 | `VICTORY_REPLAY_GBV` | off | flag |  |  | diag | Replay tool: also turns on GPU-based validation of every shader access under the debug layer. |

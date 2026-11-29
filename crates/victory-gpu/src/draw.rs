@@ -14,6 +14,7 @@ use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
 use crate::descriptor::View;
+use crate::descriptor::usage::Stage;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -144,6 +145,17 @@ fn dense_of(by_descriptor: &[(u32, usize)]) -> Vec<u32> {
     dense
 }
 
+/// How a table made afresh is made (`VICTORY_REMAKE_NAMED`): 0 every slot of its span (as the title's table has them), 1
+/// the tables that reach past the host's slots only the descriptors the program names, 2 every table so. Only for a
+/// program that reads the table by those descriptors alone (no index it computes, no overlay).
+fn remake_named() -> u8 {
+    crate::ab::live_value!("VICTORY_REMAKE_NAMED", u8, |text| match text {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
 /// Whether a group answers `entry` from its dense table (`VICTORY_PLAN_DENSE`, on unless `=0`; the A/B flips it at any
 /// instant: both answers are the same entry).
 fn plan_dense() -> bool {
@@ -171,6 +183,21 @@ impl TableGroup {
             };
         }
         self.entry(descriptor)
+    }
+
+    /// How many of the descriptors below `n` the group names.
+    fn named_below(&self, n: u32) -> u32 {
+        self.by_descriptor.iter().take_while(|d| d.0 < n).count() as u32
+    }
+
+    /// A hash of which descriptors below `n` the group names: a table made for the program that names these only
+    /// (`VICTORY_REMAKE_NAMED`) is found again by the key only for a program that names the same.
+    fn named_hash(&self, n: u32) -> u64 {
+        let mut h = RecordHash::default();
+        for &(d, _) in self.by_descriptor.iter().take_while(|d| d.0 < n) {
+            h.add([d, 0x5b1d_0002, 0]);
+        }
+        h.0
     }
 
     /// The highest slot of the title's heap this group's entries reach.
@@ -561,6 +588,9 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// The run of dynamic slots the list hands its tables out of (`VICTORY_DYNAMIC_CHUNK`); the run itself is in
+    /// `dynamic`.
+    chunk: chunk::Chunk,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -781,6 +811,7 @@ impl State {
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        self.chunk.clear();
         self.fresh_tables.clear();
         self.ready.clear();
         self.overlays.clear();
@@ -1318,6 +1349,7 @@ pub(crate) mod fold;
 pub(crate) mod fuse;
 pub(crate) mod ready;
 pub(crate) mod overlay;
+mod chunk;
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
@@ -4643,11 +4675,17 @@ impl State {
             }
         }
         let memo = ready::on();
+        let timed = crate::descriptor::usage::profile().then(std::time::Instant::now);
+        let mut direct = 0u64;
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
+                direct += 1;
                 self.table_entry(list, &group.entries[e], compute, memo);
             }
+        }
+        if let Some(begun) = timed {
+            crate::descriptor::usage::in_place(begun.elapsed().as_nanos() as u64, direct);
         }
         let mut made = Few::default();
         for group in &plan.groups {
@@ -4668,7 +4706,7 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let _remade = selected_slot(&past, slot).then(|| host.usage().remake());
+            let mut remade = selected_slot(&past, slot).then(|| host.usage().remake());
             let mut selected: Vec<u32> = group
                 .indexed
                 .iter()
@@ -4716,6 +4754,17 @@ impl State {
                     overlay::Served::No => {}
                 }
             }
+            // Only the descriptors the program names are made when it reads the table by them alone (`VICTORY_REMAKE_NAMED`):
+            // a table made so is not the one a program that names others is given.
+            let named_only = !group.overlay
+                && selected.is_empty()
+                && group.indexed.is_empty()
+                && !overlaid
+                && match remake_named() {
+                    0 => false,
+                    1 => remade.is_some(),
+                    _ => true,
+                };
             // The table and what its entries hold (record words).
             let key = {
                 // SAFETY: the `n` descriptor slots of the table, in title memory.
@@ -4724,8 +4773,13 @@ impl State {
                 for &d in skip {
                     skipped.add([d, 0x5b1d_0001, 0]);
                 }
-                (table, n, records ^ skipped.0)
+                let named = if named_only { group.named_hash(n) } else { 0 };
+                (table, n, records ^ skipped.0 ^ named)
             };
+            if let Some(r) = remade.as_mut() {
+                r.mark(Stage::Key);
+                r.made(n, group.named_below(n));
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
@@ -4742,6 +4796,9 @@ impl State {
                     }
                     self.ready.count(7, 1);
                     made.push((slot, first * 32));
+                    if let Some(r) = remade.as_mut() {
+                        r.mark(Stage::Hit);
+                    }
                     continue;
                 }
                 self.ready.count(6, 1);
@@ -4796,25 +4853,40 @@ impl State {
                     }
                 }
                 made.push((slot, first * 32));
+                if let Some(r) = remade.as_mut() {
+                    r.mark(Stage::Hit);
+                }
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
+            let heap_id = std::ptr::from_ref(heap) as usize;
+            // A run for several tables while the heap has room to spare (`VICTORY_DYNAMIC_CHUNK`).
+            let run = if host.dynamic_roomy() { chunk::size() } else { 0 };
+            let Some((first, run_taken)) = self.chunk.take(heap_id, n, run, |k, settle| {
+                if !settle {
+                    return host.dynamic_run(k);
+                }
+                host.dynamic(k).or_else(|| {
+                    crate::host::settle_for_fence();
+                    host.dynamic(k)
+                })
             }) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
+            if let Some(r) = remade.as_mut() {
+                r.mark(Stage::Alloc);
+            }
             if crate::list::replay::on() {
                 crate::list::replay::table(key.0 ^ u64::from(key.1).rotate_left(48) ^ key.2.rotate_left(17));
             }
             self.ready.count(4, 1);
             self.ready.count(5, u64::from(n));
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            if let Some((run_first, slots)) = run_taken {
+                self.dynamic.push((heap_id, run_first, slots));
+            }
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -4851,12 +4923,18 @@ impl State {
                 dense,
             };
             for k in 0..n {
+                if named_only && group.entry_by(k, dense).is_none() {
+                    continue;
+                }
                 overlay::fill_entry(&fill, k, first + k);
             }
             crate::descriptor::host::copies_flush();
             crate::descriptor::host::copies_hold(false);
             if overlaid {
                 self.overlay_register(group, heap, table, first, n, skip.len());
+            }
+            if let Some(r) = remade.as_mut() {
+                r.mark(Stage::Fill);
             }
             made.push((slot, first * 32));
         }
@@ -6382,6 +6460,42 @@ mod tests {
         assert_eq!(plan.groups[0].skip, [0]);
         let plan = super::TablePlan::new(&declared, &[], &[], &[]);
         assert!(plan.groups[0].skip.is_empty());
+    }
+
+    /// `VICTORY_REMAKE_NAMED`: the descriptors a group names below the table's span are counted and hashed by which they
+    /// are, so a table made for one program's names is not found again for a program with other names, whatever order
+    /// it declares them in or whatever the table holds.
+    #[test]
+    fn a_table_made_for_named_descriptors_is_told_from_one_made_for_others() {
+        use victory_shader::native::{ResourceType, RootType, UsedResource};
+        let used = |table_offset_dwords| UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 3,
+        };
+        let plan_of = |descriptors: &[u32]| {
+            let declared: Vec<UsedResource> = descriptors.iter().map(|d| used(d * 8)).collect();
+            super::TablePlan::new(&declared, &[], &[], &[])
+        };
+        let a = plan_of(&[0, 2, 5]);
+        let a_again = plan_of(&[5, 0, 2]);
+        let b = plan_of(&[0, 3, 5]);
+        let wide = plan_of(&[0, 2, 5, 9]);
+        let (a, a_again, b, wide) = (&a.groups[0], &a_again.groups[0], &b.groups[0], &wide.groups[0]);
+        assert_eq!(a.named_hash(6), a_again.named_hash(6), "the order they are declared in does not matter");
+        assert_ne!(a.named_hash(6), b.named_hash(6), "descriptor 2 against 3");
+        assert_ne!(a.named_hash(6), wide.named_hash(10), "one more named");
+        assert_eq!(a.named_hash(6), wide.named_hash(6), "descriptor 9 lies past a table of 6");
+        assert_eq!((a.named_below(6), wide.named_below(6), wide.named_below(10), wide.named_below(1)), (3, 3, 4, 1));
+        // The entries a table made so has are exactly the named ones.
+        let made: Vec<u32> = (0..6).filter(|&k| b.entry_by(k, true).is_some()).collect();
+        assert_eq!(made, [0, 3, 5]);
+        assert_eq!(made, (0..6).filter(|&k| b.entry_by(k, false).is_some()).collect::<Vec<_>>());
     }
 
     /// `VICTORY_PLAN_DENSE`: the dense table gives the entry the search gives, for every descriptor a group has and

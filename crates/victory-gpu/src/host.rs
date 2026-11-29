@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
 mod frame_line;
+mod frame_times;
 mod batches;
 mod landing;
 mod prepare;
@@ -128,7 +129,25 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+///
+/// In [`RETIRED_SHARDS`] queues, a thread's own with `VICTORY_LOCK_ASIDE=1` (the descriptor writes of the recording
+/// threads put some 20,000 a frame here, and a thread that was stopped holding the one lock kept the others waiting:
+/// the biggest wait of the recording threads in the profile of the window spot); else all in the first.
+static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; RETIRED_SHARDS] =
+    [const { Mutex::new(std::collections::VecDeque::new()) }; RETIRED_SHARDS];
+const RETIRED_SHARDS: usize = 16;
+
+/// The queue of retired objects this thread puts in.
+fn retired_queue() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>> {
+    thread_local! {
+        static SHARD: usize = {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            NEXT.fetch_add(1, Ordering::Relaxed) % RETIRED_SHARDS
+        };
+    }
+    // (`try_with`: the batch of a thread that is ending puts its objects in here from a destructor.)
+    if crate::claims::aside() { &RETIRED[SHARD.try_with(|s| *s).unwrap_or(0)] } else { &RETIRED[0] }
+}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -586,7 +605,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
+    retired_queue()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back((started, Retired::Any(Box::new(object))));
@@ -601,8 +620,86 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         drop(object);
         return;
     }
+    if retire_batch() && RETIRE_HERE.with(std::cell::Cell::get) {
+        // Kept by this thread (one that translates lists), and put in the line of [`RETIRED`] with thirty-one more or at
+        // the end of its recording: the one lock of all threads, and the count beside it, were taken for each of the
+        // 30,000 a frame (`VICTORY_RETIRE_BATCH`).
+        let mut object = Some(object);
+        let held = RETIRE_BATCH.try_with(|batch| {
+            let mut batch = batch.borrow_mut();
+            batch.0.extend(object.take().map(|o| (started, Retired::Resource(o))));
+            if batch.0.len() >= RETIRE_BATCH_AT {
+                batch.flush();
+            }
+        });
+        // (A thread that is ending has no place for them any more: the closure did not run, the object is here.)
+        match object {
+            Some(object) if held.is_err() => retire_resource_unbatched(started, object),
+            _ => {}
+        }
+        return;
+    }
+    retire_resource_unbatched(started, object);
+}
+
+fn retire_resource_unbatched(started: u64, object: ID3D12Resource) {
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    retired_queue().lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+}
+
+/// The resources a thread retired and has not yet put in [`RETIRED`]. They wait for the same submissions they would have
+/// in the line, only a little longer to be seen by [`bury`] (as the objects of threads that overtake each other already
+/// are), and go to the line when thirty-two are here or the thread ends.
+struct RetireBatch(Vec<(u64, Retired)>);
+
+/// How many a thread keeps before it puts them in the line.
+const RETIRE_BATCH_AT: usize = 32;
+
+impl RetireBatch {
+    fn flush(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        // (The queue of this thread's own, as one object at a time goes to: the batch keeps what is retired, not where.)
+        let n = self.flush_into(&mut retired_queue().lock().unwrap_or_else(|e| e.into_inner()));
+        RETIREMENTS[1].fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// What was kept goes to the back of `line`, in the order it came; how many.
+    fn flush_into(&mut self, line: &mut std::collections::VecDeque<(u64, Retired)>) -> usize {
+        let n = self.0.len();
+        line.extend(self.0.drain(..));
+        n
+    }
+}
+
+impl Drop for RetireBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static RETIRE_BATCH: std::cell::RefCell<RetireBatch> = const { std::cell::RefCell::new(RetireBatch(Vec::new())) };
+    /// This thread retires so many a recording that it keeps them in [`RETIRE_BATCH`] (the threads that translate lists).
+    static RETIRE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The calling thread is one that retires thousands of resources a frame in recordings: [`retire_resource`] batches what
+/// it retires (with `VICTORY_RETIRE_BATCH`), and [`retire_flush_here`] puts the batch in the line.
+pub(crate) fn retire_batching_here() {
+    RETIRE_HERE.with(|here| here.set(true));
+}
+
+/// What this thread kept to retire is put in the line (a recording has ended).
+pub(crate) fn retire_flush_here() {
+    let _ = RETIRE_BATCH.try_with(|batch| batch.borrow_mut().flush());
+}
+
+/// Whether a thread keeps what it retires and puts it in the line a batch at a time (`VICTORY_RETIRE_BATCH`, on unless
+/// `=0`; the A/B flips it at any instant: what is kept is put in the line by the batch's own count).
+fn retire_batch() -> bool {
+    crate::ab::live_value!("VICTORY_RETIRE_BATCH", bool, crate::ab::unless_zero)
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -624,14 +721,15 @@ fn bury_lag() -> u64 {
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut done: Vec<(u64, Retired)> = Vec::new();
+    for queue in &RETIRED {
+        let mut retired = queue.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
+        if n > 0 {
+            done.extend(retired.drain(..n));
         }
-        retired.drain(..n).collect()
-    };
+    }
+    // (Dropped with no queue's lock held.)
     drop(done);
 }
 
@@ -6224,6 +6322,8 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    /// The time of each frame, for the line of frame times.
+    times: frame_times::Times,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -6238,6 +6338,7 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            times: frame_times::Times::new(),
             caption: None,
         }
     }
@@ -6255,6 +6356,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.times.frame();
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -6403,6 +6505,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            self.times.line();
             crate::threadcpu::line();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
@@ -6945,6 +7048,7 @@ impl Host {
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::streamline::swap_chain_made(true, None);
+                    crate::streamline::window_made(hwnd.0 as isize);
                     // Frame generation must be off across a change between
                     // windowed and full screen (Streamline's guide, 12.0):
                     // the system's own Alt+Enter is not taken for this window.

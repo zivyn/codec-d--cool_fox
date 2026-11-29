@@ -403,6 +403,9 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// Its first render target's blend (none for compute and mesh pipelines), for the search of the interface
+    /// composite by its shape.
+    pub(crate) blend: crate::streamline::composite::Blend,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -713,6 +716,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                blend: Default::default(),
             });
         }
         let Some(g) = g else {
@@ -766,6 +770,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                blend: Default::default(),
             });
         }
 
@@ -892,6 +897,10 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            blend: {
+                let b = &g.blend.RenderTarget[0];
+                crate::streamline::composite::Blend { enabled: b.BlendEnable.as_bool(), src: b.SrcBlend.0, dst: b.DestBlend.0 }
+            },
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

@@ -91,6 +91,68 @@ fn the_pool_calls_every_number_once() {
     }
 }
 
+/// With batches at the pool at once (`VICTORY_POOL_CONCURRENT`) every number is still called once, from several
+/// callers and with jobs that panic.
+#[test]
+fn the_pool_calls_every_number_once_with_batches_at_once() {
+    for threads in [2usize, 4, 7] {
+        let pool = Pool::new("victory-land", threads);
+        std::thread::scope(|s| {
+            for caller in 0..4usize {
+                let pool = &pool;
+                s.spawn(move || {
+                    for round in 0..300usize {
+                        let count = (round * 7 + caller) % 50;
+                        let calls: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+                        pool.each_with(true, count, &|i| {
+                            calls[i].fetch_add(1, Ordering::Relaxed);
+                        });
+                        assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+                    }
+                });
+            }
+        });
+        assert!(pool.state().batches.is_empty(), "every batch is let go of");
+    }
+    let pool = Pool::new("victory-land", 3);
+    for bad in 0..8usize {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.each_with(true, 8, &|i| assert_ne!(i, bad, "(expected)"));
+        }));
+        assert!(ran.is_err());
+        let n = AtomicUsize::new(0);
+        pool.each_with(true, 20, &|i| {
+            n.fetch_add(i, Ordering::Relaxed);
+        });
+        assert_eq!(n.into_inner(), 190);
+    }
+}
+
+/// Two callers' batches are at the pool at the same time: four jobs (two of each) all run at once on the two callers
+/// and the two helpers, which one batch at a time could not do.
+#[test]
+fn batches_of_two_callers_run_at_once() {
+    let pool = Pool::new("victory-land", 3);
+    let started = AtomicUsize::new(0);
+    let most = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                pool.each_with(true, 2, &|_| {
+                    let now = started.fetch_add(1, Ordering::SeqCst) + 1;
+                    let begun = std::time::Instant::now();
+                    while started.load(Ordering::SeqCst) < 4 && begun.elapsed() < std::time::Duration::from_secs(20) {
+                        std::thread::yield_now();
+                    }
+                    most.fetch_max(now.max(started.load(Ordering::SeqCst)), Ordering::SeqCst);
+                });
+            });
+        }
+    });
+    assert_eq!(started.load(Ordering::SeqCst), 4);
+    assert_eq!(most.load(Ordering::SeqCst), 4, "the four jobs were all begun before any was done");
+}
+
 /// A job that panics is told to the caller, and the pool goes on.
 #[test]
 fn a_panicking_job_reaches_the_caller() {

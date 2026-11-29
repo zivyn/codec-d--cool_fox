@@ -151,7 +151,8 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+static STAGING: crate::lockstat::Mutex<Option<HashMap<usize, Arc<Staging>>>> =
+    crate::lockstat::Mutex::new(crate::lockstat::id::STAGING, None);
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -932,8 +933,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     list.defer_texture(staging.clone());
+    // RED1: an upload of the pass ahead of a decoration bake gives its levels by the bake's line.
+    let bake = crate::resource::in_bake_room();
     list.defer_host(crate::host::relax::Kind::TilesGiven, move || {
-        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
+        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64, bake);
         staging.waiting_cap.store(waiting.unwrap_or(0), Relaxed);
         staging.waiting.store(if waiting.is_some() { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
@@ -1042,7 +1045,7 @@ fn fill_plane(
     bytes: usize,
     pitch: usize,
 ) {
-    let _pin = crate::watch::title_memory_reading();
+    let _pin = crate::watch::title_memory_reading_of(at, len);
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
     let mip = &layout.mips[0];
@@ -1409,12 +1412,12 @@ impl Staging {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
-            let Some(mapped) = crate::watch::title_memory_reading_now() else {
+            let Some(mapped) = crate::watch::title_memory_reading_now_of(self.memory as usize, size) else {
                 return self.refresh_unlocked(last, size);
             };
             mapped
         } else {
-            waited(2, crate::watch::title_memory_reading)
+            waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size))
         };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
@@ -1979,19 +1982,56 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 }
 
 /// The staging state of a title texture, made on first use.
+/// The staging buffers being made ([`staging`], `VICTORY_LOCK_ASIDE`).
+static STAGING_MAKING: crate::claims::Claims = crate::claims::Claims::new();
+
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
-    let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
+    let found = |map: &HashMap<usize, Arc<Staging>>| {
+        map.get(&(resource as usize)).filter(|s| s.first <= first.max(copy.base) && s.serial == copy.serial).cloned()
+    };
+    if crate::claims::aside() {
+        // The table is locked for the look and for the put, not for the making (a pool's piece or an upload
+        // buffer of the card's: every other texture's staging waited for it).
+        loop {
+            if let Some(s) = found(STAGING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new)) {
+                return Some(s);
+            }
+            let Some(_claim) = STAGING_MAKING.claim((resource as usize as u64, 0), || {}) else {
+                continue;
+            };
+            if let Some(s) = found(STAGING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new)) {
+                return Some(s);
+            }
+            let s = make_staging(resource, copy, first, on_demand)?;
+            STAGING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(resource as usize, s.clone());
+            return Some(s);
+        }
+    }
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first.max(copy.base)
-        && s.serial == copy.serial
-    {
-        return Some(s.clone());
+    if let Some(s) = found(map) {
+        return Some(s);
     }
+    let s = make_staging(resource, copy, first, on_demand)?;
+    map.insert(resource as usize, s.clone());
+    Some(s)
+}
+
+/// The staging state of a title texture, made and not put in [`STAGING`].
+fn make_staging(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+    first: u32,
+    on_demand: bool,
+) -> Option<Arc<Staging>> {
+    let texture = &copy.texture;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
@@ -2102,7 +2142,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting_cap: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
-    map.insert(resource as usize, s.clone());
     Some(s)
 }
 

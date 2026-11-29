@@ -88,6 +88,12 @@ in that order of size:
   past the host's null slot (999,999) reads a null slot; the one `WARN` of a view lost says so. The line
   `title view heap use: ...` counts the highest slot written, the 4,096-slot blocks touched, the records past
   the host's slots by calls and as bytes, and the tables read in place or through snapshots.
+  Measured over 15 runs of integ32: 0 records written past the host's slots by a call in every run, 123 of 304
+  blocks past them (the per-frame tables' ring), 9.6 to 10.3 % of the tables of non-constant-buffer groups
+  made afresh because they reach past (red and orange runs alike); the driver takes 1,000,000 views and not one
+  more (tier 3 or not), so no mapping of the title's 1,245,184 slots is direct on it. The line also says the
+  ms of all threads spent making those tables (`remake_ms`): the most a block-window mapping of the ring could
+  save the draws, since the ring's records are new every frame and would still be mirrored once.
 
 ## Measured and not worth it
 

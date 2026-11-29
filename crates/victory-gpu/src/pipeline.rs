@@ -73,6 +73,9 @@ pub(crate) struct Shader {
     /// What its code stores to buffers, by descriptor ([`Shader::footprint`]), made when first asked.
     #[cfg(windows)]
     footprint: OnceLock<Option<Arc<victory_shader::footprint::Footprint>>>,
+    /// Its analysis was given to a background thread ([`Shader::footprint_ready`]).
+    #[cfg(windows)]
+    footprint_asked: std::sync::atomic::AtomicBool,
     /// Whether its dispatches may share a run ([`Shader::joins_runs`]), made when first asked.
     #[cfg(windows)]
     joins: OnceLock<bool>,
@@ -132,6 +135,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 footprint: OnceLock::new(),
+                #[cfg(windows)]
+                footprint_asked: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(windows)]
                 joins: OnceLock::new(),
             })
@@ -223,6 +228,28 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// [`Shader::footprint`] if it has been made; if not, `None` now (the caller treats the code as not gone through:
+    /// every view it stores through counts whole, as it did before the analysis) and the analysis is made by a
+    /// background thread, so that the next ask has it. For the paths of recording threads that a switch put the
+    /// analysis on: for a few programs it takes more than half a minute (the structure of their control flow is a
+    /// search that grows with the program), and a thread that made it on first use held the title's frame for that
+    /// long (a hang the title's watchdog ended).
+    pub(crate) fn footprint_ready(self: &Arc<Self>) -> Option<&Arc<victory_shader::footprint::Footprint>> {
+        if let Some(done) = self.footprint.get() {
+            return done.as_ref();
+        }
+        if !self.footprint_asked.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let shader = self.clone();
+            crate::background::run(move || {
+                shader.footprint();
+            });
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+impl Shader {
     /// Whether the dispatches of this program may be made one with others (`draw::fuse`): it is translated for runs
     /// (it reads its user data from a run's table), reads no root view of the title, has no part in the stand-in for
     /// the indirect light, and its code is known to read and write buffers only, through the descriptor tables of the
@@ -284,7 +311,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .find(|p| p.stage == host.stage)
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.bindless);
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.bindless, &host.user_data);
     Ok(Translated {
         host,
         threads,
@@ -1147,6 +1174,8 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
+mod budget;
+#[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod make;
@@ -1223,6 +1252,26 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// A program whose analysis is not made yet is not waited for: the first ask says "not gone through" at once and
+    /// has a background thread make it, and the analysis is asked of that thread once, however often it is asked for.
+    #[cfg(windows)]
+    #[test]
+    fn the_analysis_of_a_program_is_made_beside_the_ask_and_not_by_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let shader = shader("compute", b"not a container, the analysis finds nothing in it");
+        assert!(shader.footprint.get().is_none());
+        assert!(shader.footprint_ready().is_none());
+        assert!(shader.footprint_asked.load(Relaxed));
+        let began = std::time::Instant::now();
+        while shader.footprint.get().is_none() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(60), "the background thread made nothing");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Made (nothing in it): the ask now answers from the cell, with what the analysis made.
+        assert!(shader.footprint_ready().is_none());
+        assert!(shader.footprint().is_none());
+    }
 
     #[test]
     fn the_hit_shading_is_idle_only_without_structures_and_when_it_is_not_asked_to_run() {

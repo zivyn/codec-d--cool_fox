@@ -44,7 +44,7 @@ executable, so `victory.exe run <game> --console series-s --execute` with no
 `VICTORY_*` variable in the environment behaves as the launcher does; they are in
 `crates/victory-gpu/src/defaults.rs`. A variable you set wins over them and `=0` turns
 one off (`VICTORY_THIN=0`; `VICTORY_JOIN_PARTS=1` and `VICTORY_MAP_THREADS=1` take a
-number; `VICTORY_AMBIENT=0` and `VICTORY_AMBIENT_AIR=0` leave the title's own light).
+number; `VICTORY_AMBIENT=0` and `VICTORY_AMBIENT_AIR=0` leave the title's own light; `VICTORY_AMBIENT_GAIN` is 1.6 by default, `=1` is the light before integ/validation-32).
 Other switches that won their comparison are on in the code without an entry in that file (the ray-tracing pair, the
 loop fixes, the seven switches of the submit thread's lane, `VICTORY_CLEAR_UAV` and more), and the rest of the
 `VICTORY_*` variables are for comparing and for diagnostics: [docs/switches.md](docs/switches.md) lists every one with its
@@ -78,10 +78,50 @@ arena copy-back goes away, and the picture is equal or slightly crisper). Two th
 
 `VICTORY_DLSS=0` forces it off, `VICTORY_DLSS=1` forces it on (also on the Series X profile and with the files elsewhere; what
 is missing is then a warning). With DLSS on, the title renders through its FidelityFX path, which is another game image
-(cached in `images\upscaler-quality`): the first start with DLSS builds it, as a new build does. DLSS frame generation stays off
-(`VICTORY_FRAMEGEN=1` asks for it, with `VICTORY_DLSS=1` and `VICTORY_THIN=1`; it needs about 0.5 GB of video memory more,
-which an 8 GB card does not have to spare yet). Asking for frame generation without `VICTORY_DLSS=1` leaves Super Resolution
-off, as before.
+(cached in `images\upscaler-quality`): the first start with DLSS builds it, as a new build does. Asking for frame generation
+alone (`VICTORY_FRAMEGEN=1` without `VICTORY_DLSS=1`) leaves Super Resolution off, as before.
+
+### Fluid mode (RTX 40 and later): frame generation on by default
+
+When DLSS Super Resolution is on by default (above), on an RTX 40 series card or later, the game also runs with NVIDIA's
+DLSS Frame Generation: every frame the title renders is followed by a generated one, so the game shows twice the frames it
+renders (on the test RTX 4060: 11.4 rendered, 22.8 shown, with the game's window in front). It is on when all of these hold,
+and otherwise the start prints one line saying which does not (`fluid mode     ...`):
+
+- Super Resolution is on by the automatic choice (not forced with `VICTORY_DLSS=1`, not off);
+- the frame generation files are there too (`sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll`: the fetcher,
+  `Play-VIctory.cmd get-dlss`, gets all eight of NVIDIA's files in one go; if you fetched only the first four, run it again);
+- the card's memory budget is at least 6,500 MB (an 8 GB card has about 7,200 MB; a 6 GB card is below and stays without it;
+  `VICTORY_FLUID_MIN_VRAM_MB` changes the floor);
+- Streamline says the GPU runs frame generation.
+
+Frame generation needs room in the card's memory, so in this mode the textures are kept dense and given a smaller share of the
+budget (`VICTORY_POOL_COMPACT=1`, `VICTORY_BETWEEN_FIT=1`, `VICTORY_TEXTURE_ROOM_PERCENT=80`, plus the memory budget of
+frame generation). These were checked only together with it, so they are on only in this mode, and each has its own `=0`.
+
+**Latency.** At the frame rate the game reaches on an 8 GB card (about 11 rendered frames a second) frame generation holds the
+real frame back to show the generated one first, so the controls answer later than the doubled frame rate suggests (Reflex is on
+to take some of it back). If the delay bothers you, press **Ctrl+Shift+F5** while the game's window is in front to turn frame
+generation off and on again (the key is read, not taken: the game sees every key as before), or turn the mode off for good with
+`VICTORY_FRAMEGEN=0` (that also leaves the three memory settings off). `VICTORY_POOL_COMPACT=0`, `VICTORY_BETWEEN_FIT=0` or
+`VICTORY_TEXTURE_ROOM_PERCENT=90` put one setting back and keep frame generation. `VICTORY_FRAMEGEN=1` asks for plain frame
+generation as before (without the mode's memory settings).
+
+### Controls
+
+- **Xbox pads** (XInput, wired or wireless, up to four): plug in, nothing to set. Rumble works; the
+  triggers' own motors are folded into the main ones.
+- **DualShock 4, DualSense and DualSense Edge**, USB or Bluetooth, read straight from HID (no
+  Steam Input or DS4Windows needed). Used while XInput lists no pad (`VICTORY_DUALSENSE=1`: beside them).
+  Rumble works. Do not run a remapper and expect both: they would be one pad listed twice.
+- **Other gamepads** that Windows lists as a joystick (DirectInput) are read as the common generic
+  layout (`VICTORY_JOYSTICK=0` turns this off). Not tried on hardware; no rumble.
+- **Keyboard**, always on, merged with any real pad (the game sees one pad): arrows move the D-pad, W/A/S/D the left
+  stick, I/J/K/L the right stick, Z and C the triggers, Enter A, Backspace B, X and Y the same
+  buttons, Q and E the shoulders, F and H the stick clicks, Tab View, Esc Menu. The letters are
+  where a US keyboard has them, so AZERTY and Dvorak keep the same places.
+- **Hot-plug**: pads can be plugged in and out while playing; the game keeps its one pad (`VICTORY_ONE_PAD=0`
+  shows each pad as a player). A mouse reaches the title only with `VICTORY_MOUSE_CAPTURE=1`.
 
 ## Where it stands (2026-11-28)
 
@@ -185,7 +225,8 @@ for comparing; the winner of a comparison becomes the default in the next integr
   computed from the title's own impulse responses with `VICTORY_DSP_CONVOLVE=1` (off). DLSS upscaling and frame generation
   come from the VIctory-NVIDIA fork (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`, `VICTORY_HOTKEYS`); they need NVIDIA's own
   files, which are not in the repository ([docs/switches.md](docs/switches.md)). DLSS Super Resolution is on by default
-  on an RTX with the files in place (see "DLSS" above); frame generation is off.
+  on an RTX with the files in place (see "DLSS" above); on an RTX 40 series or later frame generation is on with it
+  (the fluid mode, see "Fluid mode" above; `VICTORY_FRAMEGEN=0` turns it off).
 - **New and off, waiting for a measurement or a validation:** the video-memory pool compaction (`VICTORY_POOL_COMPACT`,
   `BETWEEN_FIT`), the look-ahead of stage A (`STAGE_A_LOOKAHEAD`), the audited form of the kept skips
   (`VICTORY_KEPT_SKIPS_WIDE=audited`), the automatic wave-wide form (`VICTORY_WAVE_WIDE_AUTO`), the guided page refresh (`VICTORY_PAGE_REFRESH`), one-pass
@@ -343,6 +384,10 @@ This is a tree of other people's work with more on top; the history is kept.
   the AMD-tuned fork this one comes from, and the people it credits
   (fxceless, DexNom, Belobug, myokex and others).
 - codec_d: the RTX fidelity and 32 GB RAM residency work in the `pareto-residency` build.
+- Input: PlayStation pads (DualSense by Blitzball996 from LooperSalty/AnyXboxX; DualShock 4 and rumble by
+  marquezini in FrancescoGelosoEterea/VIscosity, ported by trustno1-coder), the letters-by-place keyboard
+  (Mericas77) and the mouse capture (superboynick, wike1701), all from
+  [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA).
 - Changes in this fork were made with [Claude Code](https://claude.com/claude-code).
 
 GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not

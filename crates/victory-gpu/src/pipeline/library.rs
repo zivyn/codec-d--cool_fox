@@ -701,11 +701,7 @@ pub(crate) fn pipeline(
         if let Ok(pso) = found {
             LOADED.fetch_add(1, Ordering::Relaxed);
             let _all = one_call();
-            let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: a live pipeline; a name already stored is refused.
-            if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-                library.added.fetch_add(1, Ordering::Relaxed);
-            }
+            store_or_defer(library, &wide, &pso);
             return Ok(pso);
         }
     }
@@ -724,14 +720,67 @@ pub(crate) fn pipeline(
         )
     });
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
     let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+    store_or_defer(library, &wide, &pso);
+    Ok(pso)
+}
+
+/// A pipeline whose store waits for the save that is writing the library out.
+struct Deferred(HSTRING, ID3D12PipelineState);
+
+// SAFETY: D3D12 objects are free-threaded (as `Library`, above).
+unsafe impl Send for Deferred {}
+
+/// Pipelines made while a save held the library alone, stored when it ends ([`store_or_defer`]).
+static DEFERRED: Mutex<Vec<Deferred>> = Mutex::new(Vec::new());
+
+/// Stores `item` with `store` if no save has the library alone (`saving`); if one has, puts it in `deferred` and
+/// returns at once. A save serialises the whole library (1.3 GB) under the write lock, and a worker that waited
+/// for it to take its pipeline's store was a worker that made no pipeline for that long, while the title's frame
+/// waited for pipelines (`make`, `budget`). Whether it was stored now.
+fn store_now_or_defer<T>(
+    saving: &RwLock<()>,
+    deferred: &Mutex<Vec<T>>,
+    item: T,
+    store: impl FnOnce(&T),
+) -> bool {
+    let held = match saving.try_read() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            deferred.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+            return false;
+        }
+    };
+    store(&item);
+    drop(held);
+    true
+}
+
+/// Stores `pso` under `name`, or leaves it to the save that is under way ([`store_now_or_defer`]).
+fn store_or_defer(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
+    let item = Deferred(name.clone(), pso.clone());
+    store_now_or_defer(&library.saving, &DEFERRED, item, |item| store_one(library, item));
+}
+
+fn store_one(library: &Library, item: &Deferred) {
+    // SAFETY: a live pipeline; a name already stored (a description that differs) is refused, which leaves the
+    // library as it was.
+    if unsafe { library.library.StorePipeline(PCWSTR(item.0.as_ptr()), &item.1) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(pso)
+}
+
+/// Stores what workers left for the save, now that it has let go of the library.
+fn store_deferred(library: &Library) {
+    let items = std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
+    if items.is_empty() {
+        return;
+    }
+    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    for item in &items {
+        store_one(library, item);
+    }
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -752,6 +801,8 @@ pub(crate) fn save(now: bool) {
         return;
     }
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    // What workers made while the last save had the library are stored first, so that this one writes them.
+    store_deferred(library);
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
@@ -959,6 +1010,28 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    /// A worker whose pipeline is made while a save has the library alone does not wait for the save (it serialises
+    /// 1.3 GB under the write lock): the store is left for the save to make, and happens when it has ended.
+    #[test]
+    fn a_store_during_a_save_is_deferred_not_waited_for() {
+        let saving = RwLock::new(());
+        let deferred: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let stored = Mutex::new(Vec::new());
+        let save = saving.write().unwrap();
+        let began = std::time::Instant::now();
+        assert!(!store_now_or_defer(&saving, &deferred, 7, |n| stored.lock().unwrap().push(*n)));
+        assert!(began.elapsed() < std::time::Duration::from_millis(500), "the store waited for the save");
+        assert!(stored.lock().unwrap().is_empty());
+        assert_eq!(*deferred.lock().unwrap(), vec![7]);
+        drop(save);
+        // With no save under way it is stored at once.
+        assert!(store_now_or_defer(&saving, &deferred, 8, |n| stored.lock().unwrap().push(*n)));
+        assert_eq!(*stored.lock().unwrap(), vec![8]);
+        // (Several stores at once share the lock.)
+        let _a = saving.read().unwrap();
+        assert!(store_now_or_defer(&saving, &deferred, 9, |n| stored.lock().unwrap().push(*n)));
     }
 
     /// A cache copied from the build before is safe to use: a program's name in the library is made

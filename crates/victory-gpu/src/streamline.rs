@@ -2,7 +2,9 @@
 //! Streamline, loaded at run time from a folder of the user's. Super
 //! Resolution is on by default where the Series S profile runs on an NVIDIA
 //! adapter with NVIDIA's files in place and Streamline reports DLSS as
-//! supported ([`choose`]); frame generation is off unless asked.
+//! supported ([`choose`]); frame generation is on with it on an RTX 40 or
+//! later with room in the card's memory (the fluid mode, [`fluid`]) and
+//! otherwise off unless asked.
 //!
 //! - `VICTORY_DLSS`: `0` off, `1` forced on (what is missing is a warning),
 //!   unset automatic (what is missing is one line, and the title's own
@@ -14,7 +16,8 @@
 //!   ultraperformance) is the render scale the app patches the title's
 //!   renderer to; the DLSS mode follows the sizes the title then passes.
 //!   `VICTORY_DLSS_PRESET` (default, j, k, l, m) picks the model.
-//! - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present. The
+//! - `VICTORY_FRAMEGEN`: unset, the fluid mode decides ([`fluid`]); `0` off;
+//!   `1`: DLSS Frame Generation (2x) on our present. The
 //!   device's direct queue and the swap chain are made through Streamline's
 //!   proxies; every present tags the depth and motion vectors of the last
 //!   upscaling submitted before it, with constants made from it, and sends
@@ -39,6 +42,9 @@
 pub(crate) mod abi;
 mod budget;
 pub mod choose;
+pub(crate) mod composite;
+mod diag;
+pub mod fluid;
 pub mod plan;
 
 pub use plan::Mode;
@@ -102,6 +108,15 @@ pub struct Asked {
     /// DLSS alone): what DLSS and frame generation take of the card's memory is kept out of what our
     /// textures may use, and an out-of-VRAM answer of frame generation is recovered from ([`budget`]).
     pub budget: bool,
+    /// `VICTORY_FRAMEGEN_BUDGET` is `auto` (or unset): the budget follows frame generation, also the one
+    /// the fluid mode turns on.
+    pub budget_auto: bool,
+    /// `VICTORY_FRAMEGEN` is unset: the fluid mode may turn frame generation on ([`fluid`]).
+    pub framegen_auto: bool,
+    /// Frame generation is on because the fluid mode asked for it (set by [`init`]; `framegen` is then set too).
+    pub fluid: bool,
+    /// `VICTORY_FLUID_MIN_VRAM_MB`: the least memory budget the fluid mode is on for ([`fluid::MIN_BUDGET_MB`]).
+    pub fluid_min_mb: u64,
 }
 
 impl Asked {
@@ -117,7 +132,9 @@ impl Asked {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
         let path = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let framegen = on("VICTORY_FRAMEGEN");
+        // `VICTORY_FRAMEGEN`: `1` frame generation as asked, `0` off and no fluid mode, unset the fluid mode decides.
+        let framegen_switch = choose::parse_named("VICTORY_FRAMEGEN", var("VICTORY_FRAMEGEN").as_deref())?;
+        let framegen = framegen_switch == choose::Switch::On;
         let fsr_framegen = fsr::asked_from_env();
         let switch = choose::parse_switch(var("VICTORY_DLSS").as_deref())?;
         let mode = match var("VICTORY_DLSS_MODE") {
@@ -158,6 +175,10 @@ impl Asked {
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
             budget: budget_asked(var("VICTORY_FRAMEGEN_BUDGET").as_deref(), framegen),
+            budget_auto: budget_auto(var("VICTORY_FRAMEGEN_BUDGET").as_deref()),
+            framegen_auto: framegen_switch == choose::Switch::Auto,
+            fluid: false,
+            fluid_min_mb: fluid::min_budget(var("VICTORY_FLUID_MIN_VRAM_MB").as_deref()),
         })
     }
 
@@ -174,6 +195,14 @@ fn budget_asked(value: Option<&str>, framegen: bool) -> bool {
         Some("1" | "on" | "yes") => true,
         _ => framegen,
     }
+}
+
+/// `VICTORY_FRAMEGEN_BUDGET` is `auto`, or unset, or anything that is not a yes or a no.
+fn budget_auto(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "no" | "false" | "1" | "on" | "yes")
+    )
 }
 
 /// What [`init`] made available: the upscaling (the title's renderer may be
@@ -423,6 +452,7 @@ pub fn init(asked: &Asked) -> Available {
             }
         }
     };
+    // (If Streamline did not start, the line about Super Resolution says so; the fluid mode adds none.)
     if asked.dlss_auto && asked.dlss {
         if available.dlss {
             set_note(format!(
@@ -459,7 +489,8 @@ pub fn init(asked: &Asked) -> Available {
         adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
         no_dlss,
         files_missing,
-        dlss_fg_asked: asked.framegen,
+        // (The fluid mode has its own line; the notice is for frame generation that was asked for.)
+        dlss_fg_asked: asked.framegen && !asked.fluid,
         dlss_fg_supported: available.framegen,
         fsr_asked: asked.fsr_framegen,
         fsr_loaded: fsr_framegen,
@@ -471,29 +502,88 @@ pub fn init(asked: &Asked) -> Available {
 /// What [`init`] does with `VICTORY_DLSS` unset: [`choose::choose`] from what
 /// is found out here, and the copy of `asked` with `dlss` set if it is tried.
 /// The reason it is not, if the user should read one, goes to [`set_note`].
+///
+/// Then the fluid mode ([`fluid`]) with `VICTORY_FRAMEGEN` unset: the copy has `framegen` and `fluid`
+/// set if Streamline is to be asked for frame generation as well (what only it can say, the card,
+/// is checked after it is loaded, in `load_and_init`).
 fn resolve_default(asked: &Asked) -> Asked {
     let mut a = asked.clone();
-    if !a.dlss_auto {
-        return a;
-    }
-    let missing = choose::missing(|f| a.dir.join(f).is_file());
-    let facts = choose::Facts {
-        switch: choose::Switch::Auto,
-        framegen_asked: a.framegen || a.fsr_framegen,
-        series_s: a.series_s,
-        vendor: default_adapter_full().map(|d| d.2),
-        files_present: missing.is_empty(),
-    };
-    match choose::choose(&facts) {
-        choose::Choice::Try | choose::Choice::Forced => a.dlss = true,
-        choose::Choice::Off(reason) => {
-            if let Some(line) = choose::off_line(reason, &a.dir, &missing) {
-                set_note(line);
+    if a.dlss_auto {
+        let missing = choose::missing(|f| a.dir.join(f).is_file());
+        let facts = choose::Facts {
+            switch: choose::Switch::Auto,
+            framegen_asked: a.framegen || a.fsr_framegen,
+            series_s: a.series_s,
+            vendor: default_adapter_full().map(|d| d.2),
+            files_present: missing.is_empty(),
+        };
+        match choose::choose(&facts) {
+            choose::Choice::Try | choose::Choice::Forced => a.dlss = true,
+            choose::Choice::Off(reason) => {
+                if let Some(line) = choose::off_line(reason, &a.dir, &missing) {
+                    set_note(line);
+                }
             }
+        }
+    }
+    if a.framegen_auto {
+        let sr_tried = a.dlss_auto && a.dlss;
+        let dlss = match (a.dlss_auto, a.dlss) {
+            (true, _) => choose::Switch::Auto,
+            (false, true) => choose::Switch::On,
+            (false, false) => choose::Switch::Off,
+        };
+        let fg_missing = choose::missing_of(&fluid::FG_FILES, |f| a.dir.join(f).is_file());
+        let facts = fluid::Facts {
+            framegen: choose::Switch::Auto,
+            fsr_asked: a.fsr_framegen,
+            dlss,
+            sr_tried,
+            files_missing: &fg_missing,
+            line: line_asked(),
+            // (The card is asked only when everything before it holds: nothing is queried for a run
+            // that will not use it.)
+            budget_mb: if sr_tried && fg_missing.is_empty() { card_budget_mb() } else { None },
+            min_mb: a.fluid_min_mb,
+            checked: None,
+        };
+        match fluid::decide(&facts) {
+            fluid::Step::Load => {
+                a.framegen = true;
+                a.fluid = true;
+            }
+            fluid::Step::On => {}
+            fluid::Step::Off(reason) => fluid_off(&reason, &a.dir),
         }
     }
     a
 }
+
+/// The fluid mode is off: the line, in the log and for the start's output (if the player should read one).
+fn fluid_off(reason: &fluid::Reason, dir: &Path) {
+    if let Some(line) = fluid::off_line(reason, dir) {
+        tracing::info!("{line}");
+        let _ = FLUID_NOTE.set(line);
+    }
+}
+
+/// The memory budget the system gives this process on the card the title will run on, in MB (its local
+/// segment group), before the device is made; `None` if DXGI does not say.
+fn card_budget_mb() -> Option<u64> {
+    // SAFETY: plain DXGI queries that fill our structure.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter: IDXGIAdapter3 = factory.EnumAdapters1(0).ok()?.cast().ok()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).ok()?;
+        Some(info.Budget >> 20)
+    }
+}
+
+/// The one line about the fluid mode when it is off for a reason the player should read ([`fluid_note`]).
+static FLUID_NOTE: OnceLock<String> = OnceLock::new();
+/// The fluid mode is on for this run ([`load_and_init`] decided).
+static FLUID_ON: AtomicBool = AtomicBool::new(false);
 
 /// The one line about the default's outcome ([`upscaling_note`]).
 static NOTE: OnceLock<String> = OnceLock::new();
@@ -509,6 +599,16 @@ fn set_note(line: String) {
 /// `VICTORY_DLSS` was set, or nothing was to be said.
 pub fn upscaling_note() -> Option<&'static str> {
     NOTE.get().map(String::as_str)
+}
+
+/// The line that says whether the fluid mode (DLSS Frame Generation by default, [`fluid`]) is on, or why it is
+/// off if the player should read a reason; `None` when `VICTORY_FRAMEGEN` or `VICTORY_DLSS` was set, when
+/// Super Resolution is off (its own line says why), or when nothing was to be said. Call after [`init`].
+pub fn fluid_note() -> Option<String> {
+    if let Some(line) = FLUID_NOTE.get() {
+        return Some(line.clone());
+    }
+    FLUID_ON.load(Acquire).then(|| fluid::on_line(framegen_times().max(2)))
 }
 
 /// What the start found out about frame generation on this card ([`notice`]).
@@ -688,9 +788,47 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     // By default (VICTORY_DLSS unset) a card without DLSS is not a problem: info, not a warning.
     let quiet = asked.dlss_auto;
     let dlss = asked.dlss && report("DLSS Super Resolution", abi::FEATURE_DLSS, supported(abi::FEATURE_DLSS), sl, quiet);
-    let framegen = framegen_asked
-        && report("DLSS Frame Generation", abi::FEATURE_DLSS_G, supported(abi::FEATURE_DLSS_G), sl, false)
-        && report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl, false);
+    // The fluid mode asked for frame generation by itself: a card without it is no problem (info, one line).
+    let mut framegen = false;
+    let mut why_not = None;
+    if framegen_asked {
+        let (fg, reflex) = (supported(abi::FEATURE_DLSS_G), supported(abi::FEATURE_REFLEX));
+        why_not = fg.clone().err().or_else(|| reflex.clone().err());
+        framegen = report("DLSS Frame Generation", abi::FEATURE_DLSS_G, fg, sl, asked.fluid)
+            && report("Reflex", abi::FEATURE_REFLEX, reflex, sl, asked.fluid);
+    }
+    if asked.fluid {
+        // Streamline has the last word on the card (RTX 40 and later is its answer) and on Super Resolution.
+        let facts = fluid::Facts {
+            framegen: choose::Switch::Auto,
+            fsr_asked: false,
+            dlss: choose::Switch::Auto,
+            sr_tried: true,
+            files_missing: &[],
+            line: true,
+            budget_mb: Some(u64::MAX),
+            min_mb: 0,
+            checked: Some(fluid::Checked {
+                sr: dlss,
+                framegen: if framegen { Ok(()) } else { Err(why_not.unwrap_or_else(|| "Streamline gave no reason".into())) },
+            }),
+        };
+        match fluid::decide(&facts) {
+            fluid::Step::On => {
+                crate::defaults::set_run_defaults(fluid::COMPANIONS);
+                FLUID_ON.store(true, Release);
+                tracing::info!(
+                    settings = ?fluid::COMPANIONS,
+                    "fluid mode on: frame generation by default, and the settings it was validated with as the defaults of this run (each has its own =0)"
+                );
+            }
+            fluid::Step::Off(reason) => {
+                framegen = false;
+                fluid_off(&reason, &asked.dir);
+            }
+            fluid::Step::Load => {}
+        }
+    }
     tracing::info!(
         library = %path.display(),
         sdk = "2.14.16",
@@ -702,7 +840,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         "Streamline loaded (manual hooking, no downloads)"
     );
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
-    budget::set_on(asked.budget && (dlss || framegen));
+    budget::set_on((asked.budget || (FLUID_ON.load(Acquire) && asked.budget_auto)) && (dlss || framegen));
     Ok(Available { dlss, framegen, fsr_framegen: false })
 }
 
@@ -749,8 +887,9 @@ fn unsafe_zeroed_requirements() -> abi::FeatureRequirements {
 /// Whether the switches turn the line of submissions on (frame generation
 /// presents from its thread, in order with the submissions).
 fn line_asked() -> bool {
-    let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
-    on("VICTORY_THIN") || on("VICTORY_ASYNC_SUBMIT")
+    // (`VICTORY_THIN` is on by default, `crate::defaults`: read as the line itself reads it, `list::thin`.)
+    crate::defaults::var_os("VICTORY_THIN").is_some_and(|v| v == "1")
+        || std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1")
 }
 
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
@@ -770,6 +909,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
             }
         }
         abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
+        // (The plugin says why it does not generate a frame at the information level: "window not
+        // focused", "interpolation state changed". Those lines reach the log, see `diag`.)
+        abi::LOG_INFO if diag::forward_info(&text) => {}
         _ => tracing::debug!(target: "streamline", "{text}"),
     }
 }
@@ -1139,6 +1281,11 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
     // SAFETY: the proxy's reference, now ours.
     let proxy = unsafe { IDXGIFactory2::from_raw(raw) };
     Some((proxy, queue))
+}
+
+/// The window our swap chain presents to (for `VICTORY_FRAMEGEN_FOCUS`, see `diag`).
+pub(crate) fn window_made(window: isize) {
+    diag::window_made(window);
 }
 
 /// The swap chain was made through the proxy (or not, after all: then
@@ -1574,9 +1721,10 @@ pub fn upscaler_destroyed(context: usize) {
 /// frame 3 on in the 1440p runs with DLSS; `draw::State::native_frontend_viewport`
 /// (DexNom's) names the same draw.
 ///
-/// The two hashes (vertex, pixel) are not in the repository: they come from
-/// `VICTORY_INTERFACE_COMPOSITE=<vertex>,<pixel>` (unset: no draw is taken
-/// for the composite, so no colour without the interface is copied).
+/// The two hashes (vertex, pixel) are not in the repository: they may come
+/// from `VICTORY_INTERFACE_COMPOSITE=<vertex>,<pixel>`. Unset, the draw is
+/// found by its shape ([`composite::classify`]); `=0` takes no draw for the
+/// composite, so no colour without the interface is copied.
 fn interface_composite() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
@@ -1584,6 +1732,12 @@ fn interface_composite() -> &'static [String] {
         let hashes: Vec<String> = text.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect();
         if hashes.len() == 2 { hashes } else { Vec::new() }
     })
+}
+
+/// What the variable asks of the search for the composite, read once.
+fn composite_search() -> composite::Search {
+    static SEARCH: OnceLock<composite::Search> = OnceLock::new();
+    *SEARCH.get_or_init(|| composite::search_of(std::env::var("VICTORY_INTERFACE_COMPOSITE").ok().as_deref()))
 }
 
 /// Whether `has` holds for every one of `hashes`, none being no match.
@@ -1748,6 +1902,35 @@ static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 // draws, those after a copy in their list, draws of other pipelines into a
 // presented texture.
 static HUD_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Over the whole run: copies recorded, presents with frame generation on
+/// (and the interface not a plane) that had none.
+static HUD_EVER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The presents without a copy, none made yet, after which the search for the
+/// composite says it found nothing.
+const NO_COPY_AFTER: u64 = 120;
+
+/// Whether the search for the composite has found nothing after `missing`
+/// presents that had no copy (`copies` made so far).
+fn no_copy_due(missing: u64, copies: u64) -> bool {
+    missing == NO_COPY_AFTER && copies == 0
+}
+
+/// At a present with no copy: after [`NO_COPY_AFTER`] of them with none ever
+/// made, once, what was searched for and that the run goes on without it.
+fn no_copy_note(missing: u64, copies: u64) {
+    if !no_copy_due(missing, copies) {
+        return;
+    }
+    let how = match composite_search() {
+        composite::Search::Shape => "no draw into a presented texture has the shape of the interface composite (one triangle blending an interface-sized 8-bit texture over the frame; the pipelines that draw there are named above with the fact that rules each out)",
+        composite::Search::Hashes => "the pipeline VICTORY_INTERFACE_COMPOSITE names did not draw into a presented texture",
+        composite::Search::Off => "VICTORY_INTERFACE_COMPOSITE=0 takes no draw for it",
+    };
+    tracing::info!(
+        presents = missing,
+        "DLSS Frame Generation: no colour without the interface is copied: {how}; frame generation goes on without it, so the generated frames carry the interface with the scene (VICTORY_FRAMEGEN_HUDLESS=0 hides this)"
+    );
+}
 const HUD_COPIES: usize = 0;
 const HUD_TAGGED: usize = 1;
 const HUD_MISSING: usize = 2;
@@ -1768,19 +1951,44 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// the colour without the interface. One copy a list. Other pipelines that
 /// draw into a presented texture are named in the log once each: the
 /// interface is in the copy if one of them draws it before the composite.
+///
+/// The composite is the pipeline `VICTORY_INTERFACE_COMPOSITE` names, or,
+/// with it unset, the draw whose shape `facts` (what the draw state says of
+/// this draw, asked for only for a triangle) gives it ([`composite::classify`]).
 pub(crate) fn before_target_draw(
     list: &crate::host::HostList,
     target: crate::object::This,
     pipeline: &crate::pipeline::host::HostPipeline,
     triangle: bool,
+    facts: impl FnOnce() -> composite::Facts,
 ) {
+    let search = composite_search();
+    if search == composite::Search::Off {
+        return;
+    }
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
         return;
     }
-    let composite = triangle && is_pair(interface_composite(), |hash| pipeline.stages.iter().any(|s| s.shader.hash == hash));
-    if !composite {
+    let mut seen_facts = None;
+    let mut found = if search == composite::Search::Hashes {
+        let by_hashes = triangle && is_pair(interface_composite(), |hash| pipeline.stages.iter().any(|s| s.shader.hash == hash));
+        by_hashes.then_some("the pipeline named by VICTORY_INTERFACE_COMPOSITE")
+    } else {
+        None
+    };
+    let mut miss = None;
+    if search == composite::Search::Shape && triangle {
+        let drawn = facts();
+        match composite::classify(&drawn) {
+            Ok(how) => found = Some(how.text()),
+            Err(why) => miss = Some(why.text()),
+        }
+        seen_facts = Some(drawn);
+    }
+    let is_composite = found.is_some();
+    if !is_composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Relaxed);
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         let key = std::ptr::from_ref(pipeline) as usize;
@@ -1791,6 +1999,8 @@ pub(crate) fn before_target_draw(
                 pipeline = %pipeline.name,
                 state = %pipeline.state,
                 triangle,
+                not_the_composite = miss.unwrap_or("not asked for by its shape"),
+                facts = ?seen_facts,
                 after_the_copy_in_its_list = list.hudless() != 0,
                 "DLSS Frame Generation: this pipeline draws into the texture the title presents (the scene's composite does; an interface drawn here before the interface composite would be in the colour without the interface)"
             );
@@ -1821,6 +2031,7 @@ pub(crate) fn before_target_draw(
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Relaxed);
+    HUD_EVER[0].fetch_add(1, Relaxed);
     spent(T_COPY, began);
     // SAFETY: a live texture.
     let desc = unsafe { texture.GetDesc() };
@@ -1831,6 +2042,8 @@ pub(crate) fn before_target_draw(
         format = desc.Format.0,
         pipeline = %pipeline.name,
         state = %pipeline.state,
+        found = found.unwrap_or_default(),
+        facts = ?seen_facts,
         "DLSS Frame Generation: the colour without the interface is copied in front of the title's interface composite (first time)"
     );
 }
@@ -1977,8 +2190,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let began = std::time::Instant::now();
         // SAFETY: a marker for a token of ours.
         unsafe { marker(m, token) };
+        diag::marker();
         spent(T_MARKERS, began);
     };
+    // `VICTORY_FRAMEGEN_FOCUS`: Streamline's plugin generates frames only for a window it takes as the foreground
+    // one (see `diag`); with the window parked by an unattended run, its modules are told it is.
+    static FOCUS: std::sync::Once = std::sync::Once::new();
+    FOCUS.call_once(|| {
+        if diag::focus_wanted() {
+            diag::spoof_foreground();
+        }
+    });
     let mut calls = calls();
     if calls.simulating != Some(frame) {
         mark(abi::SIMULATION_START);
@@ -1995,6 +2217,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    diag::present(fresh.is_some());
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
         let plan = PLAN.get()?;
@@ -2007,6 +2230,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        diag::constants(code);
         if code != 0 {
             once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
         }
@@ -2014,12 +2238,21 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             (depth.tagged(), abi::BUFFER_DEPTH, camera.render),
             (motion.tagged(), abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
         ];
+        let interface_size = planes.overlay.map(|(over, _)| {
+            // SAFETY: a live texture.
+            let desc = unsafe { over.GetDesc() };
+            [desc.Width, u64::from(desc.Height)]
+        });
         // Two planes: the scene is the colour without the interface, the
         // interface plane its colour and alpha (premultiplied, as `compose`
         // blends it).
         if let Some((over, over_state)) = planes.overlay {
             resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
             resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
+            once!(
+                info,
+                "DLSS Frame Generation: the title's interface is a plane of its present (Series S): the scene plane is tagged as the colour without the interface and the interface plane as the interface, so no copy is taken and none is needed"
+            );
         } else if let Some(copy) = &hudless {
             // One plane with the interface drawn into it: the copy taken in
             // front of the interface composite (ours, always a copy's
@@ -2029,6 +2262,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             HUD_COUNTS[HUD_TAGGED].fetch_add(1, Relaxed);
         } else if hudless_wanted() {
             HUD_COUNTS[HUD_MISSING].fetch_add(1, Relaxed);
+            no_copy_note(HUD_EVER[1].fetch_add(1, Relaxed) + 1, HUD_EVER[0].load(Relaxed));
         }
         let tags: Vec<abi::ResourceTag> = resources
             .iter_mut()
@@ -2037,6 +2271,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // SAFETY: tags of live textures in the states they are in at the
         // present (the line of submissions sends the present after them).
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        diag::tags(tags.len(), code, false);
         if code != 0 {
             once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
         }
@@ -2046,6 +2281,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             output = ?camera.output,
             back_buffer = ?planes.size,
             interface_plane = planes.overlay.is_some(),
+            interface_size = ?interface_size,
             interface_free_copy = hudless.is_some(),
             depth_state = format_args!("{:#x}", resources[0].0.state),
             motion_state = format_args!("{:#x}", resources[1].0.state),
@@ -2065,7 +2301,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
                 .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
             // SAFETY: null tags.
-            unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            diag::tags(tags.len(), code, true);
         }
         false
     };
@@ -2126,6 +2363,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let used_before = if on && budget::on() { crate::host::host().and_then(|h| h.video_memory_os()) } else { None };
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
+        diag::options(code);
         tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
         // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
         // past its budget. Taken as set: asked again at every present (1,828 times in one
@@ -2255,6 +2493,12 @@ fn framegen_wanted() -> u32 {
     }
 }
 
+/// Frame generation is planned for this run: Streamline gave it and the device hand-over made the queue.
+/// (The swap chain may still fail to be made through its proxy; [`framegen_live`] says it was.)
+pub(crate) fn framegen_planned() -> bool {
+    FG_READY.load(Acquire)
+}
+
 /// Whether frame generation can be switched and changed while the title runs: it was planned
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
 pub(crate) fn framegen_live() -> bool {
@@ -2293,15 +2537,28 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     let began = std::time::Instant::now();
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
+    diag::marker();
     let mut calls = calls();
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
         // SAFETY: as above, for the next frame.
         unsafe { marker(abi::SIMULATION_START, next) };
+        diag::marker();
         calls.simulating = Some(frame.wrapping_add(1));
     }
     spent(T_MARKERS, began);
     // Frames shown for this present: one, or what frame generation says it presented.
     let mut shown = 1;
+    // (Off, the state is read every 16th present for the state line: what it says without frame generation.)
+    static READS: AtomicU32 = AtomicU32::new(0);
+    let read_off = !calls.framegen_on && READS.fetch_add(1, Relaxed) % 16 == 0;
+    if read_off {
+        let mut state = abi::DlssgState::default();
+        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        // SAFETY: a structure to fill, no options.
+        if unsafe { get_state(&viewport, &mut state, std::ptr::null()) } == 0 {
+            diag::state(&state);
+        }
+    }
     if calls.framegen_on {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -2310,6 +2567,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
         spent(T_STATE, asked);
         if code == 0 {
+            diag::state(&state);
             shown = u64::from(state.num_frames_actually_presented).max(1);
             FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -2651,6 +2909,7 @@ pub(crate) fn line(frames: f64) {
             FG_STATUS.load(Relaxed),
             if FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; not running (see above)" }
         );
+        diag::line(frames, calls().framegen_on, FG_TIMES.load(Relaxed));
         // Where the time of a frame goes in Streamline's calls.
         let t: Vec<u64> = TIMES.iter().map(|t| t.swap(0, Relaxed)).collect();
         if on + off > 0 {
@@ -2682,7 +2941,19 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod budget_switch_tests {
-    use super::budget_asked;
+    use super::{budget_asked, budget_auto};
+
+    #[test]
+    fn the_fluid_mode_turns_the_budget_on_only_when_it_is_automatic() {
+        // `auto`, unset and anything that is no yes or no follow frame generation, the mode's too.
+        for auto in [None, Some("auto"), Some(""), Some("maybe")] {
+            assert!(budget_auto(auto), "{auto:?}");
+        }
+        // An explicit answer is the player's: the mode does not override it.
+        for set in ["0", "off", "No", "false", "1", "on", " YES "] {
+            assert!(!budget_auto(Some(set)), "{set}");
+        }
+    }
 
     #[test]
     fn the_budget_is_on_with_frame_generation_unless_it_is_turned_off() {
@@ -2714,7 +2985,18 @@ mod failing_tests {
 
 #[cfg(test)]
 mod composite_tests {
-    use super::is_pair;
+    use super::{is_pair, no_copy_due};
+
+    #[test]
+    fn the_search_says_it_found_nothing_once_after_a_while_with_no_copy_ever() {
+        assert!(!no_copy_due(1, 0));
+        assert!(!no_copy_due(119, 0));
+        assert!(no_copy_due(120, 0));
+        // Once: the count passes the mark.
+        assert!(!no_copy_due(121, 0));
+        // A copy was made: nothing to say.
+        assert!(!no_copy_due(120, 1));
+    }
 
     #[test]
     fn the_composite_is_a_pipeline_with_both_stages_and_none_when_unset() {

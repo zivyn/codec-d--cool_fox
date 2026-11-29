@@ -114,8 +114,9 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
-        let _mapping = crate::watch::title_memory_reading();
+        // (What it names of title memory is the texture's: asked before the lock, which is of its bytes.)
         let (layout, at, size) = crate::resource::title_texture(resource)?;
+        let _mapping = crate::watch::title_memory_reading_of(at, size);
         // (`VICTORY_XOR_READBACK=0`: no copy at all for what would not be landed.)
         if !crate::resource::lands_back(&layout, crate::resource::xor_readback()) {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -258,7 +259,8 @@ fn refused(back: &Back, error: victory_formats::texture::Error, mip: u32, slice:
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
+    let (held_at, held_end) = back.range();
+    let _mapping = crate::watch::title_memory_reading_of(held_at, held_end.saturating_sub(held_at));
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;

@@ -222,7 +222,12 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
+            // As far as it goes: an unfinished version is never read, and a
+            // file another program holds (a virus scanner, a backup) must
+            // not make the container unreadable.
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                tracing::debug!(dir = %entry.path().display(), %e, "an unfinished save version stays for now");
+            }
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -239,8 +244,16 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        // Older versions go as far as they can. The newest readable one is
+        // the container whatever is left below it, and a file another
+        // program holds without letting it be deleted fails the removal:
+        // returning that error made every save fail for as long as it was
+        // held (while a virus scanner or a backup had it open).
         for old in &committed[at + 1..] {
-            std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+            let path = dir.join(format!("v{old}"));
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                tracing::info!(dir = %path.display(), %e, "an older save version stays for now; it goes at a later save");
+            }
         }
         return Ok(Some(Version {
             dir: version,
@@ -279,6 +292,30 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+/// An empty folder to stage version `number` in. A leftover of a crashed
+/// attempt is removed; if another program holds a file of it (a virus
+/// scanner looking at what the crash left) the next free name is used, so
+/// the save does not wait for that program. Every name ends in `.new`, which
+/// [`current`] removes when it can.
+fn fresh_staging(dir: &Path, number: u64) -> std::io::Result<PathBuf> {
+    let mut last = None;
+    for k in 0..16 {
+        let staged = if k == 0 {
+            dir.join(format!("v{number}.new"))
+        } else {
+            dir.join(format!("v{number}-{k}.new"))
+        };
+        if !staged.exists() {
+            return Ok(staged);
+        }
+        match std::fs::remove_dir_all(&staged) {
+            Ok(()) => return Ok(staged),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("sixteen names were tried"))
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -287,10 +324,7 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
-    let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
-    }
+    let staged = fresh_staging(dir, number)?;
     std::fs::create_dir_all(&staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
@@ -418,6 +452,12 @@ impl Provider {
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
+        if on_system_drive(&root, std::env::var_os("SystemDrive").as_deref()) {
+            tracing::warn!(
+                root = %root.display(),
+                "game saves are on the system drive: set VICTORY_DATA_DIR (or data_dir in victory.toml) to keep them elsewhere"
+            );
+        }
         let _saves = saves_lock();
         let found = containers(&root); // converts old containers now
         let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).take(32).collect();
@@ -442,6 +482,18 @@ impl Provider {
             dir: container_dir(&self.root, name),
         }
     }
+}
+
+/// Whether `path` is on the drive named by `system` (`SystemDrive`, such as
+/// `C:`); the saves land there when the data directory was never set.
+fn on_system_drive(path: &Path, system: Option<&std::ffi::OsStr>) -> bool {
+    let path = path.to_string_lossy();
+    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    let Some(system) = system.map(|s| s.to_string_lossy()) else {
+        return false;
+    };
+    let (path, system) = (path.as_bytes(), system.as_bytes());
+    system.len() >= 2 && path.len() >= 2 && path[..2].eq_ignore_ascii_case(&system[..2])
 }
 
 /// Quota left under a provider's root, or less if the host disk is fuller.
@@ -490,6 +542,8 @@ impl Update {
             blobs = self.changes.len() - deleted,
             deleted,
             bytes = written,
+            names = ?self.changes.iter().map(|(n, _)| n.as_str()).take(8).collect::<Vec<_>>(),
+            shown = self.display.as_deref().unwrap_or(""),
             hr = format_args!("{:#010x}", hr as u32),
             "game save update submitted"
         );
@@ -592,6 +646,7 @@ fn remove(root: &Path, name: &str) -> HRESULT {
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let asked = names.as_ref().map(Vec::len);
+    let wanted = names.clone();
     let result = read_blobs_of(c, names);
     match &result {
         Ok(blobs) => tracing::info!(
@@ -599,12 +654,14 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
             asked,
             blobs = blobs.len(),
             bytes = blobs.iter().map(|(_, d)| d.len()).sum::<usize>(),
+            names = ?blobs.iter().map(|(n, _)| n.as_str()).take(8).collect::<Vec<_>>(),
             "game save read"
         ),
         // A container the title probes for and does not have is normal.
         Err(hr) => tracing::info!(
             container = c.name,
             asked,
+            names = ?wanted.iter().flatten().take(8).collect::<Vec<_>>(),
             hr = format_args!("{:#010x}", *hr as u32),
             "game save read failed"
         ),
@@ -906,7 +963,17 @@ extern "system" fn enumerate_blobs(
         let version = current_named(&c.dir, &c.name).ok().flatten();
         version.map(|v| v.sizes()).unwrap_or_default()
     };
-    for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+    let blobs: Vec<_> = blobs
+        .into_iter()
+        .filter(|(n, _)| n.starts_with(&prefix))
+        .collect();
+    tracing::info!(
+        container = c.name,
+        prefix,
+        found = blobs.len(),
+        "game save blobs listed"
+    );
+    for (name, size) in blobs {
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
@@ -1150,6 +1217,114 @@ mod tests {
         // Replacing a blob of the same size fits a full quota.
         assert_eq!(no_room(mb, mb, QUOTA, 100 * mb), None);
         assert_eq!(no_room(mb, 0, 0, mb), None);
+    }
+
+    /// A file of an older version held by another program (a virus scanner,
+    /// a backup copy in progress) keeps that version from being removed.
+    /// The saves after it must not fail for that: the newest readable
+    /// version is the container whatever is left below it, and what is left
+    /// goes at a later save.
+    #[cfg(windows)]
+    #[test]
+    fn an_older_version_that_cannot_be_removed_does_not_fail_the_saves_after_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = container_dir(root.path(), "Slot");
+        let versions = || {
+            let entries = std::fs::read_dir(&dir).unwrap().flatten();
+            entries
+                .filter(|e| e.file_name().to_string_lossy().starts_with('v'))
+                .count()
+        };
+        assert_eq!(update(root.path(), "one", &[("a", Some("first a"))]), S_OK);
+        let first = current(&dir).unwrap().unwrap();
+        // Opened with no sharing: nobody else can delete it while it is held.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(first.blob(0))
+            .unwrap();
+        assert_eq!(update(root.path(), "two", &[("a", Some("second a"))]), S_OK);
+        assert_eq!(
+            state(root.path()),
+            Some(("two".into(), vec![("a".into(), "second a".into())]))
+        );
+        assert_eq!(
+            update(root.path(), "three", &[("a", Some("third a"))]),
+            S_OK
+        );
+        assert_eq!(
+            state(root.path()),
+            Some(("three".into(), vec![("a".into(), "third a".into())]))
+        );
+        assert!(first.blob(0).exists(), "the held file is still there");
+        // Let go of: the next look at the container removes what was left.
+        drop(held);
+        assert_eq!(
+            update(root.path(), "four", &[("a", Some("fourth a"))]),
+            S_OK
+        );
+        assert_eq!(
+            state(root.path()),
+            Some(("four".into(), vec![("a".into(), "fourth a".into())]))
+        );
+        assert_eq!(versions(), 1);
+    }
+
+    /// A crash left an unfinished version and another program (a virus
+    /// scanner) holds a file in it: neither the saves nor the listing wait
+    /// for it, and the leftover goes once the file is free.
+    #[cfg(windows)]
+    #[test]
+    fn an_unfinished_version_that_cannot_be_removed_does_not_fail_the_saves_after_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = container_dir(root.path(), "Slot");
+        let unfinished = || {
+            let entries = std::fs::read_dir(&dir).unwrap().flatten();
+            let named = |e: &std::fs::DirEntry| e.file_name().to_string_lossy().ends_with(".new");
+            entries.filter(named).count()
+        };
+        assert_eq!(update(root.path(), "one", &[("a", Some("first a"))]), S_OK);
+        // What a crash at the first file of the next version leaves.
+        let stale = dir.join("v2.new");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("0"), b"half a version").unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(stale.join("0"))
+            .unwrap();
+        // The listing still sees the container.
+        assert_eq!(containers(root.path()).len(), 1);
+        assert_eq!(update(root.path(), "two", &[("a", Some("second a"))]), S_OK);
+        assert_eq!(
+            state(root.path()),
+            Some(("two".into(), vec![("a".into(), "second a".into())]))
+        );
+        assert!(unfinished() > 0, "the held leftover is still there");
+        drop(held);
+        assert_eq!(
+            update(root.path(), "three", &[("a", Some("third a"))]),
+            S_OK
+        );
+        assert_eq!(
+            state(root.path()),
+            Some(("three".into(), vec![("a".into(), "third a".into())]))
+        );
+        assert_eq!(unfinished(), 0, "removed once the file was free");
+    }
+
+    #[test]
+    fn saves_on_the_system_drive_are_noticed() {
+        use std::ffi::OsStr;
+        let c = Some(OsStr::new("C:"));
+        assert!(on_system_drive(Path::new(r"C:\Users\me\saves"), c));
+        assert!(on_system_drive(Path::new(r"c:\Users\me\saves"), c));
+        assert!(on_system_drive(Path::new(r"\\?\C:\Users\me\saves"), c));
+        assert!(!on_system_drive(Path::new(r"G:\victory-data\data"), c));
+        assert!(!on_system_drive(Path::new(r"\\?\G:\victory-data"), c));
+        assert!(!on_system_drive(Path::new(r"C:\saves"), None));
     }
 
     fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {

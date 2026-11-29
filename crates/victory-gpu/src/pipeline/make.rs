@@ -39,6 +39,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
+use super::budget;
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -83,6 +84,8 @@ pub(crate) struct Pending {
     /// The last title frame (plus one) a draw or dispatch asked for it and found it not made
     /// ([`newest_asked`]; 0: none yet).
     asked_frame: AtomicU64,
+    /// Whether the log has said that a frame went on without it ([`proceeded`]).
+    said_proceeded: AtomicBool,
 }
 
 /// Whether the ray-tracing resolves are made in the background
@@ -278,6 +281,7 @@ impl Pending {
             taken_asked: AtomicBool::new(false),
             as_resolve: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
+            said_proceeded: AtomicBool::new(false),
         }
     }
 
@@ -368,7 +372,9 @@ fn screens_first() -> bool {
 /// that waits asks for nothing more, and what it asked for is made first
 /// (`Queue::recent`), so the wait is the pipelines' own making, not the queue
 /// of the world's. `VICTORY_COMPUTE_WAIT_MS` (120 s; 0: as the draws, dropped past
-/// the frame's budget). The title's watchdog is held meanwhile.
+/// the frame's budget). The title's watchdog is held meanwhile. That is the limit of one wait: all the waits of a
+/// title frame together are cut to the frame's window ([`budget`], `VICTORY_FRAME_BUDGET_MS`, 5 s), past which the
+/// dispatch is dropped as the draws are.
 fn compute_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -495,6 +501,58 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    ready_with(p, crate::frame::current(), &WINDOW, budget::limit())
+}
+
+/// What the title frames have waited for pipelines, as one window ([`budget`]).
+static WINDOW: budget::Window = budget::Window::new();
+
+/// Says, every few seconds, that the title has not begun a frame for that long and what of ours is waiting for
+/// pipelines then: when the title's own watchdog ends the run, the log says whether pipelines were the stall
+/// (started with the first wait for one).
+fn watch_stall() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-stall".into()).spawn(|| {
+            let (mut frame, mut since, mut said) = (crate::frame::current(), Instant::now(), Duration::ZERO);
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let now = crate::frame::current();
+                if now != frame {
+                    (frame, since, said) = (now, Instant::now(), Duration::ZERO);
+                    continue;
+                }
+                let stood = since.elapsed();
+                if stood >= STALL_SAYS && stood >= said + STALL_SAYS {
+                    said = stood;
+                    tracing::warn!(
+                        frame,
+                        seconds = stood.as_secs(),
+                        pipelines_queued = WAITING.load(Ordering::Relaxed),
+                        threads_waiting_for_a_dispatch_pipeline = COMPUTE_WAITERS.load(Ordering::Relaxed),
+                        proceeded_without = PROCEEDED.load(Ordering::Relaxed),
+                        "the title has not begun a frame for this long (its own watchdog ends it at 30 s without a heartbeat)"
+                    );
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "no thread to report a stalled frame");
+        }
+    });
+}
+
+/// How long the title may stand without a frame before the stall is said, and again.
+const STALL_SAYS: Duration = Duration::from_secs(8);
+
+/// [`ready`] for title frame `frame`, with the frame's window given: `frame_limit` is how long it lasts (`None`: no window, each kind of
+/// pipeline has its own limit only).
+fn ready_with<'a>(
+    p: &'a Arc<Pending>,
+    frame: u64,
+    window: &budget::Window,
+    frame_limit: Option<Duration>,
+) -> Option<&'a HostPipeline> {
     if p.left_out.is_some() {
         return None;
     }
@@ -504,8 +562,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
+        watch_stall();
         start(p, REQUESTED);
-        let frame = crate::frame::current();
         p.asked_frame.store(frame + 1, Ordering::Relaxed);
         if p.background {
             // Made in the background: this dispatch is dropped, whatever the frame has waited.
@@ -523,14 +581,62 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         } else {
             touch(p, frame);
+            let began = Instant::now();
+            // What is left of the frame's window, for all waits and threads together: past it the frame goes
+            // on without the pipeline, whatever the limit of its kind.
+            let rest = frame_limit.map(|limit| window.rest(frame, began, limit));
             if waited_for(p) {
-                wait_for_compute(p, compute_budget());
+                wait_for_compute(p, budget::capped(compute_budget(), rest), rest.is_some());
             } else {
-                wait(p, frame);
+                wait(p, frame, rest);
+            }
+            if let Some(rest) = rest
+                && p.made.get().is_none()
+            {
+                proceeded(p, frame, began.elapsed(), rest);
             }
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Frames that went on without a pipeline a draw or dispatch asked for, since the start (the wait ended with the
+/// pipeline not made, after a wait that mattered or with the frame's window over), and what they waited, in ms.
+static PROCEEDED: AtomicU64 = AtomicU64::new(0);
+static PROCEEDED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long a wait that ends without its pipeline is worth a line: the shorter ones are the half second a frame the
+/// draws always had, which `VICTORY_PIPELINE_WAIT_MS` says.
+const WORTH_SAYING: Duration = Duration::from_millis(100);
+
+/// A draw or dispatch of frame `frame` goes on without its pipeline, which is not made: after `waited` here, with
+/// `rest` of the frame's window left when it began (zero: the window was over, nothing was waited). Logged once for
+/// each pipeline (the first 300, then at each power of two), counted for all.
+fn proceeded(p: &Pending, frame: u64, waited: Duration, rest: Duration) {
+    if waited < WORTH_SAYING && !rest.is_zero() {
+        return;
+    }
+    let n = PROCEEDED.fetch_add(1, Ordering::Relaxed) + 1;
+    PROCEEDED_MS.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+    if p.said_proceeded.swap(true, Ordering::Relaxed) || (n > 300 && !n.is_power_of_two()) {
+        return;
+    }
+    let kind = if p.compute {
+        "dispatch"
+    } else if p.screen {
+        "pass over the screen"
+    } else {
+        "draw"
+    };
+    tracing::info!(
+        frame,
+        ms = waited.as_millis() as u64,
+        window_over = rest.is_zero(),
+        kind,
+        shaders = %hashes(p),
+        n,
+        "frame proceeded without pipeline: the draw or dispatch is dropped, the pipeline stays queued (the frame's wait budget, VICTORY_FRAME_BUDGET=0: off)"
+    );
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -621,7 +727,12 @@ fn shared_budget() -> bool {
 /// Waits for the compute pipeline `p` for `limit` at most, on its own: not out
 /// of the frame's budget, which the first thread to wait would take all of
 /// (and the others, recording dispatches of their own, would drop them).
-fn wait_for_compute(p: &Pending, limit: Duration) {
+fn wait_for_compute(p: &Pending, limit: Duration, windowed: bool) {
+    // A wait that cannot end in the pipeline within the frame's window is not made: the pipelines workers have
+    // ahead of this one take longer than what is left, and the title would stand there to drop the dispatch anyway.
+    if windowed && (limit.is_zero() || (prioritised() && expected(p) > limit)) {
+        return;
+    }
     let started = Instant::now();
     let _hold = victory_game::watchdog::hold("waiting for a compute pipeline");
     let _waiting = Waiting::begin();
@@ -730,7 +841,7 @@ fn note_wait(made: bool, full: Duration) {
 }
 
 /// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Pending, frame: u64, rest: Option<Duration>) {
     let screen = p.screen && screens_first();
     let full = if screen { screen_budget() } else { wait_budget() };
     if full.is_zero() {
@@ -750,7 +861,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = budget::capped(budget.saturating_sub(spent.1), rest);
         // Not worth a thread's time: the draw is dropped now, and drawn in
         // a later frame, when the pipeline is made.
         if !screen && !left.is_zero() && prioritised() && expected(p) > left {
@@ -1334,6 +1445,8 @@ fn drained() {
             started_early = EARLY.load(Ordering::Relaxed),
             asked_at_the_bind = AHEADS.load(Ordering::Relaxed),
             resolves_dropped = NOT_WAITED.load(Ordering::Relaxed),
+            frames_proceeded_without = PROCEEDED.load(Ordering::Relaxed),
+            proceeded_wait_ms = PROCEEDED_MS.load(Ordering::Relaxed),
             "host pipelines all made"
         );
         tracing::info!(
@@ -1753,7 +1866,7 @@ mod tests {
         let started = Instant::now();
         let waiters: Vec<_> = [a.clone(), b.clone()]
             .into_iter()
-            .map(|p| std::thread::spawn(move || wait_for_compute(&p, Duration::from_secs(30))))
+            .map(|p| std::thread::spawn(move || wait_for_compute(&p, Duration::from_secs(30), false)))
             .collect();
         for w in waiters {
             w.join().unwrap();
@@ -1769,10 +1882,127 @@ mod tests {
     fn the_wait_for_a_dispatch_is_bounded() {
         let p = of_stage("compute", b"cs that never comes");
         let started = Instant::now();
-        wait_for_compute(&p, Duration::from_millis(150));
+        wait_for_compute(&p, Duration::from_millis(150), false);
         assert!(p.made.get().is_none());
         assert!(started.elapsed() >= Duration::from_millis(150));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A pipeline a worker is making and does not finish (a driver compile, or the translation of a big program, that
+    /// takes longer than the title will stand for): `after` is when its worker ends, `None` never.
+    fn stuck(stage: &'static str, code: &[u8], after: Option<Duration>) -> Arc<Pending> {
+        let p = of_stage(stage, code);
+        // A worker has it, so `ready` does not make it inline.
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        if let Some(after) = after {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(after);
+                p.made.get_or_init(|| None);
+                let _held = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+                DONE.1.notify_all();
+            });
+        }
+        p
+    }
+
+    /// The point of the frame's window: a frame with dispatches whose compiles take a minute each does not stand for
+    /// a minute each (a dispatch waited for its pipeline up to 120 s, one after the other); it waits for the window
+    /// once, all of them together, and goes on without them.
+    #[test]
+    fn slow_compiles_hold_a_frame_for_its_window_and_no_longer() {
+        let window = budget::Window::new();
+        let limit = Duration::from_millis(400);
+        let minute = Some(Duration::from_secs(60));
+        let frame = 9_100_001;
+        let before = PROCEEDED.load(Ordering::Relaxed);
+        let first = stuck("compute", b"cs slow compile one", minute);
+        let began = Instant::now();
+        assert!(ready_with(&first, frame, &window, Some(limit)).is_none());
+        let first_took = began.elapsed();
+        assert!(first_took >= Duration::from_millis(350), "waited for the window: {first_took:?}");
+        assert!(first_took < Duration::from_secs(3), "held the frame past its window: {first_took:?}");
+        assert!(first.made.get().is_none());
+        assert!(first.said_proceeded.load(Ordering::Relaxed));
+        // The rest of the frame's dispatches find the window over: dropped at once.
+        let began = Instant::now();
+        for n in 0..8u8 {
+            let p = stuck("compute", &[b'd', b's', n], minute);
+            assert!(ready_with(&p, frame, &window, Some(limit)).is_none());
+            assert!(p.made.get().is_none());
+        }
+        assert!(began.elapsed() < Duration::from_millis(300), "the dispatches after the window waited: {:?}", began.elapsed());
+        assert!(PROCEEDED.load(Ordering::Relaxed) >= before + 9);
+        // The next frame has a window of its own.
+        let next = stuck("compute", b"cs slow compile next frame", minute);
+        let began = Instant::now();
+        assert!(ready_with(&next, frame + 1, &window, Some(limit)).is_none());
+        assert!(began.elapsed() >= Duration::from_millis(350));
+    }
+
+    /// Several threads waiting at once spend the window once (it is wall time), not each the whole of it.
+    #[test]
+    fn threads_that_wait_together_share_the_window() {
+        static SHARED: budget::Window = budget::Window::new();
+        let limit = Duration::from_millis(500);
+        let began = Instant::now();
+        let threads: Vec<_> = (0..6u8)
+            .map(|n| {
+                let p = stuck("compute", &[b'e', b's', n], Some(Duration::from_secs(60)));
+                std::thread::spawn(move || ready_with(&p, 9_100_002, &SHARED, Some(limit)).is_none())
+            })
+            .collect();
+        for t in threads {
+            assert!(t.join().unwrap());
+        }
+        assert!(began.elapsed() < Duration::from_millis(1500), "waited one after the other: {:?}", began.elapsed());
+    }
+
+    /// The window caps the kinds that had a limit of their own as well: draws (half a second a frame) and passes
+    /// over the screen (ten seconds).
+    #[test]
+    fn the_window_caps_the_draws_and_the_passes_over_the_screen_too() {
+        let window = budget::Window::new();
+        let mut screen = Pending::new(vec![super::super::shader("pixel", b"ps pass over the screen")], None);
+        screen.screen = true;
+        let screen = Arc::new(screen);
+        screen.queue_state.store(MAKING, Ordering::Relaxed);
+        let began = Instant::now();
+        assert!(ready_with(&screen, 9_100_003, &window, Some(Duration::from_millis(150))).is_none());
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+        assert!(screen.said_proceeded.load(Ordering::Relaxed));
+
+        let draw = stuck("pixel", b"ps world draw", None);
+        let began = Instant::now();
+        assert!(ready_with(&draw, 9_100_004, &budget::Window::new(), Some(Duration::from_millis(100))).is_none());
+        assert!(began.elapsed() < Duration::from_millis(450), "{:?}", began.elapsed());
+    }
+
+    /// A pipeline made inside the window is used, and nothing is said.
+    #[test]
+    fn a_compile_that_ends_inside_the_window_is_waited_for_and_not_called_a_drop() {
+        let window = budget::Window::new();
+        let p = stuck("compute", b"cs quick compile", Some(Duration::from_millis(100)));
+        let before = PROCEEDED.load(Ordering::Relaxed);
+        let began = Instant::now();
+        let _ = ready_with(&p, 9_100_005, &window, Some(Duration::from_secs(5)));
+        assert!(p.made.get().is_some(), "not waited for");
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+        assert!(!p.said_proceeded.load(Ordering::Relaxed));
+        assert!(PROCEEDED.load(Ordering::Relaxed) >= before);
+    }
+
+    /// With no window (the switch off) a dispatch has its own limit only, as before; with a window that is over it
+    /// does not wait at all, whatever its kind allows.
+    #[test]
+    fn without_a_window_the_kinds_keep_their_own_limits() {
+        let p = stuck("compute", b"cs no window", None);
+        let began = Instant::now();
+        wait_for_compute(&p, budget::capped(Duration::from_millis(150), None), false);
+        assert!(began.elapsed() >= Duration::from_millis(150));
+        let began = Instant::now();
+        wait_for_compute(&p, budget::capped(Duration::from_secs(120), Some(Duration::ZERO)), true);
+        assert!(began.elapsed() < Duration::from_millis(100));
     }
 
     /// A pipeline asked for at the bind is queued as requested, once, without being made

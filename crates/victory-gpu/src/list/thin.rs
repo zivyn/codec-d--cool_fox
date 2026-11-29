@@ -432,6 +432,7 @@ fn start() {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::cores::prioritize("victory-list", crate::cores::Role::Translator);
             crate::queue::no_drain_here();
+            crate::host::retire_batching_here();
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -446,6 +447,7 @@ fn start() {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
+                crate::host::retire_flush_here();
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
@@ -453,6 +455,23 @@ fn start() {
         }
     }
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+}
+
+/// The lane stands at these recordings, not translated yet (`VICTORY_LIST_URGENT`): those of them that wait for a thread
+/// to take them go to the front of the queue, in their order (one that a thread is at is translated as it is).
+pub(crate) fn hurry(recordings: &[Arc<Recording>]) {
+    to_front(&mut held(&READY), recordings);
+}
+
+fn to_front(ready: &mut VecDeque<Arc<Recording>>, recordings: &[Arc<Recording>]) {
+    for recording in recordings.iter().rev().filter(|r| !r.done()) {
+        if let Some(at) = ready.iter().position(|queued| Arc::ptr_eq(queued, recording))
+            && at > 0
+            && let Some(queued) = ready.remove(at)
+        {
+            ready.push_front(queued);
+        }
+    }
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -490,6 +509,7 @@ pub(crate) fn line(frames: f64) {
     crate::descriptor::window::line(frames);
     super::replay::line(frames);
     crate::draw::state_filter_line(frames);
+    crate::draw::ready::line(frames);
     crate::shadow::world_line(frames);
 }
 
@@ -1025,6 +1045,7 @@ pub(crate) fn runs_line(frames: f64) {
     {
         crate::draw::fold::line(frames);
         crate::draw::fuse::line(frames);
+        crate::draw::overlay::line(frames);
     }
     let r: Vec<u64> = RUNS.iter().map(|r| r.swap(0, Relaxed)).collect();
     let between = held(&BETWEEN).take();
@@ -1559,6 +1580,31 @@ const MINE: [(usize, *const ()); 54] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The recordings the lane stands at that wait in the queue go to its front in their own order, those done or not
+    /// in the queue are left, and the others keep their order.
+    #[test]
+    fn the_recordings_the_lane_stands_at_go_to_the_front_of_the_queue() {
+        let made: Vec<Arc<Recording>> = (0..6).map(|_| Arc::new(Recording::new(0))).collect();
+        let mut ready: VecDeque<Arc<Recording>> = made.iter().cloned().collect();
+        let order = |ready: &VecDeque<Arc<Recording>>| -> Vec<usize> {
+            ready.iter().map(|q| made.iter().position(|m| Arc::ptr_eq(m, q)).unwrap()).collect()
+        };
+        // The lane stands at the submission of 4, 2 and 5 (in that order), and 2 is not in the queue any more (a thread has it).
+        let at = [made[4].clone(), made[2].clone(), made[5].clone()];
+        let taken = ready.remove(2).unwrap();
+        to_front(&mut ready, &at);
+        assert_eq!(order(&ready), vec![4, 5, 0, 1, 3], "4 and 5 first in their order: 2 is not queued");
+        drop(taken);
+        // Done ones are left where they are.
+        made[3].done.store(true, Release);
+        to_front(&mut ready, &[made[3].clone(), made[1].clone()]);
+        assert_eq!(order(&ready), vec![1, 4, 5, 0, 3]);
+        // Nothing to do for an empty queue or no recordings.
+        to_front(&mut VecDeque::new(), &at);
+        to_front(&mut ready, &[]);
+        assert_eq!(order(&ready), vec![1, 4, 5, 0, 3]);
+    }
 
     /// Work of ours (`super::external`) is written down as one word of a
     /// stream (a box), under an op no call of the title has, and is taken out

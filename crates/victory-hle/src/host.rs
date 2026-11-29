@@ -90,7 +90,18 @@ impl HostPolicy {
         // With a timeline asked for, what threads wait with is wrapped.
         #[cfg(all(windows, feature = "diagnostics"))]
         if let ImportSymbol::Name { name, .. } = symbol {
-            return Some(victory_gpu::timeline::import(name, address));
+            let wrapped = victory_gpu::timeline::import(name, address);
+            if wrapped != address {
+                return Some(wrapped);
+            }
+        }
+        // Else, with the calls of the title's waits counted or its yield loops eased asked for, those are.
+        #[cfg(windows)]
+        if let ImportSymbol::Name { name, .. } = symbol {
+            let ours = victory_gpu::syncshim::import(name, address);
+            if ours != address {
+                return Some(ours);
+            }
         }
         Some(address)
     }

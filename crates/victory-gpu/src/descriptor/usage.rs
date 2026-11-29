@@ -43,6 +43,9 @@ pub(crate) struct Usage {
     tables: [AtomicU64; 2],
     /// One more than the highest slot of a table's last entry a draw reads.
     table_top: AtomicU32,
+    /// The time the draws spent making tables afresh because they reach past
+    /// the host's slots, in ns (all threads; [`Usage::remake`]).
+    remake_ns: AtomicU64,
     /// What [`Usage::line`] said last (a hash of the counters).
     said: AtomicU64,
 }
@@ -56,6 +59,7 @@ impl Usage {
             bytes_past: AtomicU64::new(0),
             tables: [const { AtomicU64::new(0) }; 2],
             table_top: AtomicU32::new(0),
+            remake_ns: AtomicU64::new(0),
             said: AtomicU64::new(0),
         }
     }
@@ -115,6 +119,13 @@ impl Usage {
         }
     }
 
+    /// A guard that adds the time it lives to what making tables afresh past
+    /// the host's slots took ([`Numbers::remake_ns`]): the most a direct
+    /// mapping of the title's whole heap could save the draws.
+    pub(crate) fn remake(&self) -> Remake<'_> {
+        Remake(self, std::time::Instant::now())
+    }
+
     /// The numbers: highest slot written, blocks written, blocks written
     /// from `host` slots on (past the host's), records by the API below and
     /// past `host`, records copied as bytes past it, tables read in place and
@@ -143,6 +154,7 @@ impl Usage {
             bytes_past: self.bytes_past.load(Relaxed),
             tables: [self.tables[0].load(Relaxed), self.tables[1].load(Relaxed)],
             table_top: self.table_top.load(Relaxed).saturating_sub(1),
+            remake_ns: self.remake_ns.load(Relaxed),
         }
     }
 
@@ -165,6 +177,7 @@ impl Usage {
             n.tables[0],
             n.tables[1],
             u64::from(n.table_top),
+            n.remake_ns >> 20,
             pinned as u64,
         ] {
             hash = (hash ^ v).wrapping_mul(0x100_0000_01b3);
@@ -180,8 +193,9 @@ impl Usage {
             blocks_past = n.blocks_past,
             of_blocks = title.div_ceil(BLOCK),
             pinned,
+            remake_ms = n.remake_ns / 1_000_000,
             "title view heap use: view records were written up to slot {} ({} of {} blocks of {BLOCK} slots touched, {} of them from the host's {host} slots on); records by calls: {} below the host's slots, {} past them (pinned: {pinned}); \
-             {} copied in as bytes past them; draws read {} tables in place and {} made afresh in dynamic slots (the highest table entry: slot {})",
+             {} copied in as bytes past them; draws read {} tables in place and {} made afresh in dynamic slots (the highest table entry: slot {}), {} ms of all threads spent making them",
             n.top,
             n.blocks,
             title.div_ceil(BLOCK),
@@ -192,6 +206,7 @@ impl Usage {
             n.tables[0],
             n.tables[1],
             n.table_top,
+            n.remake_ns / 1_000_000,
         );
     }
 }
@@ -207,6 +222,18 @@ pub(crate) struct Numbers {
     pub bytes_past: u64,
     pub tables: [u64; 2],
     pub table_top: u32,
+    pub remake_ns: u64,
+}
+
+/// See [`Usage::remake`].
+pub(crate) struct Remake<'a>(&'a Usage, std::time::Instant);
+
+impl Drop for Remake<'_> {
+    fn drop(&mut self) {
+        self.0
+            .remake_ns
+            .fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -244,6 +271,28 @@ mod tests {
         );
         assert_eq!(1_100_000 / BLOCK, 268);
         assert_eq!(1_245_183 / BLOCK, 303);
+    }
+
+    /// The time of making tables afresh adds up from guards, nested or on
+    /// other threads, and nothing is counted without one.
+    #[test]
+    fn the_time_of_making_tables_afresh_adds_up() {
+        let u = Usage::new();
+        assert_eq!(u.numbers(0).remake_ns, 0);
+        {
+            let _a = u.remake();
+            let _b = u.remake();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let first = u.numbers(0).remake_ns;
+        assert!(first >= 4_000_000, "two guards of 2 ms: {first}");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _c = u.remake();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            });
+        });
+        assert!(u.numbers(0).remake_ns >= first + 1_000_000);
     }
 
     /// Blocks are counted from the block the host's slots end in: a block

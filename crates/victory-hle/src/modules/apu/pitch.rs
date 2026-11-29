@@ -6,6 +6,13 @@
 //! input frames between packets, so that packet edges are as smooth as the
 //! signal and nothing is added to them.
 //!
+//! The title does not send a ratio: every Process command of every run read
+//! carries a target of 48000.0 and a ramp of 0.0 (the Opus rate, so unity).
+//! A value above [`RATE_ABOVE`] is therefore a rate in Hz and its ratio is
+//! the value over 48000; a smaller one is the ratio itself. Without this,
+//! 48000.0 was clamped to the largest pitch and the stream played four
+//! times too fast.
+//!
 //! Assumed, since nothing documents it: a pitch of `p` plays the sound `p`
 //! times as fast (its frequency is multiplied by `p`); the ramp is the most
 //! the pitch moves toward the target in one packet, and 0 means at once;
@@ -66,6 +73,30 @@ fn table() -> &'static [f32] {
     })
 }
 
+/// The rate a pitch in Hz is relative to: the Opus output rate.
+pub const UNIT_RATE: f32 = 48_000.0;
+/// Values above this are rates in Hz, below it ratios (the clamp's top is 4).
+pub const RATE_ABOVE: f32 = 64.0;
+
+/// The units a title's pitch is in: 1 for a ratio, [`UNIT_RATE`] for Hz.
+pub fn unit_of(value: f32) -> f32 {
+    if value.is_finite() && value > RATE_ABOVE {
+        UNIT_RATE
+    } else {
+        1.0
+    }
+}
+
+/// A pitch as a ratio, from whichever units the title used.
+pub fn ratio(value: f32) -> f32 {
+    sane(value / unit_of(value))
+}
+
+/// Whether a title's target pitch is unity (in either units; 0 and NaN too).
+pub fn is_unity(target: f32) -> bool {
+    ratio(target) == 1.0
+}
+
 fn sane(pitch: f32) -> f32 {
     if pitch.is_finite() && pitch > 0.0 {
         pitch.clamp(MIN_PITCH, MAX_PITCH)
@@ -76,8 +107,10 @@ fn sane(pitch: f32) -> f32 {
 
 pub struct Pitcher {
     channels: usize,
-    /// Where the pitch is (where the last packet ended).
+    /// Where the pitch is (where the last packet ended), as a ratio.
     pub pitch: f32,
+    /// The units the title speaks in (1 or [`UNIT_RATE`]), for what is echoed back.
+    unit: f32,
     engaged: bool,
     /// The next frame to give out, in input frames from the start of the
     /// next packet (negative: among the kept ones).
@@ -92,7 +125,8 @@ impl Pitcher {
         let channels = channels.clamp(1, 8);
         Pitcher {
             channels,
-            pitch: sane(start_pitch),
+            pitch: ratio(start_pitch),
+            unit: unit_of(start_pitch),
             engaged: false,
             pos: 0.0,
             hist: vec![0.0; HIST * channels],
@@ -106,9 +140,23 @@ impl Pitcher {
         self.engaged = false;
     }
 
-    /// Where the pitch will be after a packet with this target and ramp.
+    /// The pitch in the units the title uses, for the result of a packet.
+    pub fn echoed(&self) -> f32 {
+        self.pitch * self.unit
+    }
+
+    /// Notes the units of a packet's target (a 0 or NaN says nothing).
+    pub fn observe(&mut self, target: f32) {
+        if target.is_finite() && target > 0.0 {
+            self.unit = unit_of(target);
+        }
+    }
+
+    /// Where the pitch will be after a packet with this target and ramp
+    /// (in the title's units: a ramp in Hz goes with a target in Hz).
     pub fn next_pitch(&self, target: f32, ramp: f32) -> f32 {
-        let target = sane(target);
+        let ramp = ramp / unit_of(target);
+        let target = ratio(target);
         if ramp > 0.0 {
             sane(self.pitch + (target - self.pitch).clamp(-ramp, ramp))
         } else {
@@ -450,5 +498,49 @@ mod tests {
             assert!(got.iter().all(|v| v.is_finite()));
             assert!(p.hist.len() <= (HIST + BACKLOG) * 2, "{} frames kept", p.hist.len() / 2);
         }
+    }
+
+    /// The title's unity is 48000.0 (the rate), not 1.0: it must not be
+    /// clamped to the top pitch (four times too fast), and other rates are
+    /// ratios of it; a ramp in Hz goes with a target in Hz.
+    #[test]
+    fn a_pitch_in_hz_is_a_ratio_of_the_opus_rate() {
+        assert_eq!(ratio(48_000.0), 1.0);
+        assert_eq!(ratio(96_000.0), 2.0);
+        assert_eq!(ratio(24_000.0), 0.5);
+        assert_eq!(ratio(1.5), 1.5);
+        assert_eq!(ratio(0.0), 1.0);
+        assert_eq!(ratio(f32::NAN), 1.0);
+        assert_eq!(ratio(1.0e9), MAX_PITCH);
+        assert!(is_unity(48_000.0) && is_unity(1.0) && is_unity(0.0));
+        assert!(!is_unity(44_100.0) && !is_unity(1.01));
+
+        // Unity from the start: nothing to do, and the echo is in Hz.
+        let mut p = Pitcher::new(1, 48_000.0);
+        assert_eq!(p.pitch, 1.0);
+        p.observe(48_000.0);
+        assert!(!p.needed(48_000.0, 0.0));
+        assert_eq!(p.echoed(), 48_000.0);
+        let mut q = Pitcher::new(1, 1.0);
+        q.observe(1.0);
+        assert_eq!(q.echoed(), 1.0);
+
+        // 72000 Hz is 1.5 times as fast; the same as a ratio of 1.5.
+        let mut hz = Pitcher::new(1, 48_000.0);
+        let out = run(&mut hz, 1000.0, 20, 72_000.0, 0.0);
+        let got = frequency(&out[2000..]);
+        assert!((got - 1500.0).abs() < 3.0, "{got}");
+        assert_eq!(hz.echoed(), 72_000.0);
+
+        // A ramp of 2400 Hz a packet is 0.05: 1.0 -> 1.2 takes four packets.
+        let mut ramped = Pitcher::new(1, 48_000.0);
+        let mut by_ratio = Pitcher::new(1, 1.0);
+        for b in 0..4 {
+            let input = tone(700.0, b * 960, 960, 1);
+            let a = ramped.process(&input, 57_600.0, 2400.0, 10_000);
+            let r = by_ratio.process(&input, 1.2, 0.05, 10_000);
+            assert_eq!(a, r);
+        }
+        assert!((ramped.pitch - 1.2).abs() < 1e-3, "{}", ramped.pitch);
     }
 }

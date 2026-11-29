@@ -18,12 +18,17 @@
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
+mod background;
+#[cfg(windows)]
 mod lux;
 #[cfg(windows)]
 mod bufscan;
 mod asked;
 mod changes;
 pub mod defaults;
+pub mod lockstat;
+#[cfg(windows)]
+mod claims;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -104,6 +109,8 @@ mod sizes;
 #[cfg(windows)]
 mod pagedrive;
 #[cfg(windows)]
+mod placedcache;
+#[cfg(windows)]
 mod propcount;
 #[cfg(windows)]
 mod shadow;
@@ -132,6 +139,8 @@ mod tdr;
 mod texture;
 pub mod timeline;
 #[cfg(windows)]
+pub mod syncshim;
+#[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
@@ -139,6 +148,8 @@ mod upload;
 mod threadcpu;
 #[cfg(windows)]
 mod sched;
+#[cfg(windows)]
+mod place;
 #[cfg(windows)]
 mod readprobe;
 #[cfg(windows)]
@@ -163,6 +174,13 @@ pub fn wait_nice_now() -> bool {
     ab::live_flag!("VICTORY_WAIT_NICE")
 }
 
+/// Whether `VICTORY_WAIT_ADDR` is on now (`VICTORY_AB` may flip it while the title runs): the loader asks at each pass
+/// of a wait loop of the title's (`victory_loader::wait_addr_from`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn wait_addr_now() -> bool {
+    ab::live_flag!("VICTORY_WAIT_ADDR")
+}
+
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {
@@ -171,14 +189,15 @@ pub fn frame_phase() -> u32 {
 #[cfg(windows)]
 pub mod addrset;
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view, title_memory_views};
 #[cfg(windows)]
 pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
 #[cfg(windows)]
 pub use watch::mapping_stats;
 #[cfg(windows)]
 pub use watch::{
-    Remapping, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_unpin_wait, title_memory_written,
+    Remapping, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_reading_now_of,
+    title_memory_reading_of, title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_striped,
+    title_memory_splitting, title_memory_unmapping, title_memory_unpin_wait, title_memory_written,
     writing as kernel_will_write,
 };

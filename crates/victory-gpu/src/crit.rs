@@ -24,6 +24,7 @@
 //! only. Off, every stamp is one load of a flag; in a release build it is the same (nothing needs the diagnostics
 //! feature, but the lane's waits are counted: `VICTORY_LANE_WAITS` goes on with it).
 
+mod chain;
 mod math;
 mod path;
 mod ring;
@@ -43,7 +44,7 @@ use ring::{Clock, Events, Slots, Trace};
 const RING: usize = 1024;
 const HEAD: u64 = 16;
 /// Events kept between two lines.
-const EVENTS: usize = 1 << 17;
+const EVENTS: usize = 1 << 19;
 /// Frames closed only when this many behind both the title and the lane (the card's completions come late).
 const MARGIN: u64 = 4;
 /// A lane wait at least this long (nanoseconds) is an event of its own.
@@ -282,8 +283,9 @@ const PT_WAIT_NS: u64 = 200_000;
 /// What the present thread is waiting on now (the handle, or the address; 0: nothing), for [`title_set`].
 static PT_WAITING: AtomicU64 = AtomicU64::new(0);
 
-/// A wait in one of the title's imports begins (`ms` the time it was given; `what` the handle or address it waits on): the
-/// moment, or 0 when the trace is off or the call does not wait. The present thread says what it waits on.
+/// A wait in one of the title's imports begins (`ms` the time it was given; `what` the handle or address it waits on, 0 for
+/// a sleep): the moment, or 0 when the trace is off or the call does not wait. The present thread says what it waits on, and
+/// every thread's wait is noted in the table that tells a wake whether anyone waits for it ([`chain`]).
 #[inline]
 pub(crate) fn wait_begin(ms: u32, what: usize) -> u64 {
     if ms == 0 || !on() {
@@ -292,31 +294,102 @@ pub(crate) fn wait_begin(ms: u32, what: usize) -> u64 {
     if thread_id() == PRESENT_TID.load(Relaxed) {
         PT_WAITING.store(what as u64, Relaxed);
     }
+    chain::waiting(what);
     ticks()
 }
 
+/// The other handles of a wait for several (the first is `wait_begin`'s): noted as waited on, and forgotten by
+/// [`wait_more_end`]. `objects` holds `n` handles.
+pub(crate) fn wait_more(objects: *const usize, n: u32) {
+    if on() {
+        for i in 1..n.min(MANY_MOST) as usize {
+            // SAFETY: the caller of the wait passed `n` handles, and the wait has not begun.
+            chain::waiting(unsafe { *objects.add(i) });
+        }
+    }
+}
+
+/// The wait for several ended.
+pub(crate) fn wait_more_end(objects: *const usize, n: u32) {
+    if on() {
+        for i in 1..n.min(MANY_MOST) as usize {
+            // SAFETY: as in [`wait_more`]; the array is the caller's, alive for the whole call.
+            chain::stopped(unsafe { *objects.add(i) });
+        }
+    }
+}
+
+/// Handles of a wait for several that are noted, at most.
+const MANY_MOST: u32 = 8;
+
 /// A wait in one of the title's imports ended; it began at `began` ([`wait_begin`]). The present thread's are told apart,
-/// and the long ones of that thread are events: how long, what kind and what it waited on, and who called.
+/// and the long ones of every thread are events: how long, what kind and what it waited on, and who called.
 #[inline(never)]
 pub(crate) fn wait_end(began: u64, class: usize, what: usize) {
     if began == 0 {
         return;
     }
+    let _keep = KeepError::new();
+    if class != WAIT_SLEEP {
+        chain::stopped(what);
+    }
     let (frame, end) = (title_frame(), ticks());
     let took = end.saturating_sub(began);
     SLOTS.add(frame, TA_WAIT, took);
-    if thread_id() == PRESENT_TID.load(Relaxed) {
+    let pt = thread_id() == PRESENT_TID.load(Relaxed);
+    if pt {
         PT_WAITING.store(0, Relaxed);
         SLOTS.add(frame, PT_WAIT_OBJ + class.min(3), took);
-        if took >= ns_to_ticks_at(PT_WAIT_NS, freq()) {
+    }
+    if took >= ns_to_ticks_at(PT_WAIT_NS, freq()) {
+        let (first, deeper) = callers();
+        if pt {
             EV.push(
                 math::EV_PT_WAIT,
                 end,
                 frame,
-                [took, math::pt_wait_what(class, what), caller()],
+                [took, math::pt_wait_what(class, what), first],
             );
+            if class == WAIT_OBJ {
+                chain::describe_once(what);
+            }
         }
+        chain::wait_ended(end, took, class, what, first, deeper);
     }
+}
+
+/// A title thread wakes `what` (a handle or an address): a moment, if some thread waits on it; `kind` is one of
+/// the numbers of the event file head (`EVENT_KINDS`), `count` what a semaphore was given.
+#[inline(always)]
+pub(crate) fn woke(what: usize, kind: u64, count: u64) {
+    if on() {
+        chain::woke(what, kind, count);
+    }
+}
+
+/// The title made an event or a semaphore (`kind` 0 event, 1 semaphore, 2 and 3 the extended calls) from `caller`.
+#[inline(never)]
+pub(crate) fn made(handle: usize, kind: u8, a: u32, b: u32) {
+    if on() {
+        let _keep = KeepError::new();
+        chain::made(handle, kind, caller(), a, b);
+    }
+}
+
+/// A title thread was in a call of ours for `ns` (`site` says which: 0 map pages, 1 unmap, 2 scatter, 3 alias map, 4 virtual
+/// alloc, 5 virtual free; `pages` how many). Only the long ones are events.
+pub(crate) fn ours(site: u64, ns: u64, pages: u64) {
+    if on() && ns >= OURS_NS {
+        chain::ours(site, ns, pages);
+    }
+}
+
+/// A call of ours at least this long (nanoseconds) is an event.
+const OURS_NS: u64 = 300_000;
+
+/// Ticks in microseconds.
+fn ticks_to_us(t: u64) -> u64 {
+    (u128::from(t) * 1_000_000 / u128::from(freq())) as u64
 }
 
 /// The title sets an event (`SetEvent`): if it is the one the present thread waits on, who did it and when. (The
@@ -373,6 +446,42 @@ fn caller() -> u64 {
         )
     };
     if got == 1 { frame as u64 } else { 0 }
+}
+
+/// The thread's last error as it was, put back when this goes: the title reads it after its calls, and what the hooks say
+/// or allocate must not change it.
+pub(crate) struct KeepError(u32);
+
+impl KeepError {
+    pub(crate) fn new() -> KeepError {
+        // SAFETY: a plain query.
+        KeepError(unsafe { windows_sys::Win32::Foundation::GetLastError() })
+    }
+}
+
+impl Drop for KeepError {
+    fn drop(&mut self) {
+        // SAFETY: a plain call.
+        unsafe { windows_sys::Win32::Foundation::SetLastError(self.0) };
+    }
+}
+
+/// The return addresses of the title's code above the import's wrapper: the one that called it and the two above (0 where the
+/// stack ends).
+#[inline(never)]
+fn callers() -> (u64, [u64; 2]) {
+    let mut frames = [std::ptr::null_mut::<std::ffi::c_void>(); 3];
+    // SAFETY: room for three frames; skips this function, the hook that called it and the wrapper of the import.
+    let got = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+            3,
+            3,
+            frames.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    } as usize;
+    let at = |i: usize| if i < got { frames[i] as u64 } else { 0 };
+    (at(0), [at(1), at(2)])
 }
 
 /// A recording is made: the frame the title is in and when.
@@ -636,6 +745,9 @@ mod tests {
         drop(submit());
         blocked(ROOM, 0);
         wait_end(0, WAIT_OBJ, 0);
+        woke(0x5a4, 0, 0);
+        made(0x5a4, 0, 0, 0);
+        ours(0, 10_000_000, 1);
         assert_eq!(wait_begin(5, 1), 0);
         title_set(1);
         fence_set(1, 2, 3);

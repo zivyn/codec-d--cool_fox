@@ -130,6 +130,103 @@ pub(crate) unsafe fn apply(address: u64, bias: f32) -> bool {
     true
 }
 
+/// `VICTORY_EXPOSURE_RATE=<factor>` (EXPO5): a number from 0.25 to 16 that multiplies the step of the title's
+/// exposure adaptation; anything else (or unset, or 1) is the title's own.
+///
+/// The pass moves its history a fraction of the way to the target each frame, the fraction is the step the title writes
+/// in dword 233 (its frame time, at most 1/15 s) times its gain (dword 236): 4.3 % a frame at the cap. The title's
+/// own frames are 33 ms on the console, 100 to 1,500 ms in the opening cutscene, so a cut from a dark room to daylight
+/// that the console adapts in about 4 s of its own time takes 60 or more of our frames: 6 to 90 s of the screen.
+/// With the factor the same adaptation takes that many times fewer frames.
+pub(crate) fn parse_rate(text: Option<&str>) -> f32 {
+    text.and_then(|t| t.trim().parse().ok())
+        .filter(|v: &f32| v.is_finite() && (0.25..=16.0).contains(v))
+        .unwrap_or(1.0)
+}
+
+/// The factor now, or `None` for the title's own.
+pub(crate) fn rate() -> Option<f32> {
+    static FACTOR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let factor =
+        *FACTOR.get_or_init(|| parse_rate(std::env::var("VICTORY_EXPOSURE_RATE").ok().as_deref()));
+    (factor != 1.0).then_some(factor)
+}
+
+/// The dword of the step.
+const RATE_DWORD: usize = 233;
+/// The steps the lever believes are an adaptation's (a frame time in seconds).
+const STEPS: std::ops::RangeInclusive<f32> = 0.001..=0.5;
+/// Bytes the constants must have for the rate.
+pub(crate) const RATE_NEEDS: u32 = NEEDS;
+
+/// What the lever wrote at an address: the title's step (as bits) and the one it put there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stepped {
+    address: u64,
+    title: u32,
+    ours: u32,
+}
+
+/// The step to write for the step `now` at `address` and the factor, given what was written before (the title's
+/// constants may not be written again before the next draw, and the lever never multiplies its own result); `None` if
+/// `now` is not a step of an adaptation.
+fn stepped(memory: &mut Vec<Stepped>, address: u64, now: u32, factor: f32) -> Option<u32> {
+    let at = memory.iter().position(|w| w.address == address);
+    let title = match at.map(|i| memory[i]) {
+        Some(w) if w.ours == now => w.title,
+        _ => now,
+    };
+    let step = f32::from_bits(title);
+    if !STEPS.contains(&step) {
+        return None;
+    }
+    let ours = (step * factor).to_bits();
+    let written = Stepped {
+        address,
+        title,
+        ours,
+    };
+    match at {
+        Some(i) => memory[i] = written,
+        None => {
+            if memory.len() == REMEMBERED {
+                memory.remove(0);
+            }
+            memory.push(written);
+        }
+    }
+    Some(ours)
+}
+
+static STEPPED: Mutex<Vec<Stepped>> = Mutex::new(Vec::new());
+
+/// Multiplies the step of the adaptation in the constants at `address` by `factor`; whether it did (the constants are
+/// this pass's when their key is one).
+///
+/// # Safety
+/// `address` must be committed, writable title memory of at least [`RATE_NEEDS`] bytes.
+pub(crate) unsafe fn scale_rate(address: u64, factor: f32) -> bool {
+    let words = address as *mut u32;
+    // SAFETY: by the caller.
+    let (key, now) = unsafe {
+        (
+            f32::from_bits(words.add(KEY_DWORD).read_unaligned()),
+            words.add(RATE_DWORD).read_unaligned(),
+        )
+    };
+    if !KEYS.contains(&key) {
+        return false;
+    }
+    let mut memory = STEPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ours) = stepped(&mut memory, address, now, factor) else {
+        return false;
+    };
+    drop(memory);
+    // SAFETY: by the caller.
+    unsafe { words.add(RATE_DWORD).write_unaligned(ours) };
+    true
+}
+
 /// The passes of the title's exposure chain that write its 1x1 exposure history, by the names their containers carry
 /// (`PS_CalculateExposure` adapts the history towards the target; `PS_SetExposurePrevious` and `PS_ResetExposure` write
 /// it at once, the first from the current luminance, the second the constant -1).
@@ -165,7 +262,9 @@ pub(crate) fn trace() -> bool {
 /// gain, 237 the distance within which the history jumps to the target), 256 the key, 260 the mode, 264 and 265 the
 /// limits, 266 and 267 the bias and the gain of the limits' reach, 322 and 325 flags and 336 to 339 counters (the
 /// last four are not understood: they are read to see whether they move at a cut).
-const TRACED: [usize; 17] = [233, 234, 235, 236, 237, 256, 260, 264, 265, 266, 267, 322, 325, 336, 337, 338, 339];
+const TRACED: [usize; 17] = [
+    233, 234, 235, 236, 237, 256, 260, 264, 265, 266, 267, 322, 325, 336, 337, 338, 339,
+];
 /// Bytes the constants must have for the trace.
 pub(crate) const TRACE_NEEDS: u32 = 4 * (339 + 1);
 
@@ -227,9 +326,18 @@ pub(crate) fn always(pass: Pass) -> bool {
 /// The trace state of `pass`.
 pub(crate) fn last(pass: Pass) -> &'static Mutex<Last> {
     static LAST: [Mutex<Last>; 3] = [
-        Mutex::new(Last { words: None, quiet: 0 }),
-        Mutex::new(Last { words: None, quiet: 0 }),
-        Mutex::new(Last { words: None, quiet: 0 }),
+        Mutex::new(Last {
+            words: None,
+            quiet: 0,
+        }),
+        Mutex::new(Last {
+            words: None,
+            quiet: 0,
+        }),
+        Mutex::new(Last {
+            words: None,
+            quiet: 0,
+        }),
     ];
     &LAST[pass as usize]
 }
@@ -237,6 +345,70 @@ pub(crate) fn last(pass: Pass) -> &'static Mutex<Last> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rate_is_a_factor_from_a_quarter_to_16_or_the_titles_own() {
+        assert_eq!(parse_rate(None), 1.0);
+        assert_eq!(parse_rate(Some("4")), 4.0);
+        assert_eq!(parse_rate(Some(" 0.25 ")), 0.25);
+        assert_eq!(parse_rate(Some("16")), 16.0);
+        for bad in ["0", "0.2", "17", "-2", "inf", "NaN", "fast", ""] {
+            assert_eq!(parse_rate(Some(bad)), 1.0, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_step_is_scaled_from_the_titles_value_and_never_twice() {
+        let mut memory = Vec::new();
+        let step = 0.066_666_69f32;
+        let first = stepped(&mut memory, 0x1000, step.to_bits(), 4.0).unwrap();
+        assert_eq!(f32::from_bits(first), step * 4.0);
+        // The title did not write again: what is there is the lever's own result, taken back to the title's value.
+        let again = stepped(&mut memory, 0x1000, first, 4.0).unwrap();
+        assert_eq!(again, first);
+        // The title wrote a new step there since: it is the title's.
+        let new = 0.033_333f32;
+        let next = stepped(&mut memory, 0x1000, new.to_bits(), 2.0).unwrap();
+        assert_eq!(f32::from_bits(next), new * 2.0);
+        // Another address, and the factor changing.
+        let other = stepped(&mut memory, 0x2000, step.to_bits(), 0.5).unwrap();
+        assert_eq!(f32::from_bits(other), step * 0.5);
+        assert_eq!(memory.len(), 2);
+        // Numbers that are not an adaptation's step are left alone.
+        for odd in [0.0f32, -0.05, 0.0001, 3.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                stepped(&mut memory, 0x3000, odd.to_bits(), 4.0),
+                None,
+                "{odd}"
+            );
+        }
+        assert_eq!(stepped(&mut memory, 0x3000, 0xdead_beef, 4.0), None);
+        assert_eq!(memory.len(), 2);
+    }
+
+    #[test]
+    fn only_the_step_is_written_and_only_in_this_pass_constants() {
+        let mut words = vec![7u32; 300];
+        words[KEY_DWORD] = 0.18f32.to_bits();
+        words[RATE_DWORD] = 0.066_666_69f32.to_bits();
+        // SAFETY: a buffer of 1200 bytes.
+        assert!(unsafe { scale_rate(words.as_mut_ptr() as u64, 3.0) });
+        for (i, w) in words.iter().enumerate() {
+            let want = match i {
+                RATE_DWORD => (0.066_666_69f32 * 3.0).to_bits(),
+                KEY_DWORD => 0.18f32.to_bits(),
+                _ => 7,
+            };
+            assert_eq!(*w, want, "dword {i}");
+        }
+        // No key: not the exposure's constants.
+        let mut other = vec![7u32; 300];
+        other[RATE_DWORD] = 0.05f32.to_bits();
+        let before = other.clone();
+        // SAFETY: a buffer of 1200 bytes.
+        assert!(!unsafe { scale_rate(other.as_mut_ptr() as u64, 3.0) });
+        assert_eq!(other, before);
+    }
 
     #[test]
     fn the_passes_of_the_chain_are_known_by_name() {
@@ -292,7 +464,11 @@ mod tests {
 
     /// `last` has a state for each pass (the index is the discriminant).
     fn last_slots() -> usize {
-        [Pass::Calculate, Pass::SetPrevious, Pass::Reset].iter().map(|&p| last(p) as *const _).collect::<std::collections::HashSet<_>>().len()
+        [Pass::Calculate, Pass::SetPrevious, Pass::Reset]
+            .iter()
+            .map(|&p| last(p) as *const _)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
     }
 
     fn bits(low: f32, high: f32) -> [u32; 2] {

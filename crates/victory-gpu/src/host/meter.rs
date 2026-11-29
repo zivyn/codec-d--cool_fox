@@ -4,7 +4,7 @@
 //! The lines are the work of ~14 ms a second (a few dozen lines read the counters of every part of the layer and format
 //! them; every fifth second ~25 ms), and they are made by the thread that presents, the lane: time on the lane's critical
 //! path (`VICTORY_CRIT`, CRIT-D1: from the swap chain's return to the end of the present job 13.6 ms at the 95th
-//! percentile, 25 ms at the 99th, in 9 % of the frames, 1.4 ms a frame on average). With `VICTORY_METER_ASIDE=1` the
+//! percentile, 25 ms at the 99th, in 9 % of the frames, 1.4 ms a frame on average). Unless `VICTORY_METER_ASIDE=0` the
 //! lane only counts and hands the second to a thread of its own, which says the same lines (what they read are atomics
 //! and sums by thread that no thread owns).
 
@@ -92,9 +92,9 @@ static MAILBOX: Mailbox = Mailbox {
     ready: std::sync::Condvar::new(),
 };
 
-/// Whether the lines are said by a thread of ours and not by the lane (`VICTORY_METER_ASIDE=1`; off by default).
+/// Whether the lines are said by a thread of ours and not by the lane (on unless `VICTORY_METER_ASIDE=0`: CRIT2-M1 measured it, display -2.31 +-0.86 ms/frame, 95th percentile -12 ms).
 fn aside() -> bool {
-    crate::ab::live_flag!("VICTORY_METER_ASIDE")
+    crate::ab::live_value!("VICTORY_METER_ASIDE", bool, crate::ab::unless_zero)
 }
 
 /// What the lines keep from one second to the next.
@@ -650,10 +650,10 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_off_unless_asked_for() {
+    fn the_switch_is_on_unless_zero() {
         // (Read once; the test environment does not set it.)
         if std::env::var_os("VICTORY_METER_ASIDE").is_none() {
-            assert!(!aside());
+            assert!(aside());
         }
     }
 }

@@ -280,6 +280,7 @@ Evidence: the pilot's ALL-LANE bundle of all seven on against all seven off, in 
 | `VICTORY_SNAP_ASIDE` | **on** (`=0` is off) | 2026-11-28 |
 | `VICTORY_ASK_ASIDE` | **on** (`=0` is off) | 2026-11-28 |
 | `VICTORY_ASK_MERGE` | **on** (`=0` is off) | 2026-11-28 |
+| `VICTORY_METER_ASIDE` | **on** (`=0` is off); evidence: CRIT2-M1 on the game, display -2.31 +-0.86 ms/frame, 95th percentile -12 ms | 2026-11-29 (integ/validation-37) |
 
 The others from the same branches (`VICTORY_ONE_PASS`, `VICTORY_UNDER_TRY`, `VICTORY_WAIT_ORDER`, `VICTORY_PRECISE_*`,
 `VICTORY_JOIN_WAITS`, `VICTORY_FOLD_VIEWS`, `VICTORY_VIEW_INDEX`, `VICTORY_ASYNC_COMPUTE`, `VICTORY_QUIET_COMPARE`,
@@ -476,3 +477,25 @@ Two live switches, both off by default (name them `=<n>` / `=1` in the A/B: A is
   and where their time went (key and cache, tables found made before, finding slots, making and copying).
 
 Also in integ/validation-36: fix/crashc (b3f3ffc85: the crash handler ends the process after logging, no WER dump on C:) and feat/svc1 (ebee44f6b: screenshots to G:, service-call census, store/user/game-UI calls complete instead of E_NOTIMPL, HDR consistently SDR, network offline, events counted, `VICTORY_SKIP_BINK`). svc1's three hunks in `Host::present_planes` (the screenshot request read back with the same copy-and-barrier steps as the capture path, before the swap chain's Present) merged without a textual conflict; `VICTORY_PRESENT_ASIDE` moves only the `Present(0, 0)` call and what Streamline is told after it (`present_aside::PRESENT`), which comes after those steps, so the readback is not behind the aside present (read in the code; not run on a GPU).
+
+## What integ/validation-37 adds to the A/B (2026-11-29)
+
+integ/validation-36 (2e103516e) plus, all `--no-ff`, in this order: perf/crit2 (71e83e8b1), perf/stage6 (ed205a18a, which holds perf/lane7 fde35a5e5 below it; merging lane7 again said "already up to date"), perf/ram2 (3b6b08f09), fix/hitch1 (70bc61da7, which holds crit2), fix/launch1 (349c89b1c) and perf/vram4 (79282883b, which holds perf/vram3, already in integ/validation-36).
+
+`ab/registry.rs` has **147 entries** (integ/validation-36's 140 plus `VICTORY_LANE_ALLOC`, `VICTORY_METER_ASIDE`, `VICTORY_PIPELINE_WAIT_FRESH`, `VICTORY_RAM_GOVERN`, `VICTORY_SEND_THREAD`, `VICTORY_STAGE_A_WHOLE`, `VICTORY_STAGE_A_WHOLE_GPU`; no repeats, sorted). `VICTORY_METER_ASIDE` is `OnByDefault` (below); the rest are `Flag`. perf/vram4's `VICTORY_TEXTURE_DEAD_SWEEP`, `VICTORY_LOD_FEEDBACK`, `VICTORY_TEXTURE_MINLOD`, `VICTORY_MINLOD_EVERY` and `VICTORY_MINLOD_MARGIN` are read once and are not in the registry (not live).
+
+Semantic merges: `host.rs` x `host/meter.rs` (crit2 moved the frame meter out of `host.rs`; integ/validation-36's two changes to it, `bus::line`/`heat::line` in the lines and the `COMPILING` text of the caption, are carried into `meter.rs`), `syncshim.rs` (every wait hook keeps title1's `titlestat::timed`/`blocking` and takes crit2's `crit::wait_begin(ms, what)`/`crit::wait_end(began, class, what)`; with `VICTORY_CRIT` off nothing runs, as before), `Host::present_planes` (stage6's `sendq::barrier()` before the present stays on the lane, ahead of the closure that lane6's `VICTORY_PRESENT_ASIDE` may give to its own thread: the sends given so far are made before the call whichever thread makes it; the test of `sendq.rs` that wants a barrier within 60 lines before `swap_chain.Present(` is satisfied), `queue/behind.rs` tests (hang1-vram's and stage6's both kept), `docs/switches.md` (rows of both sides), `emit/mod.rs` (`sparse_tests` and `lod_feedback_tests` both kept; the slots and user-data words of vram4's feedback, 248 and `0x10A`, collide with none of the others) and `victory-core/src/config.rs` (launch1's `Layout.screenshots`, svc1's screenshots: see below).
+
+**fix/launch1 and svc1's screenshots.** launch1's layout has a `screenshots` folder (`victory-data/screenshots`, "reserved: this build has no screenshot service"). integ/validation-36 has svc1, whose service saves in the `screenshots` folder beside the title's storage (`Title::screenshots`, under `data`, which launch1 puts at `victory-data/data`): on the game's drive, never C:, so they agree on the drive and the layout's folder stays empty. Only the doc comment of the field was changed, and the folder is still made.
+
+**Defaults that move against integ/validation-36 (rule 14): one.** `VICTORY_METER_ASIDE` is **on** (`=0` is off): CRIT2-M1 on the game, display -2.31 +-0.86 ms/frame, 95th percentile -12 ms. Nothing else moves. `VICTORY_HEAPS_EARLY` stays off (-2.04 +-1.16 in a cell screen; it waits for its dayroom confirmation). In `VICTORY_AB` name it with its off value (`VICTORY_AB=10,VICTORY_METER_ASIDE=0`: A is the unset variable, on; B is `=0`).
+
+| switch | branch | default | read by | note |
+|---|---|---|---|---|
+| `VICTORY_METER_ASIDE` | crit2 | **on** (`=0`) | `host::meter::Meter::frame` | the row above, in "perf/crit2" |
+| `VICTORY_STAGE_A_WHOLE` (+ `_GPU`) | stage6 | off | `front::offer` | with `VICTORY_STAGE_A_FRONT2`, `VICTORY_STAGE_A_LOOKAHEAD`, `VICTORY_ASK_TOKENS=1` |
+| `VICTORY_SEND_THREAD` | stage6 | off | `Host::submit`, `sendq::barrier` | the barrier before the present is on the lane (see above) |
+| `VICTORY_LANE_ALLOC` | lane7 | off | `lane7::lane_sync` | live |
+| `VICTORY_RAM_GOVERN` | ram2 | off | `ram::on` | live; the placed-view shapes kept once (`descriptor/shapes.rs`) are always on |
+| `VICTORY_PIPELINE_WAIT_FRESH` | hitch1 | off | `pipeline::make::wait` | live |
+| `VICTORY_TEXTURE_DEAD_SWEEP`, `VICTORY_LOD_FEEDBACK`, `VICTORY_TEXTURE_MINLOD`, `_MINLOD_EVERY`, `_MINLOD_MARGIN` | vram4 | off | read once | `VICTORY_LOD_FEEDBACK` is a translation switch: in the shader cache key by the text of its variable |

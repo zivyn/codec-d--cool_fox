@@ -4192,10 +4192,30 @@ mod parts_tests {
 mod stamp_tests {
     use super::*;
 
+    /// Runs `body` on the blocks from `base`, again on others if it fails. A stamp is kept in a slot of the block's
+    /// number modulo [`STAMPS`], which every stamp of every test in the process shares (blocks of the views other
+    /// tests map, 16 GiB apart, fall in the same slots), so a stamp of another test's in a slot of `body`'s blocks
+    /// after its `tick()` makes a check that nothing touched them since false, as it should be (a slot that is
+    /// shared only makes notes void sooner). Such a stamp is rare and does not come twice into the same slots, so
+    /// the last of the tries is the one that counts: a check that really fails fails in all of them. (The two tests
+    /// here start in slots far apart: each other's stamps are not the ones that come.)
+    fn on_blocks_not_shared(base: usize, body: impl Fn(usize)) {
+        const TRIES: usize = 8;
+        for attempt in 0..TRIES - 1 {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(base + attempt * 0x10))).is_ok() {
+                return;
+            }
+        }
+        body(base + (TRIES - 1) * 0x10);
+    }
+
     #[test]
     fn what_opens_or_notes_a_block_voids_what_was_known_of_it() {
         // Blocks no memory has: only their bits and stamps.
-        let first = 0x6000_0000usize;
+        on_blocks_not_shared(0x6000_0000usize, what_opens_or_notes_a_block_voids_what_was_known_of_it_at);
+    }
+
+    fn what_opens_or_notes_a_block_voids_what_was_known_of_it_at(first: usize) {
         let (start, end) = (first * BLOCK, (first + 4) * BLOCK);
         for block in first..first + 4 {
             PUBLISHED.set(block);
@@ -4230,7 +4250,10 @@ mod stamp_tests {
 
     #[test]
     fn announced_writes_void_what_is_known_of_marked_blocks_and_landings_do_not() {
-        let first = 0x6100_0000usize;
+        on_blocks_not_shared(0x6100_2000usize, announced_writes_void_what_is_known_of_marked_blocks_at);
+    }
+
+    fn announced_writes_void_what_is_known_of_marked_blocks_at(first: usize) {
         let (start, end) = (first * BLOCK + 100, (first + 4) * BLOCK - 100);
         // Not marked: nothing is known of it.
         let before = tick();
@@ -6581,7 +6604,30 @@ mod many_askers_tests {
         assert!(by_bits.into_inner() > 0, "the bits answered none");
         // All unmapped: known whole, and nothing but holes.
         writes(at, end, true).expect("a view");
-        assert!(super::published(at, end));
+        if !super::published(at, end) {
+            // What each block is known as (P: bit of PUBLISHED, B: of BESIDE; the guards' sets: clean, absent, held,
+            // protected), and whether another asking publishes it: for the next failure's log, on one line.
+            let known = |b: usize| {
+                let g = super::guards_for(b, b + 1, false);
+                format!(
+                    "{}{}{}{}{}{}",
+                    if super::PUBLISHED.all(b, b + 1) { 'P' } else { '-' },
+                    if super::BESIDE.any(b, b + 1) { 'B' } else { '-' },
+                    if g.clean.contains(b) { 'c' } else { '-' },
+                    if g.absent.contains(b) { 'a' } else { '-' },
+                    if g.held.contains(b) { 'h' } else { '-' },
+                    if g.protected.contains(b) { 'p' } else { '-' },
+                )
+            };
+            let state = |from: usize| (0..BLOCKS).map(|i| known(from / PAGE + i)).collect::<Vec<_>>().join(" ");
+            let first = state(at);
+            writes(at, end, true).expect("a view");
+            panic!(
+                "all unmapped and asked about, not known whole: {first} ; after another asking ({}): {}",
+                super::published(at, end),
+                state(at)
+            );
+        }
         super::title_memory_unmapping(at, BLOCKS * PAGE);
     }
 

@@ -16,7 +16,7 @@
 //! `VICTORY_ALIAS_SEEDS` (default 6) and `VICTORY_ALIAS_STEPS` (default 2500) size the first, `VICTORY_TEST_ROUNDS`
 //! (default 150) the second; `VICTORY_ALIAS_BASE` moves the seeds of both (the CI loop gives each run its own).
 
-use super::{Carded, Random, memory, submission};
+use super::{Carded, Random, memory};
 use crate::shadow::Shadow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -56,6 +56,36 @@ fn two_views(len: usize) -> (usize, usize) {
         }
         (views[0], views[1])
     }
+}
+
+/// [`submission`], and a title copy of `bytes` to `dst` made after the asking and before the refreshes, as
+/// `Host::run_deferred` makes one (`Step::Copy`).
+fn submission_with(
+    ranges: &[(Arc<Shadow>, usize, usize)],
+    flushes: usize,
+    copy: Option<(usize, &[u8])>,
+) {
+    let _one = super::ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let asked: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| !r.0.unwatched())
+        .map(|r| (r.1, r.1 + r.2))
+        .collect();
+    crate::watch::ask_once(&asked);
+    let mut batch = super::Batch::default();
+    if let Some((dst, bytes)) = copy {
+        batch.title_written_at(dst, bytes.len());
+        crate::host::copy_mapped(dst as *mut u8, bytes.as_ptr(), bytes.len(), true);
+        crate::watch::wrote(dst, bytes.len());
+        crate::shadow::send_copied(dst, bytes.len());
+    }
+    for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
+        for (shadow, at, len) in part {
+            batch.add(shadow, *at, *len);
+        }
+        batch.flush();
+    }
+    crate::watch::ask_once_end();
 }
 
 /// The copies of one title memory.
@@ -256,7 +286,25 @@ impl Shared {
                     .collect()
             })
             .collect();
-        submission(&ranges, 1 + random.below(3));
+        // A title copy at submission (`Step::Copy`) into pages no flight holds, through the alias.
+        let mut step = None;
+        if copy && random.below(10) < 4 {
+            let n = 4 * (1 + random.below(3 * BLOCK / 4));
+            let at = 4 * random.below((self.len - n) / 4);
+            if !self
+                .carded
+                .iter()
+                .any(|c| c.shadow.writes_pending_in(self.g + at, self.g + at + n))
+            {
+                let bytes: Vec<u8> = (0..n).map(|_| random.below(256) as u8).collect();
+                step = Some((self.a + at, bytes));
+            }
+        }
+        submission_with(
+            &ranges,
+            1 + random.below(3),
+            step.as_ref().map(|(dst, bytes)| (*dst, bytes.as_slice())),
+        );
         let found = check(self, &ranges, &held);
         self.carded.iter().for_each(Carded::send);
         found
@@ -297,7 +345,7 @@ impl Shared {
                     // SAFETY: inside the copy and inside title memory.
                     let (copy, title) = unsafe {
                         (
-                            ((data + word - start) as *const u32).read_volatile(),
+                            ((data + word - start) as *const u32).read_unaligned(),
                             (word as *const u32).read_volatile(),
                         )
                     };
@@ -406,7 +454,7 @@ fn schedules_of_the_steps_of_a_flight_hold_title_memory() {
                 }
                 _ => {
                     say(&mut log, "refresh".to_string());
-                    if let Some(found) = world.refresh(&mut random, |w, ranges, held| {
+                    if let Some(found) = world.refresh(&mut random, true, |w, ranges, held| {
                         w.find(ranges, held, |_, copy, title| copy != title)
                     }) {
                         panic!(
@@ -422,7 +470,7 @@ fn schedules_of_the_steps_of_a_flight_hold_title_memory() {
                 world.finish(which, flight);
             }
         }
-        if let Some(found) = world.refresh(&mut random, |w, ranges, held| {
+        if let Some(found) = world.refresh(&mut random, true, |w, ranges, held| {
             w.find(ranges, held, |_, copy, title| copy != title)
         }) {
             panic!(
@@ -503,7 +551,7 @@ fn alias_writers_landings_and_refreshes_never_lose_a_write() {
         for round in 0..rounds {
             // What the writers had done before the refresh begins.
             let before: Vec<u32> = floors.iter().map(|f| f.load(Ordering::Acquire)).collect();
-            let found = world.refresh(&mut random, |w, ranges, held| {
+            let found = world.refresh(&mut random, true, |w, ranges, held| {
                 w.find(ranges, held, |word, copy, _| {
                     let column = (word - w.g) % 32 / 4;
                     (column == 1 || column == 2) && copy < before[(word - w.g) / 4]

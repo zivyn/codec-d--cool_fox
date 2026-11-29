@@ -869,10 +869,13 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let counted = std::sync::Arc::new(AtomicU32::new(0));
+        // The time the wait is measured from is taken before the thread is started: a thread that is slow to
+        // start (a runner busy with the other tests) must not make the wait shorter than the 300 ms the
+        // main thread gave it.
+        let begun = std::time::Instant::now();
         let waiter = {
             let (flag, counted) = (flag.clone(), counted.clone());
             std::thread::spawn(move || {
-                let begun = std::time::Instant::now();
                 let mut passes = 0u32;
                 while !flag.load(Acquire) {
                     eased(0x4242);
@@ -884,7 +887,6 @@ mod tests {
         };
         // The wait goes on for 300 ms and until it has made the passes that ease it (a loaded runner may give the
         // thread few turns in 300 ms), for up to a minute.
-        let begun = std::time::Instant::now();
         while (begun.elapsed() < std::time::Duration::from_millis(300)
             || counted.load(Relaxed) <= SPIN_PASSES + YIELD_PASSES + 8)
             && begun.elapsed() < std::time::Duration::from_secs(60)
@@ -958,9 +960,15 @@ mod tests {
         static CELL: AtomicU64 = AtomicU64::new(5);
         let at = CELL.as_ptr() as usize;
         // Not woken: the time is up.
+        // (A futex may return for no reason with the cell as it was, as Rust's own do not mind: it is waited
+        // on again, within the 20 ms the first wait was given.)
         let t = std::time::Instant::now();
-        let woke = block_on(at, 5, 8, 20);
-        assert!(!woke && t.elapsed() >= std::time::Duration::from_millis(10), "woke {woke} after {:?}", t.elapsed());
+        let (mut woke, mut early) = (block_on(at, 5, 8, 20), 0);
+        while woke && CELL.load(Relaxed) == 5 && t.elapsed() < std::time::Duration::from_millis(20) && early < 1000 {
+            early += 1;
+            woke = block_on(at, 5, 8, 20u32.saturating_sub(t.elapsed().as_millis() as u32).max(1));
+        }
+        assert!(!woke && t.elapsed() >= std::time::Duration::from_millis(10), "woke {woke} after {:?} ({early} early returns)", t.elapsed());
         // A value that is not the one given: back at once.
         assert!(block_on(at, 6, 8, 5000));
         // Woken by a write and a wake from another thread.

@@ -969,10 +969,14 @@ mod tests {
         assert_eq!(memory_at(base + 8), "nothing mapped there");
         assert_eq!(memory_at(0), "nothing mapped there");
         assert_eq!(memory_at(usize::MAX), "outside the address space");
-        // This test's own code: an image page, named by its module.
+        // This test's own code: an image page, named by its module. The module
+        // is the test program, whatever its file is called (the stress jobs of
+        // the CI copy it to another name).
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.file_name().unwrap().to_str().unwrap();
         let code = memory_at(memory_at_names_what_an_access_hit as *const () as usize);
-        let named = code.starts_with("read-execute, in victory_loader-");
-        assert!(named, "{code}");
+        let named = code.starts_with(&format!("read-execute, in {exe}+"));
+        assert!(named, "{code} (the program is {exe})");
     }
 
     /// On an Intel CPU, the real instructions go through the vectored

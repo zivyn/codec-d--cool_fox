@@ -633,6 +633,23 @@ mod tests {
         assert!(g.user_ms > g.kernel_ms);
     }
 
+    /// Whether thread `tid` has not ended (the walk also finds threads that have, while a handle of theirs is open).
+    fn alive(tid: u32) -> bool {
+        use windows_sys::Win32::Foundation::STILL_ACTIVE;
+        use windows_sys::Win32::System::Threading::{GetExitCodeThread, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+        // SAFETY: a thread of this process, opened for a query and closed.
+        unsafe {
+            let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+            if thread.is_null() {
+                return false;
+            }
+            let mut code = 0;
+            let alive = GetExitCodeThread(thread, &mut code) != 0 && code == STILL_ACTIVE as u32;
+            CloseHandle(thread);
+            alive
+        }
+    }
+
     /// The walk of the process's own threads sees what the system's snapshot sees of them: this thread and one that
     /// is started, with their names; and a slow walk makes the lines wait, a quick one does not.
     #[test]
@@ -648,10 +665,12 @@ mod tests {
             })
             .unwrap();
         let tid = seen_rx.recv().unwrap();
-        let (mut known, mut walked, mut listed) = (HashMap::new(), Vec::new(), Vec::new());
+        let (mut known, mut walked, mut listed, mut walked_after) = (HashMap::new(), Vec::new(), Vec::new(), Vec::new());
         // (This system has the call: the toolhelp snapshot is only the way out.)
         assert!(walk(&mut known, &mut walked), "no walk of the threads");
         toolhelp(&mut known, &mut listed);
+        // And the walk again: the other tests of the process start and end threads all the time.
+        walk(&mut known, &mut walked_after);
         tx.send(()).unwrap();
         sleeper.join().unwrap();
         for rows in [&walked, &listed] {
@@ -659,10 +678,15 @@ mod tests {
             assert_eq!(row.name, "victory-census-walk");
             assert_eq!(row.group, "victory-census-walk");
         }
-        // Every thread the walk saw is one the snapshot saw, but for those that began or ended between the two.
+        // Every thread that the walk saw before the snapshot and after it was there all the time between, so the
+        // snapshot saw it too: only threads that ended or began meanwhile (any other test's) are in one and not the other.
         let listed_tids: Vec<u32> = listed.iter().map(|r| r.tid).collect();
-        let missing = walked.iter().filter(|r| !listed_tids.contains(&r.tid)).count();
-        assert!(missing <= 2, "{missing} threads of the walk are not in the snapshot");
+        let missing: Vec<&str> = walked
+            .iter()
+            .filter(|r| !listed_tids.contains(&r.tid) && walked_after.iter().any(|a| a.tid == r.tid) && alive(r.tid))
+            .map(|r| r.name.as_str())
+            .collect();
+        assert!(missing.is_empty(), "threads of the walk, before and after, that are not in the snapshot: {missing:?}");
         assert_eq!((skipped_after(0.3), skipped_after(2.0)), (0, 0));
         assert_eq!((skipped_after(5.0), skipped_after(500.0)), (2, 8));
     }

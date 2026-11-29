@@ -483,7 +483,16 @@ pub(super) fn offer() -> bool {
     // this thread it would be done twice, beside the one that has it.)
     // (Or prepared already and parked because the lane did another submission first: nobody does its steps a second time.)
     let done_already = if window_on {
-        window::offer(&chain) == window::Offer::Pool || parked_has(entry, &lists, &parts)
+        match window::offer(&chain) {
+            window::Offer::Pool => true,
+            // (The window holds work for this entry number under other lists: `victory-front` would take the number for that
+            // slot, HANG11. The lane prepares it.)
+            window::Offer::Lane => {
+                not_offered("the window holds this entry for other lists");
+                return false;
+            }
+            window::Offer::Front => parked_has(entry, &lists, &parts),
+        }
     } else {
         window::holds(entry, &lists, &parts) || parked_has(entry, &lists, &parts) || whole::named(entry, &lists, &parts)
     };

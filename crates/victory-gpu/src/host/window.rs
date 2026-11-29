@@ -174,6 +174,10 @@ pub(super) enum Offer {
     Pool,
     /// `victory-front` does it.
     Front,
+    /// The window holds work for this entry number under other lists (a thread has it numbered or done, or the lane took it): it
+    /// is nobody's to prepare ahead, and `victory-front` must not be given it (its number would be taken for the other lists'
+    /// slot, HANG11). The lane prepares it itself.
+    Lane,
 }
 
 /// What the lane finds at its turn.
@@ -237,6 +241,7 @@ impl<F> Window<F> {
     }
 
     fn settle(&self, w: &Win<F>) {
+        debug_assert!(Self::unique(&w.slots), "two slots of one entry: {}", describe_slots(&w.slots));
         self.any.store(!w.slots.is_empty(), Ordering::Release);
         self.changed.notify_all();
     }
@@ -297,12 +302,10 @@ impl<F> Window<F> {
     /// (then it is marked, and no thread of the window claims it).
     pub(super) fn offer_first(&self, entry: u64, lists: &[usize], parts: &[usize]) -> Offer {
         let mut w = self.lock();
-        let found = w
-            .slots
-            .iter()
-            .position(|s| s.entry == entry && s.lists == lists && s.parts == parts);
-        let offer = match found {
-            Some(at) => {
+        // (One slot for each entry number, always: every call that takes an entry number finds its slot by it. HANG11: a second
+        // slot of the same number, made here for other lists than a slot in use, took the commit and the finish of the other one.)
+        let offer = match w.slots.iter().position(|s| s.entry == entry) {
+            Some(at) if w.slots[at].lists == lists && w.slots[at].parts == parts => {
                 let s = &mut w.slots[at];
                 if s.st == St::Parked || (matches!(s.st, St::Claimed | St::Running | St::Ready) && !s.by_front) {
                     // (Parked: it was done, the lane did another entry first, and its work waits for its own turn.)
@@ -310,6 +313,35 @@ impl<F> Window<F> {
                 } else {
                     s.by_front = true;
                     Offer::Front
+                }
+            }
+            // The entry number again, for other lists or parts than the slot has.
+            Some(at) => {
+                let s = &mut w.slots[at];
+                if s.number.is_none() && (matches!(s.st, St::Named | St::Gone) || (s.st == St::Claimed && !s.confirmed)) {
+                    // Nobody numbered it: the slot is made again for these lists, and `victory-front` has it. (A thread that
+                    // claimed it and has not confirmed is told no at its confirm, as when the lane takes an entry back.)
+                    s.lists = lists.to_vec();
+                    s.parts = parts.to_vec();
+                    s.st = St::Named;
+                    s.follows = None;
+                    s.by_front = true;
+                    s.dirty = false;
+                    s.confirmed = false;
+                    s.staged = false;
+                    Offer::Front
+                } else {
+                    tracing::warn!(
+                        "the line offers entry {entry} ({} lists in {} parts) and the window holds it for {} lists in {} parts, state {:?}{}, number {:?}: nobody prepares it ahead, the lane does",
+                        lists.len(),
+                        parts.len() + 1,
+                        s.lists.len(),
+                        s.parts.len() + 1,
+                        s.st,
+                        if s.by_front { " by victory-front" } else { "" },
+                        s.number
+                    );
+                    Offer::Lane
                 }
             }
             None => {
@@ -442,13 +474,24 @@ impl<F> Window<F> {
         number: u64,
     ) {
         let mut w = self.lock();
-        match w.slots.iter().position(|s| s.entry == entry) {
+        // (The slot of these lists and parts, not whichever slot carries the number: the number is the entry's, and a slot that
+        // is not the one of these lists is another incarnation of it. HANG11: a commit that found the slot of other lists made a
+        // slot a thread had finished "Running" again, with nobody to finish it, and the lane waited for it for ever.)
+        match w.slots.iter().position(|s| s.entry == entry && s.lists == lists && s.parts == parts) {
             Some(at) => {
                 let s = &mut w.slots[at];
-                s.number = Some(number);
-                s.foot = Some(foot);
-                s.st = St::Running;
-                s.staged = false;
+                if s.number.is_some() || matches!(s.st, St::Ready | St::Taken | St::Parked) {
+                    // (Numbered already: a second number would undo what the slot says it did.)
+                    tracing::warn!("a second number ({number}) was taken for entry {entry}, which has {:?} in state {:?}: the window keeps the first", s.number, s.st);
+                } else {
+                    s.number = Some(number);
+                    s.foot = Some(foot);
+                    s.st = St::Running;
+                    s.staged = false;
+                }
+            }
+            None if w.slots.iter().any(|s| s.entry == entry) => {
+                tracing::warn!("entry {entry} took the number {number} for lists the window does not hold it for: the window keeps the slot it has");
             }
             None => {
                 w.slots.push(Slot {
@@ -588,12 +631,13 @@ impl<F> Window<F> {
             return out;
         };
         loop {
-            let Some(at) = w.slots.iter().position(|s| s.entry == entry) else {
+            let Some(at) = w.slots.iter().position(|s| s.entry == entry && s.lists == lists && s.parts == parts) else {
                 break;
             };
             let s = &mut w.slots[at];
             let mut wait = false;
             let mut text = None;
+            let mut stacks = None;
             match s.st {
                 // A thread claimed it and has not said it is about to take its number: past the limit it is the lane's.
                 St::Claimed if !s.by_front && !s.confirmed && began.elapsed() >= claim_limit => {
@@ -609,9 +653,11 @@ impl<F> Window<F> {
                     if began.elapsed() >= next_say {
                         text = Some(describe_wait(began.elapsed(), s));
                     }
-                    // Past a second the stacks of the threads are said (REVIEW11: the next hang names its wait).
+                    // Past a second the stacks of the threads are said (REVIEW11: the next hang names its wait). Said without the
+                    // window's lock: the dump takes tens of milliseconds, and the threads of the window would show as waiting for
+                    // the lock the dump holds (S11-0's stacks did).
                     if began.elapsed() >= STUCK_AFTER {
-                        stuck::dump(&format!("the lane has waited {} ms for the window's entry {entry} ({:?})", began.elapsed().as_millis(), s.st));
+                        stacks = Some(format!("the lane has waited {} ms for the window's entry {entry} ({:?})", began.elapsed().as_millis(), s.st));
                     }
                 }
                 St::Ready => {
@@ -647,6 +693,11 @@ impl<F> Window<F> {
                 }
                 next_say += WATCHDOG_AGAIN;
                 tracing::warn!("{text}; the window holds: {}", describe_slots(&w.slots));
+            }
+            if let Some(why) = stacks {
+                drop(w);
+                stuck::dump(&why);
+                w = self.lock();
             }
             w = self
                 .changed

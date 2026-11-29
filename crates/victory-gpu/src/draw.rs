@@ -49,6 +49,9 @@ struct TableGroup {
     skip: Vec<u32>,
     // The program reads this table as an overlay (`victory_shader::emit::USER_TABLE_OVERLAY`, `draw/overlay.rs`).
     overlay: bool,
+    // The program reads this table only at the entries it names (`HostShader::sparse`): a table made afresh for a
+    // call needs only those made (`VICTORY_SPARSE_TABLES`, `draw/sparse.rs`).
+    sparse: bool,
 }
 
 impl TablePlan {
@@ -76,6 +79,7 @@ impl TablePlan {
                 by_descriptor: Vec::new(),
                 dense: Vec::new(),
                 skip: Vec::new(),
+                sparse: false,
                 overlay: user_data
                     .iter()
                     .any(|w| w.slot == slot && w.root == RootType::Other(victory_shader::emit::USER_TABLE_OVERLAY)),
@@ -120,6 +124,15 @@ impl TablePlan {
             group.skip = skip;
         }
         Self { groups, direct }
+    }
+
+    /// The groups of the root slots `slots` (`HostShader::sparse`) read only at the entries they name. Not a group
+    /// whose views are picked by an index from root state (`indexed`: the entries a call picks are not in the list).
+    pub(crate) fn with_sparse(mut self, slots: &[u8]) -> Self {
+        for group in &mut self.groups {
+            group.sparse = slots.contains(&group.slot) && group.indexed.is_empty();
+        }
+        self
     }
 }
 
@@ -1318,6 +1331,7 @@ pub(crate) mod fold;
 pub(crate) mod fuse;
 pub(crate) mod ready;
 pub(crate) mod overlay;
+pub(crate) mod sparse;
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
@@ -4705,15 +4719,24 @@ impl State {
                     overlay::Served::No => {}
                 }
             }
+            // A group the program reads only at the entries it names: a table made afresh holds only those
+            // (`VICTORY_SPARSE_TABLES`), and the entries it is known by are those.
+            let named_only = group.sparse && selected.is_empty() && sparse::on();
             // The table and what its entries hold (record words).
             let key = {
-                // SAFETY: the `n` descriptor slots of the table, in title memory.
-                let records = unsafe { RecordHash::of_table(table, n, lanes) };
+                let records = if named_only {
+                    // SAFETY: the named descriptors are among the `n` slots of the table, in title memory.
+                    unsafe { RecordHash::of_named(table, &group.by_descriptor) }
+                } else {
+                    // SAFETY: the `n` descriptor slots of the table, in title memory.
+                    unsafe { RecordHash::of_table(table, n, lanes) }
+                };
                 let mut skipped = RecordHash::default();
                 for &d in skip {
                     skipped.add([d, 0x5b1d_0001, 0]);
                 }
-                (table, n, records ^ skipped.0)
+                // (A table made sparse is not one a program that reads all of it may find.)
+                (table, if named_only { n | sparse::KEY } else { n }, records ^ skipped.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
@@ -4839,8 +4862,16 @@ impl State {
                 selected: &selected,
                 dense,
             };
-            for k in 0..n {
-                overlay::fill_entry(&fill, k, first + k);
+            sparse::fresh(compute, n, group.by_descriptor.len(), group.sparse && selected.is_empty());
+            if named_only {
+                for &(k, _) in &group.by_descriptor {
+                    overlay::fill_entry(&fill, k, first + k);
+                }
+                sparse::made(group.by_descriptor.len() as u64, u64::from(n));
+            } else {
+                for k in 0..n {
+                    overlay::fill_entry(&fill, k, first + k);
+                }
             }
             crate::descriptor::host::copies_flush();
             crate::descriptor::host::copies_hold(false);
@@ -5810,6 +5841,31 @@ impl RecordHash {
         RecordHash::lanes(n, record)
     }
 
+    /// A hash of the records of the entries `named` (descriptor numbers, ascending) of the table at `table`: each
+    /// record apart, with its entry number mixed in, added up, so that two tables of the same address and size are
+    /// told apart by the named entries alone, and a program that names others does not find this one's hash.
+    ///
+    /// # Safety
+    /// The records of the named entries are readable.
+    unsafe fn of_named(table: u64, named: &[(u32, usize)]) -> u64 {
+        const POSITION: u64 = 0x9e37_79b9_7f4a_7c15;
+        let fold = |x: u64, y: u64| {
+            let p = u128::from(x) * u128::from(y);
+            p as u64 ^ (p >> 64) as u64
+        };
+        let mut total = 0u64;
+        for &(k, _) in named {
+            // SAFETY: as the caller says.
+            let [a, b, c] = unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
+            let words = u64::from(a) << 32 | u64::from(b);
+            total = total.wrapping_add(fold(
+                words ^ u64::from(k).wrapping_mul(POSITION) ^ 0x2d35_8dcc_aa6c_78a5,
+                0x8bb8_4b93_962e_acc9 ^ u64::from(c),
+            ));
+        }
+        fold(total ^ (named.len() as u64).wrapping_mul(POSITION) ^ 0x6a09_e667_f3bc_c909, 0x4d5a_2da5_1de1_aa47)
+    }
+
     /// The lane hash of `n` records, `record(k)` the one at `k`.
     fn lanes(n: u32, record: impl Fn(u32) -> [u32; 3]) -> u64 {
         const POSITION: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -6373,6 +6429,35 @@ mod tests {
         assert!(plan.groups[0].skip.is_empty());
     }
 
+    /// `HostShader::sparse` names root slots: the groups of those slots are sparse, but not one whose views a call
+    /// picks by an index from root state.
+    #[test]
+    fn the_translators_sparse_slots_make_groups_sparse() {
+        use victory_shader::native::{ResourceType, RootType, UsedResource};
+        use victory_shader::resource::RootIndexedView;
+        let used = |kind, table_offset_dwords, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot,
+        };
+        let declared = [used(ResourceType::Srv, 0, 1), used(ResourceType::Cbv, 8, 1), used(ResourceType::Srv, 0, 2), used(ResourceType::Srv, 0, 4)];
+        let plan = super::TablePlan::new(&declared, &[], &[], &[]);
+        assert!(plan.groups.iter().all(|g| !g.sparse), "none without the translator's note");
+        let plan = super::TablePlan::new(&declared, &[], &[], &[]).with_sparse(&[1, 4, 9]);
+        let sparse: Vec<(u8, bool)> = plan.groups.iter().map(|g| (g.slot, g.sparse)).collect();
+        assert_eq!(sparse, [(1, true), (2, false), (4, true)]);
+        // A group whose entries a call picks by an index is not made sparse, whatever the translator says.
+        let indexed = [RootIndexedView { table_slot: 4, constant_slot: 0, constant_dword: 0, byte_offset: 0, shift: 5 }];
+        let plan = super::TablePlan::new(&declared, &indexed, &[], &[]).with_sparse(&[1, 4]);
+        let sparse: Vec<(u8, bool)> = plan.groups.iter().map(|g| (g.slot, g.sparse)).collect();
+        assert_eq!(sparse, [(1, true), (2, false), (4, false)]);
+    }
+
     /// `VICTORY_PLAN_DENSE`: the dense table gives the entry the search gives, for every descriptor a group has and
     /// every one it has not, and a group with descriptors far out keeps the search.
     #[test]
@@ -6519,6 +6604,48 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+
+    /// `VICTORY_SPARSE_TABLES`: a sparse table is known by the records of the entries its program names, with their
+    /// entry numbers: a record changed in an entry nobody reads is the same table, one changed in a named entry (or
+    /// the same records at other entries) is another.
+    #[test]
+    fn the_named_hash_ignores_the_entries_nobody_reads() {
+        // A table of 12 entries (32 bytes each, 12 bytes of them the record).
+        let mut table = vec![[0u32; 8]; 12];
+        for (k, e) in table.iter_mut().enumerate() {
+            *e = [k as u32 * 3 + 1, k as u32 ^ 0x55, k as u32 * 0x9e37, 7, 7, 7, 7, 7];
+        }
+        let named = |ks: &[u32]| ks.iter().map(|&k| (k, 0usize)).collect::<Vec<_>>();
+        let of = |table: &Vec<[u32; 8]>, ks: &[(u32, usize)]| {
+            // SAFETY: the named entries are in `table`.
+            unsafe { RecordHash::of_named(table.as_ptr() as u64, ks) }
+        };
+        let ks = named(&[1, 4, 9]);
+        let base = of(&table, &ks);
+        // An entry nobody reads, in its record or beyond it: the same table.
+        for k in [0usize, 2, 3, 5, 8, 10, 11] {
+            let mut other = table.clone();
+            other[k][0] ^= 0xdead;
+            other[k][2] ^= 1;
+            assert_eq!(of(&other, &ks), base, "entry {k}");
+        }
+        // A named entry, in any of the three words of its record: another.
+        let mut seen = std::collections::HashSet::new();
+        assert!(seen.insert(base));
+        for k in [1usize, 4, 9] {
+            for word in 0..3 {
+                let mut other = table.clone();
+                other[k][word] ^= 0x4000_0001;
+                assert!(seen.insert(of(&other, &ks)), "entry {k}, word {word}");
+            }
+        }
+        // The same records at other entries (the entry number counts), and another set of entries.
+        let mut moved = table.clone();
+        moved.swap(1, 4);
+        assert_ne!(of(&moved, &ks), base);
+        assert_ne!(of(&table, &named(&[1, 4, 10])), base);
+        assert_ne!(of(&table, &named(&[1, 4])), base);
     }
 
     /// `VICTORY_KEY_LANES`: the table's hash by lanes tells tables apart as the chain does (the numbers differ, what

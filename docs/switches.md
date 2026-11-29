@@ -269,6 +269,7 @@ switch is read.
 | `VICTORY_SHAPE_CACHE` | off | yes | A thread keeps the numbers of the shapes of placed views it asked for (128 places), so a view of placed memory is named without the table's lock and its tree (perf/hle1). Off: asked of the table each time. |
 | `VICTORY_SNAP_ASIDE` | on (=0 turns off) | yes | Gives snapshots to kept threads and waits for them before sending, saving about 3.5 ms. |
 | `VICTORY_SPANS_RUN` | off | yes | The heap pass joins runs of slots that show one host copy before it makes the copies' spans, one table lookup a run instead of one a slot; same spans (perf/bg1). |
+| `VICTORY_SPARSE_TABLES` | off | no | A table the host makes afresh for a call holds only the entries the program reads (`HostShader::sparse`, which the translator always notes: every load from the table is at a constant offset in an entry the resource list names); the tables are known by those entries' records alone. |
 | `VICTORY_STAGE_A` | off | yes | Offers the next submission's refreshes before the steps of the one being prepared. |
 | `VICTORY_STAGE_A_DEEP` | off | yes | (integ/validation-23) Also refreshes the copies of the entry after the next while the next is prepared. |
 | `VICTORY_STAGE_A_LOOKAHEAD` (with `VICTORY_STAGE_A_STEPS`) | off | yes | (integ/validation-27) Stage A prepares the oldest submission of the line whatever its queue, past the signals and met waits that stand before it on its own queue (it used to look only at the first of the line). |
@@ -805,6 +806,7 @@ translation of shaders.
 | `VICTORY_SNAPSHOT_POOL` | 1024 | number |  |  |  | How many snapshot buffers are kept for reuse. |
 | `VICTORY_SNAP_ASIDE` | on (=0 turns off) | flag |  | live |  | Gives snapshots to kept threads and waits for them before sending, saving about 3.5 ms. |
 | `VICTORY_SPANS_RUN` | off | flag |  | live |  | The heap pass joins runs of slots that show one host copy before making the copies' spans. |
+| `VICTORY_SPARSE_TABLES` | off | flag |  | live |  | The host side of `HostShader::sparse`: of a table made afresh for a program that reads it only at the entries it names, only those entries are made (an indirect dispatch's fresh tables span 62.9 slots for 19.8 entries it names). |
 | `VICTORY_SPLIT_BLOCKED` | off | number |  |  |  | Sends the parts before the first part that waits on flights first (1); 2 only counts. |
 | `VICTORY_SPLIT_LISTS` | off | flag |  |  |  | Lets a split cut also fall inside lists, with at least VICTORY_SPLIT_MIN of them. |
 | `VICTORY_SPLIT_MIN` | 2 | number |  |  |  | Least number of lists the second part must have for VICTORY_SPLIT_LISTS to cut. |

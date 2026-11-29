@@ -80,6 +80,8 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The table entries only windows read ([`bindless`]).
     pub bindless: Vec<(u8, u32)>,
+    /// The root slots whose tables are read only at the entries the resource list names ([`overlay`]).
+    pub sparse: Vec<u8>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
     /// Heap handles made with a non-uniform index.
@@ -2894,8 +2896,10 @@ impl<'a> Lower<'a> {
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         let bindless = self.bindless.only_windows();
+        let sparse = self.sparse_find();
         Ok(Lowered {
             bindless,
+            sparse,
             wave_size,
             cmp_samplers,
             root_cbvs,

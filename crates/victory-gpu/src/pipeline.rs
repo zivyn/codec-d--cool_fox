@@ -311,7 +311,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .find(|p| p.stage == host.stage)
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.bindless, &host.user_data);
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.bindless, &host.user_data)
+        .with_sparse(&host.sparse);
     Ok(Translated {
         host,
         threads,

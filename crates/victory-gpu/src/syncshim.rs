@@ -160,6 +160,8 @@ const FENCE_GAP_US: u64 = 400;
 /// A wait that has lasted this long (µs) is dropped: the thread went on to something else that yields, and a thread that
 /// asked a fence for its address for another reason is not made to wait on it.
 const FENCE_MAX_US: u64 = 200_000;
+/// How long before the last pass of a wait began (µs) the set that ended it may have been made.
+const SET_SLACK_US: u64 = 100;
 /// What one awake look lasts at most (µs): the value is read about every 0.2 µs and the clock after each eight.
 const FENCE_SLICE_US: u64 = 6;
 /// The longest one blocked pass lasts (ms): for a value written without a wake of its address.
@@ -191,7 +193,8 @@ struct Mark {
     last_us: u64,
     passes: u32,
     seen: u64,
-    set_seen: u64,
+    /// When the last pass began (`last_us` is when it ended).
+    start_us: u64,
 }
 
 impl Mark {
@@ -201,7 +204,7 @@ impl Mark {
         last_us: 0,
         passes: 0,
         seen: 0,
-        set_seen: 0,
+        start_us: 0,
     };
 }
 
@@ -213,13 +216,15 @@ thread_local! {
 /// last pass), how long after the wait began our `fence::set` was (that is the wait that is ours), how long after the set
 /// the last pass ended (what the title takes to notice), and the time spent blocked; then by the type of queue that
 /// signals the fence (direct, bundle, compute, copy, and 4: no signal seen), the first three of those.
-static FW_ALL: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static FW_ALL: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static FW_BY: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 5];
 const FW_EPISODES: usize = 0;
 const FW_WAIT: usize = 1;
 const FW_LATE: usize = 2;
 const FW_NOTICE: usize = 3;
 const FW_BLOCKED: usize = 4;
+/// The time from the title's signal to our set, of the sets the waits ended with.
+const FW_QUEUED: usize = 5;
 
 /// The title asks `cell`'s fence for its GPU address: a wait for its value begins (and the one this thread was in is over).
 pub(crate) fn fence_wait_begins(cell: &'static crate::fence::Cell) {
@@ -235,7 +240,7 @@ pub(crate) fn fence_wait_begins(cell: &'static crate::fence::Cell) {
             last_us: now,
             passes: 0,
             seen: cell.value.load(Acquire),
-            set_seen: 0,
+            start_us: now,
         });
     });
 }
@@ -247,15 +252,18 @@ fn book(m: Mark) {
         return;
     }
     let wait = m.last_us.saturating_sub(m.began_us);
-    // A set after the wait began is the one it waited for (the last pass read its time right after the wake); one before it
-    // was not what it waited for.
-    let (late, notice) = if m.set_seen >= m.began_us {
-        (
-            m.set_seen - m.began_us,
-            m.last_us.saturating_sub(m.set_seen),
-        )
-    } else {
-        (0, 0)
+    // The set that ended the wait is the first one after its last pass began (a little before: the set may come between
+    // the title's read and the pass); one before the wait began was not what it waited for.
+    let set = cell.first_set_from(m.start_us.saturating_sub(SET_SLACK_US).max(m.began_us));
+    let (late, notice, queued) = match set {
+        Some((t, call)) => (
+            t - m.began_us,
+            m.last_us.saturating_sub(t),
+            // How long our set took from the signal the title handed us, and so how much of it was behind the title's
+            // own work before the wait began.
+            call.map_or(0, |c| t.saturating_sub(c)),
+        ),
+        None => (0, 0, 0),
     };
     let by = (cell.signaller.load(Relaxed) as usize)
         .saturating_sub(1)
@@ -264,6 +272,7 @@ fn book(m: Mark) {
     FW_ALL[FW_WAIT].fetch_add(wait, Relaxed);
     FW_ALL[FW_LATE].fetch_add(late, Relaxed);
     FW_ALL[FW_NOTICE].fetch_add(notice, Relaxed);
+    FW_ALL[FW_QUEUED].fetch_add(queued, Relaxed);
     FW_BY[by][0].fetch_add(1, Relaxed);
     FW_BY[by][1].fetch_add(wait, Relaxed);
     FW_BY[by][2].fetch_add(late, Relaxed);
@@ -292,6 +301,7 @@ fn fence_yield_with(spin: u64) -> bool {
     }
     count(C::FenceYield);
     m.passes = m.passes.saturating_add(1);
+    m.start_us = now;
     let answered = spin > 0 && fence_pass(cell, &mut m, now, spin);
     if !answered {
         m.last_us = now;
@@ -308,7 +318,6 @@ fn fence_pass(cell: &'static crate::fence::Cell, m: &mut Mark, now: u64, spin: u
         // It moved since the last look: nothing to wait for here, the title reads it again at once.
         count(C::FenceMoved);
         m.seen = seen;
-        m.set_seen = cell.set_us.load(Relaxed);
         m.last_us = micros();
         return true;
     }
@@ -322,9 +331,7 @@ fn fence_pass(cell: &'static crate::fence::Cell, m: &mut Mark, now: u64, spin: u
             at = micros();
         }
         m.seen = cell.value.load(Acquire);
-        if m.seen != seen {
-            m.set_seen = cell.set_us.load(Relaxed);
-        }
+        if m.seen != seen {}
         m.last_us = micros();
         return true;
     }
@@ -352,7 +359,6 @@ fn fence_pass(cell: &'static crate::fence::Cell, m: &mut Mark, now: u64, spin: u
     let after = micros();
     FW_ALL[FW_BLOCKED].fetch_add(after.saturating_sub(now), Relaxed);
     m.seen = cell.value.load(Acquire);
-    m.set_seen = cell.set_us.load(Relaxed);
     m.last_us = after;
     true
 }
@@ -877,7 +883,7 @@ pub(crate) fn line() {
 /// What the fence waits counted, at a moment: the totals, by queue type, and the frames presented (0 if not counted).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Waits {
-    all: [u64; 5],
+    all: [u64; 6],
     by: [[u64; 3]; 5],
     frames: u64,
 }
@@ -912,7 +918,33 @@ fn fence_line() {
         if let Some(line) = fence_text(&now, &was, wall, fence_wait_us()) {
             tracing::info!("{line}");
         }
+        let (sets, sum, longest) = crate::fence::latency_take();
+        let frames = now.frames.saturating_sub(was.frames) as f64;
+        if let Some(line) = latency_text(
+            sets,
+            sum,
+            longest,
+            if frames > 0.0 { frames } else { wall },
+            frames > 0.0,
+        ) {
+            tracing::info!("{line}");
+        }
     }
+}
+
+/// The line of the fence sets themselves: how long after the title handed us each signal we set the fence, whether or not
+/// the title waited for it. `per` is the frames (`frames`) or the seconds the sets were counted over.
+fn latency_text(sets: u64, sum_us: u64, longest_us: u64, per: f64, frames: bool) -> Option<String> {
+    if sets == 0 {
+        return None;
+    }
+    Some(format!(
+        "our fence sets, a {}: {:.1} sets, {:.1} ms from the title's signal to our set on average, {:.1} ms at most (the signal a queue or the fence is handed, to `fence::set`: our lane, the card and the landing; what a title thread waits for in a fence wait is this less what the title did before it began to wait)",
+        if frames { "frame" } else { "second" },
+        sets as f64 / per,
+        sum_us as f64 / sets as f64 / 1000.0,
+        longest_us as f64 / 1000.0
+    ))
 }
 
 /// The line of [`fence_line`]: `None` when no wait ended since the last (the title makes none).
@@ -947,10 +979,11 @@ fn fence_text(now: &Waits, was: &Waits, wall: f64, spin: u64) -> Option<String> 
         })
         .collect();
     Some(format!(
-        "the title's fence waits, a {unit} (the title asks a fence for its address, then calls Sleep(0); VICTORY_FENCE_WAIT={spin}): {:.2} waits took {:.1} ms, our set came {:.1} ms after they began, and the title took {:.2} ms to notice it; {:.1} ms of them blocked on the value; by the queue that signals: {}",
+        "the title's fence waits, a {unit} (the title asks a fence for its address, then calls Sleep(0); VICTORY_FENCE_WAIT={spin}): {:.2} waits took {:.1} ms, our set came {:.1} ms after they began (and {:.1} ms on average after the title's signal), and the title took {:.2} ms to notice it; {:.1} ms of them blocked on the value; by the queue that signals: {}",
         episodes / per,
         ms(d(now.all[FW_WAIT], was.all[FW_WAIT])),
         ms(d(now.all[FW_LATE], was.all[FW_LATE])),
+        d(now.all[FW_QUEUED], was.all[FW_QUEUED]) / episodes / 1000.0,
         ms(d(now.all[FW_NOTICE], was.all[FW_NOTICE])),
         ms(d(now.all[FW_BLOCKED], was.all[FW_BLOCKED])),
         by.join("; ")
@@ -1063,12 +1096,7 @@ mod tests {
     }
 
     fn a_cell(signaller: u32) -> &'static crate::fence::Cell {
-        use std::sync::atomic::AtomicU32;
-        Box::leak(Box::new(crate::fence::Cell {
-            value: AtomicU64::new(0),
-            set_us: AtomicU64::new(0),
-            signaller: AtomicU32::new(signaller),
-        }))
+        Box::leak(Box::new(crate::fence::Cell::new(0, signaller)))
     }
 
     fn grew(before: &[u64], c: C) -> u64 {
@@ -1103,7 +1131,7 @@ mod tests {
         let at = (&raw const cell.value) as usize;
         let setter = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(60));
-            cell.set_us.store(micros().max(1), Relaxed);
+            cell.stamp(micros().max(1));
             cell.value.store(5, std::sync::atomic::Ordering::Release);
             // SAFETY: the cell is never freed.
             unsafe { WakeByAddressAll(at as *const c_void) };
@@ -1202,7 +1230,7 @@ mod tests {
                 last_us: now,
                 passes: 3,
                 seen: 0,
-                set_seen: 0,
+                start_us: now,
             })
         });
         // (A busy runner may take more than the gap to get here: the answer is the same.)
@@ -1220,13 +1248,17 @@ mod tests {
         let (e, w, l, n) = (all(FW_EPISODES), all(FW_WAIT), all(FW_LATE), all(FW_NOTICE));
         let by = |i: usize| FW_BY[2][i].load(Relaxed);
         let (be, bw, bl) = (by(0), by(1), by(2));
+        // The signal reached us at 400 and was answered at 1000.
+        cell.call(400);
+        assert_eq!(cell.stamp(1_000), Some(600));
+        let q = all(FW_QUEUED);
         book(Mark {
             cell: Some(cell),
             began_us: 100,
             last_us: 1_100,
             passes: 5,
             seen: 4,
-            set_seen: 1_000,
+            start_us: 1_050,
         });
         assert_eq!((by(0) - be, by(1) - bw, by(2) - bl), (1, 1_000, 900));
         assert!(
@@ -1234,15 +1266,16 @@ mod tests {
                 && all(FW_WAIT) >= w + 1_000
                 && all(FW_LATE) >= l + 900
                 && all(FW_NOTICE) >= n + 100
+                && all(FW_QUEUED) >= q + 600
         );
-        // A set before the wait began was not what it waited for; a wait with no pass is not a wait.
+        // A set before the wait began (here 1 ms before it) was not what it waited for; a wait with no pass is not a wait.
         book(Mark {
             cell: Some(cell),
             began_us: 5_000,
             last_us: 6_000,
             passes: 2,
             seen: 4,
-            set_seen: 4_000,
+            start_us: 5_900,
         });
         assert_eq!((by(0) - be, by(1) - bw, by(2) - bl), (2, 2_000, 900));
         book(Mark {
@@ -1251,7 +1284,7 @@ mod tests {
             last_us: 6_000,
             passes: 0,
             seen: 4,
-            set_seen: 0,
+            start_us: 0,
         });
         assert_eq!(by(0) - be, 2);
     }
@@ -1265,6 +1298,7 @@ mod tests {
         now.all[FW_WAIT] = 400_000;
         now.all[FW_LATE] = 300_000;
         now.all[FW_NOTICE] = 2_000;
+        now.all[FW_QUEUED] = 600_000;
         now.all[FW_BLOCKED] = 350_000;
         now.by[0] = [20, 400_000, 300_000];
         now.frames = 10;
@@ -1272,7 +1306,8 @@ mod tests {
         assert!(
             line.contains("a frame")
                 && line.contains("2.00 waits took 40.0 ms")
-                && line.contains("30.0 ms after"),
+                && line.contains("30.0 ms after")
+                && line.contains("(and 30.0 ms on average after the title's signal)"),
             "{line}"
         );
         assert!(
@@ -1286,6 +1321,15 @@ mod tests {
             fence_text(&now, &was, 5.0, 0)
                 .expect("a line")
                 .contains("a second")
+        );
+        // The sets themselves.
+        assert_eq!(latency_text(0, 0, 0, 1.0, true), None);
+        let line = latency_text(20, 600_000, 90_000, 10.0, true).expect("a line");
+        assert!(
+            line.contains("a frame: 2.0 sets")
+                && line.contains("30.0 ms from the title's signal")
+                && line.contains("90.0 ms at most"),
+            "{line}"
         );
     }
 }

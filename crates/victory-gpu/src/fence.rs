@@ -29,17 +29,89 @@ pub(crate) const FENCE_IIDS: [Iid; 5] = [
 ];
 
 /// What a fence keeps where the title reads it: the value, at the fence's GPU address, and the little the title's wait
-/// loops are told of ([`crate::syncshim`]'s fence waits). It lives on a cache line of its own and is never freed (64
+/// loops are told of ([`crate::syncshim`]'s fence waits). It lives on cache lines of its own and is never freed (128
 /// bytes a fence, which a title makes few of): a thread that is still looking at the value of a fence the title has
 /// just released looks at memory that is there, as the title itself may.
 #[repr(C, align(64))]
 pub(crate) struct Cell {
     /// Titles read it straight from memory, at the fence's GPU address.
     pub(crate) value: AtomicU64,
-    /// When (µs, `syncshim::micros`) the value was last set by [`set`]; 0 before the first.
-    pub(crate) set_us: AtomicU64,
+    /// The last four sets by [`set`] and the last four signals handed to us (the title's `Signal`, on a queue or on the fence),
+    /// round and round: the number of the event in the high 24 bits, the time (µs, `syncshim::micros`) in the low 40, 0 for
+    /// none yet. The first set answers the first signal, and so on.
+    sets: [AtomicU64; 4],
+    calls: [AtomicU64; 4],
+    nsets: AtomicU32,
+    ncalls: AtomicU32,
     /// The type of the queue that last signalled it, plus one (0: none yet).
     pub(crate) signaller: AtomicU32,
+}
+
+const TIME_BITS: u32 = 40;
+const TIME_MASK: u64 = (1 << TIME_BITS) - 1;
+
+fn pack(n: u32, us: u64) -> u64 {
+    (u64::from(n & 0xff_ffff) << TIME_BITS) | (us & TIME_MASK)
+}
+
+impl Cell {
+    pub(crate) const fn new(value: u64, signaller: u32) -> Cell {
+        Cell {
+            value: AtomicU64::new(value),
+            sets: [const { AtomicU64::new(0) }; 4],
+            calls: [const { AtomicU64::new(0) }; 4],
+            nsets: AtomicU32::new(0),
+            ncalls: AtomicU32::new(0),
+            signaller: AtomicU32::new(signaller),
+        }
+    }
+
+    /// The title hands us a signal at `us` (`us` is not 0).
+    pub(crate) fn call(&self, us: u64) {
+        let n = self.ncalls.fetch_add(1, Ordering::Relaxed);
+        self.calls[n as usize % 4].store(pack(n, us), Ordering::Relaxed);
+    }
+
+    /// Notes a set at `us` (not 0), before the value is stored, so that a thread that sees the value finds the time of the
+    /// set that made it; the sets come one at a time (the caller holds the fence's lock). The time from the signal that it
+    /// answers to now, if that is known.
+    pub(crate) fn stamp(&self, us: u64) -> Option<u64> {
+        let n = self.nsets.fetch_add(1, Ordering::Relaxed);
+        self.sets[n as usize % 4].store(pack(n, us), Ordering::Relaxed);
+        self.call_of(n).map(|at| us.saturating_sub(at))
+    }
+
+    /// When the signal that set number `n` answers was handed to us, if it is still there and is the right one.
+    fn call_of(&self, n: u32) -> Option<u64> {
+        let c = self.calls[n as usize % 4].load(Ordering::Relaxed);
+        (c != 0 && c >> TIME_BITS == u64::from(n & 0xff_ffff)).then_some(c & TIME_MASK)
+    }
+
+    /// The first of the last four sets that was made at or after `from` (µs): when, and when the signal it answers was
+    /// handed to us, if that is known.
+    pub(crate) fn first_set_from(&self, from: u64) -> Option<(u64, Option<u64>)> {
+        let (n, at) = self
+            .sets
+            .iter()
+            .map(|s| s.load(Ordering::Relaxed))
+            .filter(|&e| e != 0 && e & TIME_MASK >= from)
+            .map(|e| ((e >> TIME_BITS) as u32, e & TIME_MASK))
+            .min_by_key(|&(_, at)| at)?;
+        Some((at, self.call_of(n)))
+    }
+}
+
+/// The signals answered since the last look, the time from each (a signal handed to us) to its set, and the longest.
+static LATENCY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The sets since the last call, the sum of their latencies (µs: the title's signal to our set) and the longest.
+pub(crate) fn latency_take() -> (u64, u64, u64) {
+    let n = LATENCY[0].swap(0, Ordering::Relaxed);
+    (
+        n,
+        LATENCY[1].swap(0, Ordering::Relaxed),
+        LATENCY[2].swap(0, Ordering::Relaxed),
+    )
 }
 
 #[repr(C)]
@@ -66,11 +138,7 @@ pub(crate) extern "system" fn create(
     tracing::debug!(initial, flags, "fence");
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
-        cell: Box::leak(Box::new(Cell {
-            value: AtomicU64::new(initial),
-            set_us: AtomicU64::new(0),
-            signaller: AtomicU32::new(0),
-        })),
+        cell: Box::leak(Box::new(Cell::new(initial, 0))),
         flags,
         waiters: Mutex::new(Vec::new()),
     });
@@ -178,7 +246,11 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     // (When, before the value: a thread that sees the value reads the time of the set that made it.)
-    fence.cell.set_us.store(now_us(), Ordering::Relaxed);
+    if let Some(us) = fence.cell.stamp(now_us()) {
+        LATENCY[0].fetch_add(1, Ordering::Relaxed);
+        LATENCY[1].fetch_add(us, Ordering::Relaxed);
+        LATENCY[2].fetch_max(us, Ordering::Relaxed);
+    }
     fence.cell.value.store(value, Ordering::Release);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
@@ -197,6 +269,11 @@ pub(crate) fn set(this: This, value: u64) {
             (&raw const fence.cell.value).cast(),
         );
     }
+}
+/// The title's `Signal` on the fence itself: a signal handed to us, answered at once.
+extern "system" fn signal_called(this: This, value: u64) -> HRESULT {
+    fence(this).cell.call(now_us());
+    signal(this, value)
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -233,10 +310,11 @@ fn now_us() -> u64 {
 /// The type of the queue that signals `fence` (a list's own type: 0 direct, 2 compute, 3 copy), for the waits' census.
 pub(crate) fn note_signaller(fence: This, queue_type: u32) {
     if !fence.is_null() {
-        self::fence(fence)
-            .cell
-            .signaller
+        let cell = self::fence(fence).cell;
+        cell.signaller
             .store(queue_type.saturating_add(1), Ordering::Relaxed);
+        // (The queue's `Signal` is a signal handed to us: its set comes when the flights before it have landed.)
+        cell.call(now_us());
     }
 }
 
@@ -249,7 +327,7 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = completed_called as *const (); // 0x40
     f[9] = set_event_on_completion as *const (); // 0x48
-    f[10] = signal as *const (); // 0x50
+    f[10] = signal_called as *const (); // 0x50
     f[11] = creation_flags as *const (); // 0x58
     f[12] = gpu_address as *const (); // 0x60
     Table(f)
@@ -302,18 +380,27 @@ mod tests {
         let cell = fence(f).cell;
         assert_eq!(
             (
-                cell.set_us.load(Ordering::Relaxed),
+                cell.first_set_from(0),
                 cell.signaller.load(Ordering::Relaxed)
             ),
-            (0, 0)
+            (None, 0)
         );
+        assert_eq!(std::mem::size_of::<Cell>(), 128);
         note_signaller(f, 2);
         assert_eq!(cell.signaller.load(Ordering::Relaxed), 3);
         note_signaller(std::ptr::null(), 2);
         set(f, 9);
         assert_eq!(cell.value.load(Ordering::Acquire), 9);
         #[cfg(windows)]
-        assert!(cell.set_us.load(Ordering::Relaxed) > 0);
+        {
+            // The set answers the signal the queue handed us: both times are known, the signal first.
+            let (at, call) = cell.first_set_from(1).expect("a set");
+            assert!(call.is_some_and(|c| c <= at), "{call:?} {at}");
+            assert!(latency_take().0 >= 1);
+            // A set with no signal before it answers none.
+            set(f, 10);
+            assert_eq!(cell.call_of(1), None);
+        }
         assert_eq!(
             slot::<extern "system" fn(This) -> u64>(f, 0x60)(f),
             (&raw const cell.value) as u64

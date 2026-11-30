@@ -40,7 +40,7 @@ nothing. With `VICTORY_BVH_BUILDER=1`:
 | the probe ray activation (1 dispatch a frame) | runs; `VICTORY_ACTIVATE_RAYS=0` leaves it out: tiles of the screen probes are then never marked and keep what they held, which shows as blocks of the picture's tiles (and runs without it showed the white-out) | runs; `VICTORY_ACTIVATE_RAYS=0` leaves it out |
 | trace programs (probes, visibility buffer, irradiance cache, shadows, reflections) | run on empty structures | run on the built ones |
 | title memory by address (`memory.rs`) | only what a stray trace touches | the arenas: about 1 GB in 19 arenas in a run of the opening; by the code each page is twice in the PC's memory (reserved and staged) and once on the card, twice while shader writes are compared (`shadow::Card::before`) |
-| the indirect-light stand-in (`VICTORY_AMBIENT`, `VICTORY_AMBIENT_AIR`) | applies | rests once the builder has run (`VICTORY_AMBIENT_RT=1`: it runs as a floor under the traced light) |
+| the indirect-light stand-in (`VICTORY_AMBIENT`, `VICTORY_AMBIENT_AIR`) | applies | runs as a floor under the traced light (RTB4; `VICTORY_AMBIENT_RT=0`: it rests once the builder has run, which left a cell wall at ~28 % of its linear light) |
 
 Cost of the hit-shading programs being made by default: about 1,000 compute pipelines, ~10 minutes
 of compiling on a cache that has never made them (a cache warmed before this default has none of
@@ -313,3 +313,5 @@ What is not built, and why: a rebuild-once-and-refit scheme, `PREFER_FAST_TRACE`
 need the builder's inputs (vertex and index buffers, instance descriptors, prebuild information), which are inside the title's library, not
 visible to the layer (RT2 section 3); the title already refits its skinned meshes every frame, ships the static world packed and rehydrates it
 once. The builder on the async compute queue is the title's own lists on `VICTORY_ASYNC_COMPUTE=2`; paging stays off with it.
+
+RTB4 (builder on, dark walls): with the builder on the stand-in used to rest, and a cell wall was at ~28 % of the linear light it has with the stand-in (luma 37 against 66; the stand-in is 68 % of that wall's light, gi3b): the title's traced light added next to nothing. `VICTORY_AMBIENT_RT` is now on with the builder (`=0` restores the rest; live in the A/B). A log line every 10 s, `indirect executions of the ray-tracing hit shading per frame ...: N run, M dropped`, says whether the hit shading, which runs with the builder (`make::hits_run`), is really executed or dropped at its indirect call.

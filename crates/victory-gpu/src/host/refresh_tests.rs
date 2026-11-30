@@ -705,6 +705,67 @@ fn landings_title_writes_and_light_refreshes_at_once_with_the_front_pruned_acros
     in_front(|| in_whole(|| at_once(false, false)));
 }
 
+/// `VICTORY_RPOOL` (perf/rpool1) on for every thread until dropped, also by a panic: the refreshes run on kept threads.
+struct Rpool;
+
+impl Rpool {
+    fn on(mask: u64) -> Rpool {
+        crate::rpool1::force(Some(mask));
+        Rpool
+    }
+}
+
+impl Drop for Rpool {
+    fn drop(&mut self) {
+        crate::rpool1::force(None);
+    }
+}
+
+/// The two cuts of the refresh pool's jobs (the scratch of a refresh, the jobs in chunks, costliest first), each alone and
+/// both, on the model of the first test of this file: after every round each range a copy was refreshed in holds title memory
+/// byte for byte, as it does without them.
+#[test]
+fn refreshed_ranges_hold_title_memory_with_the_pool_cuts() {
+    for mask in [crate::rpool1::SCRATCH, crate::rpool1::CHUNK, crate::rpool1::SCRATCH | crate::rpool1::CHUNK] {
+        let _on = Rpool::on(mask);
+        in_front(refreshed_ranges_hold_title_memory);
+    }
+}
+
+/// The stress model with writers, landings and flights going (the 120 rounds of `at_once`), the front flush pruned across threads
+/// and given to the kept threads in chunks, with the scratch of each refresh: the copies hold title memory at every still moment.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_pool_cuts() {
+    for mask in [crate::rpool1::SCRATCH, crate::rpool1::CHUNK, crate::rpool1::SCRATCH | crate::rpool1::CHUNK] {
+        let _on = Rpool::on(mask);
+        in_front(|| at_once(false, false));
+    }
+}
+
+/// The patching variant of the same.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_with_the_pool_cuts() {
+    for mask in [crate::rpool1::SCRATCH, crate::rpool1::CHUNK, crate::rpool1::SCRATCH | crate::rpool1::CHUNK] {
+        let _on = Rpool::on(mask);
+        in_front(|| at_once(true, false));
+    }
+}
+
+/// The whole lane bundle (the lane deciding by copy number, with its audit) with both cuts: what the lane keeps is refreshed
+/// by the cuts' path and holds title memory at every still moment.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_whole_lane_bundle_and_the_pool_cuts() {
+    let _on = Rpool::on(crate::rpool1::SCRATCH | crate::rpool1::CHUNK);
+    in_front(|| at_once_all(false, true, true, true));
+}
+
+/// The first of the two, with the refreshes taking whole pages, and both cuts.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_whole_pages_and_the_pool_cuts() {
+    let _on = Rpool::on(crate::rpool1::SCRATCH | crate::rpool1::CHUNK);
+    in_front(|| in_whole(|| at_once(false, false)));
+}
+
 fn at_once(patch: bool, acting: bool) {
     at_once_with(patch, acting, false);
 }

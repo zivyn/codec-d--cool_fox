@@ -1,6 +1,6 @@
 //! Where one XMA voice's contexts meet, and the rings they write.
 //!
-//! * `VICTORY_XMA_CHAIN` (on; `0` turns it off): a title that plays a voice
+//! * `VICTORY_XMA_CHAIN` (off; `1` turns it on): a title that plays a voice
 //!   through consecutive contexts hands the decoder's overlap from one to the
 //!   next through the context's overlap buffer (word 8), which it copies as
 //!   bytes. A decoder that starts every context cold decodes the first half
@@ -32,7 +32,8 @@ pub use victory_gpu::defaults::on_unless_off;
 /// Whether contexts chain through their overlap buffers (read in `victory_gpu::defaults`, which the start-up line of
 /// defaults reads too).
 pub fn enabled() -> bool {
-    victory_gpu::defaults::xma_chain()
+    // The tests of the chain run it on (the default is off, and the variable is read once per process).
+    cfg!(test) || victory_gpu::defaults::xma_chain()
 }
 
 /// Whether a ring that is no longer the block it was enabled on is left alone.

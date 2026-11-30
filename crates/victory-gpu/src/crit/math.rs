@@ -970,7 +970,7 @@ mod tests {
         assert!(h.contains(",lw_card_us,"));
         assert!(h.contains(",lk_flights_us,"));
         assert!(h.contains(",lp_step_us,") && h.contains(",lp_present_meter_us,"));
-        assert!(h.contains(",lpw_flights_us,") && h.ends_with(",lpw_kept_snap_us"));
+        assert!(h.contains(",lpw_flights_us,") && h.ends_with(",lpw_plan_steps_us"));
         assert_eq!(unit(T_RET), Unit::Stamp);
         assert_eq!(unit(W_ROOM), Unit::Span);
         assert_eq!(unit(SUBMITS), Unit::Count);

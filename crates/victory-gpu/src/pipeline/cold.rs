@@ -121,6 +121,57 @@ pub(super) fn extra_may_take_scaled(
     if limited { deep } else { waiters > 0 || deep }
 }
 
+/// The cold prelude (`VICTORY_COLD_PRELUDE=1`, off): on the first start of a cache (no early list: nothing says what
+/// the title will draw with) the compute programs the title creates while it boots are made at the lowest priority
+/// in the processors it leaves idle, so that the world's first frames find some of them made.
+///
+/// A compute pipeline is its program alone, so it can be made before any draw asks for it, and the title creates
+/// all of them at its very start (the first 14 s) while the pool stands idle until the first frame that draws the
+/// world: ~10 s on a PC to the sign-in screen, ~40 s more to a press of a key, and on the 4-core L4 of the pilot 450 s.
+/// About 40 % of the programs below ~24 KB are drawn with by a first world (the rest are for other places); size
+/// does not tell which, so the lane is the order the title creates them in, and they are paced by what the
+/// processors and the memory leave: the lane yields to everything a draw asks for, runs on at most three quarters of
+/// the workers, stops below 4 GB of free memory, and is dropped for good when the title has asked for
+/// [`PRELUDE_WINDOW`] pipelines (the world's burst: a start's menus ask for 30 to 50 in all).
+///
+/// Whether the prelude is on: named (`forced`), at a first launch only.
+pub(super) fn prelude_wanted(forced: Option<bool>, first_launch: bool) -> bool {
+    forced == Some(true) && first_launch
+}
+
+/// The largest container (bytes) a program may have to be made by the prelude: the driver's compile time follows the
+/// size (60 KB, seconds each; 2 to 10 KB, 0.1 to 0.5 s) and a program started when the burst begins holds a worker.
+/// `VICTORY_COLD_PRELUDE_KB`, 24 by default; 0 takes none.
+pub(super) fn prelude_cap(text: Option<&str>) -> usize {
+    text.and_then(|t| t.trim().parse::<usize>().ok())
+        .unwrap_or(24)
+        .saturating_mul(1024)
+}
+
+/// Whether a pipeline of `stages` compute programs and `others` of other stages, its (first) container `bytes` long,
+/// is the prelude's: one compute program alone, not empty, within `cap`.
+pub(super) fn prelude_takes(compute: usize, others: usize, bytes: usize, cap: usize) -> bool {
+    compute == 1 && others == 0 && bytes > 0 && bytes <= cap
+}
+
+/// How many pipelines the title has asked for (a draw or a bind, each once) when the prelude's window is over: the
+/// world's first frames ask for hundreds at once, the menus before it for a few dozen.
+pub(super) const PRELUDE_WINDOW: u64 = 96;
+
+/// Whether the prelude's window is over after `asked` pipelines asked for.
+pub(super) fn prelude_window_over(asked: u64) -> bool {
+    asked >= PRELUDE_WINDOW
+}
+
+/// How many of `workers` may make prelude pipelines at once: three quarters, so the title's threads keep their
+/// processors and a burst finds workers free within the time of one small compile.
+pub(super) fn prelude_limit(workers: usize) -> usize {
+    (workers - workers / 4).max(1)
+}
+
+/// The free memory below which no prelude pipeline starts (the title is loading and comes first).
+pub(super) const PRELUDE_FREE_FLOOR: u64 = 4 << 30;
+
 /// Fewer pipelines queued than this are not a batch worth saying anything about.
 const BATCH: u64 = 8;
 /// How long a batch has run before the first line, and between lines.
@@ -371,6 +422,49 @@ mod tests {
         assert!(!title_stalled(0, 100, 500_000));
         // A clock that went back is not a reason to rest.
         assert!(title_stalled(0, 600_000, 500_000));
+    }
+
+    #[test]
+    fn the_prelude_is_named_and_only_for_a_cache_nothing_has_drawn_with() {
+        assert!(prelude_wanted(Some(true), true));
+        // Off unless named, and never on a cache with an early list (a warm start, a new driver).
+        assert!(!prelude_wanted(None, true));
+        assert!(!prelude_wanted(Some(false), true));
+        assert!(!prelude_wanted(Some(true), false));
+        // Its size cap: 24 KB, named in KB, 0 takes nothing.
+        assert_eq!(prelude_cap(None), 24 * 1024);
+        assert_eq!(prelude_cap(Some(" 8 ")), 8 * 1024);
+        assert_eq!(prelude_cap(Some("0")), 0);
+        assert_eq!(prelude_cap(Some("many")), 24 * 1024);
+    }
+
+    #[test]
+    fn the_prelude_takes_one_small_compute_program_alone() {
+        let cap = prelude_cap(None);
+        assert!(prelude_takes(1, 0, 600, cap));
+        assert!(prelude_takes(1, 0, cap, cap));
+        assert!(!prelude_takes(1, 0, cap + 1, cap));
+        // A ray-tracing resolve is 60 KB: past any cap.
+        assert!(!prelude_takes(1, 0, 60 * 1024, cap));
+        assert!(!prelude_takes(0, 2, 600, cap));
+        assert!(!prelude_takes(1, 1, 600, cap));
+        assert!(!prelude_takes(1, 0, 0, cap));
+        assert!(!prelude_takes(1, 0, 600, 0));
+    }
+
+    #[test]
+    fn the_prelude_ends_when_the_world_bursts_and_leaves_a_quarter_of_the_workers() {
+        // The menus of a start ask for 30 to 50 (the L4's boot: 49 in 520 s); the world's first frames, hundreds.
+        assert!(!prelude_window_over(0));
+        assert!(!prelude_window_over(49));
+        assert!(!prelude_window_over(PRELUDE_WINDOW - 1));
+        assert!(prelude_window_over(PRELUDE_WINDOW));
+        assert!(prelude_window_over(1_500));
+        assert_eq!(prelude_limit(8), 6);
+        assert_eq!(prelude_limit(6), 5);
+        assert_eq!(prelude_limit(2), 2);
+        assert_eq!(prelude_limit(1), 1);
+        assert_eq!(prelude_limit(16), 12);
     }
 
     #[test]

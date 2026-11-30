@@ -87,6 +87,13 @@ pub(crate) struct Pending {
     asked_frame: AtomicU64,
     /// Whether the log has said that a frame went on without it ([`proceeded`]).
     said_proceeded: AtomicBool,
+    /// Queued in [`Queue::prelude`] at the title's creation of it ([`cold::prelude_wanted`]), and never asked for since:
+    /// it is not counted in [`WAITING`] (the batch the user is told about is what draws ask for) until a draw asks.
+    uncounted: AtomicBool,
+    /// It was queued by the prelude (kept, for counting how many of those a draw asked for later).
+    prelude: AtomicBool,
+    /// Taken by a worker from the prelude's lane ([`Queue::prelude_now`]).
+    as_prelude: AtomicBool,
     /// No earlier run drew or dispatched with a pipeline of this key ([`super::library::wanted_early`] when the title
     /// created it): the library does not hold it, so making it is a compile and not a load ([`expected_for_draw`]).
     unseen: bool,
@@ -314,6 +321,9 @@ impl Pending {
             as_resolve: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             said_proceeded: AtomicBool::new(false),
+            uncounted: AtomicBool::new(false),
+            prelude: AtomicBool::new(false),
+            as_prelude: AtomicBool::new(false),
             unseen,
         }
     }
@@ -329,11 +339,14 @@ impl Pending {
             super::library::take_compiled();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-            note_made(
-                began.elapsed(),
-                self.background,
-                super::library::take_compiled(),
-            );
+            let compiled = super::library::take_compiled();
+            if self.as_prelude.load(Ordering::Relaxed) {
+                // (Not what a draw waits for, and not a batch: the average and the batch say what the title's
+                // own asks cost.)
+                PRELUDE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            } else {
+                note_made(began.elapsed(), self.background, compiled);
+            }
             made
         });
         let (lock, done) = &DONE;
@@ -660,6 +673,15 @@ fn ready_with<'a>(
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
+        if p.prelude.load(Ordering::Relaxed) {
+            // (Made before the first draw wanted it, or still to be made: the gain of the prelude and what it missed.)
+            let counter = if p.made.get().is_some() {
+                &PRELUDE_HIT
+            } else {
+                &PRELUDE_LATE
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
     }
     if p.made.get().is_none() {
         watch_stall();
@@ -767,7 +789,78 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
+    } else if prelude_takes(p) {
+        prelude(p);
     }
+}
+
+/// Whether the cold prelude is on for this process: `VICTORY_COLD_PRELUDE=1` on a cache with no early list
+/// ([`cold::prelude_wanted`]).
+fn prelude_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let forced = cold::forced_by("VICTORY_COLD_PRELUDE");
+        // (The early list is read only if the switch is on: nothing else is asked of the cache here.)
+        let on =
+            forced == Some(true) && cold::prelude_wanted(forced, super::library::first_launch());
+        if forced == Some(true) {
+            tracing::info!(
+                on,
+                cap_kb = prelude_cap() / 1024,
+                "cold prelude (VICTORY_COLD_PRELUDE=1: only on a cache with no early list)"
+            );
+        }
+        on
+    })
+}
+
+/// The size a compute container may be to be made by the prelude (`VICTORY_COLD_PRELUDE_KB`).
+fn prelude_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| cold::prelude_cap(std::env::var("VICTORY_COLD_PRELUDE_KB").ok().as_deref()))
+}
+
+/// Whether the prelude makes `p` before any draw asks: a compute program alone, small, that this start does not
+/// leave out.
+fn prelude_takes(p: &Pending) -> bool {
+    prelude_on()
+        && p.left_out.is_none()
+        && !p.background
+        && !p.scene_input
+        && cold::prelude_takes(
+            p.shaders.iter().filter(|s| s.stage == "compute").count(),
+            p.shaders.iter().filter(|s| s.stage != "compute").count(),
+            p.shaders.first().map_or(0, |s| s.container.len()),
+            prelude_cap(),
+        )
+}
+
+/// Pipelines the prelude queued, made, and what a draw asked for of them (first ask: found made, or not yet), and
+/// the worker time they took, in microseconds.
+static PRELUDE_QUEUED: AtomicU64 = AtomicU64::new(0);
+static PRELUDE_MADE: AtomicU64 = AtomicU64::new(0);
+static PRELUDE_HIT: AtomicU64 = AtomicU64::new(0);
+static PRELUDE_LATE: AtomicU64 = AtomicU64::new(0);
+static PRELUDE_US: AtomicU64 = AtomicU64::new(0);
+
+/// Queues `p` in the prelude's lane (at the title's creation of it). Nothing happens when there are no workers.
+fn prelude(p: &Arc<Pending>) {
+    if !workers() {
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.push_prelude(p) {
+        PRELUDE_QUEUED.fetch_add(1, Ordering::Relaxed);
+        AVAILABLE.notify_one();
+    }
+}
+
+/// Whether there is memory for one more prelude compile (the title's own use comes first).
+fn prelude_ram_ok() -> bool {
+    ram_room(
+        crate::host::available_physical_ram(),
+        cold::PRELUDE_FREE_FLOOR,
+    )
 }
 
 /// Whether a pipeline is asked for when the title binds it, not when the
@@ -1261,6 +1354,17 @@ struct Queue {
     /// of the requested pipelines every other pipeline a draw asked for stood behind them.
     resolves: VecDeque<Arc<Pending>>,
     resolves_now: usize,
+    /// The cold prelude's compute programs ([`cold::prelude_wanted`]): after everything else, while a worker may
+    /// take them ([`Queue::prelude_room`]), until the title has asked for enough pipelines ([`Queue::demanded`]).
+    prelude: VecDeque<Arc<Pending>>,
+    prelude_now: usize,
+    /// How many prelude pipelines workers may be making at once now: 0 while nothing may start (the memory is short,
+    /// or the window is over, or none is queued); set by [`next`] before it looks.
+    prelude_room: usize,
+    /// The window is over: no more are queued, those queued are let go.
+    prelude_closed: bool,
+    /// How many pipelines were ever asked for (queued as requested, once each).
+    demanded: u64,
 }
 
 /// The place in `Queue::recent` of its first entry (see [`Pending::seq`]).
@@ -1279,6 +1383,44 @@ impl Queue {
             next_seq: 0,
             resolves: VecDeque::new(),
             resolves_now: 0,
+            prelude: VecDeque::new(),
+            prelude_now: 0,
+            prelude_room: 0,
+            prelude_closed: false,
+            demanded: 0,
+        }
+    }
+
+    /// Queues `p` for the prelude, unless its window is over or it is queued already. Whether it was.
+    fn push_prelude(&mut self, p: &Arc<Pending>) -> bool {
+        if self.prelude_closed || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
+            return false;
+        }
+        p.queue_state.store(EARLY, Ordering::Relaxed);
+        p.uncounted.store(true, Ordering::Relaxed);
+        p.prelude.store(true, Ordering::Relaxed);
+        self.prelude.push_back(p.clone());
+        true
+    }
+
+    /// The prelude's window is over: those still queued are let go (a draw that asks for one queues it as it does
+    /// any other, and then it is counted), and no more are taken.
+    fn close_prelude(&mut self) {
+        if std::mem::replace(&mut self.prelude_closed, true) {
+            return;
+        }
+        let left = self.prelude.len();
+        self.prelude.clear();
+        self.prelude_room = 0;
+        if PRELUDE_QUEUED.load(Ordering::Relaxed) > 0 {
+            tracing::info!(
+                queued = PRELUDE_QUEUED.load(Ordering::Relaxed),
+                made = PRELUDE_MADE.load(Ordering::Relaxed),
+                left_unmade = left,
+                worker_seconds = PRELUDE_US.load(Ordering::Relaxed) / 1_000_000,
+                asked = self.demanded,
+                "cold prelude over: the title is asking for the world's pipelines"
+            );
         }
     }
 
@@ -1313,6 +1455,14 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
+        if priority == REQUESTED {
+            self.demanded += 1;
+            if cold::prelude_window_over(self.demanded) {
+                self.close_prelude();
+            }
+        }
+        // (A prelude pipeline a draw asks for now is a queued pipeline as any other: it begins to count.)
+        let counts = prev == NOT_QUEUED || p.uncounted.swap(false, Ordering::Relaxed);
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED && p.background {
@@ -1324,7 +1474,7 @@ impl Queue {
         } else {
             self.early.push_back(p.clone());
         }
-        Some(prev == NOT_QUEUED)
+        Some(counts)
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
@@ -1369,6 +1519,14 @@ impl Queue {
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;
+                }
+            }
+            // The last: what nothing asked for and no early list names (the first start of a cache).
+            if p.is_none() && self.prelude_now < self.prelude_room {
+                p = unclaimed(&mut self.prelude, EARLY);
+                if let Some(p) = &p {
+                    p.as_prelude.store(true, Ordering::Relaxed);
+                    self.prelude_now += 1;
                 }
             }
         }
@@ -1429,6 +1587,13 @@ fn next(role: Role) -> Arc<Pending> {
     loop {
         // (Asked only where it matters: by an extra worker, or with resolves waiting.)
         let room = (role != Role::Extra && queue.resolves.is_empty()) || has_ram();
+        // (The memory is asked only while the prelude has something queued.)
+        queue.prelude_room =
+            if role == Role::General && !queue.prelude.is_empty() && prelude_ram_ok() {
+                cold::prelude_limit(WORKERS.load(Ordering::Relaxed) as usize)
+            } else {
+                0
+            };
         if (role != Role::Extra || (extra_may_take(COMPUTE_WAITERS.load(Ordering::Relaxed)) && room))
             && let Some(p) = queue.pop_with(role == Role::Screen, slow_limit(), if room { resolve_limit() } else { 0 })
         {
@@ -1506,6 +1671,12 @@ fn workers() -> bool {
                         if !screens_only {
                             BUSY.fetch_sub(1, Ordering::Relaxed);
                         }
+                        if p.as_prelude.load(Ordering::Relaxed) {
+                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            queue.prelude_now -= 1;
+                            PRELUDE_MADE.fetch_add(1, Ordering::Relaxed);
+                            AVAILABLE.notify_all();
+                        }
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
@@ -1515,6 +1686,11 @@ fn workers() -> bool {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.resolves_now -= 1;
                             AVAILABLE.notify_all();
+                        }
+                        if p.uncounted.swap(false, Ordering::Relaxed) {
+                            // (Made by the prelude and never asked for: it was not in the queue the user is told of.)
+                            super::library::save(false);
+                            continue;
                         }
                         let left = WAITING.fetch_sub(1, Ordering::Relaxed) - 1;
                         if left == 0 {
@@ -1598,6 +1774,9 @@ fn drained() {
             frames_proceeded_without = PROCEEDED.load(Ordering::Relaxed),
             proceeded_wait_ms = PROCEEDED_MS.load(Ordering::Relaxed),
             skipped_for_compiles = FRESH_SKIPS.load(Ordering::Relaxed),
+            prelude_made = PRELUDE_MADE.load(Ordering::Relaxed),
+            prelude_found_made = PRELUDE_HIT.load(Ordering::Relaxed),
+            prelude_asked_before_made = PRELUDE_LATE.load(Ordering::Relaxed),
             "host pipelines all made"
         );
         tracing::info!(
@@ -1824,6 +2003,83 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn the_prelude_is_taken_last_and_only_where_there_is_room() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (a, b, c, early, asked) = (new(), new(), new(), new(), new());
+        let mut queue = Queue::new();
+        assert!(queue.push_prelude(&a) && queue.push_prelude(&b) && queue.push_prelude(&c));
+        // Queued once, and not counted for the batch the user is told about.
+        assert!(!queue.push_prelude(&a));
+        assert!(a.uncounted.load(Ordering::Relaxed) && a.prelude.load(Ordering::Relaxed));
+        assert_eq!(a.queue_state.load(Ordering::Relaxed), EARLY);
+        // No room (memory short, or nobody said): nothing.
+        assert!(queue.pop(false, 1).is_none());
+        queue.prelude_room = 2;
+        queue.push(&early, EARLY);
+        queue.push(&asked, REQUESTED);
+        // What a draw asked for, then the early list's, then the prelude's, two at a time.
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early));
+        let first = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&first, &a) && first.as_prelude.load(Ordering::Relaxed));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &b));
+        assert_eq!(queue.prelude_now, 2);
+        assert!(queue.pop(false, 1).is_none());
+        // One is made: the next may start. The passes over the screen's workers never take it.
+        queue.prelude_now -= 1;
+        assert!(queue.pop(true, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &c));
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn a_draw_that_asks_for_a_prelude_pipeline_queues_it_like_any_other() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (a, b) = (new(), new());
+        let mut queue = Queue::new();
+        queue.prelude_room = 4;
+        queue.push_prelude(&a);
+        queue.push_prelude(&b);
+        // New to the batch of what is asked for (it counts from here), at the front of the queue.
+        assert_eq!(queue.push(&a, REQUESTED), Some(true));
+        assert!(!a.uncounted.load(Ordering::Relaxed));
+        assert_eq!(queue.push(&a, REQUESTED), None);
+        let first = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&first, &a) && !first.as_prelude.load(Ordering::Relaxed));
+        // Its entry in the prelude's lane is passed over, not made twice.
+        let second = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&second, &b) && second.as_prelude.load(Ordering::Relaxed));
+        assert!(queue.pop(false, 1).is_none());
+        // One a worker has taken from the lane stays out of the count whatever a draw does after.
+        assert_eq!(queue.push(&b, REQUESTED), None);
+        assert!(b.uncounted.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_prelude_ends_for_good_when_the_title_asks_for_the_worlds_pipelines() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        queue.prelude_room = 8;
+        let (left, late) = (new(), new());
+        queue.push_prelude(&left);
+        for _ in 0..cold::PRELUDE_WINDOW - 1 {
+            queue.push(&new(), REQUESTED);
+        }
+        assert!(!queue.prelude_closed && queue.prelude.len() == 1);
+        // The 96th ask: the window is over, what is queued is let go and nothing more is taken.
+        queue.push(&new(), REQUESTED);
+        assert!(queue.prelude_closed && queue.prelude.is_empty() && queue.prelude_room == 0);
+        assert!(!queue.push_prelude(&late));
+        while queue.pop(false, 1).is_some() {}
+        assert_eq!(queue.prelude_now, 0);
+        assert_eq!(left.queue_state.load(Ordering::Relaxed), EARLY);
+        // One let go is queued as any other when a draw does ask (and counts then).
+        queue.prelude_room = 8;
+        assert_eq!(queue.push(&left, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &left));
     }
 
     #[test]

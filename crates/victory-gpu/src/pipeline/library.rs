@@ -1014,9 +1014,21 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .unwrap_or_default();
         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
+        let _ = STARTED_EMPTY.set(set.is_empty() && DIR.get().is_some());
         *used = Some(set);
     }
     used
+}
+
+/// Whether the early list was empty when this process first read it, with a cache folder to keep one in: no run
+/// of this cache has drawn with anything (the first start after an install, or a cache emptied by hand), so nothing
+/// is known of what the title will draw with. A start with a new driver keeps the list.
+static STARTED_EMPTY: OnceLock<bool> = OnceLock::new();
+
+/// [`STARTED_EMPTY`] (reads the list now if it has not been read).
+pub(crate) fn first_launch() -> bool {
+    drop(used());
+    STARTED_EMPTY.get().copied().unwrap_or(false)
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.

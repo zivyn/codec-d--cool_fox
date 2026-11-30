@@ -719,6 +719,7 @@ integ/validation-41d (a85031742) plus, all `--no-ff`: perf/smt1, perf/title4, pe
 | switch | read by | what a flip changes | tests |
 |---|---|---|---|
 | `VICTORY_TEX_WATCH` (`=1` every watched texture, `=2` view memory only for slots found changed late) | `texwatch::level` (`arm`, `poll`, `disarm`, the memory line) | whether a texture picked by index whose memory is written after its upload is told of at once. It was read once at start-up on fix/texidx2; it is `live_value!` here, so the screen can flip it. A slot armed in a B phase stays armed in the A phase after it (its blocks still note a write; the pass does not run) and the next B pass takes what was touched meanwhile | `ab::registry::tests` (the name is read through `live_value!` and listed), `texwatch::tests` (the pass itself, unchanged) |
+| `VICTORY_TEX_RESIDENT_ASYNC` (needs `VICTORY_RESIDENT_ASYNC=1` in the environment, read once) | `host::tex_async`, once in `resource::host_texture_as` | whether the host texture just made is asked to be resident without a thread waiting (its slots wait for the fence) or made resident and mapped as before; a texture is waited for by the way it was asked | RESID1 |
 | `VICTORY_TEX_RECHECK_LATE` (`=<frames>`, bare is 120) | `draw::changed::late_every` (the pass's look schedule) | whether a slot found changed late keeps being looked at that often while resident; read at each look, so a flip takes effect at the next look | `ab::registry::tests` |
 
 `VICTORY_TEX_WATCH_PARK` stays read once (not live).

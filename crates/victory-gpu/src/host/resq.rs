@@ -36,7 +36,16 @@
 //! 6. Fences are reused: a fence whose request is done comes back with the next value, so a wait that is still on a
 //!    queue for the old value is satisfied and one for the new value waits for the new request.
 //!
-//! What is not covered: textures and the heaps of textures (`pool`, `resource`) stay as they were. Their slots in the
+//! Textures (RESID1, `VICTORY_TEX_RESIDENT_ASYNC=1`, off): the host textures `resource::hosted` makes are asked for the
+//! same way, one ask each ([`Engine::request_ticket`]: its own fence, every queue told to wait before it returns), and
+//! the asker keeps a [`Ticket`]. The slots are what a queue wait cannot protect, so the **texture is shown to no slot
+//! of a descriptor heap before its ticket is done**: a slot written meanwhile waits as for a texture without a host
+//! copy (`resource::host_waits`, made by `make_waiting` after `settle_pending` sees the fence), and a slot a draw
+//! makes at once (`resource::host_resident`) has the thread wait for the fence, at most the room bound, and is not
+//! made past it. Lists that name the texture are sent after the ask and wait on every queue. Blocks of textures, the
+//! depth twins and the windows of card memory stay waited for.
+//!
+//! What is not covered: the heaps of textures (`pool`) and the twins stay as they were. Their slots in the
 //! descriptor heaps are read by lists already in the air, which is what lost the device in runs n08, n11 and n15
 //! (`host::wait_resident`), and a queue wait cannot protect a list that was sent before. Buffers have views too
 //! (slots); no run lost the device to a buffer, and the pilot rows say what to look for (tasks/res1.md).
@@ -49,7 +58,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
 use super::combine::Combine;
@@ -136,7 +147,9 @@ mod count {
     pub(super) const SLOW: usize = 8;
     /// Waits put on queues.
     pub(super) const WAITS: usize = 9;
-    pub(super) const N: usize = 10;
+    /// Requests taken with a ticket (a texture the thread looks at again, [`Engine::request_ticket`]).
+    pub(super) const TICKETS: usize = 10;
+    pub(super) const N: usize = 11;
 }
 
 pub(super) struct Engine<D: Driver> {
@@ -216,6 +229,46 @@ impl<D: Driver> Engine<D> {
         Ok(true)
     }
 
+    /// [`Engine::request`] for one object the asker looks at again (a texture: no slot of a descriptor heap may show it
+    /// until the system has it, which `done` says). The ask is not joined to a group: its own fence and its own batch
+    /// of one, with every queue told to wait for it before this returns. `Ok(None)`: not taken (back pressure, the
+    /// breaker, the system refused the ask, no fence): the caller makes the memory resident the old way. `Ok(Some)`:
+    /// the memory is on its way; the ticket is its fence and the value that says it is there.
+    pub(super) fn request_ticket(
+        &self,
+        d: &D,
+        object: D::Object,
+        limits: &Limits,
+    ) -> windows::core::Result<Option<(D::Fence, u64)>> {
+        self.reap(d);
+        if !self.admit(d, limits) {
+            self.counts[count::REFUSED].fetch_add(1, Relaxed);
+            return Ok(None);
+        }
+        let asked = self.counts[count::ASKED].fetch_add(1, Relaxed) + 1;
+        self.counts[count::BATCHES].fetch_add(1, Relaxed);
+        self.counts[count::TICKETS].fetch_add(1, Relaxed);
+        let mut ticket = None;
+        let outcome = self.arrange_with(d, &[object], &mut ticket);
+        if asked.is_multiple_of(1000) {
+            tracing::info!("{}", self.summary());
+        }
+        match outcome {
+            Outcome::Deferred => Ok(ticket),
+            Outcome::Failed(e) => Err(e),
+            Outcome::Cannot => {
+                self.counts[count::FALLBACKS].fetch_add(1, Relaxed);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Whether the system has answered a ticket of [`Engine::request_ticket`].
+    #[cfg(test)]
+    pub(super) fn done(&self, d: &D, ticket: &(D::Fence, u64)) -> bool {
+        d.completed(&ticket.0) >= ticket.1
+    }
+
     /// Whether another request may be taken; says once, outside the lock, that the oldest one is slow.
     fn admit(&self, d: &D, limits: &Limits) -> bool {
         let mut slow = None;
@@ -273,6 +326,16 @@ impl<D: Driver> Engine<D> {
     }
 
     fn arrange(&self, d: &D, objects: &[D::Object]) -> Outcome {
+        self.arrange_with(d, objects, &mut None)
+    }
+
+    /// [`Engine::arrange`]; on `Deferred` `ticket` holds the fence and the value the request is done at.
+    fn arrange_with(
+        &self,
+        d: &D,
+        objects: &[D::Object],
+        ticket: &mut Option<(D::Fence, u64)>,
+    ) -> Outcome {
         let spare = locked(&self.state).spare.pop();
         let (fence, value) = match spare {
             Some(spare) => spare,
@@ -315,7 +378,10 @@ impl<D: Driver> Engine<D> {
         }
         match failed {
             Some(e) => Outcome::Failed(e),
-            None => Outcome::Deferred,
+            None => {
+                *ticket = Some((fence, value));
+                Outcome::Deferred
+            }
         }
     }
 
@@ -350,12 +416,13 @@ impl<D: Driver> Engine<D> {
         let c = |i: usize| self.counts[i].load(Relaxed);
         let done = c(count::DONE).max(1);
         format!(
-            "new memory made resident without a thread waiting for it (VICTORY_RESIDENT_ASYNC=1), since the start: {} buffers in {} calls of the system ({} refused at once and made the old way, {} asks the system refused), {} waits put on queues; {} requests seen done after {:.1} ms on average (longest {:.1} ms), {} slow, at most {} outstanding, {} now",
+            "new memory made resident without a thread waiting for it (VICTORY_RESIDENT_ASYNC=1), since the start: {} buffers in {} calls of the system ({} refused at once and made the old way, {} asks the system refused), {} waits put on queues, {} asks of textures the thread looks at again (VICTORY_TEX_RESIDENT_ASYNC); {} requests seen done after {:.1} ms on average (longest {:.1} ms), {} slow, at most {} outstanding, {} now",
             c(count::ASKED),
             c(count::BATCHES),
             c(count::REFUSED),
             c(count::FALLBACKS),
             c(count::WAITS),
+            c(count::TICKETS),
             c(count::DONE),
             c(count::DONE_US) as f64 / done as f64 / 1000.0,
             c(count::DONE_MAX_US) as f64 / 1000.0,
@@ -483,6 +550,55 @@ pub(super) fn catch_up(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
     if on() {
         ENGINE.catch_up(&Dev(device.clone()), &Queue(queue.clone()));
     }
+}
+
+/// What a thread that asked for a texture to be made resident keeps: the fence of the ask and the value that says the
+/// memory is there. A slot of a descriptor heap may show the texture, and a thread may read what it holds, only when
+/// [`Ticket::done`] says so; lists sent after the ask wait for it on every queue (the engine's invariant).
+#[derive(Clone)]
+pub(crate) struct Ticket(Fence, u64);
+
+impl Ticket {
+    /// Whether the system has made the memory resident (a plain query of the fence).
+    pub(crate) fn done(&self) -> bool {
+        // SAFETY: a plain query of a live fence.
+        unsafe { self.0.0.GetCompletedValue() >= self.1 }
+    }
+
+    /// Waits until the memory is resident, at most `bound`; whether it is. A thread that stands here is the wait the
+    /// ask did not make: it is for a slot that shaders read, the first time one is made from the texture.
+    pub(crate) fn wait(&self, bound: Duration) -> bool {
+        if self.done() {
+            return true;
+        }
+        let ms = bound.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: a live fence, an event of ours that nobody else waits on, closed before this returns (a late signal
+        // of a fence whose event is closed is harmless: the system holds no handle of it).
+        unsafe {
+            let Ok(event) = CreateEventW(None, false, false, None) else {
+                return false;
+            };
+            let set = self.0.0.SetEventOnCompletion(self.1, event);
+            let reached = set.is_ok() && WaitForSingleObject(event, ms) == WAIT_OBJECT_0;
+            let _ = CloseHandle(event);
+            reached || self.done()
+        }
+    }
+}
+
+/// [`resident`] for a texture the asker looks at again: `Ok(Some(ticket))` says the memory is on its way and every
+/// queue waits for it; no slot of a descriptor heap may show the texture before `ticket.done()`. `Ok(None)`: not taken
+/// (back pressure, the breaker, the system refused the ask): make it resident the old way.
+pub(super) fn resident_ticket(
+    device: &ID3D12Device,
+    object: ID3D12Pageable,
+) -> windows::core::Result<Option<Ticket>> {
+    if crate::degrade::tripped(crate::degrade::Site::Resident) {
+        return Ok(None);
+    }
+    Ok(ENGINE
+        .request_ticket(&Dev(device.clone()), Obj(object), limits())?
+        .map(|(fence, value)| Ticket(fence, value)))
 }
 
 /// Asks for `object` to be made resident without waiting for it. `Ok(false)`: not taken, make it the old way.
@@ -733,6 +849,85 @@ mod tests {
             )),
             "not told of what comes after"
         );
+    }
+
+    /// A texture is asked for alone, with a ticket: every queue waits for its fence before the ask returns, the memory
+    /// is not there yet (the ticket is not done), and it is done when the system has reached the value.
+    #[test]
+    fn a_ticket_is_done_only_when_its_fence_has_reached_its_value_and_every_queue_waits_for_it() {
+        let (engine, mock) = engine();
+        for q in [1, 2] {
+            engine.register(&mock, q);
+        }
+        let ticket = engine
+            .request_ticket(&mock, 5, &OPEN)
+            .unwrap()
+            .expect("taken");
+        let log = mock.events();
+        assert_eq!(
+            log[0],
+            Ev::Enqueue {
+                objects: vec![5],
+                fence: 0,
+                value: 1
+            }
+        );
+        for q in [1, 2] {
+            assert!(
+                log.contains(&Ev::Wait {
+                    queue: q,
+                    fence: 0,
+                    value: 1
+                }),
+                "queue {q}: {log:?}"
+            );
+        }
+        assert!(
+            !engine.done(&mock, &ticket),
+            "the system has not answered yet"
+        );
+        ticket.0.reached.store(ticket.1, SeqCst);
+        assert!(engine.done(&mock, &ticket));
+        // A queue made after the ask waits for it only while it is not done.
+        engine.register(&mock, 9);
+        assert!(
+            !mock
+                .events()
+                .iter()
+                .any(|e| matches!(e, Ev::Wait { queue: 9, .. })),
+            "a request that is done is not waited for"
+        );
+        assert_eq!(engine.counts[count::TICKETS].load(SeqCst), 1);
+    }
+
+    /// Back pressure and a refusal of the system give no ticket: the caller makes the memory resident the old way, and
+    /// no queue stays waiting for a fence nobody signals.
+    #[test]
+    fn no_ticket_is_given_under_back_pressure_or_when_the_system_refuses() {
+        let (engine, mock) = engine();
+        engine.register(&mock, 1);
+        let one = Limits {
+            max: 1,
+            ..OPEN
+        };
+        assert!(engine.request_ticket(&mock, 1, &one).unwrap().is_some());
+        assert!(
+            engine.request_ticket(&mock, 2, &one).unwrap().is_none(),
+            "one outstanding is the most"
+        );
+        assert_eq!(engine.counts[count::REFUSED].load(SeqCst), 1);
+        let (engine, mock) = self::engine();
+        engine.register(&mock, 1);
+        mock.fail_enqueue.store(true, SeqCst);
+        assert!(engine.request_ticket(&mock, 3, &OPEN).unwrap().is_none());
+        assert!(
+            mock.events()
+                .iter()
+                .any(|e| matches!(e, Ev::Release { fence: 0, value: 1 })),
+            "what a queue may have waited for is let go"
+        );
+        assert_eq!(engine.outstanding(), 0);
+        assert_eq!(engine.counts[count::FALLBACKS].load(SeqCst), 1);
     }
 
     #[test]
@@ -1119,6 +1314,69 @@ mod tests {
                 "the queue went on past the wait"
             );
             let _ = CloseHandle(event);
+            engine.reap(&dev);
+            assert_eq!(engine.outstanding(), 0, "the ask is done and let go");
+        }
+    }
+
+    /// The ticket of a texture's ask on the software adapter: a texture made not resident is asked for with a ticket,
+    /// the ticket's wait comes back with the memory resident (the same calls the card gets), and the ticket is done
+    /// from then on.
+    #[test]
+    fn on_the_software_adapter_a_ticket_says_done_once_the_memory_is_resident() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let engine: Engine<Dev> = Engine::new();
+        let dev = Dev(device.clone());
+        // SAFETY: plain object creation and use of objects of the test's own.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("a queue");
+            engine.register(&dev, Queue(queue));
+            let mut texture: Option<ID3D12Resource> = None;
+            let made = device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 256,
+                    Height: 256,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut texture,
+            );
+            let (Ok(()), Some(texture)) = (made, texture) else {
+                return;
+            };
+            let pageable: ID3D12Pageable = texture.cast().expect("pageable");
+            let Ok(Some((fence, value))) = engine.request_ticket(&dev, Obj(pageable), &OPEN) else {
+                return;
+            };
+            let ticket = Ticket(fence, value);
+            assert!(
+                ticket.wait(Duration::from_secs(20)),
+                "the system answers on the software adapter"
+            );
+            assert!(ticket.done());
+            assert!(ticket.wait(Duration::ZERO), "done is done, whatever the bound");
             engine.reap(&dev);
             assert_eq!(engine.outstanding(), 0, "the ask is done and let go");
         }

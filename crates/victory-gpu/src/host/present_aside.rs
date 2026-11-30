@@ -17,7 +17,7 @@
 use std::sync::{Condvar, Mutex};
 
 /// What the thread does.
-pub(super) type Job = Box<dyn FnOnce() + Send + 'static>;
+pub(crate) type Job = Box<dyn FnOnce() + Send + 'static>;
 
 /// Something that is not [`Send`] and is handed to the thread all the same: a swap chain of ours, which D3D12 and DXGI
 /// make free-threaded, and Streamline's token of the frame, a handle only the thread that made the call uses.
@@ -39,6 +39,8 @@ impl<F: FnOnce()> Later<F> {
 struct State {
     /// Given and not begun.
     job: Option<Job>,
+    /// When it was given (for the lag the thread's start of it had).
+    given_at: Option<std::time::Instant>,
     /// Being run.
     running: bool,
     /// Whether the thread was started.
@@ -46,23 +48,24 @@ struct State {
 }
 
 /// The thread and what it is given.
-pub(super) struct Aside {
+pub(crate) struct Aside {
     state: Mutex<State>,
     /// A job was given.
     given: Condvar,
     /// A job is over.
     over: Condvar,
-    /// Jobs done, and microseconds the callers of [`Aside::join`] and [`Aside::run`] stood waiting for the one before.
-    stats: [std::sync::atomic::AtomicU64; 2],
+    /// Jobs done, microseconds the callers of [`Aside::join`] and [`Aside::run`] stood waiting for the one before, and
+    /// microseconds between a job being given and the thread beginning it.
+    stats: [std::sync::atomic::AtomicU64; 3],
 }
 
 impl Aside {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Aside {
-            state: Mutex::new(State { job: None, running: false, started: false }),
+            state: Mutex::new(State { job: None, given_at: None, running: false, started: false }),
             given: Condvar::new(),
             over: Condvar::new(),
-            stats: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            stats: [const { std::sync::atomic::AtomicU64::new(0) }; 3],
         }
     }
 
@@ -85,7 +88,7 @@ impl Aside {
     }
 
     /// Waits until nothing is given or running.
-    pub(super) fn join(&self) {
+    pub(crate) fn join(&self) {
         drop(self.idle());
     }
 
@@ -110,7 +113,7 @@ impl Aside {
 
     /// Gives `job` to the thread, after the one before it is over; the thread is started by the first. `Err`: the thread
     /// could not be made, and the job is given back to be done by the caller.
-    pub(super) fn run(&'static self, name: &str, job: Job) -> Result<(), Job> {
+    pub(crate) fn run(&'static self, name: &str, job: Job) -> Result<(), Job> {
         let mut state = self.idle();
         if !state.started {
             let this: &'static Aside = self;
@@ -121,6 +124,7 @@ impl Aside {
             state.started = true;
         }
         state.job = Some(job);
+        state.given_at = Some(std::time::Instant::now());
         drop(state);
         self.given.notify_one();
         Ok(())
@@ -134,6 +138,9 @@ impl Aside {
                 loop {
                     if let Some(job) = state.job.take() {
                         state.running = true;
+                        if let Some(at) = state.given_at.take() {
+                            self.stats[2].fetch_add(at.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
                         break job;
                     }
                     state = self.given.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -147,18 +154,59 @@ impl Aside {
         }
     }
 
-    /// Since the last call: jobs done, and microseconds callers waited for one.
-    pub(super) fn take_stats(&self) -> [u64; 2] {
-        [0, 1].map(|i| self.stats[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+    /// Since the last call: jobs done, microseconds callers waited for one, and microseconds jobs waited to be begun.
+    pub(super) fn take_stats(&self) -> [u64; 3] {
+        [0, 1, 2].map(|i| self.stats[i].swap(0, std::sync::atomic::Ordering::Relaxed))
     }
 }
 
 /// The host's.
 pub(super) static PRESENT: Aside = Aside::new();
 
-/// Whether a present's call is made by the thread of its own: `VICTORY_PRESENT_ASIDE=1`, or the bounded present ([`bounded`]).
+/// A call of `Present` returned an error (made by either thread): said once, with the device's reason if it was removed or reset
+/// (`DXGI_ERROR_DEVICE_REMOVED` 0x887A0005, `DEVICE_RESET` 0x887A0007, `DEVICE_HUNG` 0x887A0006).
+pub(super) fn failed(frame: u64, result: windows::core::HRESULT, swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3) {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let lost = matches!(result.0 as u32, 0x887A_0005 | 0x887A_0006 | 0x887A_0007);
+    // SAFETY: a plain query of the device the swap chain's queue belongs to.
+    let reason = lost
+        .then(|| unsafe { swap_chain.GetDevice::<ID3D12Device>().ok().map(|d| d.GetDeviceRemovedReason()) })
+        .flatten();
+    tracing::warn!(
+        frame,
+        hresult = format_args!("{:#x}", result.0 as u32),
+        device_lost = lost,
+        reason = ?reason,
+        "the swap chain's Present failed (on the thread victory-present when VICTORY_PRESENT_THREAD or VICTORY_PRESENT_ASIDE is on)"
+    );
+}
+
+/// `VICTORY_PRESENT_THREAD` (PRESENT3; a number, live in the A/B): bit 1, the swap chain's call and what follows it are made
+/// by the thread `victory-present` (what `VICTORY_PRESENT_ASIDE` does); bit 2, the present's own copy list is sent
+/// without asking the heap-sync thread for a round of the heaps' records first ([`skip_round`]).
+pub(super) fn thread_bits(text: Option<&str>) -> u64 {
+    text.map(str::trim).and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) & 3
+}
+
+fn bits() -> u64 {
+    crate::ab::live_value!("VICTORY_PRESENT_THREAD", u64, thread_bits)
+}
+
+/// Whether a present's call is made by the thread of its own: `VICTORY_PRESENT_THREAD` bit 1, `VICTORY_PRESENT_ASIDE=1`, or
+/// the bounded present ([`bounded`]).
 pub(super) fn on() -> bool {
-    crate::ab::live_flag!("VICTORY_PRESENT_ASIDE") || bounded()
+    bits() & 1 != 0 || crate::ab::live_flag!("VICTORY_PRESENT_ASIDE") || bounded()
+}
+
+/// Whether the copy list of a present is sent without a round of the heaps' records (`VICTORY_PRESENT_THREAD` bit 2): the list
+/// copies one texture into the swap chain's buffer (or composes two, with views of its own), it reads no descriptor the
+/// title copied into a placed heap, and every list before it in the line waited for the round of its own.
+pub(super) fn skip_round() -> bool {
+    bits() & 2 != 0
 }
 
 /// What `VICTORY_PRESENT_BOUND` says (HANG41).
@@ -284,7 +332,7 @@ mod tests {
     fn join_with_nothing_given_returns_at_once_and_counts_no_wait() {
         let aside = own();
         aside.join();
-        assert_eq!(aside.take_stats(), [0, 0]);
+        assert_eq!(aside.take_stats(), [0, 0, 0]);
         aside.run("victory-present-test", Box::new(|| {})).ok().unwrap();
         aside.join();
         aside.join();
@@ -357,6 +405,47 @@ mod tests {
         let began = std::time::Instant::now();
         assert!(idle.join_within(std::time::Duration::from_secs(5)));
         assert!(began.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_thread_switch_reads_two_bits_and_nothing_else() {
+        assert_eq!([None, Some("0"), Some("1"), Some(" 2 "), Some("3"), Some("7"), Some("x")].map(thread_bits), [0, 0, 1, 2, 3, 3, 0]);
+    }
+
+    /// Every call ends before the next begins, and each begins after it was given, however the jobs are given (a few at a time
+    /// from several threads, as the lane and a resize or a release of the presenter do, each waiting through `join`).
+    #[test]
+    fn calls_never_overlap_and_a_join_sees_every_call_given_before_it() {
+        let aside = own();
+        let running = Arc::new(AtomicUsize::new(0));
+        let overlap = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        for round in 0..20 {
+            for _ in 0..3 {
+                let (running, overlap, done) = (running.clone(), overlap.clone(), done.clone());
+                aside
+                    .run(
+                        "victory-present-test",
+                        Box::new(move || {
+                            if running.fetch_add(1, Ordering::SeqCst) != 0 {
+                                overlap.fetch_add(1, Ordering::SeqCst);
+                            }
+                            std::thread::sleep(std::time::Duration::from_micros(100));
+                            running.fetch_sub(1, Ordering::SeqCst);
+                            done.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    )
+                    .ok()
+                    .unwrap();
+            }
+            aside.join();
+            assert_eq!(done.load(Ordering::SeqCst), 3 * (round + 1), "a join returns when every call given before it is over");
+        }
+        assert_eq!(overlap.load(Ordering::SeqCst), 0);
+        // The lag between a call being given and begun is counted (and the calls).
+        let [calls, _, lag] = aside.take_stats();
+        assert_eq!(calls, 60);
+        assert!(lag < 60 * 5_000_000, "{lag}");
     }
 
     #[test]

@@ -4230,7 +4230,7 @@ mod panel;
 mod onepass;
 mod pieces;
 mod place;
-mod present_aside;
+pub(crate) mod present_aside;
 pub(crate) use place::{copy_ordered, enhanced_barriers};
 pub(crate) mod precise;
 mod prefetch;
@@ -7262,10 +7262,15 @@ impl Host {
                 // (Inside the block of unsafe above: our swap chain, whose back buffer's copy was sent before this call.)
                 // (`VICTORY_FG_SYNC=1`: one vertical blank between frames while frame generation runs; 0 otherwise.)
                 // (The call is timed for the watch of `crate::stuck`: a Present that does not come back is dumped and helped.)
-                let _ = {
+                let result = {
                     let _in_call = crate::stuck::PRESENT.enter();
                     swap_chain.Present(crate::streamline::present_interval(), DXGI_PRESENT(0))
                 };
+                // (On the presenter thread the lane does not see a failed call: a device that was removed or reset is said once,
+                // with the reason the device gives; every call after it fails the same, and the title's own checks end the run.)
+                if result.is_err() {
+                    present_aside::failed(frame, result, &swap_chain);
+                }
                 let returned = crate::pace::mark();
                 crate::crit::host_present(frame, 2);
                 crate::streamline::present_returned(called);

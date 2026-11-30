@@ -2057,6 +2057,9 @@ mod tests {
         Slow(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
         Signal(usize, u64, Log),
         Present(&'static str, Log),
+        /// A present whose call is made by the presenter thread (`VICTORY_PRESENT_THREAD`): the lane logs `lane <name>` and
+        /// hands the call over; the thread logs `call <name>` once the gate (if any) is open.
+        Aside(&'static str, Log, &'static crate::host::present_aside::Aside, Option<Arc<(Mutex<bool>, Condvar)>>),
         /// Takes others of its kind, waits that are met, and signals along.
         Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
         /// A submission that was given a round of the heaps' records as it
@@ -2082,13 +2085,13 @@ mod tests {
             crate::fence::completed(ask.0 as This) >= ask.1
         }
         fn shows(&self) -> bool {
-            matches!(self, T::Present(..))
+            matches!(self, T::Present(..) | T::Aside(..))
         }
         fn gate(&self) -> Gate<(usize, u64)> {
             match self {
                 &T::Wait(fence, value) => Gate::Met((fence, value), "a test wait is not met"),
                 T::Signal(..) => Gate::Go,
-                T::Present(..) => Gate::No("a test present"),
+                T::Present(..) | T::Aside(..) => Gate::No("a test present"),
                 _ => Gate::No("a test submission"),
             }
         }
@@ -2168,6 +2171,25 @@ mod tests {
                     }
                 }
                 T::Run(name, log) | T::Present(name, log) => log.lock().unwrap().push(name.into()),
+                T::Aside(name, log, aside, hold) => {
+                    log.lock().unwrap().push(format!("lane {name}"));
+                    // (As the host does: the call is given after the one before it is over, which `run` waits for.)
+                    aside
+                        .run(
+                            "victory-present-test",
+                            Box::new(move || {
+                                if let Some(hold) = hold {
+                                    let mut open = hold.0.lock().unwrap();
+                                    while !*open {
+                                        open = hold.1.wait(open).unwrap();
+                                    }
+                                }
+                                log.lock().unwrap().push(format!("call {name}"));
+                            }),
+                        )
+                        .ok()
+                        .unwrap();
+                }
                 T::Round(name, _, log) => log.lock().unwrap().push(format!("{name} round {}", round())),
                 T::Stamped(name, log, _) => log.lock().unwrap().push(format!("{name} stamp {}", stamp())),
                 T::Peek(name, log) => {
@@ -2994,6 +3016,80 @@ mod tests {
         crate::fence::set(f as This, 5);
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
+        }
+    }
+
+    /// PRESENT3: with the call of the present on the presenter thread (`VICTORY_PRESENT_THREAD`), the title's gate still
+    /// means "the lane finished the submission of the frame before": it opens when the lane has handed the call over, while
+    /// the call itself stands; the lane goes on to the next frame's lists; and the next call is made only after this one
+    /// has come back.
+    #[test]
+    fn the_gate_opens_when_the_lane_has_handed_the_call_over_not_when_it_returns() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let aside: &'static crate::host::present_aside::Aside = Box::leak(Box::new(crate::host::present_aside::Aside::new()));
+        let log: Log = Default::default();
+        let hold = Arc::new((Mutex::new(false), Condvar::new()));
+        lane.push(1, [T::Run("lists 1", log.clone())]);
+        lane.push(1, [T::Aside("present 1", log.clone(), aside, Some(hold.clone()))]);
+        // The gate of the title's present 1 (no present in the line): the lane is done with the frame.
+        lane.wait_presents(0);
+        assert_eq!(*log.lock().unwrap(), ["lists 1", "lane present 1"], "the call has not returned and the gate is open");
+        // The next frame's lists are done while the call stands.
+        lane.push(1, [T::Run("lists 2", log.clone())]);
+        lane.wait_runs(0);
+        assert_eq!(*log.lock().unwrap(), ["lists 1", "lane present 1", "lists 2"]);
+        // Present 2 is the lane's, and it waits to hand its call over until call 1 is back (so lists 3 wait behind it).
+        lane.push(1, [T::Aside("present 2", log.clone(), aside, None)]);
+        lane.push(1, [T::Run("lists 3", log.clone())]);
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(log.lock().unwrap().len(), 4, "the lane stands at the hand-over of call 2, behind call 1: {:?}", log.lock().unwrap());
+        *hold.0.lock().unwrap() = true;
+        hold.1.notify_all();
+        lane.wait_presents(0);
+        lane.wait_runs(0);
+        aside.join();
+        let log = log.lock().unwrap();
+        assert_eq!(log[..5], ["lists 1", "lane present 1", "lists 2", "lane present 2", "call present 1"]);
+        // (Once call 2 is given it runs beside the lane: lists 3 and call 2 may come in either order.)
+        let mut last = log[5..].to_vec();
+        last.sort();
+        assert_eq!(last, ["call present 2", "lists 3"]);
+    }
+
+    /// Whatever the calls' lengths: each call is made after the lane handed it over (which is after the frame's lists), and
+    /// before the next call; the gate of a bound of 1 never lets the title more than a frame ahead of the lane.
+    #[test]
+    fn calls_are_made_after_their_lists_and_in_the_order_of_the_frames() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let aside: &'static crate::host::present_aside::Aside = Box::leak(Box::new(crate::host::present_aside::Aside::new()));
+        let log: Log = Default::default();
+        let names: Vec<(&'static str, &'static str)> = (0..40)
+            .map(|i| {
+                (
+                    &*Box::leak(format!("lists {i}").into_boxed_str()),
+                    &*Box::leak(format!("present {i}").into_boxed_str()),
+                )
+            })
+            .collect();
+        for &(lists, present) in &names {
+            lane.push(1, [T::Run(lists, log.clone())]);
+            lane.push(1, [T::Aside(present, log.clone(), aside, None)]);
+            // (The title's gate.)
+            lane.wait_presents(1);
+        }
+        lane.wait_presents(0);
+        aside.join();
+        let log = log.lock().unwrap();
+        let at = |what: String| log.iter().position(|l| *l == what).unwrap_or_else(|| panic!("{what} is not in {log:?}"));
+        assert_eq!(log.len(), 40 * 3);
+        for i in 0..40 {
+            let (lists, handed, call) = (at(format!("lists {i}")), at(format!("lane present {i}")), at(format!("call present {i}")));
+            assert!(lists < handed && handed < call, "frame {i}: lists, hand-over, call: {lists} {handed} {call}");
+            if i > 0 {
+                assert!(at(format!("call present {}", i - 1)) < call, "calls in the order of the frames");
+            }
         }
     }
 

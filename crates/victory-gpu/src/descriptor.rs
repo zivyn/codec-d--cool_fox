@@ -513,6 +513,12 @@ pub(crate) fn ask_round() -> u64 {
 
 #[cfg(windows)]
 impl SyncedHeaps {
+    /// No round: nothing to wait for (a list that reads no descriptor the title copied into a placed heap,
+    /// `VICTORY_PRESENT_THREAD` bit 2).
+    pub(crate) fn none() -> Self {
+        SyncedHeaps(None)
+    }
+
     /// What a round asked for ahead ([`ask_round`]) is waited for as one begun
     /// now would be.
     pub(crate) fn asked(mine: u64) -> Self {

@@ -4965,6 +4965,33 @@ fn differing_streak(
     *times == 3
 }
 
+/// What [`Shadow::stale_by`] found in the whole pages of a range, in pages.
+#[derive(Default, Debug)]
+pub(crate) struct Stale {
+    /// Pages looked at.
+    pub(crate) looked: u64,
+    /// Never taken (the record said the copy held them).
+    pub(crate) never: u64,
+    /// Written at or below the bound, after the copy took them: landed lately, and the others.
+    pub(crate) landed: u64,
+    pub(crate) written: u64,
+    /// Of those, pages the copy's ledger does not hold (a note that was lost on the way to it).
+    pub(crate) unnoted: u64,
+    /// Written after the copy took them, by an asking made after the bound: not the decision's to hold.
+    pub(crate) newer: u64,
+    /// Written after the copy took them, before its ledger existed: the copy took the page after the write.
+    pub(crate) before: u64,
+    /// The first stale page, the asking the copy holds it by and the asking that found it written.
+    pub(crate) first: Option<(usize, u64, u64)>,
+}
+
+impl Stale {
+    /// Pages the decision should have held.
+    pub(crate) fn stale(&self) -> u64 {
+        self.never + self.landed + self.written
+    }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -6689,6 +6716,59 @@ impl Shadow {
             }
         }
         Some((looked, stale))
+    }
+
+    /// [`Shadow::stale_in`] for the look at what the lane left out (`dirtylane::check_left_out`), with the rule of the lane's own
+    /// audit (`copy_stale`'s `journal_says`): only a write numbered at or below `bound` counts (the asking whose notes the lane's
+    /// decision had in the ledgers, `watch::asking_bound` read before the drain), and not one made before the copy's ledger
+    /// existed (`Ledger::since`: the copy took the page after it). A write found by an asking made after the decision (the title
+    /// writes all the time; another thread's asking, the prefetch's, a landing's note finds it, and the journal says it at once)
+    /// is for the next submission, as it is for the walk, and is counted apart (`newer`). `None`: the kernel would have to be
+    /// asked.
+    pub(crate) fn stale_by(&self, from: usize, to: usize, bound: u64) -> Option<Stale> {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        let mut found = Stale::default();
+        if from >= to || self.place.is_some() {
+            return Some(found);
+        }
+        let (_, written) = crate::watch::asked(from, to)?;
+        let base = start / PAGE;
+        let since = self.ledger.since();
+        let ranged = self.ranged(from, to);
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, last) = (from.div_ceil(PAGE), to / PAGE);
+        for page in first..last {
+            let taken = copied.get(page - base).copied().unwrap_or(0).max(ranged);
+            let write = written.binary_search_by_key(&page, |w| w.0).map_or(0, |i| written[i].1);
+            found.looked += 1;
+            let stale = if taken == 0 {
+                found.never += 1;
+                true
+            } else if write <= taken {
+                false
+            } else if write > bound {
+                found.newer += 1;
+                false
+            } else if write <= since {
+                found.before += 1;
+                false
+            } else {
+                if crate::watch::landed_lately(page * PAGE, PAGE, 2) {
+                    found.landed += 1;
+                } else {
+                    found.written += 1;
+                }
+                if self.ledger.noted(page).is_none() {
+                    found.unnoted += 1;
+                }
+                true
+            };
+            if stale {
+                found.first.get_or_insert((page, taken, write));
+            }
+        }
+        Some(found)
     }
 
     /// `VICTORY_BUFFER_PROBE=<hex address>,...`: for a buffer the list names, once in a while, what

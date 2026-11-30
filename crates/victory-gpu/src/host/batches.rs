@@ -1177,6 +1177,7 @@ impl Batch {
         } else {
             live.iter().map(|&(number, from, to)| (pass.copies[number as usize].clone(), from, to)).collect()
         };
+        let bound = act.as_ref().map_or(u64::MAX, |act| act.bound());
         self.act = act;
         self.front = true;
         if !self.pass_used {
@@ -1195,7 +1196,7 @@ impl Batch {
         // `VICTORY_REFRESH_CHECK` with the lane deciding by copy number: each refresh of the copies left out is looked at by the
         // journal, before the asking stands no more.
         if !pass.skipped_refs.is_empty() {
-            crate::dirtylane::check_left_out(&pass.copies, &pass.skipped_refs);
+            crate::dirtylane::check_left_out(&pass.copies, &pass.skipped_refs, bound);
         }
     }
 

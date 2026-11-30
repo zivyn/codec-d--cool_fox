@@ -127,6 +127,12 @@ pub(super) use crate::watch::ASKING_TESTS as ONE;
 /// refreshes in several flushes, the asking's end.
 pub(super) fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    submission_with(ranges, flushes, || {});
+}
+
+/// [`submission`] for a test that holds [`ONE`] itself, with `steps` done after the refreshes while the asking still stands (as
+/// the lane's steps are: `watch::wrote` notes only under a standing asking).
+pub(super) fn submission_with(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize, steps: impl FnOnce()) {
     let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
     crate::watch::ask_once(&asked);
     let front = FRONT.with(|f| f.get());
@@ -162,6 +168,7 @@ pub(super) fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize)
         }
         batch.flush();
     }
+    steps();
     crate::watch::ask_once_end();
 }
 

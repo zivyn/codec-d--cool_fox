@@ -427,7 +427,18 @@ impl Host {
         // the flight's registration, and the gate is handed over at the end of the take: `submitlock`. What needs the tail of the
         // submission before it to be over asks for the order lock, and that is every use of `submitted` as a number below.)
         let halved = submitlock::eligible(late);
-        let admit = || submitlock::Hold::admit(&submitlock::LOCKS, &self.submitted, halved);
+        // (`VICTORY_PIPE=split,early`: a submitter that finds the gate held prepares, while it waits, what the holder's steps leave
+        // alone: `overlap`. Not for a submission of several parts, whose spans are those of each part.)
+        let early_wanted = halved && late && parts.len() <= 1 && overlap::on();
+        let early_part = || overlap::early(&submitlock::LOCKS.claims, runs);
+        let admit = || {
+            submitlock::Hold::admit_with(
+                &submitlock::LOCKS,
+                &self.submitted,
+                halved,
+                early_wanted.then_some(&early_part as &dyn Fn()),
+            )
+        };
         let mut submitted = if late { admit() } else { front::lock_quiet(admit) };
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
@@ -518,6 +529,16 @@ impl Host {
         phase.next(crate::crit::p::PLAN);
         if let (Some(route), Some(own)) = (route.as_mut(), own.as_ref()) {
             route.add_list(own.list());
+        }
+        // What the steps of this submission and the planning's own list will do to host copies and title memory, said to the
+        // submitter that waits for the gate (`VICTORY_PIPE=split,early`): until now the hold stood for everything.
+        if early_wanted && submitted.handing() {
+            let lists: Vec<&HostList> = own
+                .iter()
+                .map(|own| own.list())
+                .chain(runs.iter().copied())
+                .collect();
+            submitted.publish(overlap::said(&submitlock::LOCKS.claims, &lists));
         }
         // The next submission's refreshes of the copies this one does nothing to begin on the thread of
         // `prefetch` now, beside what this one does up to its snapshots (`VICTORY_STAGE_A=1`); they are over

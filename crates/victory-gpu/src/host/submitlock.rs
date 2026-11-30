@@ -28,7 +28,8 @@
 //! [`steps_run`]) and `card_before`. A submitter that asks waits for the tail of the one before it, then goes on as it did
 //! under the one lock: nothing it decides is made from a line that lacks that flight. (In this stage that wait is all that
 //! stands in the way of two prepares overlapping a tail; a prepare overlapping another's PREPARE needs the journal's askings to
-//! stand together, E2.)
+//! stand together, E2. The first step of E2 is [`overlap`], `VICTORY_PIPE=split,early`: a submitter that finds the gate held
+//! prepares, before it takes its ticket, the refreshes of the copies the holder's steps do not name.)
 //!
 //! **Why what the next submitter reads is there** (stage A's argument, `front.rs` points 1 to 7, with the lock in place of
 //! the thread): what the submission before declares written is in the line from before the hand-over (the pending flight,
@@ -148,6 +149,12 @@ impl Gate {
         Turn { gate: self }
     }
 
+    /// Whether somebody holds it or waits for it (what [`Gate::try_enter`] would refuse).
+    pub(super) fn busy(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 != state.1
+    }
+
     /// How many hold it or wait for it.
     #[cfg(test)]
     pub(super) fn queued(&self) -> u64 {
@@ -168,6 +175,8 @@ impl Drop for Turn<'_> {
 /// The counters of a lock pair, since the last frame-rate line.
 pub(crate) struct Locks {
     gate: Gate,
+    /// What the holders of the gate do to host copies, for the submitter that waits for it (`VICTORY_PIPE=split,early`).
+    pub(super) claims: overlap::Claims,
     stats: [AtomicU64; 18],
     /// When the order section of the last submitter that held it began and ended (nanoseconds since [`epoch`]).
     last_order: [AtomicU64; 2],
@@ -204,6 +213,7 @@ impl Locks {
     pub(crate) const fn new() -> Locks {
         Locks {
             gate: Gate::new(),
+            claims: overlap::Claims::new(),
             stats: [const { AtomicU64::new(0) }; 18],
             last_order: [const { AtomicU64::new(0) }; 2],
         }
@@ -232,12 +242,12 @@ impl Locks {
 /// The two locks of the process, as [`Host::submit`] takes them.
 pub(super) static LOCKS: Locks = Locks::new();
 
-fn epoch() -> Instant {
+pub(super) fn epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     *EPOCH.get_or_init(Instant::now)
 }
 
-fn ns(at: Instant) -> u64 {
+pub(super) fn ns(at: Instant) -> u64 {
     at.saturating_duration_since(epoch()).as_nanos() as u64
 }
 
@@ -257,11 +267,34 @@ pub(crate) struct Hold<'a> {
     split: bool,
     admitted: Instant,
     order_at: Option<Instant>,
+    /// This hold's name in the claims ([`overlap::Claims`]).
+    token: u64,
 }
+
+/// The names of the holds in the claims.
+static TOKENS: AtomicU64 = AtomicU64::new(0);
 
 impl<'a> Hold<'a> {
     /// The gate, and with `split` false the order lock too at once (what the old lock was).
     pub(crate) fn admit(locks: &'a Locks, order_lock: &'a Mutex<u64>, split: bool) -> Hold<'a> {
+        Hold::admit_with(locks, order_lock, split, None)
+    }
+
+    /// [`Hold::admit`], and if the gate is held by another when this one comes, `early` is done first, on this thread, in the
+    /// time it would wait (`VICTORY_PIPE=split,early`: the refreshes of what the holder's steps leave alone, [`overlap`]). The
+    /// gate is asked for after it, in the order this one comes to it then; whatever `early` did, the preparing under the gate is
+    /// the whole of it.
+    pub(crate) fn admit_with(
+        locks: &'a Locks,
+        order_lock: &'a Mutex<u64>,
+        split: bool,
+        early: Option<&dyn Fn()>,
+    ) -> Hold<'a> {
+        if let Some(early) = early
+            && locks.gate.busy()
+        {
+            early();
+        }
         let began = Instant::now();
         let turn = waits::acquire(
             waits::Wait::SubmitLock,
@@ -271,6 +304,9 @@ impl<'a> Hold<'a> {
         );
         let admitted = Instant::now();
         locks.add(P_WAIT, (admitted - began).as_micros() as u64);
+        // (Waits for an early preparing of another submitter that is still at the copies, and names this hold to the next.)
+        let token = TOKENS.fetch_add(1, Relaxed) + 1;
+        locks.claims.enter(token);
         let mut hold = Hold {
             locks,
             order_lock,
@@ -279,6 +315,7 @@ impl<'a> Hold<'a> {
             split,
             admitted,
             order_at: None,
+            token,
         };
         if !split {
             hold.take_order(false);
@@ -290,6 +327,12 @@ impl<'a> Hold<'a> {
     pub(super) fn exclusive(locks: &'a Locks, order_lock: &'a Mutex<u64>) -> Hold<'a> {
         locks.add(EXCL_N, 1);
         Hold::admit(locks, order_lock, false)
+    }
+
+    /// What this hold's steps do to host copies and title memory: the submitter that waits for the gate leaves those alone
+    /// (`VICTORY_PIPE=split,early`). Until it is told, the hold stands for everything.
+    pub(super) fn publish(&self, held: front2::Held) {
+        self.locks.claims.publish(self.token, held);
     }
 
     /// Whether the gate may be handed over (and is not yet).
@@ -371,6 +414,8 @@ impl<'a> Hold<'a> {
             self.locks.add(P_HOLD, held);
             self.locks.max(P_MAX, held);
             self.locks.add(HANDED, 1);
+            // (What the steps did to copies is over: the preparing of the next is no longer beside them.)
+            self.locks.claims.leave(self.token);
             drop(turn);
         }
     }
@@ -413,6 +458,7 @@ impl Drop for Hold<'_> {
             self.locks.add(P_N, 1);
             self.locks.add(P_HOLD, held);
             self.locks.max(P_MAX, held);
+            self.locks.claims.leave(self.token);
         }
         drop(self.turn.take());
         let whole = us(self.admitted);
@@ -466,6 +512,7 @@ pub(super) fn frame_line(frames: f64) {
         ms(OVER_US),
         s[EXCL_N] as f64 / frames,
     );
+    LOCKS.claims.frame_line(frames);
 }
 
 #[cfg(test)]

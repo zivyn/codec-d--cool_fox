@@ -4294,6 +4294,7 @@ mod front;
 mod front2;
 mod sendq;
 mod submitlock;
+mod overlap;
 #[cfg(test)]
 pub(crate) use submitlock::{Hold as SplitHold, Locks as SplitLocks};
 mod whole;

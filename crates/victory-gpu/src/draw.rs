@@ -586,6 +586,15 @@ fn batch_stores() -> bool {
     crate::ab::live_flag!("VICTORY_BATCH_STORES")
 }
 
+/// Whether an indirect execution whose record the batched clamp wrote is predicated on the clamp's word that says it runs
+/// work (`VICTORY_INDIRECT_PREDICATE`; off by default): one that asks for no group, no vertex or no instance once
+/// clamped is then left out by the card's command processor, which has less to do for it than for a command that
+/// launches nothing (the title's culling leaves many of its per-object records empty). The word is written by the
+/// pass whatever the switch says, so the A/B may flip it at any instant: it is read where an execution is recorded.
+pub(crate) fn predicate_on() -> bool {
+    crate::ab::live_flag!("VICTORY_INDIRECT_PREDICATE")
+}
+
 /// What a recorded dispatch (`stores`: its program can store to buffer memory) does to the batch `open` (`Some(wrote)`
 /// when there is one: whether dispatches since it may have written arguments): the batch after it. `mode` is
 /// [`batches`], `on` is [`batch_stores`].
@@ -6180,6 +6189,8 @@ impl State {
         if batch.is_some() {
             self.window = None;
         }
+        // (Read once for the execution: a record the batch clamped has the clamp's word that tells whether it runs.)
+        let predicated = batch.is_some() && predicate_on();
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
@@ -6299,9 +6310,15 @@ impl State {
             why("the table of a program translated for runs of dispatches could not be made");
             return false;
         }
+        // The word the clamp wrote after the record, which is 64-bit aligned in a place of ours; the scratch buffer is
+        // readable as arguments, which is the state predication reads a buffer in.
+        let predicated = predicated && at.is_multiple_of(8) && max == 1 && counter.is_none();
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
+            if predicated {
+                list.list.SetPredication(&bounded, at + crate::indirect::batch::PREDICATE, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+            }
             list.list.ExecuteIndirect(
                 &signature,
                 max,
@@ -6309,7 +6326,11 @@ impl State {
                 at,
                 counter.as_ref().map(|(s, _)| &s.buffer),
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
+            );
+            if predicated {
+                // (Every command is predicated while it is set.)
+                list.list.SetPredication(None::<&ID3D12Resource>, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            }
         };
         list.drew();
         if kind == MESH {

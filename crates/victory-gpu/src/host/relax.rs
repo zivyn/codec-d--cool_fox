@@ -154,7 +154,7 @@ impl Kind {
     ///   submission as of now, on another; its readers (`texture_slots_flip`) look at flips whose number the
     ///   finished submissions have reached, which this submission has not, whichever thread pushed.
     /// - `LevelsChanged`: pushes the number and an address on a list read the same way.
-    /// - `BudgetNotes`: reads and zeroes five words of the list's own mapped memory (the list is not in flight:
+    /// - `BudgetNotes`: reads and zeroes seven words of the list's own mapped memory (the list is not in flight:
     ///   it is being submitted) and adds to counters.
     /// - `UploadNoted`, `HeldNoted`: flags and a hash of one staging buffer, set in the order of this list's steps
     ///   (the texture's own refresh is a step of the same list); the title's recording reads the flags to decide

@@ -259,6 +259,15 @@ impl Lines {
             target: "victory_gpu::host",
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
+        let [empty, all] = crate::host::EMPTY_NOTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+        if all > 0.0 {
+            tracing::info!(
+                target: "victory_gpu::host",
+                "batched indirect executions per frame: {all:.0}, of them {empty:.0} ({:.0} %) ask for no work once clamped (VICTORY_INDIRECT_PREDICATE={} skips those on the card)",
+                100.0 * empty / all,
+                u8::from(crate::draw::predicate_on()),
+            );
+        }
         crate::shadow::exact_line(frames);
         crate::geom::line(frames);
         crate::descriptor::sync_line(frames);

@@ -5905,7 +5905,25 @@ impl State {
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
+    ///
+    /// The executions of the programs that shade ray-tracing hits that are to run (the structure builder is on, or
+    /// `VICTORY_RT_RESOLVE=1`) are counted as run or dropped ([`crate::pipeline::resolve_line`]).
     pub(crate) fn execute_indirect(
+        &mut self,
+        list: &HostList,
+        shape: (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        let hits = crate::pipeline::is_resolve_running(self.pipeline as This);
+        let ran = self.execute_indirect_now(list, shape, arguments, count);
+        if hits {
+            crate::pipeline::note_resolve(ran);
+        }
+        ran
+    }
+
+    fn execute_indirect_now(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),

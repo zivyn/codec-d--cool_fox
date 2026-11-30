@@ -85,11 +85,11 @@
 //! grows by at most 1.75 a round) and it rides on the estimate, so the share of `VICTORY_AMBIENT` and the gain apply to it. Where the title keeps its sun's direction and
 //! colour is not known (no capture holds the lighting constants), so the lobe's axis is the mean direction to the lit cells.
 //!
-//! `VICTORY_AMBIENT_RT=1` lets the stand-in run while the structure builder lights
-//! (`VICTORY_BVH_BUILDER=1`) as a floor under the title's own traced light: what the program left is
+//! With the structure builder on (`VICTORY_BVH_BUILDER=1`) the stand-in runs as a floor under the title's own traced light
+//! (`VICTORY_AMBIENT_RT=0` lets it rest once the builder has run, as it did before RTB4): what the program left is
 //! kept up to 64 times the estimate (`VICTORY_AMBIENT_TRUST` is not read), so a bounce that the rays
 //! really found stays, and where the rays still find nothing (the structures are not complete) the
-//! estimate holds the surface up. Without it the stand-in rests once the builder has run.
+//! estimate holds the surface up. With `=0` the stand-in rests once the builder has run.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -304,10 +304,28 @@ fn air_clip() -> f32 {
     crate::ab::live_value!("VICTORY_AMBIENT_AIR_CLIP", f32, parse_air_clip)
 }
 
-/// Whether the stand-in also runs while the structure builder lights (`VICTORY_AMBIENT_RT=1`).
+/// Whether the stand-in also runs while the structure builder lights, as a floor under the title's own traced light.
+/// With the builder (`VICTORY_BVH_BUILDER=1`) it does unless `VICTORY_AMBIENT_RT=0`; without the builder the question does
+/// not arise and the answer is no (the title's light is then the stand-in's own and `VICTORY_AMBIENT_TRUST` rules it).
+/// Live in the A/B (`VICTORY_AB=12,VICTORY_AMBIENT_RT=0`: A the floor, B the stand-in at rest once the builder has run;
+/// read at each dispatch, nothing is kept between them).
 pub(crate) fn with_traced() -> bool {
-    static SET: OnceLock<bool> = OnceLock::new();
-    *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_RT").is_ok_and(|v| v.trim() == "1"))
+    crate::ab::live_value!("VICTORY_AMBIENT_RT", bool, parse_traced)
+}
+
+fn parse_traced(text: Option<&str>) -> bool {
+    static BUILDER: OnceLock<bool> = OnceLock::new();
+    let builder =
+        *BUILDER.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"));
+    traced_floor(builder, text)
+}
+
+/// [`with_traced`] from its parts: the builder is asked for, and the text of `VICTORY_AMBIENT_RT` (`None`: unset).
+/// RTB4: with the builder on and the stand-in at rest, the title's own traced light was all a cell wall got (28 % of the
+/// linear light it has with the stand-in, which is the stand-in's 68 % share that gi3b measured), whatever the structures
+/// held, so the floor is the default there.
+fn traced_floor(builder: bool, text: Option<&str>) -> bool {
+    builder && text.map(str::trim) != Some("0")
 }
 
 /// How far what the title's program left may be believed when it has traced it (`VICTORY_AMBIENT_RT`).
@@ -1158,6 +1176,20 @@ mod tests {
     use victory_shader::{ResourceType, RootType, UsedResource};
 
     use super::*;
+
+    #[test]
+    fn the_stand_in_is_a_floor_under_the_traced_light_only_with_the_builder_and_not_when_told_to_rest() {
+        // No builder: never (the trust word stays `VICTORY_AMBIENT_TRUST`'s), whatever the variable says.
+        assert!(!traced_floor(false, None));
+        assert!(!traced_floor(false, Some("1")));
+        assert!(!traced_floor(false, Some("0")));
+        // The builder: the floor is the default; `1` says it aloud (the switch of gi3b); `0` lets it rest.
+        assert!(traced_floor(true, None));
+        assert!(traced_floor(true, Some("1")));
+        assert!(traced_floor(true, Some("")));
+        assert!(!traced_floor(true, Some("0")));
+        assert!(!traced_floor(true, Some(" 0 ")));
+    }
 
     #[cfg(feature = "diagnostics")]
     #[test]

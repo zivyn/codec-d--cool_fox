@@ -608,8 +608,10 @@ pub(crate) fn admit(tiles: u32, always: bool, onscreen: impl FnOnce() -> bool) -
     GATE.admit(limits(), &Env::current(), tiles, always, onscreen)
 }
 
-/// A call that gave `tiles` tiles on `runs` runs was made (and took `micros`).
-pub(crate) fn spent(tiles: u32, runs: u32, micros: u64) {
+/// A call of `UpdateTileMappings` on `runs` runs was made and took `micros`: the counters of long calls and of the most runs
+/// in one. Every call is counted here, a give through [`spent`] and an unmap alone (it gives memory back, so it is not charged
+/// to the window). Made by `tilebatch::issue`, once a call.
+pub(crate) fn long(runs: u32, micros: u64) {
     STATS[RUNS_MAX].fetch_max(u64::from(runs), Relaxed);
     STATS[CALL_LONGEST_US].fetch_max(micros, Relaxed);
     if micros >= 10_000 {
@@ -618,6 +620,11 @@ pub(crate) fn spent(tiles: u32, runs: u32, micros: u64) {
     if micros >= 100_000 {
         STATS[CALLS_OVER_100MS].fetch_add(1, Relaxed);
     }
+}
+
+/// A call that gave `tiles` tiles on `runs` runs was made (and took `micros`).
+pub(crate) fn spent(tiles: u32, runs: u32, micros: u64) {
+    long(runs, micros);
     if on() {
         GATE.spent(tiles, runs);
     }
@@ -782,15 +789,7 @@ impl Drop for Ticket<'_> {
 /// The calls of the process.
 pub(crate) static FLIGHT: Flight = Flight::new();
 
-/// A call of `UpdateTileMappings` of ours begins (on the clock of [`crate::stuck`]).
-pub(crate) fn enter(tiles: u32, runs: u32) -> Ticket<'static> {
-    FLIGHT.enter_at(
-        crate::stuck::clock_ms(),
-        crate::stuck::clock_ms,
-        tiles,
-        runs,
-    )
-}
+// (A call begins in `tilebatch::issue`, the only caller of `UpdateTileMappings`, on the clock of [`crate::stuck`].)
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // The hold on the title's watchdog.

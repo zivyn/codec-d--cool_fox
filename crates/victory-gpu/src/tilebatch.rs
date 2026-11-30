@@ -150,7 +150,11 @@ pub(crate) fn plan_unmaps(going: &[(u32, u32)], merge: bool, limit: usize) -> Ve
 }
 
 /// Makes the call: `regions` of `texture` on `ranges` of `heap` (or null ranges: `null`, one a region with its tiles,
-/// `heap` only named).
+/// `heap` only named), and returns the microseconds it took.
+///
+/// This is the only place that calls `UpdateTileMappings`, and the call is wrapped here by construction ([`wrapped`]): noted
+/// in `tilecap::FLIGHT` while it lasts (the hold on the title's watchdog and the dump of a stuck title read it) and counted
+/// when it ends. A caller cannot make a call that is not noted, nor note one twice.
 pub(crate) fn issue(
     queue: &ID3D12CommandQueue,
     texture: &ID3D12Resource,
@@ -158,7 +162,7 @@ pub(crate) fn issue(
     regions: &[(u32, u32)],
     ranges: &[(u32, u32)],
     null: bool,
-) {
+) -> u64 {
     let at: Vec<D3D12_TILED_RESOURCE_COORDINATE> = regions
         .iter()
         .map(|&(sub, _)| D3D12_TILED_RESOURCE_COORDINATE {
@@ -183,23 +187,75 @@ pub(crate) fn issue(
     let flags = vec![flag; ranges.len()];
     let starts: Vec<u32> = ranges.iter().map(|r| if null { 0 } else { r.0 }).collect();
     let counts: Vec<u32> = ranges.iter().map(|r| r.1).collect();
-    // SAFETY: a live reserved texture and (named) heap of ours; `regions.len()` regions of the given tiles from each
-    // subresource's first tile; `ranges.len()` ranges whose counts add up to the regions' tiles, in arrays of that length
-    // that live through the call.
-    unsafe {
-        queue.UpdateTileMappings(
-            texture,
-            regions.len() as u32,
-            Some(at.as_ptr()),
-            Some(size.as_ptr()),
-            heap,
-            ranges.len() as u32,
-            Some(flags.as_ptr()),
-            Some(starts.as_ptr()),
-            Some(counts.as_ptr()),
-            D3D12_TILE_MAPPING_FLAG_NONE,
-        );
+    let tiles: u64 = regions.iter().map(|r| u64::from(r.1)).sum();
+    wrapped(
+        if null { Kind::Unmap } else { Kind::Give },
+        tiles.min(u64::from(u32::MAX)) as u32,
+        ranges.len() as u32,
+        || {
+            // SAFETY: a live reserved texture and (named) heap of ours; `regions.len()` regions of the given tiles from each
+            // subresource's first tile; `ranges.len()` ranges whose counts add up to the regions' tiles, in arrays of that
+            // length that live through the call.
+            unsafe {
+                queue.UpdateTileMappings(
+                    texture,
+                    regions.len() as u32,
+                    Some(at.as_ptr()),
+                    Some(size.as_ptr()),
+                    heap,
+                    ranges.len() as u32,
+                    Some(flags.as_ptr()),
+                    Some(starts.as_ptr()),
+                    Some(counts.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+        },
+    )
+}
+
+/// Runs `call` (one `UpdateTileMappings` of `tiles` tiles on `runs` runs) noted in the calls in flight of the process
+/// while it lasts, then counted: a give through `tilecap::spent` (the long-call counters and the cap's window), an unmap
+/// through `tilecap::long` (the long-call counters only: it gives memory back, so it is never charged to the window).
+/// Returns the microseconds from the note to the end.
+fn wrapped(kind: Kind, tiles: u32, runs: u32, call: impl FnOnce()) -> u64 {
+    wrapped_in(
+        &crate::tilecap::FLIGHT,
+        crate::stuck::clock_ms,
+        &mut counted,
+        kind,
+        tiles,
+        runs,
+        call,
+    )
+}
+
+/// Where a call that ended is counted: the process-wide counters of `tilecap`.
+fn counted(kind: Kind, tiles: u32, runs: u32, micros: u64) {
+    match kind {
+        Kind::Give => crate::tilecap::spent(tiles, runs, micros),
+        Kind::Unmap => crate::tilecap::long(runs, micros),
     }
+}
+
+/// [`wrapped`] on the given calls in flight, clock and counter, so that a test can watch one call without the process-wide
+/// state: `enter`, `call`, the end of the note (also if `call` unwinds), then `count` once.
+fn wrapped_in(
+    flight: &crate::tilecap::Flight,
+    clock: fn() -> u64,
+    count: &mut dyn FnMut(Kind, u32, u32, u64),
+    kind: Kind,
+    tiles: u32,
+    runs: u32,
+    call: impl FnOnce(),
+) -> u64 {
+    let began = std::time::Instant::now();
+    let noted = flight.enter_at(clock(), clock, tiles, runs);
+    call();
+    drop(noted);
+    let micros = began.elapsed().as_micros() as u64;
+    count(kind, tiles, runs, micros);
+    micros
 }
 
 // ---- counters (both arms: the unbatched code counts through the same function, one region a call) ----
@@ -639,5 +695,84 @@ mod tests {
         assert_eq!(after[3] - before[3], 4);
         assert_eq!(after[4] - before[4], 130);
         assert!(COUNTS[WIDTH + MOST].load(Ordering::Relaxed) >= 3);
+    }
+
+    fn fake_clock() -> u64 {
+        5_000
+    }
+
+    #[test]
+    fn a_call_is_noted_while_it_lasts_and_counted_once() {
+        for kind in [Kind::Give, Kind::Unmap] {
+            let flight = crate::tilecap::Flight::new();
+            let mut seen_counts = Vec::new();
+            for call_no in 1..=3u32 {
+                let micros = wrapped_in(
+                    &flight,
+                    fake_clock,
+                    &mut |k, tiles, runs, us| seen_counts.push((k as usize, tiles, runs, us)),
+                    kind,
+                    10 * call_no,
+                    call_no,
+                    || {
+                        // In flight inside the call, as the call it is: the hold and the dump of a stuck title see it.
+                        assert_eq!(flight.in_flight(), 1);
+                        let seen = flight.oldest(fake_clock()).expect("the call is noted");
+                        assert_eq!((seen.tiles, seen.runs), (10 * call_no, call_no));
+                    },
+                );
+                // Out of flight after it, and not yet counted by anything but the end of the call.
+                assert_eq!(flight.in_flight(), 0);
+                assert_eq!(seen_counts.len(), call_no as usize);
+                assert_eq!(seen_counts.last().map(|c| c.3), Some(micros));
+            }
+            // Entered and left as often as counted, and each counted once with its own tiles and runs.
+            assert_eq!(flight.last().3, 3);
+            assert_eq!(
+                seen_counts
+                    .iter()
+                    .map(|c| (c.0, c.1, c.2))
+                    .collect::<Vec<_>>(),
+                (1..=3)
+                    .map(|n| (kind as usize, 10 * n, n))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_that_unwinds_leaves_no_note_behind_and_is_not_counted() {
+        let flight = crate::tilecap::Flight::new();
+        let mut ended = 0;
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wrapped_in(
+                &flight,
+                fake_clock,
+                &mut |_, _, _, _| ended += 1,
+                Kind::Give,
+                1,
+                1,
+                || panic!("the call failed"),
+            )
+        }));
+        assert!(out.is_err());
+        assert_eq!(flight.in_flight(), 0);
+        assert_eq!(flight.last().3, 1);
+        assert_eq!(ended, 0);
+    }
+
+    #[test]
+    fn an_unmap_reaches_the_long_call_counters() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let over = |i: usize| crate::tilecap::STATS[i].load(Relaxed);
+        let (c10, c100) = (
+            over(crate::tilecap::CALLS_OVER_10MS),
+            over(crate::tilecap::CALLS_OVER_100MS),
+        );
+        counted(Kind::Unmap, 5, 5, 200_000);
+        // (Counters only grow, so other tests in the process cannot make this fail.)
+        assert!(over(crate::tilecap::CALLS_OVER_10MS) > c10);
+        assert!(over(crate::tilecap::CALLS_OVER_100MS) > c100);
+        assert!(over(crate::tilecap::CALL_LONGEST_US) >= 200_000);
     }
 }

@@ -177,7 +177,7 @@ impl Wide {
             first: frame,
             seen: frame,
             looked: u64::MAX,
-            next: from,
+            next: from / PIECE * PIECE,
             late_frame: u64::MAX,
             late: 0,
             cached: Vec::new(),

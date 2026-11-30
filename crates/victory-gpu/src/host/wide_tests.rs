@@ -67,7 +67,7 @@ fn a_big_range_is_declared_as_the_runs_of_the_pieces_found_written() {
     }
     assert_eq!(declared(&list).len(), 3);
     // A view of the middle of the range: the pieces in it, cut to it.
-    one.shader_writes(&list, (p(6) + 4096) as u64, (5 * PIECE) as u64);
+    one.shader_writes(&list, (p(6) + 4096) as u64, (20 * PIECE) as u64);
     // (The run of piece 9 was declared as it is: once.)
     assert_eq!(declared(&list)[3..], [(p(6) + 4096, p(7))]);
     // A piece is found: what is declared the next time has it, and the declared runs the list holds are the union.

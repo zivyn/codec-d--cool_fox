@@ -221,6 +221,10 @@ struct State<W> {
     /// [`State::asked`] and [`State::served`] of the compute lane.
     asked_c: u64,
     served_c: u64,
+    /// Entries the graphics lane has done (or put back): what the compute lane's gate was last refused at, as the number of
+    /// the submission and this count, so that a look that finds the same is not made again.
+    epoch: u64,
+    refused: Option<(u64, u64)>,
 }
 
 thread_local! {
@@ -474,6 +478,8 @@ impl<W: Work> Lane<W> {
                 force_c: None,
                 asked_c: 0,
                 served_c: 0,
+                epoch: 0,
+                refused: None,
             }),
             work: Condvar::new(),
             work_c: Condvar::new(),
@@ -1310,11 +1316,18 @@ impl<W: Work> Lane<W> {
         if forced && role == Role::Compute {
             clane::forced();
         }
+        let gated = role == Role::Compute && self.gate.load(Relaxed) && !forced;
+        let mut epoch = 0;
         let mut entry = {
             let mut state = self.lock();
             let Some(at) = state.items.iter().position(|e| e.number == number) else {
                 return false;
             };
+            epoch = state.epoch;
+            if gated && state.refused == Some((number, epoch)) {
+                // (The graphics lane has done nothing since the gate refused it: nothing to look at again.)
+                return false;
+            }
             let Some(entry) = state.items.remove(at) else {
                 return false;
             };
@@ -1355,7 +1368,7 @@ impl<W: Work> Lane<W> {
         // The compute lane's gate: a submission goes before older entries of the graphics lane only if they have nothing it
         // touches (`VICTORY_COMPUTE_LANE=1`); otherwise it is back where it was, and looked at again when one of them is done.
         let mut pending: Option<Pending> = None;
-        if role == Role::Compute && self.gate.load(Relaxed) && !forced && entry.what.runs() {
+        if gated && entry.what.runs() {
             let looked = Instant::now();
             let pend = self.pending(limit);
             let verdict = pend.verdict(entry.number, |older| entry.what.apart(older));
@@ -1370,6 +1383,7 @@ impl<W: Work> Lane<W> {
                 Verdict::Conflict | Verdict::Unknown => {
                     let mut state = self.lock();
                     state.running_c = None;
+                    state.refused = Some((entry.number, epoch));
                     let at = state.items.iter().position(|e| e.number >= entry.number).unwrap_or(state.items.len());
                     state.items.insert(at, entry);
                     return false;
@@ -1443,6 +1457,9 @@ impl<W: Work> Lane<W> {
             Self::not_running(&mut state, role);
             state.presents -= usize::from(shows);
             state.runs -= runs;
+            if role != Role::Compute {
+                state.epoch += 1;
+            }
             if split {
                 // The other lane may stand at what this one did: a fence it signalled, a value it wrote, a submission it sent.
                 if role == Role::Compute {
@@ -3783,9 +3800,11 @@ mod tests {
         lane.push(9, [writes("c2", &log, &[], &[(500, 510)])]);
         assert_eq!(lane_does(&lane, Role::Compute), 0, "not known yet: held");
         {
+            // (What the graphics lane's step would have done: it is done, and the gate is looked at again.)
             let mut state = lane.lock();
             state.running = None;
             state.running_foot = None;
+            state.epoch += 1;
         }
         assert_eq!(lane_does(&lane, Role::Compute), 2);
         // Without the gate it goes at once.

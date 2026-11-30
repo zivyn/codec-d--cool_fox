@@ -576,6 +576,21 @@ fn landings_title_writes_and_patching_refreshes_at_once_when_the_lane_acts_by_co
     at_once_with(true, true, true);
 }
 
+/// REVLANE: every lever at once on the stress model of this file: the lane deciding by copy number with its audit, the front flush
+/// pruned across threads with the lines of the copies asked for ahead, the gate under flights in every round, and shaders writing
+/// words nobody declared (what a narrowed declaration leaves out until a look finds it). At every still moment the copies and the
+/// card's side hold title memory, and no older value went over the undeclared words.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_whole_lane_bundle() {
+    in_front(|| at_once_all(false, true, true, true));
+}
+
+/// The patching variant of the bundle.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_with_the_whole_lane_bundle() {
+    in_front(|| at_once_all(true, true, true, true));
+}
+
 /// The first of the two, the refreshes of each submission done in front of its steps, as the lane does them, the prune of the spans
 /// across the kept threads (from two spans) with the lines of the copies asked for ahead (`VICTORY_REFRESH_PRUNE`,
 /// `VICTORY_REFRESH_PREFETCH`): what the copies hold at the end is what title memory holds, with the writers, the
@@ -597,6 +612,15 @@ fn at_once(patch: bool, acting: bool) {
 
 /// [`at_once`]; with `stage3` (and `acting`) the lane decides by copy number, through the pass over the steps.
 fn at_once_with(patch: bool, acting: bool, stage3: bool) {
+    at_once_all(patch, acting, stage3, false);
+}
+
+/// The whole bundle of levers that skip work in the refresh path (REVLANE): the lane deciding by copy number (with its audit), the
+/// front flush pruned across threads with the lines ahead (the caller's [`in_front`]), the puttings in under flights left alone where
+/// the ledger says nobody wrote (every round, not every third), and the narrowed declarations of `VICTORY_WIDE_PIECES` as they
+/// look to the refresh: shaders of the first copy write words nobody declared (found late, or never), through a copy that keeps
+/// what shaders store (`keep_stores`), and no older value may ever go up over them.
+fn at_once_all(patch: bool, acting: bool, stage3: bool, bundle: bool) {
     use super::merge_under_try_first;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     assert!(crate::safecopy::on());
@@ -634,7 +658,11 @@ fn at_once_with(patch: bool, acting: bool, stage3: bool) {
     let patched_before = crate::shadow::patch::COUNT[crate::shadow::patch::PATCHED].load(Ordering::Relaxed);
     // What was last written so, by offset.
     let mut undeclared = std::collections::HashMap::new();
-    let exact = std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0");
+    let exact = bundle || std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0");
+    if bundle {
+        // (As the heap's window of the game: only the dwords the title changes go up, whole pages never, once a copy was taken.)
+        carded[0].shadow.keep_stores();
+    }
     let stop = AtomicBool::new(false);
     // Also when an assertion fails on one of the threads.
     struct Stop<'a>(&'a AtomicBool);
@@ -714,7 +742,7 @@ fn at_once_with(patch: bool, acting: bool, stage3: bool) {
         let check = |round: usize, random: &mut Random, quiet: bool| {
             // (Every third round the puttings in stand under an asking and leave alone what the ledger says nobody wrote,
             // `VICTORY_UNDER_GATE`, as a submission's do; the rounds after it and the end hold what it leaves to the proof.)
-            let gated = round % 3 == 2;
+            let gated = bundle || round % 3 == 2;
             crate::shadow::under_gate_for_test(gated.then_some(true));
             crate::pagedrive::force_mode(gated.then_some(2));
             let standing = gated.then(|| {
@@ -770,6 +798,11 @@ fn at_once_with(patch: bool, acting: bool, stage3: bool) {
             carded.iter().for_each(Carded::send);
         };
         let mut value = 1u32;
+        if bundle {
+            // (Every page of every copy taken once, whole, before a shader writes a word nobody declares: a page never taken goes up
+            // whole, which is the copy's first take and not what the bundle is about.)
+            check(0, &mut random, true);
+        }
         for round in 0..rounds {
             if patch {
                 // (What a refresh that took landed pages teaches a copy, as often as the test's rounds need.)
@@ -857,6 +890,11 @@ fn at_once_with(patch: bool, acting: bool, stage3: bool) {
         let ids: Vec<u64> = carded.iter().map(|c| c.shadow.ledger().id()).chain(plains.iter().map(|p| p.0.ledger().id())).collect();
         let missed = crate::dirtylane::missed_ids();
         assert!(ids.iter().all(|id| !missed.contains(id)), "the dense index disagreed with the walk: {missed:?}");
+    }
+    if bundle {
+        // (Counted by every test of the process that gates; this one gates in each of its rounds.)
+        let [spans, ranges] = crate::shadow::under_gated();
+        eprintln!("bundle: the gate left alone {spans} spans and {ranges} ranges (all tests since the last look)");
     }
     if acting {
         assert!(

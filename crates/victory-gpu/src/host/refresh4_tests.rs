@@ -31,8 +31,12 @@ fn a_partial_refresh_takes_the_whole_page_when_asked_to() {
     for view in [false, true] {
         let mut again = [0usize; 2];
         let mut carried = [0u8; 2];
+        let mut switch_on = [false; 2];
         for (which, whole) in [false, true].into_iter().enumerate() {
             let region = memory_of(4 * PAGE, view, whole);
+            // (The suite may run with the switch on for everything, `VICTORY_REFRESH_WHOLE=1`: then both copies take whole pages.)
+            let whole = crate::refresh4::whole_on(region);
+            switch_on[which] = whole;
             let data = memory(4 * PAGE);
             let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, false);
             // SAFETY (all blocks): the test's own memory, written by this thread.
@@ -70,10 +74,20 @@ fn a_partial_refresh_takes_the_whole_page_when_asked_to() {
                 );
             }
         }
+        assert!(
+            switch_on[1],
+            "the copy of the forced memory takes whole pages"
+        );
         assert_eq!(
-            carried,
-            [1, 9],
-            "view {view}: the bytes of the page the range did not name came with it only when whole"
+            carried[1], 9,
+            "view {view}: the bytes of the page the range did not name came with it"
+        );
+        if switch_on[0] {
+            continue;
+        }
+        assert_eq!(
+            carried[0], 1,
+            "view {view}: and without the switch they did not"
         );
         assert!(
             again[0] > 0,

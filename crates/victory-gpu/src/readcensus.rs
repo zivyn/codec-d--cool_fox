@@ -50,7 +50,7 @@ const PAGE: usize = 4096;
 pub(crate) const CLASSES: usize = 6;
 /// The class of what a landing put without knowing the copy (`shadow::put_changed`).
 pub(crate) const LEGACY: usize = 5;
-const NAMES: [&str; CLASSES] = [
+pub(crate) const NAMES: [&str; CLASSES] = [
     "card gpu-only",
     "card other",
     "pc window",
@@ -87,10 +87,31 @@ const DONE: usize = 3;
 /// before the page was let go, reaching the handler after).
 const GRACE_MS: u64 = 250;
 
-/// Whether the census runs (`VICTORY_READ_CENSUS=1`).
+/// The census level (`VICTORY_READ_CENSUS=1`: the line of MEAS1; `=2`: also the columns of the gate table of
+/// PAGES1 section 1.2, a second line).
+fn level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("VICTORY_READ_CENSUS").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether landings are counted and sampled: the census, or the shadow of the lazy landing
+/// (`crate::pagetrap`, which takes the census's places in the landing and arms a hard trap instead of a guard).
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_READ_CENSUS").is_some_and(|v| v == "1"))
+    level() != 0 || crate::pagetrap::on()
+}
+
+/// Whether the census itself runs (the shadow, if it is on too, has the pages).
+fn census_on() -> bool {
+    level() != 0 && !crate::pagetrap::on()
+}
+
+/// Whether the columns of the gate table are counted and logged (`VICTORY_READ_CENSUS=2`).
+fn extended() -> bool {
+    level() == 2
 }
 
 /// What is sampled, and for how long a page is watched.
@@ -120,7 +141,7 @@ fn config() -> &'static Config {
     })
 }
 
-const MAX_PAGES: usize = 16;
+pub(crate) const MAX_PAGES: usize = 16;
 
 fn now_ms() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -220,6 +241,12 @@ static UNARMABLE: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 /// Per class: touches of a thread of ours, and the pieces seen (for the sampling).
 static OURS_TOUCHES: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static SEEN: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// Per class: the bytes of the samples a thread of ours touched, whatever they ended in (and those that ended in
+/// our touches), and of them the bytes that ended with no read by the title (`VICTORY_READ_CENSUS=2`).
+static OURS_ANY: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+static OURS_NEVER: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// Per class and role: the touches of our threads (`VICTORY_READ_CENSUS=2`).
+static ROLE_TOUCHES: [AtomicU64; CLASSES * ROLES] = [const { AtomicU64::new(0) }; CLASSES * ROLES];
 /// The landed, merged and unchanged bytes at the last line.
 static LAST: [AtomicU64; 3 * CLASSES] = [const { AtomicU64::new(0) }; 3 * CLASSES];
 /// Pages armed, faults the handler took, notes lost to a full ring, threads gone, table full.
@@ -237,6 +264,91 @@ fn add(counter: &AtomicU64, n: u64) {
 fn account(m: Meta, outcome: usize) {
     add(&BYTES[m.class * OUTCOMES + outcome], m.bytes());
     add(&SAMPLES[m.class * OUTCOMES + outcome], 1);
+    // (A sample a thread of ours touched, whatever it ended in: the refresh read the landing's bytes.)
+    if m.rearms > 0 || outcome == OURS {
+        add(&OURS_ANY[m.class], m.bytes());
+        if matches!(outcome, WROTE | OVER | WINDOW) {
+            add(&OURS_NEVER[m.class], m.bytes());
+        }
+    }
+}
+
+/// The roles of our own threads a touch is told by (the names of the threads).
+const ROLES: usize = 8;
+const ROLE_NAMES: [&str; ROLES] = [
+    "pool",
+    "landing",
+    "relay",
+    "lane",
+    "lists and heaps",
+    "dstorage",
+    "other",
+    "gone",
+];
+const ROLE_OTHER: usize = 6;
+const ROLE_GONE: usize = 7;
+
+/// The role of a thread of ours by its name.
+fn role_from_name(name: &str) -> usize {
+    let is = |p: &str| name.starts_with(p);
+    if is("victory-wide") || is("victory-under") {
+        0
+    } else if is("victory-land") {
+        1
+    } else if is("victory-relay") {
+        2
+    } else if is("victory-submit")
+        || is("victory-send")
+        || is("victory-late-wait")
+        || is("victory-aside")
+    {
+        3
+    } else if is("victory-list")
+        || is("victory-front")
+        || is("victory-heap-sync")
+        || is("victory-views")
+    {
+        4
+    } else if is("dstorage") {
+        5
+    } else {
+        ROLE_OTHER
+    }
+}
+
+/// The name of a thread of the process, if it has one and is alive.
+fn thread_name(tid: usize) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::System::Threading::{
+        GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: a handle opened here and closed; the name is the system's, freed as asked.
+    unsafe {
+        let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid as u32);
+        if thread.is_null() {
+            return None;
+        }
+        let mut name = std::ptr::null_mut();
+        let mut text = None;
+        if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
+            let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+            text = Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                name, len,
+            )));
+            LocalFree(name.cast());
+        }
+        CloseHandle(thread);
+        text
+    }
+}
+
+/// The role of a thread the drain found not to be the title's.
+fn role_of(kind: Kind, tid: usize) -> usize {
+    match kind {
+        Kind::Gone => ROLE_GONE,
+        Kind::DirectStorage => 5,
+        _ => thread_name(tid).map_or(ROLE_OTHER, |n| role_from_name(&n)),
+    }
 }
 
 /// The protection of the page if it is one a sample may be armed on: `Some(false)` for private
@@ -460,6 +572,8 @@ fn note(page: usize, rip: usize, write: bool, meta: u64) {
 struct Drain {
     next: usize,
     kinds: HashMap<usize, Kind>,
+    /// The role of each thread of ours that touched a sample (`VICTORY_READ_CENSUS=2`).
+    roles: HashMap<usize, usize>,
     /// How many touches of the title's were logged.
     logged: u32,
 }
@@ -489,6 +603,7 @@ fn drain_with(classify: &dyn Fn(usize) -> Kind) {
     let state = guard.get_or_insert_with(|| Drain {
         next: 0,
         kinds: HashMap::new(),
+        roles: HashMap::new(),
         logged: 0,
     });
     if state.next == head {
@@ -542,6 +657,10 @@ fn drain_with(classify: &dyn Fn(usize) -> Kind) {
                     add(&TOTALS[GONE], 1);
                 }
                 add(&OURS_TOUCHES[m.class], 1);
+                if extended() {
+                    let role = *state.roles.entry(tid).or_insert_with(|| role_of(kind, tid));
+                    add(&ROLE_TOUCHES[m.class * ROLES + role], 1);
+                }
                 rearm(page, m);
             }
         }
@@ -600,6 +719,11 @@ fn rearm(page: usize, m: Meta) {
 /// Ends the samples of the pages of `[at, at + len)` that nobody touched: what shaders write there
 /// next is about to be put.
 pub(crate) fn before_range(at: usize, len: usize) {
+    crate::pagetrap::before_range(at, len);
+    end_range(at, len);
+}
+
+fn end_range(at: usize, len: usize) {
     if ARMED_NOW.load(Ordering::Relaxed) <= 0 || len == 0 {
         return;
     }
@@ -623,11 +747,12 @@ pub(crate) fn before_range(at: usize, len: usize) {
 
 /// [`before_range`] of the ranges `parts` (offsets) of the piece at `title`.
 pub(crate) fn before(title: usize, parts: &[(usize, usize)]) {
+    crate::pagetrap::before(title, parts);
     if ARMED_NOW.load(Ordering::Relaxed) <= 0 {
         return;
     }
     for &(a, b) in parts {
-        before_range(title + a, b.saturating_sub(a));
+        end_range(title + a, b.saturating_sub(a));
     }
 }
 
@@ -650,7 +775,7 @@ fn sweep(frame: u64, window: u64) {
 
 /// The pages of `parts` (offsets from `title`) to arm: up to `k`, spread over all of them, none
 /// twice.
-fn pick_pages(
+pub(crate) fn pick_pages(
     title: usize,
     parts: &[(usize, usize)],
     k: usize,
@@ -688,7 +813,11 @@ fn pick_pages(
 /// A piece was landed: `parts` (offsets from `title`) of copy class `class`, `put` bytes of them
 /// new to title memory. Counted, and sampled.
 pub(crate) fn landed(class: usize, title: usize, parts: &[(usize, usize)], put: u64) {
-    if !on() {
+    if crate::pagetrap::on() {
+        crate::pagetrap::landed(class, title, parts, put);
+        return;
+    }
+    if !census_on() {
         return;
     }
     landed_with(config(), class, title, parts, put, crate::frame::current());
@@ -821,7 +950,11 @@ fn row_of(class: usize) -> Row {
 
 /// For the frame-rate line: what landings put and how much of it the title read, since the start.
 pub(crate) fn log(frames: f64) {
-    if !on() {
+    if crate::pagetrap::on() {
+        crate::pagetrap::log(frames);
+        return;
+    }
+    if !census_on() {
         return;
     }
     drain();
@@ -830,6 +963,7 @@ pub(crate) fn log(frames: f64) {
     let mb = |n: u64| n as f64 / (1 << 20) as f64 / frames;
     let pct = |x: f64| (x * 100.0).round();
     let mut rows = Vec::new();
+    let mut put_now = [0f64; CLASSES];
     let mut text = String::new();
     for (c, name) in NAMES.iter().enumerate() {
         let row = row_of(c);
@@ -843,6 +977,7 @@ pub(crate) fn log(frames: f64) {
             since(CLASSES + c, row.merged),
             since(2 * CLASSES + c, unchanged),
         );
+        put_now[c] = mb(merged_now);
         if landed == 0 {
             continue;
         }
@@ -905,6 +1040,199 @@ pub(crate) fn log(frames: f64) {
         t(GONE),
         t(FULL)
     );
+    if extended() {
+        let extra: Vec<Extra> = (0..CLASSES).map(extra_of).collect();
+        tracing::info!(
+            "read census gate table (VICTORY_READ_CENSUS=2, the table of PAGES1 section 1.2; never read 90% or more, ours touched 10% or less, written first 20% or less, not armable 20% or less, reads within 1 frame 20% or less open a class for S1 and S2; ours touched up to 50% needs S3): {}",
+            gate_table(&rows, &extra, &put_now)
+        );
+    }
+}
+
+/// What the columns of the gate table need beyond a class's row (`VICTORY_READ_CENSUS=2`).
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Extra {
+    /// Bytes of the samples a thread of ours touched, whatever they ended in; of them those with no read.
+    ours_any: u64,
+    ours_never: u64,
+    /// Bytes the samples tried to stand for, and of pages that could not be armed.
+    tried: u64,
+    unarmable: u64,
+    /// Touches of our threads by role.
+    roles: [u64; ROLES],
+}
+
+fn extra_of(class: usize) -> Extra {
+    let mut extra = Extra {
+        ours_any: OURS_ANY[class].load(Ordering::Relaxed),
+        ours_never: OURS_NEVER[class].load(Ordering::Relaxed),
+        tried: TRIED[class].load(Ordering::Relaxed),
+        unarmable: UNARMABLE[class].load(Ordering::Relaxed),
+        roles: [0; ROLES],
+    };
+    for (r, n) in extra.roles.iter_mut().enumerate() {
+        *n = ROLE_TOUCHES[class * ROLES + r].load(Ordering::Relaxed);
+    }
+    extra
+}
+
+/// What the numbers of a class say about opening it to a lazy landing (PAGES1 section 1.2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Gate {
+    /// Open for S1 and S2.
+    Open,
+    /// Never read, but our own threads read the pages: S3 (the siblings take the bytes on the card) or nothing.
+    NeedsS3,
+    /// The title writes the pages the GPU wrote: a merge under its writes, not a read.
+    OwnLook,
+    /// Too much cannot be armed: the census is blind there.
+    Blind,
+    /// The title reads soon after the landing.
+    Hot,
+    /// Read too often, or our own threads read it too often.
+    Closed,
+    /// Between the gates.
+    Between,
+}
+
+impl Gate {
+    fn text(self) -> &'static str {
+        match self {
+            Gate::Open => "OPEN for S1/S2",
+            Gate::NeedsS3 => "needs S3 (ours touched 10-50%)",
+            Gate::OwnLook => "own look (written first above 20%)",
+            Gate::Blind => "BLIND (not armable above 40%)",
+            Gate::Hot => "hot (reads within 1 frame above 20%)",
+            Gate::Closed => "closed (read, or ours touched above 50%)",
+            Gate::Between => "between the gates, not open",
+        }
+    }
+}
+
+/// The numbers of a class as fractions.
+#[derive(Clone, Copy, Debug)]
+struct Numbers {
+    never_read: f64,
+    ours: f64,
+    wrote: f64,
+    not_armable: f64,
+    within1: f64,
+}
+
+fn classify(n: &Numbers) -> Gate {
+    if n.not_armable > 0.40 {
+        Gate::Blind
+    } else if n.never_read < 0.60 || n.ours > 0.50 {
+        Gate::Closed
+    } else if n.wrote > 0.20 {
+        Gate::OwnLook
+    } else if n.within1 > 0.20 {
+        Gate::Hot
+    } else if n.never_read >= 0.90 && n.not_armable <= 0.20 {
+        if n.ours <= 0.10 {
+            Gate::Open
+        } else {
+            Gate::NeedsS3
+        }
+    } else {
+        Gate::Between
+    }
+}
+
+/// The numbers of one class from its row and extras; None while no sample has ended.
+fn numbers_of(row: &Row, extra: &Extra) -> Option<Numbers> {
+    let ended_all: u64 = row.bytes.iter().sum();
+    if ended_all == 0 {
+        return None;
+    }
+    let s = shares(row);
+    let share = |n: u64, of: u64| if of == 0 { 0.0 } else { n as f64 / of as f64 };
+    Some(Numbers {
+        // (No sample that ended in a read, a write, a landing or the window: nothing to say about the title.)
+        never_read: s.as_ref().map_or(0.0, |s| s.never_read),
+        ours: share(extra.ours_any, ended_all),
+        wrote: s.as_ref().map_or(0.0, |s| s.wrote),
+        not_armable: share(extra.unarmable, extra.tried),
+        within1: share(row.age[..2].iter().sum::<u64>(), row.bytes[READ]),
+    })
+}
+
+/// The gate table of PAGES1 as text: per class its numbers and what they say, and the share of the bytes put
+/// that the classes that pass carry. `put_now`: MB a frame each class put since the last line.
+fn gate_table(rows: &[Row], extra: &[Extra], put_now: &[f64]) -> String {
+    let all: u64 = rows.iter().map(|r| r.merged).sum();
+    let share_of_put = |class: usize| {
+        if all == 0 {
+            0.0
+        } else {
+            rows[class].merged as f64 / all as f64
+        }
+    };
+    let mut text = String::new();
+    let (mut open, mut needs, mut open_names, mut needs_names) = (0.0, 0.0, Vec::new(), Vec::new());
+    for (c, name) in NAMES.iter().enumerate() {
+        let (row, ex) = (&rows[c], &extra[c]);
+        if row.merged == 0 {
+            continue;
+        }
+        let Some(n) = numbers_of(row, ex) else {
+            text += &format!(
+                "; {name}: carries {:.1} MB a frame ({:.0}% of the bytes put), no sample ended yet",
+                put_now[c],
+                share_of_put(c) * 100.0
+            );
+            continue;
+        };
+        let gate = classify(&n);
+        match gate {
+            Gate::Open => {
+                open += share_of_put(c);
+                open_names.push(*name);
+            }
+            Gate::NeedsS3 => {
+                needs += share_of_put(c);
+                needs_names.push(*name);
+            }
+            _ => {}
+        }
+        let ended_never = row.bytes[WROTE] + row.bytes[OVER] + row.bytes[WINDOW];
+        let of_never = if ended_never == 0 {
+            0.0
+        } else {
+            ex.ours_never as f64 / ended_never as f64
+        };
+        let who: Vec<String> = ROLE_NAMES
+            .iter()
+            .zip(ex.roles)
+            .filter(|&(_, n)| n > 0)
+            .map(|(r, n)| format!("{r} {n}"))
+            .collect();
+        text += &format!(
+            "; {name}: carries {:.1} MB a frame ({:.0}% of the bytes put), never read {:.0}%, ours touched {:.0}% of the samples ({:.0}% of the never read; touches by who: {}), written first {:.0}%, not armable {:.0}%, reads within 1 frame {:.0}% -> {}",
+            put_now[c],
+            share_of_put(c) * 100.0,
+            n.never_read * 100.0,
+            n.ours * 100.0,
+            of_never * 100.0,
+            if who.is_empty() {
+                "none".to_owned()
+            } else {
+                who.join(", ")
+            },
+            n.wrote * 100.0,
+            n.not_armable * 100.0,
+            n.within1 * 100.0,
+            gate.text()
+        );
+    }
+    text += &format!(
+        "; classes open for S1/S2 [{}] carry {:.0}% of the bytes put (S1 pays from about 35%); classes that need S3 [{}] carry {:.0}%",
+        open_names.join(", "),
+        open * 100.0,
+        needs_names.join(", "),
+        needs * 100.0
+    );
+    text
 }
 
 #[cfg(test)]
@@ -972,6 +1300,9 @@ mod tests {
             .chain(&TRIED)
             .chain(&UNARMABLE)
             .chain(&OURS_TOUCHES)
+            .chain(&OURS_ANY)
+            .chain(&OURS_NEVER)
+            .chain(&ROLE_TOUCHES)
             .chain(&SEEN)
         {
             counter.store(0, Ordering::SeqCst);
@@ -984,6 +1315,7 @@ mod tests {
         *drain = Some(Drain {
             next: head,
             kinds: HashMap::new(),
+            roles: HashMap::new(),
             logged: 99,
         });
     }
@@ -1308,5 +1640,164 @@ mod tests {
             frame: 0xDEAD_BEEF,
         };
         assert_eq!(Meta::unpack(m.pack()), m);
+    }
+
+    /// A page a thread of ours touched is "ours touched" whatever it ends in, and "ours touched with no read" when
+    /// the next landing ends it; one the title read after our touch is ours touched too, but not of the never read.
+    #[test]
+    fn a_page_our_threads_touched_is_counted_as_ours_touched_whatever_it_ends_in() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let at = memory(2);
+        let cfg = Config {
+            every: 1,
+            pages: 1,
+            window: 8,
+        };
+        landed_with(&cfg, 0, at, &[(0, PAGE)], PAGE as u64, 0);
+        landed_with(&cfg, 0, at + PAGE, &[(0, PAGE)], PAGE as u64, 0);
+        let ours_tid = std::thread::spawn(move || {
+            // SAFETY: inside the allocation; a plain read of the thread block.
+            unsafe {
+                (at as *const u8).read_volatile();
+                ((at + PAGE) as *const u8).read_volatile();
+                windows_sys::Win32::System::Threading::GetCurrentThreadId() as usize
+            }
+        })
+        .join()
+        .unwrap();
+        let classify = move |tid: usize| {
+            if tid == ours_tid {
+                Kind::Ours
+            } else {
+                Kind::Title
+            }
+        };
+        drain_with(&classify);
+        assert_eq!(guarded(at, 2).len(), 2, "both armed again");
+        assert_eq!(OURS_ANY[0].load(Ordering::SeqCst), 0, "not ended yet");
+        // The first page: the title reads it. The second: the next landing comes first.
+        std::thread::spawn(move || {
+            // SAFETY: inside the allocation.
+            unsafe { (at as *const u8).read_volatile() }
+        })
+        .join()
+        .unwrap();
+        drain_with(&classify);
+        before(at + PAGE, &[(0, PAGE)]);
+        assert_eq!(bytes_of(0, READ), PAGE as u64);
+        assert_eq!(bytes_of(0, OVER), PAGE as u64);
+        assert_eq!(OURS_ANY[0].load(Ordering::SeqCst), 2 * PAGE as u64);
+        assert_eq!(
+            OURS_NEVER[0].load(Ordering::SeqCst),
+            PAGE as u64,
+            "only the one nobody read"
+        );
+        reset();
+        release(at);
+    }
+
+    #[test]
+    fn our_threads_are_told_apart_by_their_names() {
+        let roles = |n: &str| ROLE_NAMES[role_from_name(n)];
+        assert_eq!(roles("victory-wide-3"), "pool");
+        assert_eq!(roles("victory-land-tail"), "landing");
+        assert_eq!(roles("victory-relay"), "relay");
+        assert_eq!(roles("victory-submit"), "lane");
+        assert_eq!(roles("victory-heap-sync"), "lists and heaps");
+        assert_eq!(roles("victory-list"), "lists and heaps");
+        assert_eq!(roles("dstorage worker"), "dstorage");
+        assert_eq!(roles("victory-tick"), "other");
+        assert_eq!(role_of(Kind::Gone, 1), ROLE_GONE);
+        assert_eq!(role_of(Kind::DirectStorage, 1), 5);
+    }
+
+    fn numbers(never_read: f64, ours: f64, wrote: f64, not_armable: f64, within1: f64) -> Numbers {
+        Numbers {
+            never_read,
+            ours,
+            wrote,
+            not_armable,
+            within1,
+        }
+    }
+
+    /// The thresholds of the table of PAGES1 section 1.2, one at a time.
+    #[test]
+    fn the_gate_table_opens_a_class_only_when_every_number_passes() {
+        assert_eq!(classify(&numbers(0.95, 0.05, 0.1, 0.1, 0.1)), Gate::Open);
+        assert_eq!(classify(&numbers(0.95, 0.30, 0.1, 0.1, 0.1)), Gate::NeedsS3);
+        assert_eq!(classify(&numbers(0.95, 0.60, 0.1, 0.1, 0.1)), Gate::Closed);
+        assert_eq!(classify(&numbers(0.55, 0.0, 0.0, 0.0, 0.0)), Gate::Closed);
+        assert_eq!(classify(&numbers(0.75, 0.0, 0.0, 0.0, 0.0)), Gate::Between);
+        assert_eq!(classify(&numbers(0.95, 0.0, 0.3, 0.0, 0.0)), Gate::OwnLook);
+        assert_eq!(classify(&numbers(0.95, 0.0, 0.0, 0.5, 0.0)), Gate::Blind);
+        assert_eq!(
+            classify(&numbers(0.95, 0.0, 0.0, 0.3, 0.0)),
+            Gate::Between,
+            "a census that cannot arm a fifth of the class does not open it"
+        );
+        assert_eq!(classify(&numbers(0.95, 0.0, 0.0, 0.0, 0.3)), Gate::Hot);
+    }
+
+    /// The numbers of a class from its row and extras, and the line that tells the classes that pass and the bytes they
+    /// carry.
+    #[test]
+    fn the_gate_table_says_which_classes_open_and_what_share_of_the_bytes_they_carry() {
+        let mut open = Row {
+            merged: 600,
+            ..Row::default()
+        };
+        open.bytes[READ] = 50;
+        open.bytes[OVER] = 900;
+        open.bytes[WINDOW] = 50;
+        open.age[3] = 50;
+        let mut hot = Row {
+            merged: 400,
+            ..Row::default()
+        };
+        hot.bytes[READ] = 300;
+        hot.bytes[OVER] = 700;
+        hot.age[0] = 300;
+        let mut rows = vec![Row::default(); CLASSES];
+        rows[0] = open;
+        rows[1] = hot;
+        let mut extra = vec![Extra::default(); CLASSES];
+        extra[0] = Extra {
+            ours_any: 40,
+            ours_never: 40,
+            tried: 1000,
+            unarmable: 100,
+            roles: [0, 0, 3, 0, 0, 0, 1, 0],
+        };
+        extra[1].tried = 1000;
+        let n = numbers_of(&rows[0], &extra[0]).unwrap();
+        assert!((n.never_read - 0.95).abs() < 1e-9);
+        assert!((n.ours - 0.04).abs() < 1e-9);
+        assert!((n.not_armable - 0.1).abs() < 1e-9);
+        assert_eq!(n.within1, 0.0);
+        assert_eq!(classify(&n), Gate::Open);
+        assert_eq!(
+            numbers_of(&Row::default(), &Extra::default()).map(|_| ()),
+            None
+        );
+        let mut put = [0.0; CLASSES];
+        put[0] = 6.0;
+        put[1] = 4.0;
+        let text = gate_table(&rows, &extra, &put);
+        assert!(
+            text.contains("card gpu-only: carries 6.0 MB a frame (60% of the bytes put)"),
+            "{text}"
+        );
+        assert!(text.contains("relay 3, other 1"), "{text}");
+        assert!(text.contains("OPEN for S1/S2"), "{text}");
+        assert!(
+            text.contains("hot (reads within 1 frame above 20%)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("classes open for S1/S2 [card gpu-only] carry 60%"),
+            "{text}"
+        );
     }
 }

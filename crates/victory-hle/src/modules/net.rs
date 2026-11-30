@@ -433,6 +433,57 @@ pub extern "system" fn WSAIoctl(
     result
 }
 
+// Sends. The kernel reads the title's buffers: what a lazy landing owes there is landed first
+// (`victory_gpu::kernel_will_read`), or the send would fail with `WSAEFAULT`.
+
+/// A `WSABUF`.
+#[repr(C)]
+struct WsaBuf {
+    len: u32,
+    buf: *const u8,
+}
+
+/// The start of a `WSAMSG` through its buffers.
+#[repr(C)]
+struct MessageBuffers {
+    name: *const u8,
+    name_len: i32,
+    buffers: *const WsaBuf,
+    count: u32,
+}
+
+/// The kernel is about to read the `count` buffers of `list`.
+fn will_read_buffers(list: *const WsaBuf, count: u32) {
+    if list.is_null() {
+        return;
+    }
+    for i in 0..count.min(1024) as usize {
+        // SAFETY: the title passes `count` buffers.
+        let b = unsafe { &*list.add(i) };
+        victory_gpu::kernel_will_read(b.buf as usize, b.len as usize);
+    }
+}
+
+pub extern "system" fn send(s: Socket, buf: *const u8, len: i32, flags: i32) -> i32 {
+    victory_gpu::kernel_will_read(buf as usize, len.max(0) as usize);
+    host!("ws2_32.dll", "send": extern "system" fn(Socket, *const u8, i32, i32) -> i32)(s, buf, len, flags)
+}
+
+pub extern "system" fn WSASend(
+    s: Socket,
+    buffers: *const c_void,
+    count: u32,
+    sent: *mut u32,
+    flags: u32,
+    overlapped: *mut c_void,
+    completion: *const c_void,
+) -> i32 {
+    will_read_buffers(buffers.cast(), count);
+    host!("ws2_32.dll", "WSASend": extern "system" fn(Socket, *const c_void, u32, *mut u32, u32, *mut c_void, *const c_void) -> i32)(
+        s, buffers, count, sent, flags, overlapped, completion,
+    )
+}
+
 // Datagram sends.
 
 /// Without an address it sends to the connected peer, which `connect` vetted;
@@ -448,6 +499,7 @@ pub extern "system" fn sendto(
     if !to.is_null() && !stream(s) && !reachable("network datagram blocked", to, to_len) {
         return SOCKET_ERROR;
     }
+    victory_gpu::kernel_will_read(buf as usize, len.max(0) as usize);
     host!("ws2_32.dll", "sendto": extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32)(
         s, buf, len, flags, to, to_len,
     )
@@ -467,6 +519,7 @@ pub extern "system" fn WSASendTo(
     if !to.is_null() && !stream(s) && !reachable("network datagram blocked", to, to_len) {
         return SOCKET_ERROR;
     }
+    will_read_buffers(buffers.cast(), count);
     host!("ws2_32.dll", "WSASendTo": extern "system" fn(Socket, *const c_void, u32, *mut u32, u32, *const u8, i32, *mut c_void, *const c_void) -> i32)(
         s, buffers, count, sent, flags, to, to_len, overlapped, completion,
     )
@@ -503,6 +556,10 @@ pub extern "system" fn WSASendMsg(
         && !reachable("network datagram blocked", m.name, m.len)
     {
         return SOCKET_ERROR;
+    }
+    // SAFETY: the title passes a `WSAMSG` or null.
+    if let Some(m) = unsafe { message.cast::<MessageBuffers>().as_ref() } {
+        will_read_buffers(m.buffers, m.count);
     }
     host!("ws2_32.dll", "WSASendMsg": extern "system" fn(Socket, *const c_void, u32, *mut u32, *mut c_void, *const c_void) -> i32)(
         s, message, flags, sent, overlapped, completion,
@@ -851,6 +908,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(WSAConnectByList),
             hle_export!(WSAJoinLeaf),
             hle_export!(WSAIoctl),
+            hle_export!(send),
+            hle_export!(WSASend),
             hle_export!(sendto),
             hle_export!(WSASendTo),
             hle_export!(WSASendMsg),
@@ -877,6 +936,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(WinHttpGetProxySettingsEx),
             ordinal("#2", bind as *const () as usize),
             ordinal("#4", connect as *const () as usize),
+            ordinal("#19", send as *const () as usize),
             ordinal("#20", sendto as *const () as usize),
             ordinal("#51", gethostbyaddr as *const () as usize),
             ordinal("#52", gethostbyname as *const () as usize),
@@ -902,6 +962,77 @@ mod tests {
     // TEST-NET-1 (192.0.2.0/24): never routed, and never tried here.
     const AWAY: [u8; 4] = [192, 0, 2, 1];
     const HOME: [u8; 4] = [127, 0, 0, 1];
+
+    /// The kernel's read of a send buffer a lazy landing holds fails (`WSAEFAULT`): the shims land first. Red with the
+    /// host's own call, green with ours, for `sendto`, `send` and `WSASend`.
+    #[test]
+    fn sends_of_a_trapped_buffer_land_first() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let socket = host!("ws2_32.dll", "socket": extern "system" fn(i32, i32, i32) -> Socket);
+        let close = host!("ws2_32.dll", "closesocket": extern "system" fn(Socket) -> i32);
+        // SAFETY: memory of ours, released below.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        }
+        .cast::<u8>();
+        assert!(!page.is_null());
+        // SAFETY: inside the allocation.
+        unsafe { std::ptr::write_bytes(page, 0x5c, 4096) };
+        let trap = || {
+            assert!(victory_gpu::gpupages_trap_for_test(page as usize));
+            assert!(victory_gpu::gpupages_trapped_for_test(page as usize));
+        };
+        let got = || {
+            let mut out = [0u8; 16];
+            let (n, _) = receiver.recv_from(&mut out).unwrap();
+            out[..n].to_vec()
+        };
+        let u = socket(2, 2, 17);
+        let to = v4(HOME, port);
+
+        trap();
+        let host_sendto = host!("ws2_32.dll", "sendto": extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32);
+        assert_eq!(host_sendto(u, page, 4, 0, to.as_ptr(), 16), SOCKET_ERROR, "red: the host's own send fails");
+        assert!(victory_gpu::gpupages_trapped_for_test(page as usize));
+        assert_eq!(sendto(u, page, 4, 0, to.as_ptr(), 16), 4);
+        assert!(!victory_gpu::gpupages_trapped_for_test(page as usize));
+        assert_eq!(got(), vec![0x5c; 4]);
+
+        assert_eq!(connect(u, to.as_ptr(), 16), 0);
+        trap();
+        assert_eq!(send(u, page, 3, 0), 3);
+        assert!(!victory_gpu::gpupages_trapped_for_test(page as usize));
+        assert_eq!(got(), vec![0x5c; 3]);
+
+        trap();
+        let buffers = [WsaBuf { len: 2, buf: page }];
+        let mut sent = 0u32;
+        assert_eq!(
+            WSASend(
+                u,
+                buffers.as_ptr().cast(),
+                1,
+                &mut sent,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null()
+            ),
+            0
+        );
+        assert_eq!(sent, 2);
+        assert!(!victory_gpu::gpupages_trapped_for_test(page as usize));
+        assert_eq!(got(), vec![0x5c; 2]);
+        close(u);
+        // SAFETY: ours.
+        unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
+    }
 
     #[test]
     fn blocked_name_lookups_clear_the_result() {

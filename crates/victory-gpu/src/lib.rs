@@ -216,6 +216,8 @@ mod drvcall;
 #[cfg(windows)]
 mod nullhost;
 #[cfg(windows)]
+mod pagetrap;
+#[cfg(windows)]
 mod readcensus;
 #[cfg(windows)]
 mod readprobe;
@@ -259,6 +261,22 @@ pub fn wait_addr_now() -> bool {
 pub fn frame_phase() -> u32 {
     copystat::phase()
 }
+/// For the tests of the runtime's hooks (`kernel_will_read`): traps the page at `at` hard, as a landing of
+/// `VICTORY_GPUPAGES=shadow` does, so that the kernel's read of it fails until the hook has let it go. Whether it
+/// was trapped (a private read-write page). Not for the game.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn gpupages_trap_for_test(at: usize) -> bool {
+    watch::install();
+    pagetrap::arm_for_test(at & !4095)
+}
+
+/// Whether the page at `at` is trapped (`gpupages_trap_for_test`) now.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn gpupages_trapped_for_test(at: usize) -> bool {
+    pagetrap::trapped(at)
+}
 #[cfg(windows)]
 pub mod addrset;
 #[cfg(windows)]
@@ -272,5 +290,5 @@ pub use watch::{
     Frozen, PrivateBacker, Remapping, freeze_others, set_private_backer, title_memory_asked, title_memory_parts, title_memory_private, title_memory_unprivate, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_reading_now_of,
     title_memory_land_first, title_memory_land_first_wanted, title_memory_reading_of, title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_striped,
     title_memory_splitting, title_memory_unmapping, title_memory_unpin_wait, title_memory_written,
-    writing as kernel_will_write,
+    will_read as kernel_will_read, writing as kernel_will_write,
 };

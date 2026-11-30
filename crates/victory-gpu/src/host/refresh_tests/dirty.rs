@@ -687,7 +687,57 @@ fn an_audited_flush_by_copy_number_leaves_nothing_out_and_a_lost_page_puts_the_l
         "the take was counted among the would-be misses"
     );
     assert!(
+        dirtylane::missed_ids().contains(&c.shadow.ledger().id()),
+        "the copy is named"
+    );
+    assert!(
         bytes(c.data, LEN) == bytes(region, LEN),
         "the audited flush took the page"
     );
+}
+
+/// LANE11: the shadow's check of a refresh reads the record AFTER the notes of that refresh's own asking are in the ledgers. A
+/// copy of a section view learns of a title write only when its refresh asks (`writes_with` -> `writes` notes the unpublished
+/// block and puts the guard back), so the notes are queued when the walk begins; the driven modes drain them in
+/// `pagedrive::written`, the old walk (mode 0) does not, and the record, whose ledger a driven refresh had emptied, said `Skip`
+/// for a page the walk took at once (the two would-be misses of the mixed-mode `at_once` tests, and of the game under
+/// `VICTORY_PAGE_REFRESH=0` or an A/B of it). In every mode the copy must hold the write and the shadow must name no miss.
+#[test]
+fn the_shadow_reads_the_record_after_the_notes_of_the_refreshs_own_asking_in_every_page_mode() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    const LEN: usize = 8 * PAGE;
+    for mode in [0u8, 1, 2] {
+        let region = title(LEN, true);
+        let data = memory(LEN);
+        let shadow = Shadow::unbacked(region as u64, data, LEN as u64, false);
+        let slot = shadow.dirty_slot();
+        // Driven: the ledger is settled and the record says nothing is to be taken.
+        crate::pagedrive::force_mode(Some(2));
+        let mut quiet = false;
+        for _ in 0..8 {
+            shadow.update(region, LEN);
+            crate::pagedrive::drain();
+            if dirtylane::decide_covered(slot, region, region + LEN) == Why::Skip {
+                quiet = true;
+                break;
+            }
+        }
+        assert!(quiet, "the record never said nothing is to be taken");
+        // The title writes a dword of the view: only the guard knows, until the refresh asks.
+        // SAFETY: a dword of the test's own view.
+        unsafe {
+            ((region + 3 * PAGE + 8) as *mut u32).write_volatile(0x1111_0000 + u32::from(mode))
+        };
+        crate::pagedrive::force_mode(Some(mode));
+        shadow.update(region, LEN);
+        crate::pagedrive::force_mode(None);
+        assert!(
+            bytes(data as usize, LEN) == bytes(region, LEN),
+            "mode {mode}: the refresh left the copy without the title's write"
+        );
+        assert!(
+            !dirtylane::missed_ids().contains(&shadow.ledger().id()),
+            "mode {mode}: the shadow read the record before the notes of the refresh's own asking were in the ledger"
+        );
+    }
 }

@@ -1242,7 +1242,7 @@ mod tests {
         assert!(admit(256, false, || panic!("not asked while off")));
         assert!(admit(1, true, || panic!("not asked while off")));
         assert_eq!(take_deferred(), 0);
-        assert!(!engaged());
+        assert!(!super::engaged());
         assert!(released());
     }
 

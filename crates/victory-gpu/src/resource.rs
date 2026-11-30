@@ -3015,7 +3015,28 @@ fn remake_for_compaction(at: usize, r: &Resource, victims: &std::collections::BT
     let hit = made.as_ref().is_some_and(|(host, _)| {
         host.tiled.is_none() && host.filled && victims.contains(&(host.texture.as_raw() as usize))
     });
-    if !hit || crate::texture::host_wrote(at) || alias_of(at as This).is_some() {
+    if !hit {
+        // (A texture in a block being emptied that the title does not fill is one that stays: a render target or the
+        // like cut from the block. `VICTORY_TRIM_PIN`: its block is let be.)
+        if crate::host::trim::pin()
+            && let Some((host, _)) = made.as_ref()
+            && host.tiled.is_none()
+            && !host.filled
+            && victims.contains(&(host.texture.as_raw() as usize))
+        {
+            crate::pool::pin_owner(host.texture.as_raw() as usize, 2);
+        }
+        return None;
+    }
+    let raw = made.as_ref().map(|(host, _)| host.texture.as_raw() as usize)?;
+    let wrote = crate::texture::host_wrote(at);
+    let aliased = alias_of(at as This).is_some();
+    if wrote || aliased {
+        // The host copied into it or it shares memory with another: the title's memory is not all of what it is, so
+        // it cannot be made again from there, however often the block is tried.
+        if crate::host::trim::pin() {
+            crate::pool::pin_owner(raw, usize::from(!wrote));
+        }
         return None;
     }
     // Under the lock, as in `want_level` and `let_go_idle`.

@@ -293,6 +293,9 @@ struct Pool<B> {
     /// The pieces that stand for a texture of ours, by the texture's address:
     /// the block it lies in and its bytes ([`texture`]).
     owners: BTreeMap<usize, (usize, u64)>,
+    /// The owners that cannot be made again and so keep the block they lie in from ever being emptied
+    /// (`VICTORY_TRIM_PIN`, [`Pool::pin`]); none with the switch off.
+    pinned: BTreeSet<usize>,
 }
 
 impl<B: Clone> Pool<B> {
@@ -307,7 +310,19 @@ impl<B: Clone> Pool<B> {
             best: false,
             grown_at: 0,
             owners: BTreeMap::new(),
+            pinned: BTreeSet::new(),
         }
+    }
+
+    /// The texture at `raw` cannot be made again: the block it lies in is not chosen to be emptied, and one being emptied
+    /// is given up at once, for a while. `true` if it was not pinned before.
+    fn pin(&mut self, raw: usize) -> bool {
+        self.owners.contains_key(&raw) && self.pinned.insert(raw)
+    }
+
+    /// The blocks that hold a pinned owner ([`Pool::pin`]).
+    fn pinned_blocks(&self) -> BTreeSet<usize> {
+        self.pinned.iter().filter_map(|raw| self.owners.get(raw)).map(|&(block, _)| block).collect()
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -541,8 +556,12 @@ impl<B: Clone> Pool<B> {
     /// [`DRAIN_MS`] and still holds pieces is left alone for [`COOL_MS`]
     /// (some texture there cannot be moved).
     fn plan_drain(&mut self, now: u64, slack: u64, most: usize) -> usize {
-        for b in self.blocks.iter_mut().flatten() {
-            if b.draining != 0 && now.saturating_sub(b.draining) >= DRAIN_MS && !b.free.whole(BLOCK) {
+        // (A block that holds a texture that cannot be made again never empties: no waiting out the minute for it.)
+        let stuck = self.pinned_blocks();
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            let Some(b) = b else { continue };
+            let timed_out = now.saturating_sub(b.draining) >= DRAIN_MS;
+            if b.draining != 0 && (timed_out || stuck.contains(&i)) && !b.free.whole(BLOCK) {
                 b.draining = 0;
                 b.cool = now + COOL_MS;
                 COMPACTED[3].fetch_add(1, Ordering::Relaxed);
@@ -562,7 +581,8 @@ impl<B: Clone> Pool<B> {
             .enumerate()
             .filter_map(|(i, b)| {
                 let b = b.as_ref()?;
-                (b.draining == 0 && b.cool <= now && !b.free.whole(BLOCK)).then_some((BLOCK - b.free.free(), i))
+                (b.draining == 0 && b.cool <= now && !b.free.whole(BLOCK) && !stuck.contains(&i))
+                    .then_some((BLOCK - b.free.free(), i))
             })
             .collect();
         candidates.sort_unstable();
@@ -741,6 +761,24 @@ pub(crate) fn compact_step(now: u64) -> Option<BTreeSet<usize>> {
     pool.plan_drain(now, slack(), DRAIN_AT_ONCE);
     let victims = pool.victims();
     (!victims.is_empty()).then_some(victims)
+}
+
+/// The textures the compaction found it cannot make again, by why ([`pin_owner`]): written into by the host, aliased,
+/// not filled by the title; and how many the pool pins now.
+pub(crate) static PINNED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The texture at `raw` cannot be made again and why (`why`: an index of [`PINNED`]): its block is let be
+/// (`VICTORY_TRIM_PIN`). Said once for each texture.
+pub(crate) fn pin_owner(raw: usize, why: usize) {
+    if lock(&TEXTURES).pin(raw) {
+        PINNED[why.min(2)].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The textures pinned now and the blocks they hold (the census line).
+pub(crate) fn pinned_report() -> (usize, usize) {
+    let pool = lock(&TEXTURES);
+    (pool.pinned.len(), pool.pinned_blocks().len())
 }
 
 /// The blocks of textures by how full they are (the census line).
@@ -1296,6 +1334,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             let mut pool = lock(&TEXTURES);
             pool.owners.remove(&gone.raw);
+            pool.pinned.remove(&gone.raw);
             pool.give(gone.piece, now());
         }
         left
@@ -2214,6 +2253,45 @@ mod tests {
         let mut small = pool_with(&[2 * MB, 3 * MB]);
         assert_eq!(small.plan_drain(T0, DRAIN_SLACK, DRAIN_STAGING_AT_ONCE), 0);
         assert!(small.draining_blocks().is_empty());
+    }
+
+    #[test]
+    fn a_block_with_a_texture_that_cannot_move_is_not_chosen_and_one_being_emptied_is_given_up_at_once() {
+        let live = [8 * MB; 4];
+        let mut pool = pool_with(&live);
+        for (i, &bytes) in live.iter().enumerate() {
+            pool.owners.insert(0x1000 + i, (i, bytes));
+        }
+        assert_eq!(pool.plan_drain(T0, 0, 1), 1);
+        assert_eq!(pool.draining_blocks(), BTreeSet::from([0]));
+        // The texture in it is found not to move (the host wrote into it): said once, and only for an owner.
+        assert!(pool.pin(0x1000));
+        assert!(!pool.pin(0x1000), "said once");
+        assert!(!pool.pin(0x9999), "not a texture of the pool");
+        assert_eq!(pool.pinned_blocks(), BTreeSet::from([0]));
+        // The next look gives the block up at once (not after the minute) and chooses another one.
+        let before = COMPACTED[3].load(Ordering::Relaxed);
+        assert_eq!(pool.plan_drain(T0 + 1, 0, 1), 1);
+        assert_eq!(pool.draining_blocks(), BTreeSet::from([1]));
+        assert!(COMPACTED[3].load(Ordering::Relaxed) > before);
+        assert!(pool.blocks[0].as_ref().unwrap().cool >= T0 + 1 + COOL_MS);
+        // Long after, with the cool-off over, it is still not chosen while its texture lives: the others go first.
+        let later = T0 + 1 + COOL_MS + 1;
+        pool.plan_drain(later, 0, 4);
+        assert!(!pool.draining_blocks().is_empty());
+        assert!(!pool.draining_blocks().contains(&0), "{:?}", pool.draining_blocks());
+        // The texture goes (as its release does: the owner and the pin are let go): the block can be chosen again.
+        pool.owners.remove(&0x1000);
+        pool.pinned.remove(&0x1000);
+        assert!(pool.pinned_blocks().is_empty());
+        // Without a pin (the switch off) nothing here changes what the pool did.
+        let mut plain = pool_with(&live);
+        for (i, &bytes) in live.iter().enumerate() {
+            plain.owners.insert(0x1000 + i, (i, bytes));
+        }
+        assert_eq!(plain.plan_drain(T0, 0, 1), 1);
+        assert_eq!(plain.plan_drain(T0 + 1, 0, 1), 1);
+        assert_eq!(plain.draining_blocks(), BTreeSet::from([0]), "the same block until it times out");
     }
 
     #[test]

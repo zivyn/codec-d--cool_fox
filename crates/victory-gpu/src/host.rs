@@ -1496,6 +1496,13 @@ fn batches_per_buffer() -> u32 {
 struct BatchArgs {
     places: Vec<(ID3D12Resource, u64)>,
     used: u32,
+    /// `VICTORY_TRIM_PLACES`: the buffers of the list's own that its batches are packed in, one after the other
+    /// (`trim`), the cursor of the recording, whether the recording is packed, and how many jobs the batch last
+    /// opened has put in its table so far.
+    dense: Vec<ID3D12Resource>,
+    cursor: trim::Cursor,
+    packed: bool,
+    jobs: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// A host command list and its allocator, always used together.
@@ -4204,6 +4211,7 @@ mod plan;
 pub(crate) mod relax;
 mod scratch;
 pub(crate) mod shared_args;
+pub(crate) mod trim;
 mod send;
 pub(crate) mod direct;
 mod stage;
@@ -5726,7 +5734,7 @@ impl HostList {
         // The words are zeroed in the list before its first clamp and copied out when it closes, and the
         // list gives the buffer back in the common state: lists of a group take turns on one set of words
         // (`VICTORY_SCRATCH_SHARE`, `host::shared_args`).
-        if shared_args::on() {
+        if trim::budget_shared() {
             return shared_args::buffer(shared_args::Kind::Budget, self.compute, self.share_group());
         }
         let buffer = host()?.uav_buffer(256)?;
@@ -5827,9 +5835,45 @@ impl HostList {
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
+        self.batch_place_in(None)
+    }
+
+    /// [`HostList::batch_place`], with the way of the recording named (`Some(true)`: packed, `VICTORY_TRIM_PLACES`; a
+    /// recording that has begun keeps the way it began in).
+    pub(crate) fn batch_place_in(&self, packed: Option<bool>) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::{JOBS, SLOT};
         let slot = u64::from(JOBS * SLOT);
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+        if args.used == 0 && !args.cursor.begun() {
+            // A recording begins: the way it goes is read now (live under `VICTORY_AB`), and the buffers of the other way
+            // go (the recording before it has run: a list is reset only after its submissions did).
+            let packed = packed.unwrap_or_else(|| trim::places() && !shared_args::on());
+            args.packed = packed;
+            if packed {
+                args.places = Vec::new();
+            } else {
+                args.dense = Vec::new();
+            }
+        }
+        if args.packed {
+            let closed = args.jobs.swap(0, Ordering::Relaxed);
+            let (index, at) = args.cursor.next(closed);
+            trim::STATS[2].fetch_add(1, Ordering::Relaxed);
+            trim::STATS[3].fetch_add(u64::from(closed), Ordering::Relaxed);
+            if index == args.dense.len() {
+                let made = host()?.uav_buffer(trim::BUFFER_BYTES)?;
+                name(&made, || format!("indirect batches, packed {:#x}", trim::BUFFER_BYTES));
+                trim::STATS[0].fetch_add(1, Ordering::Relaxed);
+                trim::STATS[1].fetch_add(trim::BUFFER_BYTES, Ordering::Relaxed);
+                args.dense.push(made);
+            }
+            args.used += 1;
+            let buffer = args.dense[index].clone();
+            // (A buffer's first batch of a recording finds it as the recording before left it, common; the later ones
+            // as the batch before them left it.)
+            let state = if at == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+            return Some((buffer, at as u32, state));
+        }
         let k = args.used as usize;
         if k == args.places.len() {
             // Shared with the lists of the group while the group's buffer has places left
@@ -5861,6 +5905,13 @@ impl HostList {
         Some((buffer, at as u32, state))
     }
 
+    /// Where the jobs of the batch just opened are counted, if the recording is packed (`VICTORY_TRIM_PLACES`): the next
+    /// batch of the recording begins after them.
+    pub(crate) fn batch_counter(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU32>> {
+        let args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+        args.packed.then(|| args.jobs.clone())
+    }
+
     /// The group of lists this one shares scratch with (`VICTORY_SCRATCH_SHARE`).
     fn share_group(&self) -> usize {
         shared_args::group_of(self.list.as_raw() as usize)
@@ -5873,6 +5924,19 @@ impl HostList {
         let used = std::mem::take(&mut args.used) as usize;
         let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
         let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        if args.packed {
+            // Packed: the buffers the cursor went through, each used from its start.
+            args.jobs.store(0, Ordering::Relaxed);
+            let through = args.cursor.finish().min(args.dense.len());
+            for buffer in &args.dense[..through] {
+                barriers.push(transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON));
+            }
+            if !barriers.is_empty() {
+                // SAFETY: an open list and live buffers this recording left in `INDIRECT_ARGUMENT`.
+                unsafe { self.list.ResourceBarrier(&barriers) };
+            }
+            return;
+        }
         for (buffer, _) in &args.places[..used.min(args.places.len())] {
             let raw = buffer.as_raw();
             if !seen.contains(&raw) {

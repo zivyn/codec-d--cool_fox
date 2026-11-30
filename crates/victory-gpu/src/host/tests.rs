@@ -303,3 +303,63 @@ fn a_lists_batches_take_places_in_order_and_come_back_after_a_recording() {
     assert_eq!((buffer.as_raw(), at), taken[0]);
     assert_eq!(state, D3D12_RESOURCE_STATE_COMMON);
 }
+
+/// `VICTORY_TRIM_PLACES`: the batches of a recording are packed in the list's own buffers, each after the jobs of the one
+/// before it; the first batch of a buffer finds it common and the later ones as the batch before left it; a batch that
+/// might not fit goes to the next buffer; and after the recording the same places come again from the first.
+#[test]
+fn packed_batches_follow_their_jobs_and_come_back_after_a_recording() {
+    use crate::indirect::batch::{JOBS, SLOT};
+    use std::sync::atomic::Ordering;
+    let Some(host) = host() else {
+        return;
+    };
+    let Ok(list) = host.new_list() else {
+        return;
+    };
+    let slot = u64::from(SLOT);
+    let Some((first, at, state)) = list.batch_place_in(Some(true)) else {
+        return;
+    };
+    assert_eq!((at, state), (0, D3D12_RESOURCE_STATE_COMMON));
+    // SAFETY: a live buffer.
+    assert_eq!(unsafe { first.GetDesc() }.Width, super::trim::BUFFER_BYTES);
+    let jobs = list.batch_counter().expect("a packed recording counts its jobs");
+    jobs.store(3, Ordering::Relaxed);
+    let (buffer, at, state) = list.batch_place_in(None).unwrap();
+    assert_eq!(buffer.as_raw(), first.as_raw(), "the second batch lies in the same buffer, after the three jobs");
+    assert_eq!(u64::from(at), 3 * slot);
+    assert_eq!(state, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    // Full batches fill the buffer: three of them after the first two end it, and the next is in a buffer of its own,
+    // common.
+    let mut seen = vec![(buffer.as_raw(), at)];
+    let mut next = (buffer.as_raw(), at);
+    for _ in 0..8 {
+        jobs.store(JOBS, Ordering::Relaxed);
+        let (b, at, state) = list.batch_place_in(None).unwrap();
+        assert!(u64::from(at) + u64::from(JOBS) * slot <= super::trim::BUFFER_BYTES, "room for every job a batch can hold");
+        assert!(!seen.contains(&(b.as_raw(), at)), "a place of its own");
+        let fresh = b.as_raw() != next.0;
+        assert_eq!(
+            state,
+            if fresh { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT },
+            "a buffer's first batch finds it common"
+        );
+        assert_eq!(fresh, at == 0);
+        seen.push((b.as_raw(), at));
+        next = (b.as_raw(), at);
+    }
+    assert!(seen.iter().any(|s| s.0 != first.as_raw()), "the buffer filled and the next one was made");
+    // The recording closes (the buffers go back to common) and the next one begins at the first buffer's start.
+    list.close();
+    list.reset();
+    let (buffer, at, state) = list.batch_place_in(Some(true)).unwrap();
+    assert_eq!((buffer.as_raw(), at, state), (first.as_raw(), 0, D3D12_RESOURCE_STATE_COMMON));
+    assert!(list.batch_counter().is_some());
+    // A recording the other way lets the packed buffers go, and a list that is not packing has no counter.
+    list.close();
+    list.reset();
+    let (_, at, _) = list.batch_place_in(Some(false)).unwrap();
+    assert_eq!(at, 0);
+    assert!(list.batch_counter().is_none());
+}

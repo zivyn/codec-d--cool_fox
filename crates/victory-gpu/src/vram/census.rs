@@ -331,6 +331,27 @@ pub(crate) fn log(used: u64) {
         biggest.join("; "),
         rest / MB,
     );
+    // VRAM3B: what `VICTORY_VRAM_TRIM` did (always on: the counters are the cuts' own).
+    {
+        let t = crate::host::trim::STATS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let (pinned, pinned_blocks) = crate::pool::pinned_report();
+        let why = crate::pool::PINNED.each_ref().map(|c| c.load(Ordering::Relaxed));
+        tracing::info!(
+            "vram census, trim (VICTORY_VRAM_TRIM; places packed {}, pin {}, budget words shared {}): {} packed buffers of lists made ({} MB), {} batches put in them, the batches before them held {} jobs in all;              {} textures in blocks cannot be made again and keep {} blocks from being emptied (host wrote into {}, aliased {}, not filled by the title {})",
+            u8::from(crate::host::trim::places()),
+            u8::from(crate::host::trim::pin()),
+            u8::from(crate::host::trim::budget_shared()),
+            t[0],
+            t[1] / MB,
+            t[2],
+            t[3],
+            pinned,
+            pinned_blocks,
+            why[0],
+            why[1],
+            why[2],
+        );
+    }
     // The textures that show a lower mip than the title holds because the card had no room, now (the counters of
     // the tiles line only grow): the quality price of a line of the texture room that is too low (VRAM3). VRAM4:
     // the textures that show only the packed tail and the tiles they hold (the MB held at tail-only), the share of

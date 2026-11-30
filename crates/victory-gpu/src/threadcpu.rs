@@ -13,6 +13,7 @@ use std::sync::Mutex;
 
 pub(crate) mod census;
 pub(crate) mod kern;
+pub(crate) mod rank;
 pub(crate) mod switches;
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};

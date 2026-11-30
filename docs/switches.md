@@ -246,6 +246,7 @@ switch is read.
 | `VICTORY_LEAN_CARD` | on (=0 turns off) | yes | Finds copies whose CPU side changed through a queue instead of looking at all of them. |
 | `VICTORY_LEAN_STEPS` | on (=0 turns off) | yes | Holds each buffer once for all steps of a table instead of once per step. |
 | `VICTORY_LEVELS_RETRY` | on (=0 turns off) | yes | Lets a level-capped texture retry upload when room appears; =0 brings the old rule back. |
+| `VICTORY_LIST_ACTIVE` | off | yes | How many of the list-translating threads take work at once (the rest sleep as spares and take a recording only when more are in flight than that many hold); 0 or unset is all of them (perf/cpu3b). |
 | `VICTORY_LIST_NICE` | off | yes | Runs list-translating threads this many priority levels below the guest's; 0 is normal. |
 | `VICTORY_LIST_TRIM` | off | yes | PRELUDE1: the pool of host lists that ran lets go of the lists nobody took for `VICTORY_POOL_TRIM_S` seconds, oldest first, down to 32 (perf/prelude1). |
 | `VICTORY_LIST_VIEWS` | on (=0 turns off) | no | Makes a view its tables hold once per list instead of once per table. |
@@ -750,6 +751,7 @@ translation of shaders.
 | `VICTORY_LIGHT_REFRESH` | on (=0 turns off) | flag |  |  |  | Skips refreshing view memory that nothing has written since. |
 | `VICTORY_LINES_ASIDE` | on (=0 turns off) | flag |  |  |  | Writes the copy statistics lines on a worker thread; =0 writes them on the present thread. |
 | `VICTORY_LIST_LIFETIMES` | off | number |  |  |  | A descriptor slot holds no COM reference, lock or retire of its own: it is one word (the address of what it shows), the process holds one reference for each resource shown anywhere and lets it go to the retire queue when a sweep (every `VICTORY_LIFETIMES_MS`, 250) finds no slot showing it. `=1` on, `=2` also validates (a let-go resource waits for its fence in a limbo and a slot found pointing at it is logged as an error; always on in debug builds). Read once, when a heap is made (process pairs, not the A/B); see `descriptor/lifetimes.rs`. |
+| `VICTORY_LIST_ACTIVE` | off | number |  | live |  | How many of the list-translating threads take work at once; the others are spares woken only for a burst (perf/cpu3b). |
 | `VICTORY_LIST_NICE` | off | number |  | live |  | Runs list-translating threads this many priority levels below the guest's; 0 is normal. |
 | `VICTORY_LIST_TRIM` | off | flag |  | live |  | PRELUDE1: the pool of host lists that ran lets go of the lists nobody took for `VICTORY_POOL_TRIM_S` seconds, oldest first, down to 32 (perf/prelude1). |
 | `VICTORY_LIST_POOL` | on (=0 turns off) | flag |  |  |  | Reuses command lists from a pool instead of making and dropping each. |

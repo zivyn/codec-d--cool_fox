@@ -222,7 +222,8 @@ impl Shader {
 impl Shader {
     /// What the shader's code stores to buffers, by descriptor and byte (`crate::host::precise`); `None` if the code
     /// could not be gone through (then every view it stores through counts whole). Made on first use, outside the
-    /// translation: never on the recording threads' path unless a precise-writes switch is on.
+    /// translation: it waits for the analysis, so only a background job (and a test) asks it, never a recording thread
+    /// ([`Shader::footprint_ready`]).
     pub(crate) fn footprint(&self) -> Option<&Arc<victory_shader::footprint::Footprint>> {
         self.footprint
             .get_or_init(|| {
@@ -267,18 +268,20 @@ impl Shader {
     /// the indirect light, and its code is known to read and write buffers only, through the descriptor tables of the
     /// title. A texture a dispatch of a run needs in another state than the one before it would be moved before the
     /// dispatches in front of it, which are made when the run ends.
-    pub(crate) fn joins_runs(&self) -> bool {
+    pub(crate) fn joins_runs(self: &Arc<Self>) -> bool {
+        if let Some(&joins) = self.joins.get() {
+            return joins;
+        }
+        if !self.joins_by_shape() {
+            return *self.joins.get_or_init(|| false);
+        }
+        // The rest needs the analysis of the code, which is not waited for (a recording thread asks): until it is made
+        // the answer is "no" and is not kept, so the dispatches stay alone, as they did before it.
+        let Some(f) = self.footprint_ready() else {
+            return self.footprint.get().is_some() && *self.joins.get_or_init(|| false);
+        };
         *self.joins.get_or_init(|| {
             use victory_shader::footprint::Target;
-            let Some(t) = self.translated() else { return false };
-            let h = &t.host;
-            if h.root_cbvs != [victory_shader::emit::SLOT_FUSE] || !h.root_srvs.is_empty() || !h.root_uavs.is_empty() {
-                return false;
-            }
-            if self.ambient.is_some() || t.threads.is_none() || !h.root_indexed_views.is_empty() {
-                return false;
-            }
-            let Some(f) = self.footprint() else { return false };
             !f.images_unknown
                 && f.image_reads.is_empty()
                 && f.image_writes.is_empty()
@@ -286,6 +289,17 @@ impl Shader {
                 && !f.by_address_loads
                 && f.stores.iter().chain(&f.loads).all(|s| matches!(s.target, Target::Table { .. }))
         })
+    }
+
+    /// What [`Shader::joins_runs`] can tell without the analysis of the code: it is translated for runs, reads no root
+    /// view of the title and has no part in the stand-in for the indirect light.
+    fn joins_by_shape(&self) -> bool {
+        let Some(t) = self.translated() else { return false };
+        let h = &t.host;
+        if h.root_cbvs != [victory_shader::emit::SLOT_FUSE] || !h.root_srvs.is_empty() || !h.root_uavs.is_empty() {
+            return false;
+        }
+        self.ambient.is_none() && t.threads.is_some() && h.root_indexed_views.is_empty()
     }
 }
 
@@ -1378,6 +1392,29 @@ mod tests {
         // Made (nothing in it): the ask now answers from the cell, with what the analysis made.
         assert!(shader.footprint_ready().is_none());
         assert!(shader.footprint().is_none());
+    }
+
+    /// The recording threads' paths (`State::access`, the joining of runs) never make the analysis themselves: a few
+    /// programs take more than ten seconds, and the title's frame waited for its list that long (a 13 s frame in the
+    /// first pass, with a list thread inside the analysis and two more waiting on it).
+    #[cfg(windows)]
+    #[test]
+    fn the_recording_paths_do_not_wait_for_the_analysis_of_a_program() {
+        let access = include_str!("draw/access.rs");
+        let fuse = include_str!("draw/fuse.rs");
+        for (name, text) in [("draw/access.rs", access), ("draw/fuse.rs", fuse)] {
+            let code: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+            let code = code.join(" ");
+            assert!(!code.contains(".footprint()"), "{name} asks for the analysis and waits for it");
+        }
+        assert!(access.contains("footprint_ready()"));
+        // A program that does not even translate says "no" at once, keeps the answer, and asks for no analysis.
+        let shader = shader("compute", b"not a container, the analysis finds nothing in it");
+        assert!(!shader.joins_runs());
+        assert_eq!(shader.joins.get(), Some(&false));
+        assert!(!shader.joins_runs());
+        assert!(!shader.footprint_asked.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(shader.footprint.get().is_none());
     }
 
     #[test]

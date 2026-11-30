@@ -2735,6 +2735,9 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// The call slots of the constant buffer ring the list's delta tables lie in (`VICTORY_BINDLESS_CBV`): leased until the
+    /// list is reset, as its scratch memory is (a list run again without a reset reads and fills its own slots again).
+    ring: Vec<crate::descriptor::ring::Lease>,
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
@@ -5710,6 +5713,18 @@ impl HostList {
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
+    }
+
+    /// A call slot of the constant buffer ring the list's delta table lies in: the list holds it until it is reset
+    /// (`VICTORY_BINDLESS_CBV`).
+    pub(crate) fn hold_ring(&self, lease: crate::descriptor::ring::Lease) {
+        self.deferred().ring.push(lease);
+    }
+
+    /// Whether the list has copies the title placed with the card (a constant buffer's bytes may be on the card, not in title
+    /// memory): the ring's fills read title memory and leave such a list to the delta tables made as before.
+    pub(crate) fn has_placed_copies(&self) -> bool {
+        self.has_placed.load(Ordering::Relaxed)
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is

@@ -1871,22 +1871,33 @@ pub(crate) fn look_at_holes() {
         if block >= until {
             until = uncommitted_end(block);
         }
-        if block >= until {
-            // (Or unmapped memory was mapped since the part was taken: told
-            // already, and forgotten.)
-            let g = guards_for(block, block + 1, false);
-            if g.held.remove(block) {
-                unpublish(block);
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| {
-                    tracing::warn!(
-                        address = format_args!("{:#x}", block * BLOCK),
-                        "a placeholder of the title's was filled with nobody telling (VICTORY_KNOWN_HOLES=0 asks every time)"
-                    );
-                });
-            }
+        if block >= until && forget_filled(block) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    address = format_args!("{:#x}", block * BLOCK),
+                    "a placeholder of the title's was filled with nobody telling (VICTORY_KNOWN_HOLES=0 asks every time)"
+                );
+            });
         }
     }
+}
+
+/// [`look_at_holes`] found `block`, a known hole, mapped or committed: forgets it as one, if it still is one under
+/// the lock (it was looked at without it). Whether it did.
+///
+/// The look was made before the lock and the part of the holes was taken before that: the runtime may have mapped the
+/// block, told of it (which forgets it), and unmapped it again, and an asking may have noted the hole anew, all
+/// meanwhile. Forgetting that one would leave the block absent and no longer known as a hole, with nothing to note it
+/// as one again until the runtime maps it next: it would be asked about at every asking, never answered by its bit.
+fn forget_filled(block: usize) -> bool {
+    let g = guards_for(block, block + 1, false);
+    if !g.held.contains(block) || uncommitted_end(block) > block {
+        return false;
+    }
+    g.held.remove(block);
+    unpublish(block);
+    true
 }
 
 /// Whether a block of `[start, end)` is view memory read-only by our hand:
@@ -7515,6 +7526,65 @@ mod many_askers_tests {
         super::title_memory_unmapping(at, BLOCKS * PAGE);
     }
 
+    /// The frame's look at the holes decides that a hole was filled before it has the lock: when it has it the hole
+    /// may be a hole again (mapped, told, unmapped and asked about anew meanwhile), and is then left as it is, known
+    /// whole. One that is filled is forgotten, as the runtime's telling would.
+    #[test]
+    fn a_hole_taken_for_filled_is_looked_at_again_under_the_lock() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const BLOCKS: usize = 4;
+        // SAFETY (all): a placeholder and a section of our own, which stay.
+        let (at, section) = unsafe {
+            let _map = super::title_memory_remapping();
+            let at = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
+            (at, section)
+        };
+        let end = at + BLOCKS * PAGE;
+        let block = at / PAGE + 1;
+        writes(at, end, true).expect("a view");
+        assert!(super::published(at, end), "the holes are known whole");
+        // Taken for filled by a look that was made before the lock: it is a hole.
+        assert!(!super::forget_filled(block));
+        assert!(!super::forget_filled(block + 1), "no matter which of them");
+        assert!(super::published(at, end), "as it was");
+        assert!(super::guards_for(block, block + 1, false).held.contains(block));
+        // Mapped, and nobody told yet: the look that finds it so forgets it as a hole.
+        // SAFETY: the placeholder's block, split off and given a view of the section.
+        unsafe {
+            let to = at + PAGE;
+            VirtualFree(to as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            let view = MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                to as *const _,
+                PAGE as u64,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(view.Value as usize, to);
+        }
+        // (Another test's look at the holes may have been first.)
+        super::forget_filled(block);
+        assert!(!super::guards_for(block, block + 1, false).held.contains(block));
+        assert!(!super::published(at, end), "asked about again");
+        super::title_memory_remapped(at + PAGE, PAGE);
+        assert!(!super::guards_for(block, block + 1, false).absent.contains(block), "told");
+        super::title_memory_unmapping(at, BLOCKS * PAGE);
+    }
+
     /// Pages mapped into a placeholder, written and unmapped again, each by a
     /// thread of its own as the runtime does it, while others ask about all
     /// of it: what was written, and that a page came or went, is told to
@@ -7598,6 +7668,14 @@ mod many_askers_tests {
                     }
                 });
             }
+            // (The frame looks at a part of the known holes each time, whoever maps and asks: `look_at_holes`.)
+            let looking = &stop;
+            s.spawn(move || {
+                while !looking.load(Ordering::Relaxed) {
+                    super::look_at_holes();
+                    std::thread::yield_now();
+                }
+            });
             let failed = mappers.into_iter().map(|m| m.join()).filter(Result::is_err).count();
             stop.store(true, Ordering::Relaxed);
             assert_eq!(failed, 0);

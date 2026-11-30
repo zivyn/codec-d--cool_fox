@@ -12,6 +12,10 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod shapes;
 #[cfg(windows)]
+pub(crate) mod cache;
+#[cfg(windows)]
+pub(crate) mod cost;
+#[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
 pub(crate) mod lifetimes;
@@ -145,6 +149,7 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    let find = cost::stage(cost::Stage::Find);
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -155,6 +160,7 @@ fn mirror(handle: u64) {
     // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
     // the `SHADER_HEAPS` lock we hold here.
     let heap = unsafe { &*(at as *const Heap) };
+    drop(find);
     mirror_in(heap, handle, mirror_fast());
 }
 
@@ -166,6 +172,7 @@ fn mirror_in(heap: &Heap, handle: u64, fast: bool) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    let find = cost::stage(cost::Stage::Find);
     let host = if fast { heap.host.get() } else { None };
     let host = match host {
         Some(host) => host,
@@ -183,7 +190,9 @@ fn mirror_in(heap: &Heap, handle: u64, fast: bool) {
             }
         }
     };
+    drop(find);
     if let Some(host) = host {
+        let _mirror = cost::stage(cost::Stage::Mirror);
         // SAFETY: the handle is a descriptor slot in title memory.
         if !heap.samplers() && unsafe { (handle as *const u32).read_unaligned() } == VIEW_TAG {
             host.usage().written(index, host.count());
@@ -237,8 +246,24 @@ fn mirror_range_with(handle: u64, count: u64, step: u64, fast: bool) {
 /// (`VICTORY_MIRROR_FAST=1`; live in an A/B).
 #[cfg(windows)]
 fn mirror_fast() -> bool {
-    crate::ab::live_flag!("VICTORY_MIRROR_FAST")
+    crate::ab::live_flag!("VICTORY_MIRROR_FAST") || lean()
 }
+
+/// Whether a title thread's descriptor write does without what it can: the lock of the queue of textures and of the spans
+/// of placed textures for a slot that is in neither, the lock of the pending slots, the look at the view a slot never
+/// had (`VICTORY_DESC_LEAN=1`; live in an A/B; DESC1).
+#[cfg(windows)]
+pub(crate) fn lean() -> bool {
+    #[cfg(test)]
+    if TEST_LEAN.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    crate::ab::live_flag!("VICTORY_DESC_LEAN")
+}
+
+/// The tests that set the switch (what lean does must not show in what the heap holds).
+#[cfg(all(windows, test))]
+pub(crate) static TEST_LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
 #[cfg(windows)]
@@ -1306,6 +1331,8 @@ pub(crate) extern "system" fn create_rtv(
     handle: u64,
 ) {
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
+    #[cfg(windows)]
+    let _call = cost::call(cost::Kind::Rtv);
     if handle == 0 {
         return;
     }
@@ -1329,6 +1356,8 @@ pub(crate) extern "system" fn create_dsv(
     handle: u64,
 ) {
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
+    #[cfg(windows)]
+    let _call = cost::call(cost::Kind::Dsv);
     create_rtv(this, resource, desc, handle);
     if handle != 0 {
         // SAFETY: just written by `create_rtv`.
@@ -1802,7 +1831,11 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    #[cfg(windows)]
+    let words = cost::stage(cost::Stage::Words);
     let [i, generation] = words_for(view);
+    #[cfg(windows)]
+    drop(words);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
@@ -1920,6 +1953,8 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// untouched would keep a stale view active.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
+    #[cfg(windows)]
+    let _call = cost::call(cost::Kind::Cbv);
     let view = match words(desc) {
         Some([lo, hi, size, _]) => {
             let address = u64::from(lo) | u64::from(hi) << 32;
@@ -1938,6 +1973,8 @@ pub(crate) extern "system" fn create_srv(
     handle: u64,
 ) {
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
+    #[cfg(windows)]
+    let _call = cost::call(cost::Kind::Srv);
     record(handle, View::Shader(resource as usize, words(desc)));
 }
 
@@ -1950,6 +1987,8 @@ pub(crate) extern "system" fn create_uav(
     handle: u64,
 ) {
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
+    #[cfg(windows)]
+    let _call = cost::call(cost::Kind::Uav);
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }
@@ -1964,6 +2003,8 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
+    #[cfg(windows)]
+    let _call = cost::call(cost::Kind::PlacedSrv);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(false, resource, desc));
     }
@@ -1976,6 +2017,8 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
+    #[cfg(windows)]
+    let _call = cost::call(cost::Kind::PlacedUav);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(true, resource, desc));
     }
@@ -1984,6 +2027,8 @@ pub(crate) extern "system" fn create_placed_uav(
 /// Device method.
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
+    #[cfg(windows)]
+    let _call = cost::call(cost::Kind::Sampler);
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
     }
@@ -1992,6 +2037,8 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 /// Device method 0x1e8.
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
+    #[cfg(windows)]
+    let _call = cost::call(cost::Kind::SamplerX);
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
     }
@@ -2000,10 +2047,14 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
+    #[cfg(windows)]
+    let _call = cost::call(cost::Kind::CopySimple);
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
     let len = u64::from(count) * step;
+    #[cfg(windows)]
+    _call.slots(u64::from(count));
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
@@ -2034,6 +2085,8 @@ pub(crate) extern "system" fn copy(
     kind: u32,
 ) {
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
+    #[cfg(windows)]
+    let _call = cost::call(cost::Kind::Copy);
     let Some(step) = increment(kind) else {
         return;
     };

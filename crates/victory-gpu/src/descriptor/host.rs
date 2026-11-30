@@ -16,6 +16,7 @@ use crate::host::host;
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
+#[derive(Default)]
 struct Slots(Vec<std::sync::atomic::AtomicU64>);
 
 impl Slots {
@@ -29,6 +30,12 @@ impl Slots {
         if let Some(bits) = self.0.get(slot as usize / 64) {
             bits.fetch_or(1 << (slot % 64), std::sync::atomic::Ordering::AcqRel);
         }
+    }
+
+    /// Whether the slot may be in the set: false only if it is not (a slot past the set may be).
+    fn test(&self, slot: u32) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.0.get(slot as usize / 64).is_none_or(|bits| bits.load(Acquire) & (1 << (slot % 64)) != 0)
     }
 
     /// Whether it was there.
@@ -95,7 +102,7 @@ impl Made {
 
     /// The lock slot `index` is made under. Neighbours have different ones.
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+        super::cost::lock(&self.locks[index as usize % Self::LOCKS], super::cost::Stage::MadeWait)
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -260,6 +267,13 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    /// The slots that may be in `textures` ([`TextureQueue::bits`]).
+    queued: std::sync::Arc<Slots>,
+    /// The slots that may hold a placed texture view in `placed`'s spans (a slot of the spans is always here, one here
+    /// may have left them): a write of a view that is no placed texture's looks here, without the lock, before it asks
+    /// the spans to forget a slot they never had (`VICTORY_DESC_LEAN`). Set before the slot is noted and cleared after
+    /// it was forgotten, both under the slot's own lock (`made`).
+    spanned: Slots,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -1035,6 +1049,11 @@ struct Waiting {
 /// which order (no host heap needed, so it is tested without one).
 #[derive(Default)]
 pub(crate) struct TextureQueue {
+    /// The slots that may be in `slots` (a slot of `slots` is always here, one here may have left it): the writes of
+    /// views that are no texture's look here, without the lock, before they ask the queue to forget a slot it never had
+    /// (`VICTORY_DESC_LEAN`). A bit is set under the queue's lock before its slot is put in, and cleared under it, by
+    /// the write that took the slot out.
+    bits: std::sync::Arc<Slots>,
     slots: std::collections::BTreeMap<u32, Waiting>,
     writes: u64,
     /// Slots held back because the card had no room for the host copy
@@ -1054,11 +1073,18 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
+        self.bits.put(index);
         self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     fn remove(&mut self, index: u32) {
         self.slots.remove(&index);
+    }
+
+    /// [`TextureQueue::remove`], and the slot is no longer one that may be in the queue.
+    fn remove_noted(&mut self, index: u32) {
+        self.slots.remove(&index);
+        self.bits.remove(index);
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
@@ -1182,6 +1208,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
+        self.bits.put(index);
         self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
@@ -1823,6 +1850,7 @@ impl HostHeap {
             .flatten();
         let sparse = crate::lean::heap_sparse();
         let lifetimes = super::lifetimes::enabled();
+        let queued = std::sync::Arc::new(Slots::new(count as usize));
         let h = HostHeap {
             // The per-slot arrays: a lock and an option of a pointer (24 bytes) per slot kept, 8 per
             // quick slot, one more word each for what is made.
@@ -1870,7 +1898,9 @@ impl HostHeap {
             structures: Slots::new(count as usize),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
-            textures: Mutex::default(),
+            textures: Mutex::new(TextureQueue { bits: queued.clone(), ..Default::default() }),
+            queued,
+            spanned: Slots::new(count as usize),
             tabled: super::sparse::words32((if sampler { 0 } else { count }) as usize, sparse),
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
@@ -3008,8 +3038,15 @@ impl HostHeap {
         // Made now by a draw of this frame that read it through a table:
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        if texture && !read_now {
+        let queues = texture && !read_now;
+        // A slot that is to leave the queue and is not in it (a constant buffer, a buffer: most of the title's writes)
+        // needs no lock of the queue, which the pass over the due slots holds for as long as it walks them.
+        if !queues && super::lean() && !self.queued.test(index) {
+            super::cost::count(super::cost::Stage::Lean);
+            return;
+        }
+        let mut textures = super::cost::lock(&self.textures, super::cost::Stage::TexturesWait);
+        if queues {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 frame + TABLED_GRACE
@@ -3018,7 +3055,7 @@ impl HostHeap {
             };
             textures.written(index, frame, due, seen);
         } else {
-            textures.remove(index);
+            textures.remove_noted(index);
         }
     }
 
@@ -3059,6 +3096,7 @@ impl HostHeap {
         if self.sampler {
             return Vec::new();
         }
+        let _notes = super::cost::stage(super::cost::Stage::Notes);
         // Measured for the texture side of the same gap (textures a shader
         // picks by a computed index are neither made, if placed, nor
         // uploaded): slots written with a placed texture view, and with a
@@ -3092,9 +3130,16 @@ impl HostHeap {
             }
             _ => None,
         };
-        let stale = {
+        // (A slot that is no placed texture's and was none: the spans have nothing to forget, and the lock is not asked.)
+        let stale = if placed_view.is_none() && super::lean() && !self.spanned.test(index) {
+            super::cost::count(super::cost::Stage::Lean);
+            Vec::new()
+        } else {
             use std::sync::atomic::Ordering::Relaxed;
-            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            if placed_view.is_some() {
+                self.spanned.put(index);
+            }
+            let mut placed = super::cost::lock(&*self.placed, super::cost::Stage::PlacedWait);
             let span = placed_view.and_then(|(resource, start, first, held)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
             });
@@ -3111,6 +3156,7 @@ impl HostHeap {
                 }
                 None => {
                     placed.forget(index);
+                    self.spanned.remove(index);
                     Vec::new()
                 }
             }
@@ -4040,6 +4086,7 @@ impl HostHeap {
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && let Some(view) = view_at(i, generation)
         {
+            super::cost::count(super::cost::Stage::Quick);
             return Some(view);
         }
         let held = self.made.lock(index);
@@ -4081,8 +4128,10 @@ impl HostHeap {
             // one and uploads what it shows. Made null here, the texture
             // read as nothing for as long as it waited in the queue, every
             // time it got sharper.
+            // (A slot that was made from no record has no view to look at: generation 0 is no entry's.)
             if later
                 && keep_views()
+                && (shown != 0 || !super::lean())
                 && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
             {
                 let kin = kin(&old, &view);
@@ -4112,26 +4161,86 @@ impl HostHeap {
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
             super::window::clear();
-            let kept = if later {
-                None
-            } else {
-                make_twinned(&view, self.at(index), self.twin(index))
-            };
+            let made = super::cost::stage(super::cost::Stage::Make);
+            let (kept, copied) = if later { (None, false) } else { self.make_slot(&view, key, index) };
+            drop(made);
+            let null = super::cost::stage(super::cost::Stage::Null);
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
-            if kept.is_some() || !self.sampler {
+            if !copied && (kept.is_some() || !self.sampler) {
                 self.put(index);
             }
+            drop(null);
             self.twin_made(index, kept.is_some() && twinned(&view));
             let window = kept.is_some().then(super::window::take).flatten();
+            let keeping = super::cost::stage(super::cost::Stage::Keep);
             self.keep(index, kept.flatten());
+            drop(keeping);
             self.write_window(index, window);
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }
         Some(view)
+    }
+
+    /// Slot `index` is to be made from `view`, the view of record `key`: as [`make_twinned`] says, and whether the
+    /// descriptor is in the slot already. A view of a texture the host has a copy of is taken from the cache of made
+    /// descriptors when it has one for this record, this copy and this first level (`VICTORY_DESC_CACHE`,
+    /// [`super::cache`]); otherwise it is made as always (into this thread's staging slot, to be put in the slot),
+    /// and the staged descriptor is kept in the cache for the next slot the title writes the view into.
+    fn make_slot(&self, view: &View, key: u64, index: u32) -> (Option<Kept>, bool) {
+        use crate::resource::{first_shown, host_copy};
+        let plain = || make_twinned(view, self.at(index), self.twin(index));
+        let View::Shader(resource, _) = *view else {
+            return (plain(), false);
+        };
+        if self.sampler || !super::cache::on() {
+            return (plain(), false);
+        }
+        let Some(cache) = super::cache::get() else {
+            return (plain(), false);
+        };
+        let resource = resource as crate::object::This;
+        // (Only a texture that has its host copy: a view of a buffer is not made from here, and one without a copy is
+        // made as always, which says why it is not made.)
+        let Some(copy) = host_copy(resource) else {
+            return (plain(), false);
+        };
+        let level = |texture: crate::object::This| if copy.tiled.is_some() { first_shown(texture).unwrap_or(u32::MAX - 1) } else { u32::MAX };
+        let first = level(resource);
+        let hit = {
+            let _time = super::cost::stage(super::cost::Stage::CacheHit);
+            cache.take(key, copy.serial, first, |from| self.copy_cached(index, from))
+        };
+        if hit {
+            return (Some(Some(copy.texture.clone())), true);
+        }
+        super::cost::count(super::cost::Stage::CacheMiss);
+        let kept = plain();
+        // The staged descriptor, if the view was made into one and the level did not change while it was.
+        if kept.is_some()
+            && let Some(from) = staged(false, 0)
+            && level(resource) == first
+        {
+            let _time = super::cost::stage(super::cost::Stage::CacheStore);
+            cache.put(key, copy.serial, first, from);
+        }
+        (kept, false)
+    }
+
+    /// Slot `to` is written with the descriptor at `from`, a slot of a heap the card does not see: what
+    /// [`HostHeap::put`] does for the one this thread made last, for a descriptor made before.
+    fn copy_cached(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.window_clear(to);
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(to as usize) {
+            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        let Some(host) = host() else { return };
+        // SAFETY: a slot of our heap, and one of the cache's heap (its entry is locked by the caller).
+        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
     /// The key of the record the title has at `handle` (its view's generation and index) if host slot `index`
@@ -6644,6 +6753,91 @@ mod tests {
         spans.forget(4);
         spans.forget(7);
         assert!(spans.by_start.is_empty() && spans.by_slot.is_empty());
+    }
+
+    /// The set of slots that may be in the queue of textures (`VICTORY_DESC_LEAN`): a slot the queue holds is always in
+    /// it, a slot it let go of through the write that took it out is not, a slot past the set may be.
+    #[test]
+    fn the_queue_of_textures_names_the_slots_it_may_hold() {
+        let bits = std::sync::Arc::new(Slots::new(256));
+        let mut queue = TextureQueue { bits: bits.clone(), ..Default::default() };
+        assert!(!bits.test(7) && !bits.test(9));
+        queue.written(7, 1, 0, false);
+        queue.changed(9, 2, 2);
+        assert!(bits.test(7) && bits.test(9));
+        // A pass takes a slot out: the bit may stay (the slot may be in).
+        queue.remove(7);
+        assert!(bits.test(7));
+        // The write that takes it out clears it.
+        queue.remove_noted(7);
+        assert!(!bits.test(7) && bits.test(9));
+        // Written again: in the set again.
+        queue.written(7, 3, 0, false);
+        assert!(bits.test(7));
+        for slot in queue.slots.keys() {
+            assert!(bits.test(*slot));
+        }
+        // A slot past the set, and a queue made without one, may hold anything.
+        assert!(bits.test(10_000));
+        assert!(Slots::default().test(0));
+    }
+
+    /// With `VICTORY_DESC_LEAN` a write of a view that is no texture's leaves the heap as it would without it, and a
+    /// slot that is in neither the queue of textures nor the spans does not ask their locks.
+    #[test]
+    fn a_buffer_view_is_noted_without_the_locks_of_a_slot_that_is_in_neither() {
+        use crate::descriptor::TEST_LEAN;
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(first) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let at = 0x7fed_0000_0000u64;
+        let texture = |address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        let buffer = View::Constant(0x1_0000_0000, 256);
+        // The same writes with the switch off and on: a texture view in slots 1 and 2, then a constant buffer view over
+        // slot 1 (it leaves the queue and the spans), one in slot 5 (it was in neither), one in slot 2 again.
+        let run = |heap: &HostHeap, lean: bool| {
+            TEST_LEAN.store(lean, Relaxed);
+            let _ = heap.note_buffer(1, Some(&texture(at)), false);
+            let _ = heap.note_buffer(2, Some(&texture(at + 0x100_0000)), false);
+            assert!(heap.note_buffer(1, Some(&buffer), false).is_empty());
+            assert!(heap.note_buffer(5, Some(&buffer), false).is_empty());
+            let due: Vec<u32> = heap.texture_slots_due(u64::MAX, 8).0.into_iter().map(|d| d.0).collect();
+            let spans = heap.placed.lock().unwrap_or_else(|e| e.into_inner()).slots_in(0, u64::MAX);
+            TEST_LEAN.store(false, Relaxed);
+            (due, spans)
+        };
+        let off = run(&first, false);
+        let Some(second) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let on = run(&second, true);
+        assert_eq!(off, on);
+        assert_eq!(on.0, [2]);
+        assert_eq!(on.1, [2]);
+        // Slot 1 left both, so the sets say so; slot 2 is in both.
+        assert!(!second.queued.test(1) && !second.spanned.test(1));
+        assert!(second.queued.test(2) && second.spanned.test(2));
+        // With both locks held, a write of a constant buffer view over slots in neither is noted all the same.
+        TEST_LEAN.store(true, Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let textures = second.textures.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = second.placed.lock().unwrap_or_else(|e| e.into_inner());
+            scope.spawn(|| {
+                let _ = second.note_buffer(5, Some(&buffer), false);
+                let _ = tx.send(());
+            });
+            let done = rx.recv_timeout(std::time::Duration::from_secs(20));
+            drop(textures);
+            drop(placed);
+            TEST_LEAN.store(false, Relaxed);
+            assert!(done.is_ok(), "a constant buffer view over a slot in neither set waited for a lock");
+        });
     }
 
     /// Memory the runtime maps under a slot's texture makes the slot due

@@ -163,6 +163,18 @@ impl Drop for Scope {
     }
 }
 
+/// Whether the calling thread is a numbered title thread and the books are on: what the descriptor detail
+/// (`crate::descriptor::cost`) counts for.
+#[inline]
+pub(crate) fn title_thread() -> bool {
+    on() && super::chain::numbered()
+}
+
+/// Ticks in microseconds (for the descriptor detail line).
+pub(crate) fn ticks_us(ticks: u64) -> u64 {
+    super::ticks_to_us(ticks)
+}
+
 /// A counted lock was waited for `ns`, ending now: taken out of the scope the thread is in.
 pub(crate) fn lock_wait(ns: u64) {
     if !on() {
@@ -239,12 +251,14 @@ pub(crate) fn lines(frames: f64) -> Vec<String> {
         let (t, n) = take(i);
         parts.push(format!("{name} {:.2} ms ({:.0} calls)", ms(t), n as f64 / frames));
     }
-    vec![format!(
+    let mut lines = vec![format!(
         "title threads, where time goes in our code, thread-ms a frame over {frames:.0} frames (VICTORY_TITLE_OWN; scopes are exclusive of one another, the threads' sums, not the chain): waits in the title's imports {:.2} ms ({:.0} a frame); {}",
         ms(w),
         wn as f64 / frames,
         parts.join("; ")
-    )]
+    )];
+    lines.extend(crate::descriptor::cost::lines(frames));
+    lines
 }
 
 #[cfg(test)]

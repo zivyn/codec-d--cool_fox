@@ -196,6 +196,8 @@ switch is read.
 | `VICTORY_CARD_BIG_FIRST` | on (=0 turns off) | no | Big title buffer copies come first: the texture queue keeps room free for them. |
 | `VICTORY_CLOSED_IDLE` | on (=0 turns off) | yes | Whether an idle host command list is kept closed instead of open as a reset leaves it. |
 | `VICTORY_COPY_BESIDE` | off | no | Copies of title memory put bytes beside the write guards. |
+| `VICTORY_DESC_CACHE` | off | yes | The host descriptor made for a title view of a texture object is kept (65,536 in a CPU-only heap, by record, host copy and first level), and the next slot the title writes the same view into is the copy of it: one `CopyDescriptorsSimple` in place of the `CreateShaderResourceView` and the copy of the staged one. |
+| `VICTORY_DESC_LEAN` | off | yes | A title thread's descriptor write skips locks it need not take: the queue of textures and the spans of placed textures for a slot that is in neither (a constant buffer, a buffer), the lock of the pending slots (`VICTORY_MIRROR_FAST`), and the look at the view a slot never had. |
 | `VICTORY_DROP_EARLY` | off | yes | Leaves out calls that only feed dispatches the host drops. |
 | `VICTORY_DSP_CONVOLVE` | off | no | Computes the audio DSP's mono 1024-frame convolutions (TVs, phone calls, reverb) from the title's own impulse responses; those streams were silence (`VICTORY_DSP_REVERB` stands in only where this does not apply). From VIctory-NVIDIA#77 (Yve), with a faster convolver. |
 | `VICTORY_DSP_REVERB` | off | no | Runs convolution audio streams through a stand-in algorithmic reverb. |
@@ -551,6 +553,8 @@ translation of shaders.
 | `VICTORY_COPIES_IN_PLACE` | on (=0 turns off) | flag |  |  |  | Buffer copies are done on the card at their place in the list. |
 | `VICTORY_COPY_ASK` | off | flag |  |  |  | =1 asks first whether the copy destination is committed memory. |
 | `VICTORY_COPY_BESIDE` | off | flag |  | live |  | Copies of title memory put bytes beside the write guards. |
+| `VICTORY_DESC_CACHE` | off | flag |  | live |  | The host descriptor made for a title view of a texture object is kept, by record, host copy (serial) and first level; the next slot written with the same view is a copy of it. |
+| `VICTORY_DESC_LEAN` | off | flag |  | live |  | Title-thread descriptor writes skip the lock of the queue of textures and of the spans of placed textures for a slot that is in neither, the lock of the pending slots, and the look at the view a slot never had. |
 | `VICTORY_COPY_MODE` | guarded copies | text |  |  |  | How title copies run: guarded (default), plain, or none. |
 | `VICTORY_COPY_OVER_TITLE` | on (=0 turns off) | text |  |  |  | First copy into a title texture zeroes or uploads what unwritten parts hold. |
 | `VICTORY_CRASH_SAVE` | n/a | list |  |  |  | Hex rva:len ranges of title memory written to files on a crash. |

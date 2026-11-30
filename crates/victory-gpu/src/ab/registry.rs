@@ -34,6 +34,7 @@ pub(crate) enum Check {
 pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_ALIAS_BATCH", Kind::Flag),
     ("VICTORY_ALIAS_FAST", Kind::Flag),
+    ("VICTORY_ALIAS_NOTICES", Kind::Flag),
     ("VICTORY_ALIAS_RUNS", Kind::Flag),
     ("VICTORY_ALIAS_RUNS_MAX", Kind::Count),
     ("VICTORY_ALIAS_SLICE", Kind::Flag),
@@ -191,6 +192,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_RAM_GOVERN", Kind::Flag),
     ("VICTORY_RANGE_VALID", Kind::Flag),
     ("VICTORY_READY_ONCE", Kind::Flag),
+    ("VICTORY_RECHECK_MS", Kind::Flag),
     ("VICTORY_REFRESH_FASTGATE", Kind::Flag),
     ("VICTORY_REFRESH_INLINE", Kind::Count),
     ("VICTORY_REFRESH_NARROW", Kind::Count),

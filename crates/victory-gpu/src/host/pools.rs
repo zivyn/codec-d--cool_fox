@@ -164,17 +164,17 @@ fn pool() -> std::sync::MutexGuard<'static, [Recycler<Prelude>; 2]> {
 
 /// `VICTORY_PRELUDE_POOL=1`: a prelude pair is leased for each submission and handed back with the list's reset.
 pub(super) fn prelude_on() -> bool {
-    crate::ab::live_flag!("VICTORY_PRELUDE_POOL")
+    crate::ab::live_flag!("VICTORY_PRELUDE_POOL") || crate::ram::small() >= 1
 }
 
 /// `VICTORY_LIST_TRIM=1`: the pool of host lists that ran lets go of the ones nobody took.
 pub(crate) fn list_trim_on() -> bool {
-    crate::ab::live_flag!("VICTORY_LIST_TRIM")
+    crate::ab::live_flag!("VICTORY_LIST_TRIM") || crate::ram::small() >= 1
 }
 
 /// `VICTORY_LAZY_LIST=1`: a title list gets its next host list when the title resets it.
 pub(crate) fn lazy_list_on() -> bool {
-    crate::ab::live_flag!("VICTORY_LAZY_LIST")
+    crate::ab::live_flag!("VICTORY_LAZY_LIST") || crate::ram::small() >= 2
 }
 
 /// Whether anything of this wants the periodic trim (the thread of [`crate::ram`] calls [`tick`]).
@@ -191,6 +191,22 @@ fn trim_ms() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(30_000, |s| s.saturating_mul(1000))
     })
+}
+
+/// How long a pooled thing may sit unused before the trim lets go of it while the PC is at memory `level` (0 plenty, 1
+/// soft, 2 tight, 3 critical; the governor sets it, `VICTORY_RAM_GOVERN` or `VICTORY_RAM_SMALL=2`): the more short the PC is,
+/// the sooner (RAM4: on a PC of 32 GiB the title's freezes were single calls that waited seconds for pages while the process
+/// held 30 GB). `normal` 0 stays "never".
+pub(crate) fn idle_for(normal: u64, level: u8) -> u64 {
+    if normal == 0 {
+        return 0;
+    }
+    match level {
+        0 => normal,
+        1 => normal.min(10_000),
+        2 => normal.min(3_000),
+        _ => normal.min(1_000),
+    }
 }
 
 /// The number the submissions begun so far and queued are at: what a thing handed back by a list that may still be
@@ -268,7 +284,7 @@ pub(crate) fn tick(now: u64) {
     if now < last + 1000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
-    let idle = trim_ms();
+    let idle = idle_for(trim_ms(), crate::ram::pressure());
     if idle == 0 {
         return;
     }
@@ -297,14 +313,16 @@ pub(crate) fn line() -> String {
     };
     let lists = crate::list::idle_now();
     format!(
-        "memory, pools of the host's command lists (VICTORY_PRELUDE_POOL={}, VICTORY_LIST_TRIM={}, VICTORY_LAZY_LIST={}, trim after {} s): prelude pairs \
+        "memory, pools of the host's command lists (VICTORY_RAM_SMALL={}, VICTORY_PRELUDE_POOL={}, VICTORY_LIST_TRIM={}, VICTORY_LAZY_LIST={}, trim after {} s, level {}): prelude pairs \
          (direct / compute): free {} / {}, handed back and waiting for their submissions {} / {}, leased now {} / {}, most leased at once {} / {}; \
          made for the pool {}, taken again {}, destroyed over the cap {}, trimmed {}; host lists alive {}, in the pool of lists that ran {} \
          ({} MB of their scratch), let go by the trim {}; title lists without a host side now {}, taken from them so far {}",
+        crate::ram::small(),
         u8::from(prelude_on()),
         u8::from(list_trim_on()),
         u8::from(lazy_list_on()),
         trim_ms() / 1000,
+        crate::ram::pressure(),
         direct[0],
         compute[0],
         direct[1],
@@ -329,6 +347,20 @@ pub(crate) fn line() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The trim comes sooner the shorter the PC is of memory, never later than the setting, and "never" stays never.
+    #[test]
+    fn the_trim_time_falls_with_the_pressure() {
+        assert_eq!(idle_for(30_000, 0), 30_000);
+        assert_eq!(idle_for(30_000, 1), 10_000);
+        assert_eq!(idle_for(30_000, 2), 3_000);
+        assert_eq!(idle_for(30_000, 3), 1_000);
+        // A setting shorter than the level's keeps its own.
+        assert_eq!(idle_for(2_000, 1), 2_000);
+        assert_eq!(idle_for(500, 3), 500);
+        // 0 is "never trim", at any level.
+        assert_eq!(idle_for(0, 3), 0);
+    }
 
     /// A thing handed back with a number is not taken before that submission has finished, and is after.
     #[test]

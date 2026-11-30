@@ -48,15 +48,56 @@ const GIB: u64 = 1 << 30;
 /// Blocks of staging that are always allowed, whatever the PC has free.
 pub(crate) const FREE_BLOCKS: u64 = 8;
 
-/// Whether the governor runs (`VICTORY_RAM_GOVERN=1`).
+/// Whether the governor runs (`VICTORY_RAM_GOVERN=1`, or `VICTORY_RAM_SMALL=2`).
 pub(crate) fn on() -> bool {
-    crate::ab::live_flag!("VICTORY_RAM_GOVERN")
+    crate::ab::live_flag!("VICTORY_RAM_GOVERN") || small() >= 2
 }
 
-/// Whether what is kept for reuse is let go of while nothing is made (`VICTORY_RAM_IDLE=1`; read once).
+/// Whether what is kept for reuse is let go of while nothing is made (`VICTORY_RAM_IDLE=1`, or `VICTORY_RAM_SMALL`; read
+/// once). `VICTORY_RAM_IDLE=0` keeps it off whatever the bundle says.
 pub(crate) fn idle_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RAM_IDLE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_RAM_IDLE") {
+        Some(v) => v == "1",
+        None => small() >= 1,
+    })
+}
+
+/// RAM4: `VICTORY_RAM_SMALL`, the memory switches for a PC that has little of it, in one place (read once).
+///
+/// - `0` (unset): none of this; each switch is its own.
+/// - `1`: what lets go of memory nobody uses and costs the picture nothing: the pool of prelude pairs (`VICTORY_PRELUDE_POOL`),
+///   the trim of idle host lists (`VICTORY_LIST_TRIM`), the idle trim (`VICTORY_RAM_IDLE`) and the drain of sparse staging
+///   blocks (`VICTORY_STAGING_DRAIN`), and the pools let go sooner while the PC is short of memory ([`pressure`]).
+/// - `2`: also what needs the picture checked: `VICTORY_LAZY_LIST`, the governor (`VICTORY_RAM_GOVERN`) and the caps and
+///   finer windows of `VICTORY_RAM_LEAN=2`.
+/// - `auto`: `1` on a PC of 32 GiB of memory or less ([`crate::residency::limited_host_ram`], which `VICTORY_RAM_TOTAL_GB`
+///   can set), else `0`. This is what the default becomes once the pilot rows say the bundle costs no frame time.
+///
+/// A switch of the bundle that is set on its own wins when it says `0` (only `VICTORY_RAM_IDLE`, `VICTORY_STAGING_DRAIN` and
+/// `VICTORY_RAM_LEAN` can be told apart from the bundle that way; for the others use `VICTORY_RAM_SMALL=0` and name the
+/// ones that are wanted). The A/B of the pools' own switches means nothing while the bundle is on.
+pub(crate) fn small() -> u8 {
+    static TIER: OnceLock<u8> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        let value = crate::defaults::var("VICTORY_RAM_SMALL").ok();
+        small_of(value.as_deref(), crate::residency::limited_host_ram)
+    })
+}
+
+/// The tier a value of `VICTORY_RAM_SMALL` asks for (`limited`: whether the PC has 32 GiB or less, asked only for `auto`).
+fn small_of(value: Option<&str>, limited: impl FnOnce() -> bool) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("auto") => u8::from(limited()),
+        _ => 0,
+    }
+}
+
+/// How short the PC is of memory now, 0 (plenty) to 3 (critical); always 0 while the governor does not run.
+pub(crate) fn pressure() -> u8 {
+    LEVEL.load(Relaxed)
 }
 
 /// `VICTORY_UPLOAD_FLUSH=<MiB>` (MEMOWN1; off by default, read once; 0 or unset is off): after blocks of staging were let go and
@@ -644,6 +685,18 @@ mod tests {
         enter: 2 * GIB,
         critical: GIB,
     };
+
+    #[test]
+    fn the_small_pc_bundle_reads_its_tier() {
+        assert_eq!(small_of(None, || panic!("not asked")), 0);
+        assert_eq!(small_of(Some("0"), || panic!("not asked")), 0);
+        assert_eq!(small_of(Some("1"), || panic!("not asked")), 1);
+        assert_eq!(small_of(Some(" 2 "), || panic!("not asked")), 2);
+        assert_eq!(small_of(Some("yes"), || panic!("not asked")), 0);
+        // `auto` is the first tier on a PC of 32 GiB or less, none on a bigger one.
+        assert_eq!(small_of(Some("auto"), || true), 1);
+        assert_eq!(small_of(Some("auto"), || false), 0);
+    }
 
     #[test]
     fn the_bounds_follow_the_size_of_the_pc() {

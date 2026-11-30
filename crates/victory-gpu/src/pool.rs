@@ -765,7 +765,11 @@ pub(crate) fn trim_staging(keep: usize) -> u64 {
 /// texture sampled again, the same as a staging that went idle).
 pub(crate) fn drain_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_DRAIN").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_STAGING_DRAIN") {
+        Some(v) => v == "1",
+        // (RAM4: `VICTORY_RAM_SMALL` turns it on unless the variable says otherwise.)
+        None => crate::ram::small() >= 1,
+    })
 }
 
 /// The room the blocks that stay must keep free past what comes out of the ones being emptied: two blocks.

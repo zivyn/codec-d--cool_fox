@@ -19,12 +19,20 @@
 //!   landing and helpers among them, has the default set of the process: every logical processor but those two;
 //! - the others keep at least [`crate::place::LEAST_REST`] logical processors, or there is no reservation.
 //!
+//! With `VICTORY_RESERVE_TC` on (live) one thing more: the title's one TIME_CRITICAL thread that runs a whole core (priority
+//! 15, 0.8 of a core or more: in TITLE6-D1 the job worker 18152, 101 ms of every 110, woke on processors 0 to 2, where the
+//! four threads the title pinned to processors 0 to 3 were ready for a processor a third of the time) is given one logical
+//! processor of its own, [`park`], chosen as the lane's core is (outside the pins, not the first core) and taken out of the
+//! default set of the others, so nothing it preempts is a thread the title pinned or a thread of ours. The others lose that
+//! processor and gain the ones it left.
+//!
 //! What the mode does not do: it lowers no priority and gives no thread but the lane a set of its own (the lane is at
 //! `HIGHEST` with it, as in modes 1 to 6: not below the title's workers, below its TIME_CRITICAL ones, so audio is never
 //! kept waiting by it). A thread of the title that is ready and has run nothing for two looks in a row ends the
 //! reservation for ten ticks (`place::Starve`): the render and present threads are never held for it.
 
 use crate::place::{Core, LEAST_REST};
+use crate::sched::CpuSet;
 
 /// The masks of the threads that the title pinned: those that name some processors and not all of them.
 pub(crate) fn pinned(masks: impl IntoIterator<Item = u64>, all: u64) -> Vec<u64> {
@@ -113,6 +121,43 @@ pub(crate) fn plan(topo: &[Core], pins: &[u64], hint: Option<u8>) -> Option<Rese
         touched,
         captured,
     })
+}
+
+/// The logical processor for the title's TIME_CRITICAL thread, `hint` being the one it had (an id of the sets): a processor
+/// of a core other than the lane's, judged as [`plan`] judges a core but one processor at a time (pinned threads that fit
+/// inside it, whether its core is the first, pinned threads that touch it), the core it had while as good, else the
+/// highest core's first processor. `None` when the others would be left with fewer than [`LEAST_REST`] processors.
+pub(crate) fn park(
+    topo: &[Core],
+    pins: &[u64],
+    lane: &Reservation,
+    hint: Option<u32>,
+) -> Option<u32> {
+    let first = topo.first()?.index;
+    let key = |c: &Core, s: &CpuSet| {
+        let m = 1u64 << (s.logical & 63);
+        let captured = pins.iter().filter(|p| **p & !m == 0).count();
+        let touched = pins.iter().filter(|p| **p & m != 0).count();
+        (captured, c.index == first, touched)
+    };
+    // From the last core to the first, each core's processors in order: the first of equal ones is the last core's first.
+    let candidates: Vec<(&Core, &CpuSet)> = topo
+        .iter()
+        .rev()
+        .filter(|c| c.index != lane.core)
+        .flat_map(|c| c.sets.iter().map(move |s| (c, s)))
+        .collect();
+    let best = candidates.iter().min_by_key(|(c, s)| key(c, s))?;
+    let best_key = key(best.0, best.1);
+    let chosen = hint
+        .and_then(|h| candidates.iter().find(|(_, s)| s.id == h))
+        .filter(|(c, s)| key(c, s) == best_key)
+        .unwrap_or(best);
+    let logical: usize = topo.iter().map(|c| c.sets.len()).sum();
+    if lane.rest.len().saturating_sub(1) < LEAST_REST.min(logical / 2) {
+        return None;
+    }
+    Some(chosen.1.id)
 }
 
 /// How many looks of a thread (`seen[l]` on logical processor `l`, as `place::note_cpu` counts them) were on the processors of
@@ -330,6 +375,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_time_critical_thread_gets_one_processor_outside_the_pins_and_the_lanes_core() {
+        let t = topo6();
+        let pins = title_pins(&t);
+        let lane = plan(&t, &pins, None).unwrap();
+        assert_eq!(lane.core, 5);
+        // Core 4's first processor (logical 8, id 264): outside the workers' range, not the lane's core, not the first core.
+        assert_eq!(park(&t, &pins, &lane, None), Some(256 + 8));
+        // Where it was stays while it is as good (core 4's second processor), and moves when it is not (processor 1 is
+        // touched by the eight workers).
+        assert_eq!(park(&t, &pins, &lane, Some(256 + 9)), Some(256 + 9));
+        assert_eq!(park(&t, &pins, &lane, Some(256 + 1)), Some(256 + 8));
+        // Never one of the lane's processors, whatever it asked for.
+        assert_eq!(park(&t, &pins, &lane, Some(256 + 10)), Some(256 + 8));
+        // A thread that fits inside processor 8 is not given processor 8: the next one that nothing is pinned to.
+        let one = pinned([0x100u64], all_mask(&t));
+        let lane = plan(&t, &one, None).unwrap();
+        assert_eq!(park(&t, &one, &lane, None), Some(256 + 9));
+        // Three cores of two (the smallest machine that is planned): the lane has one core, the thread one processor and the
+        // others three, half of the machine, which is what they are always left with at least.
+        let small = &t[..3];
+        let lane = plan(small, &[], None).unwrap();
+        let id = park(small, &[], &lane, None).unwrap();
+        assert!(!lane.lane.contains(&id) && lane.rest.contains(&id));
+        assert_eq!(lane.rest.len() - 1, 3);
     }
 
     #[test]

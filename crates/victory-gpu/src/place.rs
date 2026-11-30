@@ -809,6 +809,10 @@ const REPORT_EVERY: u64 = 5;
 const RELIEF_TICKS: u64 = 5;
 /// Ticks between two looks at the affinity of the title's threads (mode 8; the title pins its threads at start-up).
 const PIN_EVERY: u64 = 5;
+/// `VICTORY_RESERVE_TC`: the priority a title thread has to have (`THREAD_PRIORITY_TIME_CRITICAL` in this class) and the
+/// processor time it has to use (cores, moving average) to be the thread that is given a processor of its own.
+const TC_LEVEL: i32 = 15;
+const TC_CORES: f64 = 0.5;
 
 struct Placer {
     topo: Vec<Core>,
@@ -856,6 +860,9 @@ struct Placer {
     pins_at: u64,
     res_core: Option<u8>,
     said8: Option<String>,
+    /// Mode 8 with `VICTORY_RESERVE_TC`: the title's TIME_CRITICAL thread that runs a core, and the processor it was given.
+    tc: Option<u32>,
+    tc_set: Option<u32>,
 }
 
 impl Placer {
@@ -900,6 +907,8 @@ impl Placer {
             pins_at: 0,
             res_core: None,
             said8: None,
+            tc: None,
+            tc_set: None,
         }
     }
 
@@ -1373,6 +1382,17 @@ impl Placer {
                 .filter(|r| r.kind == Kind::Title)
                 .filter_map(|r| Some((r.tid, thread_attrs(r.tid)?.affinity as u64)))
                 .collect();
+            // The title's TIME_CRITICAL thread that runs a core: the busiest title thread at that priority.
+            self.tc = rows
+                .iter()
+                .filter(|r| r.kind == Kind::Title)
+                .filter(|r| self.ema.get(&r.tid).copied().unwrap_or(0.0) >= TC_CORES)
+                .filter(|r| thread_attrs(r.tid).is_some_and(|a| a.priority.max(a.base) >= TC_LEVEL))
+                .max_by(|a, b| {
+                    let of = |r: &&Row| self.ema.get(&r.tid).copied().unwrap_or(0.0);
+                    of(a).total_cmp(&of(b))
+                })
+                .map(|r| r.tid);
             self.pins_at = self.ticks;
         }
         let pins = crate::reserve::pinned(self.pins.values().copied(), all);
@@ -1389,7 +1409,21 @@ impl Placer {
         };
         self.refused = false;
         self.res_core = Some(plan.core);
-        if set_process_default(&plan.rest) {
+        // The TIME_CRITICAL thread's processor, when it is asked for and there is such a thread.
+        let parked = match self.tc {
+            Some(_) if crate::ab::live_flag!("VICTORY_RESERVE_TC") => {
+                crate::reserve::park(&self.topo, &pins, &plan, self.tc_set)
+            }
+            _ => None,
+        };
+        self.tc_set = parked;
+        let rest: Vec<u32> = plan
+            .rest
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != parked)
+            .collect();
+        if set_process_default(&rest) {
             self.sets_on = true;
         } else {
             tracing::warn!(error = %std::io::Error::last_os_error(), "placement: the default sets of the process could not be set");
@@ -1398,14 +1432,21 @@ impl Placer {
             .iter()
             .find(|r| class_of(&r.group, r.kind) == Class::Lane);
         let mut wanted: HashSet<u32> = HashSet::new();
+        let mut given: Vec<(u32, Vec<u32>)> = Vec::new();
         if let Some(r) = lane {
-            match Opened::new(r.tid) {
-                Some(t) if t.set_sets(&plan.lane) => {
-                    self.own_sets.insert(r.tid);
-                    wanted.insert(r.tid);
+            given.push((r.tid, plan.lane.clone()));
+        }
+        if let (Some(tid), Some(id)) = (self.tc, parked) {
+            given.push((tid, vec![id]));
+        }
+        for (tid, ids) in &given {
+            match Opened::new(*tid) {
+                Some(t) if t.set_sets(ids) => {
+                    self.own_sets.insert(*tid);
+                    wanted.insert(*tid);
                 }
                 _ => {
-                    self.own_sets.remove(&r.tid);
+                    self.own_sets.remove(tid);
                 }
             }
         }
@@ -1423,7 +1464,18 @@ impl Placer {
             self.own_sets.remove(&tid);
         }
         self.crit.clear();
-        let summary = crate::reserve::describe(&self.topo, &plan, &pins);
+        let mut summary = crate::reserve::describe(&self.topo, &plan, &pins);
+        if let (Some(tid), Some(id)) = (self.tc, parked) {
+            let logical = self
+                .topo
+                .iter()
+                .flat_map(|c| c.sets.iter())
+                .find(|s| s.id == id)
+                .map_or(0, |s| s.logical);
+            summary.push_str(&format!(
+                "; the title's TIME_CRITICAL thread {tid} has logical processor {logical} to itself"
+            ));
+        }
         if self.said8.as_deref() != Some(summary.as_str()) {
             tracing::info!(
                 mode = RESERVE,

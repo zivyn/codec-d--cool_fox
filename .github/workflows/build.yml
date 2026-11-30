@@ -432,6 +432,10 @@ jobs:
           name: stress-guards-exe
           path: dist
       - name: Suite
+        env:
+          VICTORY_PAGE_REFRESH: "2"
+          VICTORY_REFRESH_FASTGATE: "0"
+          VICTORY_REFRESH_WHOLE: "0"
         run: |
           set +e
           exe="$GITHUB_WORKSPACE/dist/victory_gpu_tests.exe"

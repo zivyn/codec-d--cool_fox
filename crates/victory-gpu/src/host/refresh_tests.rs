@@ -1,4 +1,5 @@
 mod alias;
+mod check1;
 mod dirty;
 
 use super::Batch;
@@ -690,6 +691,16 @@ fn at_once_all(patch: bool, acting: bool, stage3: bool, bundle: bool) {
         Acts
     });
     let left_out_before = crate::dirtylane::acted_totals().0;
+    /// CHECK1: the checks of what the levers leave out are on at the still moments of the bundle (undone, also by a panic).
+    struct Looks;
+    impl Drop for Looks {
+        fn drop(&mut self) {
+            crate::shadow::skipcheck::force(None);
+        }
+    }
+    let _looks = Looks;
+    let levers = [crate::shadow::skipcheck::Skip::Lane, crate::shadow::skipcheck::Skip::Prune, crate::shadow::skipcheck::Skip::Walk];
+    let looked_before = levers.map(crate::shadow::skipcheck::totals);
     const LEN: usize = 24 * PAGE;
     let rounds: usize = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
     let region = title(LEN, true);
@@ -905,7 +916,23 @@ fn at_once_all(patch: bool, acting: bool, stage3: bool, bundle: bool) {
                 assert!(!stop.load(Ordering::Relaxed), "the landing thread failed");
                 std::thread::yield_now();
             }
+            // (The bundle's still moments are where the bytes of what the levers left out are looked at: nobody writes, no flight is in
+            // the air, so each span a lever leaves out holds title memory exactly, and the journal and the gate's look agree with the
+            // ledgers. With the writers going the check's three askings in a row are not a statement about a moment.)
+            if bundle {
+                crate::shadow::skipcheck::force(Some(true));
+            }
+            let before = (levers.map(crate::shadow::skipcheck::totals), crate::shadow::skipcheck::gate_totals());
             check(round, &mut random, true);
+            if bundle {
+                crate::shadow::skipcheck::force(None);
+                let after = (levers.map(crate::shadow::skipcheck::totals), crate::shadow::skipcheck::gate_totals());
+                for (i, lever) in levers.iter().enumerate() {
+                    assert_eq!(after.0[i][2], before.0[i][2], "round {round}: a span {lever:?} left out differs from title memory: {:?} {:?}", before.0[i], after.0[i]);
+                    assert_eq!(after.0[i][3], before.0[i][3], "round {round}: a span {lever:?} left out is stale: {:?} {:?}", before.0[i], after.0[i]);
+                }
+                assert_eq!(after.1[1], before.1[1], "round {round}: the gate left a range alone that the journal says was written: {:?} {:?}", before.1, after.1);
+            }
             // SAFETY: the test's own memory, written by nobody now.
             let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(at as *const u8, len) };
             let first = |a: &[u8], b: &[u8]| a.iter().zip(b).position(|(x, y)| x != y);
@@ -939,6 +966,14 @@ fn at_once_all(patch: bool, acting: bool, stage3: bool, bundle: bool) {
         let ids: Vec<u64> = carded.iter().map(|c| c.shadow.ledger().id()).chain(plains.iter().map(|p| p.0.ledger().id())).collect();
         let missed = crate::dirtylane::missed_ids();
         assert!(ids.iter().all(|id| !missed.contains(id)), "the dense index disagreed with the walk: {missed:?}");
+    }
+    if bundle {
+        let looked = levers.map(crate::shadow::skipcheck::totals);
+        let blocks: Vec<u64> = looked.iter().zip(&looked_before).map(|(a, b)| a[1] - b[1]).collect();
+        eprintln!("bundle: blocks looked at in what the levers left out at the still moments: lane {}, prune {}, walk's prune {}", blocks[0], blocks[1], blocks[2]);
+        if acting {
+            assert!(blocks[0] > 0, "the check never looked at a span the lane left out: the test proves nothing about it");
+        }
     }
     if bundle {
         // (Counted by every test of the process that gates; this one gates in each of its rounds.)

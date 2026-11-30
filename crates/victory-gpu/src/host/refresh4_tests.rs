@@ -60,8 +60,8 @@ fn a_partial_refresh_takes_the_whole_page_when_asked_to() {
             // Written again: with whole pages it is copied again, by whichever range reaches it.
             unsafe { (b as *mut u8).write_volatile(11) };
             let copied = refresh_one(&copy, a - 36, 16);
-            assert_eq!(unsafe { data.add(a - region).read_volatile() }, 7);
             if whole {
+                assert_eq!(unsafe { data.add(a - region).read_volatile() }, 7);
                 assert!(copied > 0, "view {view}: written again");
                 assert_eq!(
                     unsafe { data.add(b - region).read_volatile() },

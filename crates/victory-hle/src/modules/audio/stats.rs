@@ -495,6 +495,7 @@ pub fn tick(since: &mut Instant, voices: usize) {
     ARM.store(now, Relaxed);
     *since = Instant::now();
     let w = COUNTERS.take();
+    let chain = super::chain::take_window();
     let ms = |us: u64| us as f32 / 1000.0;
     tracing::info!(
         window_s = elapsed.as_secs_f32(),
@@ -551,8 +552,29 @@ pub fn tick(since: &mut Instant, voices: usize) {
         mixer_ticks = w.mixer_ticks,
         mixer_late = w.mixer_late,
         mixer_gap_max_ms = ms(w.mixer_gap_max_us),
+        // contexts that kept their carry in the overlap buffer, contexts that
+        // went on from one, contexts that did not keep theirs (no buffer, no
+        // heap block for it, another buffer inside the carry's room), carries
+        // found and ignored (damaged or partly copied, a voice restarted),
+        // blocks aimed at a ring that is not the one enabled
+        chain_saved = chain.saved,
+        chain_resumed = chain.resumed,
+        chain_not_kept = chain.not_kept(),
+        ring_stale = chain.ring_stale,
         "audio stats"
     );
+    // The reasons behind `chain_not_kept` and the carries found and ignored,
+    // in a line of their own (the stats line is as long as an event can be).
+    if chain.not_kept() + chain.damaged + chain.restarted > 0 {
+        tracing::info!(
+            chain_no_buffer = chain.no_buffer,
+            chain_no_room = chain.no_room,
+            chain_neighbour = chain.neighbour,
+            chain_damaged = chain.damaged,
+            chain_restarted = chain.restarted,
+            "audio stats: overlap chain"
+        );
+    }
 }
 
 #[cfg(test)]

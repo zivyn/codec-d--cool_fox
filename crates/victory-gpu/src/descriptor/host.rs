@@ -295,6 +295,9 @@ pub(crate) struct HostHeap {
     /// The block of the dynamic slots that persistent runs are given out of (`VICTORY_BINDLESS_RUNS`, `super::runs`):
     /// taken from the end of them on first use (`None`: the heap has none to spare, or is no view heap's).
     arena: std::sync::OnceLock<Option<std::sync::Arc<super::runs::Arena>>>,
+    /// The ring of persistent constant buffer descriptors (`VICTORY_BINDLESS_CBV`, `super::ring`): a block of the dynamic
+    /// slots just before the runs' arena, taken on first use (`None`: no room to spare, or not a view heap's).
+    ring: std::sync::OnceLock<Option<super::ring::Ring>>,
     /// The title slots written by a call of the API whose mirroring was left to a round or a pass
     /// (`VICTORY_BINDLESS_LAZY`, [`super::lazy`]); empty for a sampler heap.
     lazy: super::lazy::Dirty,
@@ -1919,6 +1922,7 @@ impl HostHeap {
                 spans
             },
             arena: std::sync::OnceLock::new(),
+            ring: std::sync::OnceLock::new(),
             lazy: super::lazy::Dirty::new(if sampler { 0 } else { count as usize }),
         };
         // A slot never written is undefined: shaders reading one (a slot
@@ -2105,6 +2109,27 @@ impl HostHeap {
             .as_ref()
     }
 
+    /// The ring of constant buffer call slots of this heap (`VICTORY_BINDLESS_CBV`), made on first asking: a quarter of the
+    /// dynamic slots (at most [`super::ring::REGION_MOST`]) just below the arena of runs, taken from the tables made as before
+    /// for as long as the heap lives. `None` for a sampler heap or one with no room.
+    pub(crate) fn ring(&self) -> Option<&super::ring::Ring> {
+        self.ring
+            .get_or_init(|| {
+                let arena = (self.dynamic / 8).min(super::runs::ARENA_MOST);
+                let size = (self.dynamic / 4).min(super::ring::REGION_MOST);
+                let from = self.dynamic.checked_sub(arena + size)?;
+                let first = self.reserve_span(from, size)?;
+                tracing::info!(first, size, of = self.dynamic, "slots of the host view heap set aside for the ring of constant buffers (VICTORY_BINDLESS_CBV)");
+                Some(super::ring::Ring::new(first, size, super::ring::limit()))
+            })
+            .as_ref()
+    }
+
+    /// The ring's region: slots used, size, bytes of upload memory (`None`: no ring was made; this does not make it).
+    pub(crate) fn ring_stats(&self) -> Option<(u32, u32, u64)> {
+        self.ring.get()?.as_ref().map(|r| (r.used(), r.size(), r.pool.bytes()))
+    }
+
     /// The slots of the arena that runs hold, and its size (`None`: no arena was made; this does not make it).
     pub(crate) fn run_arena_stats(&self) -> Option<(u32, u32)> {
         self.arena.get()?.as_ref().map(|a| (a.held(), a.size()))
@@ -2124,6 +2149,21 @@ impl HostHeap {
         taken[from..].fill(true);
         self.free.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
         Some(self.count + from as u32)
+    }
+
+    /// Takes the dynamic slots `from .. from + size` for good if they are all free: the first's index.
+    fn reserve_span(&self, from: u32, size: u32) -> Option<u32> {
+        if self.sampler || size < 1024 || from.checked_add(size)? > self.dynamic {
+            return None;
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = guard.1.get_mut(from as usize..(from + size) as usize)?;
+        if taken.iter().any(|t| *t) {
+            return None;
+        }
+        taken.fill(true);
+        self.free.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
+        Some(self.count + from)
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -8379,6 +8419,54 @@ mod bindless_tests {
         }
         assert!(taken + 4096 + size >= heap.dynamic, "{taken} of {}", heap.dynamic);
         assert_eq!(heap.run_arena_stats(), Some((6, size)));
+    }
+
+    /// On the host GPU: the ring's region is a block of dynamic slots just below the arena of runs, nothing the heap gives is in
+    /// it, a class grows into it once and a call slot's slices are where the layout says, in memory a thread may write.
+    #[test]
+    fn the_ring_of_constant_buffers_is_apart_and_its_call_slots_are_made_once() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let (Some(arena), Some(ring)) = (heap.run_arena(), heap.ring()) else {
+            return; // too few dynamic slots to spare
+        };
+        let (first, size) = (ring.first(), ring.size());
+        assert!(first >= heap.count() && first + size == arena.first(), "the ring ends where the arena begins");
+        assert!(std::ptr::eq(ring, heap.ring().unwrap()), "made once");
+        let grown = std::cell::Cell::new(0);
+        let take = |sizes: &[u32]| {
+            ring.pool
+                .take(sizes, |layout, n| {
+                    grown.set(grown.get() + 1);
+                    super::super::ring::grow(&heap, ring, layout, n)
+                })
+                .ok()
+        };
+        let Some(a) = take(&[100, 1000]) else {
+            return; // no upload buffer here
+        };
+        assert!((first..first + size).contains(&a.first()));
+        // The slices: the sizes rounded to 256, one after the other, in memory the host can write.
+        assert_eq!(a.dst(1) as usize - a.dst(0) as usize, 256);
+        // SAFETY: the call slot's own slices of a persistent upload buffer, 256 + 1024 bytes.
+        unsafe {
+            a.dst(0).write_bytes(0xAB, 100);
+            a.dst(1).write_bytes(0xCD, 1000);
+        }
+        let b = take(&[100, 1000]).unwrap();
+        assert_ne!(a.first(), b.first());
+        assert_eq!(grown.get(), 1, "the class grew once for both");
+        // Everything the heap gives is below the ring.
+        let mut taken = 0;
+        while let Some(at) = heap.dynamic(4096) {
+            assert!(at + 4096 <= first, "slot {at} is in the ring that starts at {first}");
+            taken += 4096;
+        }
+        assert!(taken + 4096 + size + arena.size() >= heap.dynamic, "{taken} of {}", heap.dynamic);
+        let (used, total, bytes) = heap.ring_stats().unwrap();
+        assert_eq!(total, size);
+        assert!(used >= 4 && bytes > 0);
     }
 
     /// A run holds while the records of its table are the ones it was made from, the copies its descriptors were found on are

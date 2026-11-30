@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::descriptor::host::{HostHeap, PersistRun};
+use crate::descriptor::ring;
 use crate::descriptor::runs as store;
 
 /// The bit that marks, in the slot count of a run's key, a run whose constant buffers are left to a delta table.
@@ -214,9 +215,99 @@ impl State {
     }
 
     /// The delta table of a call whose table is served from a run with its constant buffers (`cbvs`) left out: its first
-    /// slot and the mask of the entries it holds. `None`: no dynamic slots for it (the draw must not run).
+    /// slot and the mask of the entries it holds, from a call slot of the constant buffer ring when
+    /// `VICTORY_BINDLESS_CBV` is on and the call fits one, else made in dynamic slots of the list. `None`: no dynamic slots
+    /// for it (the draw must not run).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_delta(
+        &mut self,
+        list: &HostList,
+        host: &HostHeap,
+        heap: &'static crate::descriptor::Heap,
+        group: &TableGroup,
+        table: u64,
+        cbvs: &[u32],
+        dense: bool,
+    ) -> Option<(u32, u32)> {
+        let started = std::time::Instant::now();
+        let done = match self.ring_delta(list, host, table, cbvs) {
+            Some(done) => Some(done),
+            None => {
+                ring::count(ring::PLAIN, 1);
+                self.run_delta_plain(list, host, heap, group, table, cbvs, dense)
+            }
+        };
+        ring::count(ring::NS, started.elapsed().as_nanos() as u64);
+        done
+    }
+
+    /// The delta table of a call from a call slot of the constant buffer ring (`descriptor/ring.rs`): the call's constant
+    /// buffers are filled at the list's submission into the slices of persistent descriptors that were made once, so no
+    /// descriptor is made or copied and no dynamic slot is taken. `None`: the call does not fit (the caller makes the delta
+    /// table as before, and the count says why).
+    fn ring_delta(&mut self, list: &HostList, host: &HostHeap, table: u64, cbvs: &[u32]) -> Option<(u32, u32)> {
+        use crate::descriptor::View;
+        if !ring::on() {
+            return None;
+        }
+        // (A list with placed copies may have the bytes of a constant buffer on the card, not in title memory.)
+        if list.has_placed_copies() {
+            ring::count(ring::PLACED, 1);
+            return None;
+        }
+        let d = cbvs.len();
+        if d == 0 || d > ring::MAX_ENTRIES {
+            ring::count(ring::BIG, 1);
+            return None;
+        }
+        let Some(ring_of) = host.ring() else {
+            ring::count(ring::NO_REGION, 1);
+            return None;
+        };
+        let mut sizes = [0u32; ring::MAX_ENTRIES];
+        let mut from = [0usize; ring::MAX_ENTRIES];
+        for (r, &k) in cbvs.iter().enumerate() {
+            match crate::descriptor::view(table + u64::from(k) * 32) {
+                Some(View::Constant(address, size)) if ring::rounded(size).is_some() => {
+                    sizes[r] = size;
+                    from[r] = address as usize;
+                }
+                Some(View::Constant(..)) => {
+                    ring::count(ring::BIG, 1);
+                    return None;
+                }
+                _ => {
+                    ring::count(ring::NOT_CONSTANT, 1);
+                    return None;
+                }
+            }
+        }
+        let lease = match ring_of.pool.take(&sizes[..d], |layout, n| ring::grow(host, ring_of, layout, n)) {
+            Ok(lease) => lease,
+            Err(ring::Refused::Big) => {
+                ring::count(ring::BIG, 1);
+                return None;
+            }
+            Err(ring::Refused::NoRoom) => {
+                ring::count(ring::NO_ROOM, 1);
+                return None;
+            }
+        };
+        let mut bytes = 0u64;
+        for r in 0..d {
+            list.defer_fill(lease.dst(r), from[r] as *const u8, sizes[r] as usize);
+            bytes += u64::from(sizes[r]);
+        }
+        ring::count(ring::BYTES, bytes);
+        let first = lease.first();
+        list.hold_ring(lease);
+        let mask = cbvs.iter().fold(0u32, |m, &k| m | (1 << k));
+        Some((first, mask))
+    }
+
+    /// [`State::run_delta`] made as before: the call's constant buffers in dynamic slots of the list.
+    #[allow(clippy::too_many_arguments)]
+    fn run_delta_plain(
         &mut self,
         list: &HostList,
         host: &HostHeap,

@@ -429,6 +429,8 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 let queue: ID3D12CommandQueue = device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
                     .ok()?;
+                // (A queue of the moment: it waits for what is outstanding, `from` may be one of it, and is not kept.)
+                crate::host::resq_catch_up(device, &queue);
                 let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
@@ -4607,7 +4609,10 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let Some(mut shadow) = crate::shadow::find(address, len) else {
+        crate::geom::view_missing();
+        return None;
+    };
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
@@ -4645,6 +4650,7 @@ fn buffer_srv(
                 element,
                 "buffer view not on an element of its host copy"
             );
+            crate::geom::view_null();
             return None;
         }
         buffer.FirstElement += offset / element;
@@ -4654,6 +4660,7 @@ fn buffer_srv(
     let width = shadow.width();
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::geom::view_null();
         once!(
             format = desc.Format.0,
             first,
@@ -4727,7 +4734,10 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let Some(mut shadow) = crate::shadow::find(address, len) else {
+        crate::geom::view_missing();
+        return None;
+    };
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -4778,6 +4788,7 @@ fn buffer_uav(
     } else {
         if element == 0 || offset % element != 0 {
             once!(offset, element, "unordered buffer view not on an element of its host copy");
+            crate::geom::view_null();
             return None;
         }
         buffer.FirstElement += offset / element;
@@ -4794,6 +4805,7 @@ fn buffer_uav(
     let width = unsafe { shadow.buffer.GetDesc() }.Width;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::geom::view_null();
         once!(
             format = desc.Format.0,
             first,

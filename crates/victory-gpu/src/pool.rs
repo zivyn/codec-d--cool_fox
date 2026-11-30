@@ -93,6 +93,20 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+    if shared_on()
+        && let Ok(mut pool) = SHARED.try_lock()
+    {
+        let kept = shared_kept();
+        pool.most = kept;
+        let limit = if crate::residency::critical_commit() {
+            0
+        } else if pressure {
+            1
+        } else {
+            kept
+        };
+        pool.reclaim(tick, limit, true);
+    }
     drain_staging(tick);
 }
 
@@ -853,6 +867,222 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     Some((owned, memory.0, piece.start, data))
 }
 
+/// Blocks of the PC's memory that stay empty past the ones in use ([`shared`]); more while `VICTORY_SHARED_POOL_AHEAD`
+/// made them before the first ask.
+const SHARED_KEPT: usize = 4;
+
+/// Blocks of the PC's memory (custom heaps the CPU writes back, the card reads over the bus) that the copies of title
+/// buffers in the PC's memory are cut from ([`shared`]).
+static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SHARED_KEPT));
+
+/// Bytes of the pieces the copies hold now.
+static SHARED_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Pieces cut since the start, blocks made, and pieces cut from memory used before (zeroed).
+static SHARED_COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether the PC's side of a title buffer's copy is cut from a block of memory made once, and not an allocation of
+/// its own that is made resident and waited for (`VICTORY_SHARED_POOL=1`; off by default, read once).
+///
+/// Each copy of a title buffer has a buffer in the PC's memory (`Host::shared_buffer`): a committed resource, then
+/// `MakeResident`, then a round trip through the system's mapping queue, one thread at a time through
+/// `host::combine`. The first pass over the buffer views of the title's heap makes some 4,300 of them in one frame
+/// (1.8 GB; 5,829 `MakeResident` calls and 5.4 s of waiting in 4 threads in a pass of 2.4 s; the same pass took 3.2 to
+/// 6.8 s in six other runs, and the title's present waits for it), and the scene entry makes some 13,000 more at 1 to
+/// 5 ms each. Cut from a block, a copy costs a placed resource and a mapping (tens of microseconds), and the block's
+/// one `MakeResident` and mapping serve its 1,024 pieces of 64 KiB.
+fn shared_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_POOL").is_some_and(|v| v == "1"))
+}
+
+/// The largest buffer cut from a block, in bytes: 1 MiB, or `VICTORY_SHARED_POOL_KB` (from 64 KiB to 32 MiB, half a
+/// block). Larger ones are allocations of their own as before.
+fn shared_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let kib = std::env::var("VICTORY_SHARED_POOL_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024);
+        most_of(kib)
+    })
+}
+
+/// [`shared_most`] for `kib` KiB asked: from 64 KiB to half a block.
+fn most_of(kib: u64) -> u64 {
+    kib.clamp(64, BLOCK >> 11) << 10
+}
+
+/// How many blocks a thread of ours makes at the first ask, while the title waits at its first screens
+/// (`VICTORY_SHARED_POOL_AHEAD`, 0: none, 64 at most).
+fn shared_ahead() -> usize {
+    static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *AHEAD.get_or_init(|| {
+        std::env::var("VICTORY_SHARED_POOL_AHEAD")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(64)
+    })
+}
+
+fn shared_kept() -> usize {
+    SHARED_KEPT.max(shared_ahead())
+}
+
+/// Buffers lie at multiples of 64 KiB in a heap.
+const PLACE: u64 = 64 << 10;
+
+/// The bytes a buffer of `size` takes of a block.
+fn piece_len(size: u64) -> u64 {
+    size.max(1).next_multiple_of(PLACE)
+}
+
+/// Whether a buffer of `size` is cut from a block when `most` is the largest that is.
+fn pooled(size: u64, most: u64) -> bool {
+    size <= most
+}
+
+/// A block: a custom heap in the PC's memory, resident and mapped when this returns.
+fn make_shared_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, "no block of memory for the copies of title buffers");
+        return None;
+    }
+    let made = heap.as_ref()?;
+    if let Err(e) = crate::host::resident(device, made).and_then(|()| crate::host::mapped(device)) {
+        tracing::warn!(error = %e, "a block of memory for the copies of title buffers is not resident");
+        return None;
+    }
+    let n = SHARED_COUNT[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_multiple_of(8) {
+        tracing::info!(
+            "memory for the PC's side of the copies of title buffers (VICTORY_SHARED_POOL): block {n} of {} MiB made, {} pieces cut so far, {} MB held",
+            BLOCK >> 20,
+            SHARED_COUNT[0].load(Ordering::Relaxed),
+            SHARED_HELD.load(Ordering::Relaxed) >> 20
+        );
+    }
+    heap
+}
+
+/// Makes the first blocks while the title is at its first screens: one thread, below normal.
+fn warm_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let n = shared_ahead();
+    if n == 0 {
+        return;
+    }
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-shared-warm".into()).spawn(move || {
+            use windows::Win32::System::Threading::*;
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            let Some(host) = crate::host::host() else { return };
+            let mut made = 0;
+            for _ in 0..n {
+                if crate::residency::pressured() || crate::residency::critical_commit() {
+                    break;
+                }
+                let Some(heap) = make_shared_block(&host.device) else { break };
+                let mut pool = lock(&SHARED);
+                pool.most = shared_kept();
+                pool.add(heap, 0);
+                made += 1;
+            }
+            tracing::info!(made, asked = n, "blocks of memory for the copies of title buffers made ahead (VICTORY_SHARED_POOL_AHEAD)");
+        });
+    });
+}
+
+/// A buffer of `size` bytes in the PC's memory (the CPU writes it back, shaders read and write it), cut from a block, and
+/// its mapping; `None`: not pooled (the switch is off, it is too large, the PC is short of memory or the host refused),
+/// and the caller makes an allocation of its own. A piece is the buffer's: it is given back when the last reference to the
+/// buffer goes, and cut again two and a half seconds later, zeroed.
+pub(crate) fn shared(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !shared_on() || !pooled(size, shared_most()) || crate::residency::critical_commit() {
+        return None;
+    }
+    warm_once();
+    shared_piece(host, size)
+}
+
+/// [`shared`] without the switch.
+fn shared_piece(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let len = piece_len(size);
+    let (piece, heap, again) = lock(&SHARED).take(len, PLACE, now(), || make_shared_block(&host.device))?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: the piece is no one else's; the heap lives while a piece of it is taken.
+    let placed = unsafe { host.device.CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) };
+    let buffer = match (placed, made) {
+        (Ok(()), Some(buffer)) => buffer,
+        (placed, _) => {
+            if let Err(e) = placed {
+                tracing::warn!(error = %e, size, "no buffer in a block of memory for the copies of title buffers");
+            }
+            lock(&SHARED).give(piece, now());
+            return None;
+        }
+    };
+    let mut data: *mut c_void = std::ptr::null_mut();
+    // SAFETY: plain mapping of a buffer in memory the CPU reaches.
+    let mapped = unsafe { buffer.Map(0, None, Some(&mut data)) };
+    if mapped.is_err() || data.is_null() {
+        lock(&SHARED).give(piece, now());
+        return None;
+    }
+    let data = data.cast::<u8>();
+    SHARED_COUNT[0].fetch_add(1, Ordering::Relaxed);
+    if again {
+        // A buffer of its own begins as zeros.
+        SHARED_COUNT[2].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the buffer's own bytes, which no one else has.
+        unsafe { std::ptr::write_bytes(data, 0, size.max(1) as usize) };
+    }
+    SHARED_HELD.fetch_add(len, Ordering::Relaxed);
+    give_back_shared(&buffer, piece);
+    Some((buffer, data))
+}
+
+/// Makes `buffer` give `piece` back when the last reference to it goes.
+fn give_back_shared(buffer: &ID3D12Resource, piece: Piece) {
+    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, raw: 0, shared: true }));
+    // SAFETY: a COM object of ours with one reference, which this takes and drops at the end; the buffer takes its own.
+    unsafe {
+        let object = IUnknown::from_raw(made.cast());
+        if buffer.SetPrivateDataInterface(&KEY, &object).is_err() {
+            // Never given back: the piece stays taken, nothing is reused under a buffer that may be alive.
+            std::mem::forget(object);
+        }
+    }
+}
+
 /// An object the host texture holds and releases when it goes: its piece
 /// is free then.
 #[repr(C)]
@@ -862,6 +1092,8 @@ struct Reclaim {
     piece: Piece,
     /// The texture's address, as [`Pool::owners`] has it.
     raw: usize,
+    /// A buffer of the PC's memory ([`shared`]): its piece goes back to that pool.
+    shared: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -898,6 +1130,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
+            if gone.shared {
+                SHARED_HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                lock(&SHARED).give(gone.piece, now());
+                return left;
+            }
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             let mut pool = lock(&TEXTURES);
             pool.owners.remove(&gone.raw);
@@ -931,7 +1168,7 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let raw = texture.as_raw() as usize;
     lock(&TEXTURES).owners.insert(raw, (piece.block, piece.len));
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, raw }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, raw, shared: false }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -1309,6 +1546,128 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// What a buffer takes of a block, and which buffers are cut from one.
+    #[test]
+    fn a_buffer_takes_whole_64_kib_and_the_largest_is_what_was_asked_within_a_half_block() {
+        assert_eq!(piece_len(0), PLACE);
+        assert_eq!(piece_len(1), PLACE);
+        assert_eq!(piece_len(256), PLACE);
+        assert_eq!(piece_len(PLACE), PLACE);
+        assert_eq!(piece_len(PLACE + 1), 2 * PLACE);
+        assert_eq!(piece_len(1 << 20), 1 << 20);
+        // 1 MiB unless said; from 64 KiB to half a block.
+        assert_eq!(most_of(1024), 1 << 20);
+        assert_eq!(most_of(0), 64 << 10);
+        assert_eq!(most_of(1), 64 << 10);
+        assert_eq!(most_of(u64::MAX), BLOCK / 2);
+        assert_eq!(most_of(32 << 10), BLOCK / 2);
+        assert!(pooled(1, 1 << 20));
+        assert!(pooled(1 << 20, 1 << 20));
+        assert!(!pooled((1 << 20) + 1, 1 << 20));
+    }
+
+    /// The 64 KiB pieces of a block are 1,024, they do not overlap, are not used again before they rested, and a
+    /// block with all of them back is let go past the ones kept.
+    #[test]
+    fn a_block_holds_1024_pieces_of_64_kib_that_rest_before_they_come_again() {
+        let mut pool: Pool<u32> = Pool::new(SHARED_KEPT);
+        let made = std::cell::Cell::new(0u32);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let mut taken = Vec::new();
+        for i in 0..1024u64 {
+            let (piece, block, again) = pool.take(PLACE, PLACE, 0, make).unwrap();
+            assert_eq!(block, 1, "one block holds them");
+            assert_eq!(piece.start, i * PLACE, "the lowest place, one after the other");
+            assert!(!again, "fresh memory");
+            taken.push(piece);
+        }
+        assert_eq!(made.get(), 1);
+        // The 1,025th is in a block of its own.
+        let (extra, block, _) = pool.take(PLACE, PLACE, 0, make).unwrap();
+        assert_eq!((block, extra.start), (2, 0));
+        assert_eq!(made.get(), 2);
+        // Given back: not cut again before REST has passed.
+        let gave = taken[5];
+        pool.give(gave, 1_000);
+        let (next, block, _) = pool.take(PLACE, PLACE, 1_000 + REST - 1, make).unwrap();
+        assert_ne!((block, next.start), (1, gave.start), "it has not rested");
+        let (again_at, block, again) = pool.take(PLACE, PLACE, 1_000 + REST, make).unwrap();
+        assert_eq!((block, again_at.start), (1, gave.start), "rested: the same place");
+        assert!(again, "memory used before: to be zeroed");
+        // Two pieces of different sizes in a row lie at multiples of 64 KiB, apart.
+        let mut small: Pool<u32> = Pool::new(SHARED_KEPT);
+        let a = small.take(piece_len(100), PLACE, 0, make).unwrap().0;
+        let b = small.take(piece_len(PLACE + 1), PLACE, 0, make).unwrap().0;
+        let c = small.take(piece_len(1 << 20), PLACE, 0, make).unwrap().0;
+        assert_eq!((a.start, a.len), (0, PLACE));
+        assert_eq!((b.start, b.len), (PLACE, 2 * PLACE));
+        assert_eq!((c.start, c.len), (3 * PLACE, 1 << 20));
+        // A block whose pieces all came back goes when more are empty than are kept.
+        let mut pool: Pool<u32> = Pool::new(1);
+        let mut pieces = Vec::new();
+        for _ in 0..3 {
+            pieces.push(pool.take(BLOCK / 2, PLACE, 0, make).unwrap().0);
+            pieces.push(pool.take(BLOCK / 2, PLACE, 0, make).unwrap().0);
+        }
+        assert_eq!(pool.blocks(), 3);
+        for piece in pieces {
+            pool.give(piece, 0);
+        }
+        pool.reclaim(REST, 1, true);
+        assert_eq!(pool.blocks(), 1, "the empty ones past the one kept are let go");
+    }
+
+    /// Real buffers on the host's device: each its own range of its block with its own memory, zeros when memory is
+    /// used again, a piece back when the last reference to the buffer goes.
+    #[test]
+    fn buffers_cut_from_a_block_are_buffers_of_their_own() {
+        let Some(host) = crate::host::host() else { return };
+        let sizes = [1u64, 4096, 65_536, 70_000, 1 << 20, 256, 100_000];
+        let before = SHARED_HELD.load(Ordering::Relaxed);
+        let mut got = Vec::new();
+        for (i, &size) in sizes.iter().cycle().take(40).enumerate() {
+            let Some((buffer, data)) = shared_piece(host, size) else { return };
+            // SAFETY: the buffer's own bytes.
+            unsafe { std::ptr::write_bytes(data, (i + 1) as u8, size as usize) };
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            got.push((buffer, data, size, gpu, (i + 1) as u8));
+        }
+        for (buffer, data, size, gpu, pattern) in &got {
+            // SAFETY: the buffer's own bytes, which stay mapped while it lives.
+            assert!((0..*size as usize).all(|i| unsafe { *data.add(i) } == *pattern), "no other buffer wrote here");
+            // SAFETY: a plain query.
+            let width = unsafe { buffer.GetDesc() }.Width;
+            assert_eq!(width, (*size).max(1));
+            assert_eq!(gpu % 65_536, 0, "buffers lie at multiples of 64 KiB");
+            assert_eq!(crate::host::references(buffer), 1, "what the buffer holds is no reference to it");
+        }
+        let mut ranges: Vec<(u64, u64)> = got.iter().map(|(_, _, size, gpu, _)| (*gpu, *gpu + piece_len(*size))).collect();
+        ranges.sort_unstable();
+        assert!(ranges.windows(2).all(|w| w[0].1 <= w[1].0), "no two overlap");
+        let held = SHARED_HELD.load(Ordering::Relaxed);
+        assert!(held >= before + ranges.iter().map(|r| r.1 - r.0).sum::<u64>() / 2, "the pieces are counted as held");
+        let resting = || lock(&SHARED).resting.len();
+        let rest_before = resting();
+        let one = got.pop().unwrap();
+        let other = one.0.clone();
+        drop(one);
+        assert_eq!(resting(), rest_before, "not given back while a reference stands");
+        drop(other);
+        assert_eq!(resting(), rest_before + 1);
+        drop(got);
+        // Memory used before is zeros again.
+        lock(&SHARED).rested(u64::MAX);
+        let Some((_buffer, data)) = shared_piece(host, 4096) else { return };
+        // SAFETY: the buffer's own bytes.
+        assert!((0..4096).all(|i| unsafe { *data.add(i) } == 0));
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     const MB: u64 = 1 << 20;

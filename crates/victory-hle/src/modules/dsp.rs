@@ -26,6 +26,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 
 use super::audio::live::{live_flag, live_value, may_be_on};
+use super::audio::voices;
 
 mod convolve;
 mod reverb;
@@ -98,6 +99,9 @@ pub struct Stream {
     convolver: Option<convolve::Convolver>,
     /// Where the last computed block's gains ended.
     last_gain: Option<f32>,
+    /// What the title hands in (its own mix) and what comes back, counted
+    /// with `VICTORY_AUDIO_VOICES`.
+    meters: Option<[voices::Meter; 2]>,
 }
 
 /// One block of work.
@@ -229,6 +233,14 @@ pub extern "system" fn XDspActivate(
         always: false,
         convolver,
         last_gain: None,
+        meters: voices::configured().map(|_| {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let now = std::time::Instant::now();
+            // Counted as one channel, whatever the layout of a block.
+            [voices::Kind::DspIn, voices::Kind::DspOut]
+                .map(|kind| voices::Meter::new(kind, id, 1, 48_000, now))
+        }),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -309,6 +321,14 @@ pub extern "system" fn XDspSubmitCommand(
     if !command.output.is_null() {
         let (frames, channels) = (stream.frames as usize, stream.channels as usize);
         let gains = command.gains;
+        if let Some(meters) = &mut stream.meters
+            && !command.input.is_null()
+        {
+            // Before the block is computed: the buffers may be one.
+            // SAFETY: the title's input holds one block of the stream.
+            let input = unsafe { std::slice::from_raw_parts(command.input, frames * channels) };
+            meters[0].push_f32(input);
+        }
         // The block is computed here, on the title's own thread: it checks
         // the status one block later and takes a late command for an
         // overrun, and the network costs a few microseconds a block.
@@ -376,6 +396,17 @@ pub extern "system" fn XDspSubmitCommand(
             }
             // SAFETY: the title's output buffer holds one block of the stream.
             unsafe { std::ptr::write_bytes(command.output, 0, frames * channels) };
+        }
+        if let Some(meters) = &mut stream.meters {
+            // SAFETY: the title's output holds one block of the stream.
+            let output = unsafe { std::slice::from_raw_parts(command.output, frames * channels) };
+            meters[1].push_f32(output);
+            if let Some(window) = voices::configured() {
+                let now = std::time::Instant::now();
+                for meter in meters {
+                    meter.check(now, window);
+                }
+            }
         }
     }
     let status = &mut *stream.status;
@@ -475,6 +506,70 @@ mod tests {
             XDspActivate(dsp, &transform, &mut status, &mut stream),
             S_OK
         );
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// The meters see the title's own mix going in and what comes back: a
+    /// noisy input is named at the input, and a silent output is clean.
+    #[test]
+    fn the_meters_of_a_stream_tell_its_input_from_its_output() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x10_0000,
+                24,
+                0x80,
+                1,
+                &mut dsp
+            ),
+            S_OK
+        );
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 0x400,
+            channels: 1,
+            ir_floats: 0,
+            ir: std::ptr::null(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let now = std::time::Instant::now();
+        // SAFETY: just made; the test is its only user.
+        unsafe {
+            (*stream).meters = Some(
+                [voices::Kind::DspIn, voices::Kind::DspOut]
+                    .map(|kind| voices::Meter::new(kind, 4, 1, 48_000, now)),
+            );
+        }
+        // A block of white noise at a third of full scale in, silence out.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let input: Vec<f32> = (0..0x400)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                ((seed >> 11) as f32 / (1u64 << 52) as f32 - 1.0) * 0.33
+            })
+            .collect();
+        let mut output = vec![1f32; 0x400];
+        let command = Command {
+            gains: [1.0, 1.0],
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        // SAFETY: as above.
+        let meters = unsafe { (*stream).meters.as_mut().unwrap() };
+        let (heard_in, heard_out) = (meters[0].take(now), meters[1].take(now));
+        assert_eq!((heard_in.samples, heard_out.samples), (0x400, 0x400));
+        assert_eq!(heard_in.problem(), Some("noise (rough)"), "{heard_in:?}");
+        assert_eq!(heard_out.problem(), None, "{heard_out:?}");
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }

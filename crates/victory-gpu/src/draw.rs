@@ -533,6 +533,9 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    /// The array slice the bound depth view starts at (`crate::shadowdump`).
+    #[cfg(feature = "diagnostics")]
+    depth_slice: u32,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
@@ -560,6 +563,9 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// The dispatches since the title last waited for shader writes, for the draws after them
+    /// (`VICTORY_GEOM_LOOK`, `VICTORY_GEOM_BARRIER`: [`crate::geom`]).
+    geom: crate::geom::Pending,
     /// The run of executions being made one (`VICTORY_INDIRECT_FOLD`).
     fold: fold::Mode,
     /// The dispatches being made one (`VICTORY_FUSE_RUNS`).
@@ -1722,6 +1728,10 @@ impl State {
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
+            #[cfg(feature = "diagnostics")]
+            {
+                self.depth_slice = depth_slice(record.depth_desc().as_ref());
+            }
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
@@ -2050,6 +2060,7 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        self.geom_draw(list);
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -2063,8 +2074,14 @@ impl State {
                 continue;
             }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                if crate::geom::look() {
+                    crate::geom::add(crate::geom::C::NoCopy, 1);
+                }
                 continue;
             };
+            if crate::geom::look() {
+                crate::geom::view(false, u64::from(v.size), shadow.geom_look(v.address, u64::from(v.size)));
+            }
             shadow.refresh(list, v.address, u64::from(v.size));
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -2079,8 +2096,14 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                if crate::geom::look() && v.address != 0 {
+                    crate::geom::add(crate::geom::C::NoCopy, 1);
+                }
                 return false;
             };
+            if crate::geom::look() {
+                crate::geom::view(true, u64::from(v.size), shadow.geom_look(v.address, u64::from(v.size)));
+            }
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -3653,6 +3676,12 @@ impl State {
                     // backstop. A pass that has armed enough looks again in two frames, at the same look.
                     if crate::texwatch::arm(index, at, len, frame) == crate::texwatch::Arm::Later {
                         host.texture_slot_recheck(index, write, frame + 2, (at, len), print, looks, uploaded);
+                        continue;
+                    }
+                    // MOSAIC1 (`VICTORY_MOSAIC=2`): a source that was as noisy as random bytes at its last upload is
+                    // looked at again next frame, until it changes (the title has filled it) or the time is up.
+                    if crate::mosaic::level() >= 2 && crate::mosaic::look_again(at, crate::host::now_ms()) {
+                        host.texture_slot_recheck(index, write, frame + 1, (at, len), print, looks, uploaded);
                         continue;
                     }
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
@@ -5613,6 +5642,9 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        if crate::geom::active() {
+            self.geom.dispatched(self.pipeline);
+        }
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -5622,6 +5654,10 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
+        #[cfg(feature = "diagnostics")]
+        if self.depth_state != DEPTH_READ {
+            crate::shadowdump::note_draw(self.depth, self.depth_slice, &self.viewports, &self.scissors);
+        }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }
@@ -5631,6 +5667,47 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+    }
+
+    /// The title itself waits for earlier work (a barrier, a barrier group, a pipeline sync or a wait of the list):
+    /// [`State::synced`], and the dispatches before it are no longer waiting for a wait ([`crate::geom`]).
+    pub(crate) fn title_synced(&mut self) {
+        self.geom.waited();
+        self.synced();
+    }
+
+    /// A draw is about to be recorded (`VICTORY_GEOM_LOOK`, `VICTORY_GEOM_BARRIER`): counted when it follows a
+    /// dispatch of the list with no wait of the title between, and with the barrier switch on, a wait for every
+    /// earlier shader write goes in front of it.
+    fn geom_draw(&mut self, list: &HostList) {
+        use crate::geom::{C, Verdict};
+        if !crate::geom::active() {
+            return;
+        }
+        self.geom.begin(crate::geom::barrier_mode());
+        let by = self.geom.by();
+        let verdict = self.geom.draw(crate::geom::barrier_on());
+        let (first, wait) = match verdict {
+            Verdict::Ordered => return,
+            Verdict::First { wait } => (true, wait),
+            Verdict::Again { wait } => (false, wait),
+        };
+        crate::geom::add(C::Unsynced, 1);
+        if first {
+            crate::geom::add(C::Runs, 1);
+            if crate::geom::new_pair(by, self.pipeline) {
+                tracing::info!(
+                    dispatch = %crate::geom::name(by),
+                    draw = %crate::geom::name(self.pipeline),
+                    "geometry: a draw follows a dispatch with no wait of the title between (VICTORY_GEOM_LOOK, VICTORY_GEOM_BARRIER)"
+                );
+            }
+        }
+        if wait {
+            crate::geom::add(C::Barriers, 1);
+            // SAFETY: an open list; a UAV barrier names no resource.
+            unsafe { list.list.ResourceBarrier(&[crate::geom::uav_barrier()]) };
+        }
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -6070,6 +6147,16 @@ pub(crate) fn view_kind(view: &View) -> Option<ResourceType> {
     }
 }
 
+/// The first array slice a depth view shows (0 for a view of one texture).
+#[cfg(feature = "diagnostics")]
+fn depth_slice(desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> u32 {
+    match desc {
+        // SAFETY: the member of the union the dimension names.
+        Some(d) if d.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY => unsafe { d.Anonymous.Texture2DArray.FirstArraySlice },
+        _ => 0,
+    }
+}
+
 /// The host state a depth view needs of its texture: the read state if the
 /// view writes no plane the format has (the title's read-only flags), else
 /// the write state.
@@ -6268,6 +6355,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, entry: Option<&Use
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
+            #[cfg(feature = "diagnostics")]
+            crate::shadowdump::note_buffer(address, len);
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
@@ -6335,6 +6424,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, entry: Option<&Use
             crate::capture::note_target(*resource as This);
             #[cfg(feature = "diagnostics")]
             crate::probe_watch::note(*resource as This);
+            #[cfg(feature = "diagnostics")]
+            crate::shadowdump::note_uav(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.

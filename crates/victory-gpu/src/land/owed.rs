@@ -346,9 +346,20 @@ fn guard(at: usize, len: usize, on: bool) -> bool {
     unsafe { VirtualProtect(at as *const _, len, to, &mut old) != 0 }
 }
 
+/// What [`ensure`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Got {
+    /// This thread landed the unit.
+    Landed,
+    /// Another thread was landing it, and this one waited for it (or, being a lander itself, went on).
+    Waited,
+    /// It was done already.
+    Done,
+}
+
 /// Lands `unit` if nobody has: unguards its pages, runs what lands it. If
 /// another thread has it, waits until that one is done. No lock is held here.
-fn ensure(unit: &Unit) {
+fn ensure(unit: &Unit) -> Got {
     match unit
         .state
         .compare_exchange(PENDING, LANDING, Ordering::SeqCst, Ordering::SeqCst)
@@ -377,12 +388,13 @@ fn ensure(unit: &Unit) {
             }
             let _held = DONE_CV.0.lock().unwrap_or_else(|e| e.into_inner());
             DONE_CV.1.notify_all();
+            Got::Landed
         }
-        Err(DONE) => {}
+        Err(DONE) => Got::Done,
         // A thread that is landing a unit does not wait for another's (two
         // that touched each other's would wait for ever): its pieces lie in
         // pages of its own.
-        Err(_) if LANDING_DEPTH.get() > 0 => {}
+        Err(_) if LANDING_DEPTH.get() > 0 => Got::Waited,
         Err(_) => {
             STATS[WAITS].fetch_add(1, Ordering::Relaxed);
             let began = std::time::Instant::now();
@@ -405,6 +417,7 @@ fn ensure(unit: &Unit) {
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
             }
+            Got::Waited
         }
     }
 }
@@ -530,17 +543,48 @@ pub(crate) fn active() -> bool {
 /// Before our own read or the kernel's write of title memory `[at, at + len)`:
 /// what of it is owed is landed.
 pub(crate) fn land_range(at: usize, len: usize) {
+    land_range_counted(at, len);
+}
+
+/// [`land_range`], and what it found: the units over the pages, the number this thread landed, the number it waited
+/// for another thread to land (`super::urgent` and the log of a stall of the title's memory calls name the cause of a
+/// wait by these).
+pub(crate) fn land_range_counted(at: usize, len: usize) -> super::urgent::Found {
+    let mut found = super::urgent::Found::default();
     if ACTIVE.load(Ordering::SeqCst) == 0 {
-        return;
+        return found;
     }
+    let began = std::time::Instant::now();
     for unit in units_in(at, len) {
         let owed = unit.keep && unit.state.load(Ordering::SeqCst) == PENDING;
-        ensure(&unit);
+        let waited = std::time::Instant::now();
+        match ensure(&unit) {
+            Got::Landed => {
+                found.units += 1;
+                found.here += 1;
+                found.here_us += waited.elapsed().as_micros() as u64;
+            }
+            Got::Waited => {
+                found.units += 1;
+                found.waited += 1;
+                found.waited_us += waited.elapsed().as_micros() as u64;
+            }
+            Got::Done => {}
+        }
         if owed && let Some(forced) = &unit.forced {
             forced();
             STATS[FORCED].fetch_add(1, Ordering::Relaxed);
         }
     }
+    if found.units != 0 {
+        super::urgent::record(&found, began.elapsed().as_micros() as u64);
+    }
+    found
+}
+
+/// How many units are owed (not done) now.
+pub(crate) fn owed_now() -> usize {
+    ACTIVE.load(Ordering::SeqCst)
 }
 
 /// What is owed and not landed is landed, by this thread and those of the
@@ -1387,6 +1431,77 @@ mod tests {
         assert!(waited >= std::time::Duration::from_millis(200), "gave up at once: {waited:?}");
         assert!(STATS[GAVE_UP].load(Ordering::Relaxed) > gave_up);
         lander.join().unwrap();
+        release(at);
+    }
+    /// What is owed over the pages of a change of mapping lands before the call takes the readers' lock
+    /// (`land::urgent`): the calls inside it find nothing, the bytes are the landing's, and the look is counted.
+    #[test]
+    fn a_landing_before_the_change_leaves_nothing_owed_for_the_calls_inside() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let at = memory(4);
+        let (from, to) = (at + PAGE, at + 3 * PAGE);
+        let refused = register(vec![(
+            from,
+            to,
+            Box::new(move || {
+                // SAFETY: the pages, unguarded by `ensure` before this runs.
+                unsafe { std::ptr::write_bytes(from as *mut u8, 0x55, to - from) };
+            }),
+            quiet(),
+        )]);
+        assert!(refused.is_empty());
+        assert!(owed_now() >= 1);
+        let before = super::super::urgent::totals();
+        // A range beside the unit lands nothing.
+        let beside = super::super::urgent::before_the_change(&[(at, PAGE)]);
+        assert_eq!(beside.units, 0);
+        let found = super::super::urgent::before_the_change(&[(at, 2 * PAGE), (to - PAGE, PAGE)]);
+        assert_eq!((found.units, found.here, found.waited), (1, 1, 0), "one unit over the two ranges, landed here");
+        // SAFETY: inside the allocation.
+        assert_eq!(unsafe { *((from + 3) as *const u8) }, 0x55, "the landing's bytes, no guard to meet");
+        // The calls inside the lock: nothing left to land or wait for.
+        let inside = land_range_counted(from, to - from);
+        assert_eq!(inside, super::super::urgent::Found::default());
+        assert!(units_in(from, to - from).is_empty());
+        let after = super::super::urgent::totals();
+        assert!(after[8] > before[8] && after[7] > before[7], "the early landing is counted: {before:?} {after:?}");
+        finish_all();
+        release(at);
+    }
+
+    /// A unit another thread is landing is waited for, and the look says so (the cause of a long call): the lander is
+    /// counted as the one that landed, the other as the one that waited, with its microseconds.
+    #[test]
+    fn a_unit_another_thread_is_landing_is_counted_as_waited_for() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let at = memory(1);
+        let started = Arc::new(AtomicBool::new(false));
+        let release_it = Arc::new(AtomicBool::new(false));
+        let (s, r) = (started.clone(), release_it.clone());
+        let refused = register(vec![(
+            at,
+            at + PAGE,
+            Box::new(move || {
+                s.store(true, Ordering::SeqCst);
+                while !r.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }),
+            quiet(),
+        )]);
+        assert!(refused.is_empty());
+        let lander = std::thread::spawn(move || land_range_counted(at, 1));
+        while !started.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let waiter = std::thread::spawn(move || land_range_counted(at, 1));
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        release_it.store(true, Ordering::SeqCst);
+        let (landed, waited) = (lander.join().unwrap(), waiter.join().unwrap());
+        assert_eq!((landed.units, landed.here, landed.waited), (1, 1, 0));
+        assert_eq!((waited.units, waited.here, waited.waited), (1, 0, 1));
+        assert!(waited.waited_us >= 30_000, "it waited for the 40 ms: {} us", waited.waited_us);
+        finish_all();
         release(at);
     }
 }

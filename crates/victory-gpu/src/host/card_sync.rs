@@ -9,7 +9,12 @@ impl CardPlan {
         for r in self.ranges.iter().filter(|r| r.picked) {
             let changed = (0..r.span.pieces).find(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
             if let Some(p) = changed {
-                crate::picked::found(&r.shadow, r.shadow.card_piece(&r.span, p).0);
+                // (Without the picked views, what is looked at is what `VICTORY_PRECISE_VIEWS` left undeclared.)
+                if crate::picked::on() {
+                    crate::picked::found(&r.shadow, r.shadow.card_piece(&r.span, p).0);
+                } else {
+                    crate::host::precise::dropped_written(&r.shadow, r.shadow.card_piece(&r.span, p).0);
+                }
             }
         }
     }
@@ -499,7 +504,7 @@ impl Host {
             }
         }
         work.taken = at;
-        crate::echo::pieces(plan.ranges.iter().filter(|r| r.compared).map(|r| (r.shadow.id(), r.span.first, r.span.pieces)));
+        crate::echo::pieces(plan.ranges.iter().filter(|r| r.compared).map(|r| (r.shadow.id(), r.span.first, r.span.pieces, r.shadow.span().1)));
         if plan.ranges.iter().any(|r| r.compared) {
             let pooled = if compute { work.check_c.pop() } else { work.check.pop() };
             let Some(check) = pooled.or_else(|| self.make_prelude_of(compute)) else {

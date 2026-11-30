@@ -146,6 +146,10 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let _timed = calls::Timed::begin(calls::Kind::VirtualAlloc, size.div_ceil(PAGE));
+    // (`VICTORY_UNMAP_LATER`: a range the title asks for at an address may hold a view whose unmapping is handed over.)
+    if !base.is_null() {
+        later::await_range(base as usize, size);
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -299,6 +303,8 @@ pub extern "system" fn XMemVirtualQuery(
     out: *mut BasicInformation,
 ) -> BOOL {
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
+    // (`VICTORY_UNMAP_LATER`: a region the query reports ends where a view still handed over begins: they are all waited for.)
+    later::await_all();
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
@@ -532,6 +538,9 @@ mod private;
 // A change of many pages of mapping done by groups, told by runs
 // (`VICTORY_REMAP_BATCH`).
 mod remap_batch;
+
+// The host's unmapping of views the title took away, done by a worker after the call (`VICTORY_UNMAP_LATER`).
+mod later;
 
 struct Section {
     handle: HANDLE,
@@ -1393,7 +1402,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     }
     let fresh = pages.is_some() && fresh_maps() && no_view(&physical, base, n * PAGE);
     let _changing = changing(fresh, &physical, || vec![(base, n * PAGE)]);
-    unmap(&mut physical, base, n * PAGE);
+    // With no pages to map after it, the host's unmapping may be handed to the worker (`VICTORY_UNMAP_LATER`).
+    unmap_as(&mut physical, base, n * PAGE, pages.is_none() && later::wanted());
     let Some(pages) = pages else {
         return address;
     };
@@ -1507,10 +1517,21 @@ fn changing(fresh: bool, physical: &Physical, ranges: impl FnOnce() -> Vec<(usiz
     if fresh {
         return None;
     }
-    if !victory_gpu::title_memory_striped() {
+    let striped = victory_gpu::title_memory_striped();
+    // (`VICTORY_LAND_URGENT=1`, with something owed: what shaders wrote over these pages lands before the readers' lock is
+    // taken, so that the readers are not held off for it. Counted as the told phase, which is where it was.)
+    let land_first = victory_gpu::title_memory_land_first_wanted();
+    if !striped && !land_first {
         return Some(calls::timed(calls::Phase::Readers, victory_gpu::title_memory_remapping));
     }
-    let ranges = with_their_views(physical, ranges());
+    let ranges = ranges();
+    if land_first {
+        calls::timed(calls::Phase::Told, || victory_gpu::title_memory_land_first(&ranges));
+    }
+    if !striped {
+        return Some(calls::timed(calls::Phase::Readers, victory_gpu::title_memory_remapping));
+    }
+    let ranges = with_their_views(physical, ranges);
     Some(calls::timed(calls::Phase::Readers, || victory_gpu::title_memory_remapping_of(&ranges)))
 }
 
@@ -1563,7 +1584,8 @@ fn alias_range(physical: &mut Physical, to: usize, from: usize, len: usize) -> b
     }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = changing(from != 0 && fresh_maps() && no_view(physical, to, len), physical, || vec![(to, len)]);
-    unmap(physical, to, len);
+    // Nothing is mapped after an unmapping (`from` 0): the host's unmapping may be handed to the worker (`VICTORY_UNMAP_LATER`).
+    unmap_as(physical, to, len, from == 0 && later::wanted());
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
             break;
@@ -2537,6 +2559,7 @@ fn shown_as(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
 /// harmlessly when the range is the whole placeholder).
 fn split(base: usize, len: usize) {
+    later::await_range(base, len);
     // SAFETY: acts only on a placeholder.
     counted(Call::Split, || unsafe {
         VirtualFree(
@@ -2549,6 +2572,7 @@ fn split(base: usize, len: usize) {
 
 /// Maps the pages from `slice` over the placeholder `[base, base + len)`: the view's address, null if the host refuses.
 fn map_over(base: usize, len: usize, slice: &Slice) -> MEMORY_MAPPED_VIEW_ADDRESS {
+    later::await_range(base, len);
     // SAFETY: maps the section over a placeholder; acts only on one.
     counted(Call::Map, || unsafe {
         MapViewOfFile3(
@@ -2629,6 +2653,7 @@ fn show_joined(base: usize, len: usize, slice: &Slice, own: bool, holes: bool) -
 /// `VirtualFree(MEM_COALESCE_PLACEHOLDERS)`: the placeholders that make up `[base, base + len)` become one. Counted with
 /// the splits.
 fn join_placeholders(base: usize, len: usize) {
+    later::await_range(base, len);
     // SAFETY: acts only on placeholders, and none that holds a view.
     counted(Call::Split, || unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | PLACEHOLDERS_JOINED) });
     calls::run_joined();
@@ -2700,6 +2725,12 @@ fn commit_limit_message(
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
 fn unmap(physical: &mut Physical, base: usize, len: usize) {
+    unmap_as(physical, base, len, false);
+}
+
+/// [`unmap`]; `later`: nothing is mapped after it, so the host's unmapping of the views that lie whole inside the range
+/// may be handed to the worker ([`later`]); a view that reaches past the range is unmapped and mapped again as always.
+fn unmap_as(physical: &mut Physical, base: usize, len: usize, later: bool) {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
@@ -2708,7 +2739,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     }
     let end = base + len;
     for at in views_in(physical, base, end) {
-        unmap_view(physical, at, base, end);
+        unmap_view_as(physical, at, base, end, later);
     }
 }
 
@@ -2726,6 +2757,11 @@ fn views_in(physical: &Physical, base: usize, end: usize) -> Vec<usize> {
 
 /// The view at `at` goes back to a placeholder, in the unmapping of `[base, end)`: what stays of it outside is mapped again.
 fn unmap_view(physical: &mut Physical, at: usize, base: usize, end: usize) {
+    unmap_view_as(physical, at, base, end, false);
+}
+
+/// [`unmap_view`]; `later`: the host's unmapping of a view whole inside `[base, end)` is handed to the worker.
+fn unmap_view_as(physical: &mut Physical, at: usize, base: usize, end: usize, later: bool) {
     let Some((size, slice)) = physical.views.remove(&at) else {
         return;
     };
@@ -2740,16 +2776,23 @@ fn unmap_view(physical: &mut Physical, at: usize, base: usize, end: usize) {
         }
         victory_gpu::title_memory_unmapping(at, size);
     });
+    // The placeholder is the view's own when the host is done, and nothing looks at it before: every host call that wants
+    // the address waits for the worker first ([`later::await_range`]).
+    let handed = later && at >= base && at + size <= end && self::later::hand(at, size);
     // SAFETY: a view we mapped; it becomes a placeholder again.
-    let gone = counted(Call::Unmap, || unsafe {
-        UnmapViewOfFile2(
-            GetCurrentProcess(),
-            MEMORY_MAPPED_VIEW_ADDRESS {
-                Value: at as *mut c_void,
-            },
-            MEM_PRESERVE_PLACEHOLDER,
-        )
-    });
+    let gone = if handed {
+        1
+    } else {
+        counted(Call::Unmap, || unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: at as *mut c_void,
+                },
+                MEM_PRESERVE_PLACEHOLDER,
+            )
+        })
+    };
     if gone != 0 && at >= base && at + size <= end {
         physical.holes.insert(at, size);
     }
@@ -2933,6 +2976,9 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     let _timed = calls::Timed::begin(calls::Kind::VirtualFree, size.div_ceil(PAGE));
+    // (`VICTORY_UNMAP_LATER`: a view the title unmapped a moment ago is a placeholder, as it expects, when this returns;
+    // with no size, the whole allocation: every view handed over is waited for.)
+    later::await_range(address as usize, if size == 0 { 0 } else { size });
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
@@ -3024,6 +3070,12 @@ mod tests {
         fn run_pages(&self, pages: usize) {
             RUN_PAGES.store(pages, Ordering::Relaxed);
         }
+
+        /// `VICTORY_UNMAP_LATER`: 2 on, 0 as the environment says, for the calls of this thread alone (a view handed to the
+        /// worker is not what the tests that run side by side expect of an unmapping).
+        fn later(&self, value: u8) {
+            later::force(value);
+        }
     }
 
     impl Drop for AliasSet<'_> {
@@ -3034,6 +3086,7 @@ mod tests {
             SLICE.store(0, Ordering::Relaxed);
             RUNS.store(0, Ordering::Relaxed);
             RUN_PAGES.store(0, Ordering::Relaxed);
+            later::force(0);
         }
     }
 
@@ -3363,6 +3416,62 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         assert!(reader.join().expect("the reader never faulted") > 0);
         assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// A thread that reads the pages next to one the title unmaps and maps again in place (`title_memory_reading`), while
+    /// the host's unmapping of the page is handed to the worker (`VICTORY_UNMAP_LATER`), never faults, and what the
+    /// title sees of the page is what its last call left whichever thread did the host's work.
+    #[test]
+    fn a_read_in_place_never_meets_a_view_handed_to_the_worker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut pages = [0usize; 3];
+        let mut n = 3;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        for k in 0..3 {
+            let at = a.wrapping_byte_add(k * PAGE);
+            assert_eq!(XMemMapPhysicalPages(at, 1, &pages[k]), at);
+            // SAFETY: mapped read-write.
+            unsafe { at.cast::<u8>().write(10 + k as u8) };
+        }
+        let first = a as usize;
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let reader = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while reads == 0 || !stop.load(Ordering::Relaxed) {
+                    let _reading = victory_gpu::title_memory_reading();
+                    // SAFETY: the pages 0 and 2 are never unmapped by the churn.
+                    assert_eq!(unsafe { (first as *const u8).read_volatile() }, 10);
+                    // SAFETY: as above.
+                    assert_eq!(unsafe { ((first + 2 * PAGE) as *const u8).read_volatile() }, 12);
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        later::force(2);
+        let middle = a.wrapping_byte_add(PAGE);
+        for round in 0..1500u32 {
+            assert_eq!(XMemMapPhysicalPages(middle, 1, std::ptr::null()), middle);
+            if round % 3 == 0 {
+                // Mapped again at once, over what may still be a view.
+                assert_eq!(XMemMapPhysicalPages(middle, 1, &pages[1]), middle);
+                // SAFETY: mapped read-write.
+                unsafe { middle.cast::<u8>().write(11) };
+                // SAFETY: as above.
+                assert_eq!(unsafe { middle.cast::<u8>().read() }, 11);
+            }
+        }
+        later::force(0);
+        stop.store(true, Ordering::Relaxed);
+        assert!(reader.join().expect("the reader never faulted") > 0);
+        later::await_all();
+        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        later::await_range(first, 3 * PAGE);
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
@@ -4218,7 +4327,12 @@ mod tests {
                         let byte = unsafe { (at as *const u8).read() };
                         assert_eq!(byte, 40 + p as u8, "{what}: page {k} shows another page than page {p}");
                     }
-                    None => assert_eq!(info.host.State, MEM_RESERVE, "{what}: page {k} is mapped and should not be"),
+                    None => {
+                        // (`VICTORY_UNMAP_LATER`: the host's unmapping may be handed to the worker: the address is a
+                        // placeholder once it is done, and every call that wants it waits for that.)
+                        later::await_range(at, PAGE);
+                        assert_eq!(query(at as *const c_void).host.State, MEM_RESERVE, "{what}: page {k} is mapped and should not be");
+                    }
                 }
             }
             let physical = physical();
@@ -4259,12 +4373,13 @@ mod tests {
     #[test]
     fn random_calls_never_lose_or_overlap_a_mapping() {
         let set = AliasSet::take();
-        for bits in 0..32u8 {
+        for bits in 0..64u8 {
             set.noop(if bits & 1 != 0 { 2 } else { 0 });
             set.set(if bits & 2 != 0 { 2 } else { 0 });
             set.batch(if bits & 4 != 0 { 2 } else { 0 });
             set.slice(if bits & 8 != 0 { 2 } else { 0 });
             set.runs(if bits & 16 != 0 { 2 } else { 0 });
+            set.later(if bits & 32 != 0 { 2 } else { 0 });
             let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ u64::from(bits + 1));
             let mut world = World::new();
             for step in 0..250 {
@@ -4272,6 +4387,7 @@ mod tests {
                 world.check(&format!("config {bits}, step {step}"));
             }
             world.end();
+            later::await_all();
         }
     }
 
@@ -4280,7 +4396,7 @@ mod tests {
     #[test]
     fn calls_from_many_threads_never_lose_or_overlap_a_mapping() {
         let set = AliasSet::take();
-        for bits in [0u8, 7, 8, 15, 16, 17, 31] {
+        for bits in [0u8, 7, 8, 15, 16, 17, 31, 32, 33, 63] {
             set.noop(if bits & 1 != 0 { 2 } else { 0 });
             set.set(if bits & 2 != 0 { 2 } else { 0 });
             set.batch(if bits & 4 != 0 { 2 } else { 0 });
@@ -4289,6 +4405,7 @@ mod tests {
             std::thread::scope(|scope| {
                 for t in 0..4u64 {
                     scope.spawn(move || {
+                        later::force(if bits & 32 != 0 { 2 } else { 0 });
                         let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ ((t + 1) * 0x1234_5678_9ABC_DEF1) ^ u64::from(bits));
                         let mut world = World::new();
                         for step in 0..150 {

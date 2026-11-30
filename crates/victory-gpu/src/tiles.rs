@@ -181,6 +181,8 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     if count == 0 || count > HEAP_TILES {
         return None;
     }
+    // MOSAIC1: tiles held back (`VICTORY_TILE_REST_MS`) whose rest and submissions are over go back first.
+    drain_rest();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let found = if crate::pool::fit_best() {
         // The fullest heap with room: the others empty as their levels go,
@@ -228,7 +230,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                 idle: None,
             };
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
-            match pool.iter().position(Option::is_none) {
+            let place = match pool.iter().position(Option::is_none) {
                 Some(index) => {
                     pool[index] = Some(fresh);
                     index
@@ -237,7 +239,11 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                     pool.push(Some(fresh));
                     pool.len() - 1
                 }
+            };
+            if crate::mosaic::level() != 0 {
+                crate::tilerest::with(|ledger, _| ledger.forget_heap(place));
             }
+            place
         }
     };
     let h = pool[index].as_mut()?;
@@ -255,7 +261,80 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
         }
         left -= part;
     }
-    Some((h.heap.clone(), index, runs))
+    let heap = h.heap.clone();
+    drop(pool);
+    if crate::mosaic::level() != 0 {
+        note_taken(index, &runs);
+    }
+    Some((heap, index, runs))
+}
+
+/// MOSAIC1: tiles taken again. Counts those the ledger knows were let go, how soon, and with how many submissions begun
+/// before their release still in the air, and logs the first ones that were (the hazard of reusing tiles at once).
+fn note_taken(heap: usize, runs: &[(u32, u32)]) {
+    use crate::mosaic::{COUNTS, REUSE_DROP, REUSE_UNMAP, REUSE_YOUNG, REUSED};
+    let (now, finished) = (crate::host::now_ms(), crate::host::submissions().1);
+    let r = crate::tilerest::with(|ledger, _| ledger.take(heap, runs, now, finished));
+    if r.known == 0 {
+        return;
+    }
+    COUNTS[REUSED].fetch_add(u64::from(r.known), Ordering::Relaxed);
+    COUNTS[REUSE_YOUNG].fetch_add(u64::from(r.young), Ordering::Relaxed);
+    COUNTS[REUSE_DROP].fetch_add(u64::from(r.drop_in_air), Ordering::Relaxed);
+    COUNTS[REUSE_UNMAP].fetch_add(u64::from(r.unmap_in_air), Ordering::Relaxed);
+    if r.drop_in_air + r.unmap_in_air > 0 {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+        if crate::mosaic::loud(n) {
+            tracing::warn!(
+                heap,
+                tiles_known = r.known,
+                young = r.young,
+                let_go_with_their_texture_in_the_air = r.drop_in_air,
+                taken_out_of_a_live_one_in_the_air = r.unmap_in_air,
+                youngest_ms = r.youngest_ms,
+                most_submissions_in_the_air = r.most_in_air,
+                nth = n,
+                "mosaic: tiles of the pool were taken again while submissions begun before their release had not finished"
+            );
+        }
+    }
+}
+
+/// MOSAIC1: tiles let go (`VICTORY_TILE_REST_MS`: held back; `VICTORY_MOSAIC`: noted in the ledger). `true`: held, not
+/// to be given back by the caller now.
+fn note_released(index: usize, runs: &[(u32, u32)], release: bool, kind: crate::tilerest::Kind) -> bool {
+    let rest = crate::tilerest::rest_ms();
+    if rest == 0 && crate::mosaic::level() == 0 {
+        return false;
+    }
+    let (now, begun) = (crate::host::now_ms(), crate::host::submissions().0);
+    crate::tilerest::with(|ledger, quarantine| {
+        if crate::mosaic::level() != 0 {
+            ledger.release(index, runs, now, begun, kind);
+        }
+        if rest == 0 {
+            return false;
+        }
+        let held = quarantine.hold(index, runs, release, now, begun, rest);
+        if held {
+            let tiles: u64 = runs.iter().map(|r| u64::from(r.1)).sum();
+            crate::mosaic::COUNTS[crate::mosaic::HELD_BACK].fetch_add(tiles, Ordering::Relaxed);
+        }
+        held
+    })
+}
+
+/// MOSAIC1: gives back what the quarantine of `VICTORY_TILE_REST_MS` has let go of.
+fn drain_rest() {
+    if crate::tilerest::rest_ms() == 0 {
+        return;
+    }
+    let (now, finished) = (crate::host::now_ms(), crate::host::submissions().1);
+    let ready = crate::tilerest::with(|_, quarantine| quarantine.ready(now, finished));
+    for held in ready {
+        give_back_now(held.heap, &held.runs, held.release);
+    }
 }
 
 /// The place of the heap with the fewest free tiles that has `count` free
@@ -287,6 +366,16 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
 /// the card until the queue has run the null mapping, and a heap must not be
 /// released before that.
 fn give_back_with(index: usize, runs: &[(u32, u32)], release: bool) {
+    // (`release`: the texture went; else a level was taken out of one that lives.)
+    let kind = if release { crate::tilerest::Kind::Drop } else { crate::tilerest::Kind::Unmap };
+    if note_released(index, runs, release, kind) {
+        return;
+    }
+    give_back_now(index, runs, release);
+}
+
+/// [`give_back_with`] with nothing held back.
+fn give_back_now(index: usize, runs: &[(u32, u32)], release: bool) {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Some(h)) = pool.get_mut(index) else {
         return;
@@ -309,6 +398,9 @@ fn give_back_with(index: usize, runs: &[(u32, u32)], release: bool) {
         pool[index] = None;
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);
+        if crate::mosaic::level() != 0 {
+            crate::tilerest::with(|ledger, _| ledger.forget_heap(index));
+        }
     }
 }
 

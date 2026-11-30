@@ -243,6 +243,45 @@ pub(super) fn late_threads() {
     });
 }
 
+/// The waits for landings that stand now (`relay_wait`), for the log of a title memory call that stands: how many, why
+/// (plus one) and since when (`crate::stuck::clock_ms`; the last that began).
+static STANDING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+struct Standing;
+
+impl Standing {
+    fn begin(why: usize) -> Standing {
+        STANDING[1].store(why as u64 + 1, Ordering::Relaxed);
+        STANDING[2].store(crate::stuck::clock_ms(), Ordering::Relaxed);
+        STANDING[0].fetch_add(1, Ordering::Relaxed);
+        Standing
+    }
+}
+
+impl Drop for Standing {
+    fn drop(&mut self) {
+        STANDING[0].fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The waits for landings that stand now: how many, what the last waits for, and since when (`crate::stuck::clock_ms`).
+pub(crate) fn waiting() -> (u64, &'static str, u64) {
+    let n = STANDING[0].load(Ordering::Relaxed);
+    if n == 0 || n > u64::MAX / 2 {
+        return (0, "", 0);
+    }
+    let why = match STANDING[1].load(Ordering::Relaxed).saturating_sub(1) as usize {
+        WHY_SYNC => "everything (a present, the sweep)",
+        WHY_VALUE => "a memory value",
+        WHY_STALE => "title memory changed under shader writes",
+        WHY_READ => "title memory read",
+        WHY_MOST => "lists in the air",
+        WHY_FENCE => "a blocking fence wait",
+        _ => "another reason",
+    };
+    (n, why, STANDING[2].load(Ordering::Relaxed))
+}
+
 /// What the lane's wait in [`relay_wait`] for `why` is counted as ([`waits`]).
 fn flights_kind(why: usize) -> waits::Wait {
     match why {
@@ -283,6 +322,7 @@ pub(super) fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     let was_working = working(false);
     let waiting = std::time::Instant::now();
+    let _standing = Standing::begin(why);
     let _waiting = crate::timeline::span(match why {
         WHY_SYNC => "waiting for landings: everything (a present, the sweep)",
         WHY_VALUE => "waiting for landings: a memory value",
@@ -747,6 +787,8 @@ impl Host {
                     Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
                     ..Default::default()
                 })?;
+                // (It copies from buffers made resident without a thread waiting for them: `resq`.)
+                super::resq::register(&self.device, &queue);
                 Ok(((allocator, list), queue))
             })()
         });

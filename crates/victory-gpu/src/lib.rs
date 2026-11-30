@@ -37,6 +37,8 @@ mod claims;
 mod capture;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod probe_watch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod shadowdump;
 #[cfg(any(test, all(windows, feature = "diagnostics")))]
 mod capture_window;
 #[cfg(windows)]
@@ -56,6 +58,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod geom;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
@@ -200,6 +204,10 @@ mod watch;
 mod texback;
 #[cfg(windows)]
 mod texwatch;
+#[cfg(windows)]
+mod mosaic;
+#[cfg(windows)]
+mod tilerest;
 
 #[cfg(windows)]
 pub use host::on_failure;
@@ -241,7 +249,7 @@ pub use watch::mapping_stats;
 #[cfg(windows)]
 pub use watch::{
     Frozen, PrivateBacker, Remapping, freeze_others, set_private_backer, title_memory_asked, title_memory_parts, title_memory_private, title_memory_unprivate, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_reading_now_of,
-    title_memory_reading_of, title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_striped,
+    title_memory_land_first, title_memory_land_first_wanted, title_memory_reading_of, title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_striped,
     title_memory_splitting, title_memory_unmapping, title_memory_unpin_wait, title_memory_written,
     writing as kernel_will_write,
 };

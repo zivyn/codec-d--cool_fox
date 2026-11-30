@@ -156,6 +156,8 @@ impl Lane {
                     ..Default::default()
                 })
                 .ok()?;
+            // (It copies from buffers made resident without a thread waiting for them: `resq`.)
+            super::resq::register(device, &queue);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             Some(Lane {
                 queue,

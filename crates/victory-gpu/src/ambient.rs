@@ -59,6 +59,14 @@
 //! the console's picture has a warm veil that grows toward the window, and this tells how much of
 //! the walls' light and of that gradient is the air the bound holds down (GI3).
 //!
+//! `VICTORY_AMBIENT_AIR_CLIP=<luma>` (20, today's) is how much one cell of the light visible surfaces send out may count for in
+//! the room mean the air's bound is a multiple of. The cells are clipped at luma 20 each (`keep`), so a few bright ones (a sunlit
+//! gate or window, 5 % of the picture) carry the whole mean of a dark room (0.95 x 0.05 + 0.05 x 20 = 1.0, twenty times the
+//! room's own light) and the bound of 1.5 x the mean then bounds nothing: the air is the title's own, an orange veil. A value of
+//! 1 to 3 gives such cells a share of their size (DAYROOM3: the fog that comes and goes in the dayroom follows what the camera
+//! sees through the gate). Only the air's reference changes (a second slow mean kept next to the first); the estimate of the
+//! surfaces' light is untouched. Live in the A/B like the multiple.
+//!
 //! `VICTORY_AMBIENT_DIRECTION=<k>` (1.2) is the weight of the directional term of the estimate (the
 //! first-order harmonics: a surface faces the brighter side of what is seen). 0 leaves the mean alone,
 //! which is the way to tell, in one process (`VICTORY_AB`), how much of a wall's light the direction
@@ -238,6 +246,19 @@ fn direction() -> f32 {
     crate::ab::live_value!("VICTORY_AMBIENT_DIRECTION", f32, parse_direction)
 }
 
+/// `VICTORY_AMBIENT_AIR_CLIP`: what one cell may count for in the air's reference mean, in the light image's unit; 0.05 up to 1000,
+/// anything else (or unset) is the cells' own clip, 20 (no change).
+const AIR_CLIP: f32 = 20.0;
+
+fn parse_air_clip(text: Option<&str>) -> f32 {
+    text.and_then(|t| t.trim().parse().ok()).filter(|v: &f32| v.is_finite() && (0.05..=1000.0).contains(v)).unwrap_or(AIR_CLIP)
+}
+
+/// The clip now (live in the A/B, read at each dispatch of the programs that use it).
+fn air_clip() -> f32 {
+    crate::ab::live_value!("VICTORY_AMBIENT_AIR_CLIP", f32, parse_air_clip)
+}
+
 /// Whether the stand-in also runs while the structure builder lights (`VICTORY_AMBIENT_RT=1`).
 pub(crate) fn with_traced() -> bool {
     static SET: OnceLock<bool> = OnceLock::new();
@@ -309,7 +330,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -319,6 +340,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float base; float air_max; float direction;
+    float air_clip;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -356,11 +378,19 @@ void keep(uint3 at : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    float3 sum = 0, sum2 = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float3 c = cells[i].rgb;
+        sum += c;
+        // The air's reference: the same cells, none counting for more than air_clip.
+        sum2 += c / max(1.0, dot(c, LUMA) / air_clip);
+    }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float4 was2 = cells[2 * CELLS + 1];
+    float3 now2 = sum2 / CELLS;
+    cells[2 * CELLS + 1] = float4(was2.a > 0.0 ? lerp(was2.rgb, now2, follow) : now2, 1.0);
 }
 #endif
 
@@ -422,7 +452,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
-    float cap = min(air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far), air_max);
+    float cap = min(air * lerp(dot(cells[2 * CELLS + 1].rgb, LUMA), dot(seen_there, LUMA), far), air_max);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -515,7 +545,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -630,7 +660,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 14];
+    let mut words = [0u32; 15];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -642,6 +672,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
     words[11] = base.to_bits();
     words[12] = air_set().1.to_bits();
     words[13] = direction().to_bits();
+    words[14] = air_clip().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -649,7 +680,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -888,6 +919,29 @@ fn cell_stats(floats: &[f32]) -> (f32, f32, f32, u32, [f32; 3]) {
     ((sum / cells as f64) as f32, least, most, black, [slow[0], slow[1], slow[2]])
 }
 
+/// How the cells' light is spread (DAYROOM3): their median and geometric mean luma, the share of the total the brightest 5 % carry
+/// (a few lit cells carrying the mean is a room with a bright gate or window), and the air's reference (the second slow mean).
+#[cfg(feature = "diagnostics")]
+struct CellShape {
+    median: f32,
+    geo: f32,
+    top5_share: f32,
+    air_ref: f32,
+}
+
+#[cfg(feature = "diagnostics")]
+fn cell_shape(floats: &[f32]) -> CellShape {
+    let cells = CELLS as usize;
+    let mut lumas: Vec<f32> = floats[..cells * 4].chunks_exact(4).map(|c| luma_of([c[0], c[1], c[2]])).collect();
+    lumas.sort_by(f32::total_cmp);
+    let total: f64 = lumas.iter().map(|l| f64::from(*l)).sum();
+    let top: f64 = lumas[cells - cells / 20..].iter().map(|l| f64::from(*l)).sum();
+    let geo = (lumas.iter().map(|l| f64::from(l.max(1e-4)).ln()).sum::<f64>() / cells as f64).exp() as f32;
+    let at = (2 * cells + 1) * 4;
+    let air_ref = floats.get(at..at + 3).map_or(0.0, |c| luma_of([c[0], c[1], c[2]]));
+    CellShape { median: lumas[cells / 2], geo, top5_share: if total > 0.0 { (top / total) as f32 } else { 0.0 }, air_ref }
+}
+
 /// The mean luma (x1000) in each cell of an 8x4 grid of `texels` (rows of `pitch` bytes, `width` x `height`), and the
 /// share of the sampled texels that are exactly zero (every fourth in each direction).
 #[cfg(feature = "diagnostics")]
@@ -920,7 +974,7 @@ pub(crate) fn watch_sample(frame: u64) {
     let (Some(host), Some(pass)) = (host(), pass()) else {
         return;
     };
-    let bytes = (CELLS + 1) * 16;
+    let bytes = CELL_BYTES;
     if let (Some(back), Ok(list)) = (host.read_back_buffer(bytes), host.new_list()) {
         // SAFETY: an open list of ours; the cells are a buffer of ours that the passes left in the common state.
         unsafe { list.list.CopyBufferRegion(&back, 0, &pass.cells, 0, bytes) };
@@ -933,8 +987,18 @@ pub(crate) fn watch_sample(frame: u64) {
         unsafe { back.Unmap(0, None) };
         if let Some(floats) = read {
             let (mean, least, most, black, slow) = cell_stats(&floats);
+            let shape = cell_shape(&floats);
+            let multiple = air();
             tracing::info!(
                 frame,
+                cells_median_luma = format_args!("{:.4}", shape.median),
+                cells_geo_luma = format_args!("{:.4}", shape.geo),
+                cells_top5_share = format_args!("{:.3}", shape.top5_share),
+                air_ref_luma = format_args!("{:.4}", shape.air_ref),
+                air_clip = air_clip(),
+                air_bound_by_mean = format_args!("{:.4}", multiple * luma_of(slow)),
+                air_bound_by_ref = format_args!("{:.4}", multiple * shape.air_ref),
+                air_bound_if_median = format_args!("{:.4}", multiple * shape.median),
                 cells_mean_luma = format_args!("{mean:.4}"),
                 cells_least = format_args!("{least:.5}"),
                 cells_most = format_args!("{most:.3}"),
@@ -1026,6 +1090,37 @@ mod tests {
 
     #[cfg(feature = "diagnostics")]
     #[test]
+    fn the_watch_tells_a_few_bright_cells_from_a_bright_room() {
+        let cells = CELLS as usize;
+        let mut floats = vec![0.0f32; (cells * 2 + 2) * 4];
+        // 5 % of the cells at luma 20, the rest at 0.05: the mean is about 1, the median 0.05, the top 5 % carry 95 % of the light.
+        for (i, c) in floats.chunks_exact_mut(4).take(cells).enumerate() {
+            let l = if i < cells / 20 { 20.0 } else { 0.05 };
+            c[..3].copy_from_slice(&[l, l, l]);
+        }
+        floats[(2 * cells + 1) * 4..(2 * cells + 1) * 4 + 3].copy_from_slice(&[0.15, 0.15, 0.15]);
+        let shape = cell_shape(&floats);
+        assert!((shape.median - 0.05).abs() < 1e-5 && shape.top5_share > 0.9 && shape.geo < 0.2 && (shape.air_ref - 0.15).abs() < 1e-5);
+        // A uniformly bright room is not a few bright cells.
+        for c in floats.chunks_exact_mut(4).take(cells) {
+            c[..3].copy_from_slice(&[1.0, 1.0, 1.0]);
+        }
+        let even = cell_shape(&floats);
+        assert!((even.top5_share - 0.05).abs() < 1e-3 && (even.geo - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_air_clip_is_a_luma_from_a_twentieth_up_to_a_thousand() {
+        assert_eq!(parse_air_clip(None), 20.0);
+        assert_eq!(parse_air_clip(Some("2")), 2.0);
+        assert_eq!(parse_air_clip(Some(" 0.05 ")), 0.05);
+        for odd in ["", "0", "0.01", "-1", "1001", "nan", "inf", "x"] {
+            assert_eq!(parse_air_clip(Some(odd)), 20.0, "{odd:?}");
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
     fn the_watch_grid_is_the_mean_luma_by_cell_and_counts_zero_texels() {
         // 64x32 texels, the left half "1.0" in every channel (exponent 16, mantissa 256), the right half zero.
         let one = 16u32 << 27 | 256 | 256 << 9 | 256 << 18;
@@ -1089,12 +1184,12 @@ mod tests {
         }
     }
 
-    /// The constants the passes take are the 14 the root signature and the cbuffer have.
+    /// The constants the passes take are the 15 the root signature and the cbuffer have.
     #[test]
     fn the_constants_of_the_passes_are_as_many_as_the_shader_has() {
-        assert!(SOURCE.contains("num32BitConstants=14"));
+        assert!(SOURCE.contains("num32BitConstants=15"));
         let fields = SOURCE.split("cbuffer Set : register(b0) {").nth(1).and_then(|t| t.split("};").next()).unwrap();
-        assert_eq!(fields.matches(';').count(), 14);
+        assert_eq!(fields.matches(';').count(), 15);
     }
 
     /// What the executable alone is set to (`crate::defaults`) reads as the launcher's text did.

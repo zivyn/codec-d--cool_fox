@@ -38,6 +38,8 @@ pub(crate) mod zero;
 #[cfg(test)]
 mod refresh1_tests;
 #[cfg(test)]
+mod stale43_tests;
+#[cfg(test)]
 mod upload1_tests;
 pub(crate) use overlap::{OverlapIndex, overlap_index, overlap_index_if};
 pub(crate) use promote::heat_pass;
@@ -2806,6 +2808,42 @@ pub(crate) fn under_stats() -> [u64; 8] {
     std::array::from_fn(|i| UNDER[i].swap(0, Ordering::Relaxed))
 }
 
+/// Since the last frame-rate line, of `VICTORY_UNDER_GATE`: the spans of copies (all a submission refreshes of one) and the
+/// declared ranges of flights that [`Shadow::under_quiet`] left alone.
+static UNDER_GATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`UNDER_GATED`], taken: spans, ranges.
+pub(crate) fn under_gated() -> [u64; 2] {
+    std::array::from_fn(|i| UNDER_GATED[i].swap(0, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test makes [`under_gate`] say on its thread (0: the switch, 1: on, 2: off).
+    static GATE_TEST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes [`under_gate`] say `on` on this thread (`None`: what the switch says).
+#[cfg(test)]
+pub(crate) fn under_gate_for_test(on: Option<bool>) {
+    GATE_TEST.with(|g| g.set(on.map_or(0, |on| if on { 1 } else { 2 })));
+}
+
+/// Whether the title's bytes put in under flights' writes leave alone what the ledger says nobody wrote
+/// (`VICTORY_UNDER_GATE=1`; off by default, live in the A/B): a range of a flight's shaders that no page of which was noted
+/// written since the copy took it whole is not looked at (no journal, no copy lock, no compare), as a refresh of such a
+/// range is not (`Shadow::nothing_new`); and a copy that has no flight's range is told from its count, without its lock.
+/// Read once for each span and for each call that puts bytes in.
+pub(crate) fn under_gate() -> bool {
+    #[cfg(test)]
+    match GATE_TEST.with(std::cell::Cell::get) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    crate::ab::live_flag!("VICTORY_UNDER_GATE")
+}
+
 /// Why [`Shadow::merge_under_writes`] last left the caller to wait.
 static STALE_WHY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -4815,6 +4853,31 @@ type Landing = (u64, (u64, u64, bool, bool, u64));
 /// stale block ([`Shadow::stale_detail`], STALE41).
 static LAST_LANDED: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, Landing>>> = std::sync::LazyLock::new(Default::default);
 
+/// The count behind [`Shadow::refresh_check`] for the block at `at`: how many looks in a row, each under another asking, found
+/// the copy different from title memory with no write of the title's numbered above the asking (`after`, asked only of a
+/// block that differs). True at the third. An equal block, or one that differs because of a write after the asking (a
+/// copy is title memory as of the asking; the write is the next asking's), ends the streak: a block the title rewrites
+/// every few ms differs at every look and is not stale.
+fn differing_streak(
+    map: &mut std::collections::HashMap<usize, (u32, u64)>,
+    at: usize,
+    same: bool,
+    after: impl FnOnce() -> bool,
+    now: u64,
+) -> bool {
+    if same || after() {
+        map.remove(&at);
+        return false;
+    }
+    let (times, last) = map.entry(at).or_insert((0, 0));
+    if *last != now {
+        *times += 1;
+        *last = now;
+    }
+    // (Said once for a streak: the look after the third counts on from 4.)
+    *times == 3
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -5522,7 +5585,73 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
+        // (With `VICTORY_UNDER_GATE` the count every change of the ranges leaves, under their lock, is read: a submission asks
+        // it of each of the 4,500 copies its steps name, once each.)
+        if under_gate() {
+            return self.pending_n.load(Ordering::Acquire) != 0;
+        }
         !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether `[from, to)` of the copy needs nothing put in it under flights' writes, from the copy's ledger alone
+    /// (`VICTORY_UNDER_GATE`): the driven mode (`VICTORY_PAGE_REFRESH=2`), the memory watched, the asking that stands covers the
+    /// range, a range that holds it was taken whole, no page of it noted written after that, and nothing owed there by a
+    /// flight that has not landed. Then no page of it is stale in the sense of [`Shadow::merge_under_writes_with`] (the
+    /// pages it takes are those the ledger holds newer than the copy's), and the call would have found nothing to put in.
+    /// `false` leaves everything to that call.
+    pub(crate) fn under_quiet(&self, from: usize, to: usize) -> bool {
+        if self.place.is_some() || crate::pagedrive::mode() != 2 {
+            return false;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return true;
+        }
+        self.gate_by_ledger(from, to) && !crate::land::owed::owed_in(from, to - from)
+    }
+
+    /// What [`Shadow::under_quiet`] stops at for `[from, to)` (inside the copy), in words: the first condition that fails, or "quiet".
+    #[cfg(test)]
+    pub(crate) fn under_why(&self, from: usize, to: usize) -> String {
+        if self.place.is_some() {
+            return "the copy is in place".into();
+        }
+        if crate::pagedrive::mode() != 2 {
+            return "not the driven mode".into();
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return "not watched".into();
+        }
+        if !crate::watch::covered(from, to) {
+            return "not covered by the asking".into();
+        }
+        crate::pagedrive::drain();
+        let ranged = self.ranged(from, to);
+        if ranged == 0 {
+            return "not taken whole".into();
+        }
+        if self.ledger.any_after(from / PAGE, to.div_ceil(PAGE), ranged) {
+            return format!(
+                "a page noted after the whole take: taken whole at {ranged}, the ledger holds {:?}, copied {:?}, asked so far {}",
+                self.ledger.dirty_in(from / PAGE, to.div_ceil(PAGE)),
+                self.copied.lock().unwrap_or_else(|e| e.into_inner()),
+                crate::watch::asked_so_far()
+            );
+        }
+        if crate::land::owed::owed_in(from, to - from) {
+            return "owed by a flight".into();
+        }
+        "quiet".into()
+    }
+
+    /// [`Shadow::under_quiet`] of the span a submission refreshes of the copy, counted.
+    pub(crate) fn under_quiet_span(&self, from: usize, to: usize) -> bool {
+        let quiet = self.under_quiet(from, to);
+        if quiet {
+            UNDER_GATED[0].fetch_add(1, Ordering::Relaxed);
+        }
+        quiet
     }
 
     /// Whether one of those submissions may be writing in title memory
@@ -5623,7 +5752,15 @@ impl Shadow {
         let busy = if crate::watch::light() { joined(busy) } else { busy };
         let base = start / PAGE;
         let mode = crate::pagedrive::mode();
+        // (Read once: a range the ledger says nobody wrote is not looked at, `VICTORY_UNDER_GATE`.)
+        let gate = mode == 2 && under_gate();
         for (a, e) in busy {
+            if gate && self.under_quiet(a, e) {
+                UNDER[0].fetch_add(1, Ordering::Relaxed);
+                UNDER[1].fetch_add((e - a) as u64, Ordering::Relaxed);
+                UNDER_GATED[1].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             // What is owed there is landed before the lock is taken alone.
             crate::land::owed::land_range(a, e - a);
             // As the refresh itself asks (`update_free`): the journal if
@@ -6106,6 +6243,16 @@ impl Shadow {
         ranged != 0 && !self.ledger.any_after(from / PAGE, to.div_ceil(PAGE), ranged)
     }
 
+    /// For `VICTORY_GEOM_LOOK` ([`crate::geom`]): what this copy says of the geometry read at `[address, address +
+    /// len)`: a flight's declared shader write touches it, the copy is marked GPU-only (its refreshes skip what
+    /// nobody told of a write), the copy is in the card's memory (and not the PC's).
+    pub(crate) fn geom_look(&self, address: u64, len: u64) -> (bool, bool, bool) {
+        let from = address.max(self.start) as usize;
+        let to = address.saturating_add(len).min(self.start + self.len) as usize;
+        let flight = from < to && self.flight_in(from, to);
+        (flight, self.gpu_only.load(Ordering::Acquire), self.card.is_some())
+    }
+
     /// Whether a flight's declared range (shaders write it) touches `[from, to)`.
     fn flight_in(&self, from: usize, to: usize) -> bool {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
@@ -6554,9 +6701,14 @@ impl Shadow {
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize, now: u64) {
-        if !refresh_check_on() {
-            return;
+        if refresh_check_on() {
+            self.look_for_stale(from, to, now);
         }
+    }
+
+    /// The look of [`Shadow::refresh_check`] (the switch is the caller's); the blocks it found stale for the third time.
+    fn look_for_stale(&self, from: usize, to: usize, now: u64) -> usize {
+        let mut found = 0;
         const SAMPLE: usize = 256;
         // Blocks found differing: how many refreshes in a row.
         static DIFFERING: Mutex<Option<std::collections::HashMap<usize, (u32, u64)>>> = Mutex::new(None);
@@ -6572,42 +6724,51 @@ impl Shadow {
                 let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
                 let mut map = DIFFERING.lock().unwrap_or_else(|e| e.into_inner());
                 let map = map.get_or_insert_with(Default::default);
-                if copy == &title[..n] {
-                    map.remove(&at);
-                } else {
-                    // Refreshes of one submission share its standing asking (`now`): a write of the title's that comes
-                    // after the asking is in none of them, by design (what a copy holds is title memory as of the asking),
-                    // so only a refresh made under another asking than the one before counts (the same blocks were
-                    // reported at 1 in 3 of the runs of one buffer, by three refreshes of one submission).
-                    let (times, last) = map.entry(at).or_insert((0, 0));
-                    if *last != now {
-                        *times += 1;
-                        *last = now;
-                    }
-                    if *times == 3 {
-                        let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-                        if said <= 64 || said.is_power_of_two() {
-                            tracing::warn!(
-                                said,
-                                copy = self.id,
-                                copy_start = format_args!("{start:#x}"),
-                                copy_bytes = self.len,
-                                address = format_args!("{at:#x}"),
-                                refreshed = format_args!("{from:#x}..{to:#x}"),
-                                on_the_card = self.card.is_some(),
-                                window = self.window,
-                                title_head = format_args!("{:02x?}", &title[..n.min(16)]),
-                                copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
-                                detail = %self.stale_detail(at),
-                                "a host copy of title memory is stale after its refresh, three times in a row (under three askings):                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
-                            );
-                        }
+                if differing_streak(map, at, copy == &title[..n], || Self::written_after(at, now), now) {
+                    found += 1;
+                    let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                    if said <= 64 || said.is_power_of_two() {
+                        tracing::warn!(
+                            said,
+                            copy = self.id,
+                            copy_start = format_args!("{start:#x}"),
+                            copy_bytes = self.len,
+                            address = format_args!("{at:#x}"),
+                            refreshed = format_args!("{from:#x}..{to:#x}"),
+                            asking = now,
+                            on_the_card = self.card.is_some(),
+                            window = self.window,
+                            title_head = format_args!("{:02x?}", &title[..n.min(16)]),
+                            copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
+                            detail = %self.stale_detail(at),
+                            "a host copy of title memory is stale after its refresh, three times in a row (under three askings), with no write of the title's noted after the asking:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
+                        );
                     }
                 }
             }
             // The first bytes of the next 64 KiB block.
             at = (at / PAGE + 1) * PAGE;
         }
+        found
+    }
+
+    /// Whether the title wrote the 64 KiB block at `at` (or a page that shows the same memory) after the asking `now` that a
+    /// refresh was made under: what that refresh leaves to the next one ([`Shadow::refresh_check`]). Two signs, both read
+    /// AFTER the title's bytes were (a store through a guarded view opens the guard of all the views of its page BEFORE it
+    /// executes, so a store the bytes show has left one of them):
+    /// - the guard of the view block (the copy's own address; a store through any other view of its page unpublishes it
+    ///   too) is open or has something put in beside it: nothing has asked about it since (an asking notes and guards
+    ///   again; the number of a store is the number of the asking that finds it);
+    /// - the journal has a number above `now` for it: an asking found it since.
+    ///
+    /// A block that is neither (guard up, journal at or below `now`) was not written through any view the runtime knows.
+    fn written_after(at: usize, now: u64) -> bool {
+        use crate::watch::{block_published, journal_written};
+        let page = at / PAGE;
+        let views = crate::inplace::pages_of(page * PAGE);
+        (!views.is_empty() && !block_published(page))
+            || journal_written(page) > now
+            || views.iter().any(|&view| journal_written(view / PAGE) > now)
     }
 
     /// For the log of a stale block ([`Shadow::refresh_check`]; STALE41): what each record says of the 64 KiB block at

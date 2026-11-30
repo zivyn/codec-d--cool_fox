@@ -568,7 +568,18 @@ fn at_once(patch: bool) {
         }
         let _stop = Stop(&stop);
         let mut random = Random(0xABCD_EF01_2345_6789);
+        let asked_all: Vec<(usize, usize)> = carded.iter().map(|c| (c.start, c.start + c.len)).collect();
         let check = |round: usize, random: &mut Random, quiet: bool| {
+            // (Every third round the puttings in stand under an asking and leave alone what the ledger says nobody wrote,
+            // `VICTORY_UNDER_GATE`, as a submission's do; the rounds after it and the end hold what it leaves to the proof.)
+            let gated = round % 3 == 2;
+            crate::shadow::under_gate_for_test(gated.then_some(true));
+            crate::pagedrive::force_mode(gated.then_some(2));
+            let standing = gated.then(|| {
+                let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+                crate::watch::ask_once(&asked_all);
+                one
+            });
             // (One way and the other in turn: the one that leaves a copy a landing holds for the end, `VICTORY_UNDER_TRY`.)
             if round % 2 == 1 {
                 let spans: Vec<_> =
@@ -583,6 +594,12 @@ fn at_once(patch: bool) {
                     }
                 }
             }
+            if standing.is_some() {
+                crate::watch::ask_once_end();
+            }
+            drop(standing);
+            crate::shadow::under_gate_for_test(None);
+            crate::pagedrive::force_mode(None);
             let mut ranges = Vec::new();
             for (shadow, start, len) in
                 carded.iter().map(|c| (&c.shadow, c.start, c.len)).chain(plains.iter().map(|p| (&p.0, p.1, p.2)))
@@ -732,6 +749,74 @@ fn a_copy_that_is_held_is_left_alone_by_a_try_and_done_by_the_next_call() {
         assert_eq!(c.shadow.merge_under_writes_with(c.start, c.len, &mut runs, Locks::Try), Merged::Done);
         assert_eq!(word(c.data), 0x5000 + round);
     }
+}
+
+/// `VICTORY_UNDER_GATE`: with it on, a range of a flight's shaders that the title did not write since the copy took it is
+/// left alone (the ledger says so: nothing is looked at, no lock of the copy is taken), and one the title wrote is put in as
+/// it is without the switch; what the copy holds after each look is the same either way, and so is what each look says.
+#[test]
+fn the_gate_under_flights_leaves_alone_only_what_the_title_did_not_write() {
+    use crate::shadow::{Locks, Merged};
+    const LEN: usize = 8 * PAGE;
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // (The driven mode, for this thread, whatever the suite runs in.)
+    crate::pagedrive::force_mode(Some(2));
+    let driven = crate::watch::light();
+    let mut held_by_gate: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+    for (which, gate) in [false, true].into_iter().enumerate() {
+        crate::shadow::under_gate_for_test(Some(gate));
+        let region = title(LEN, false);
+        let c = Carded::new(region, LEN, 0);
+        let asked = [(c.start, c.start + c.len)];
+        // As a submission does: asked once, the copy taken whole, then its shaders are given all of it.
+        crate::watch::ask_once(&asked);
+        c.shadow.update(c.start, c.len);
+        c.shadow.writing(c.start, c.len);
+        crate::watch::ask_once_end();
+        let at = 3 * PAGE + 64;
+        // SAFETY (both): the test's own memory.
+        let word = |from: usize| unsafe { ((from + at) as *const u32).read_volatile() };
+        let put = |v: u32| unsafe { ((c.start + at) as *mut u32).write_volatile(v) };
+        let mut runs = usize::MAX;
+        // (The first look at fresh memory finds every page written: the kernel zeroed them when the copy read them. One
+        // look takes them in, and from then on a round in which the title wrote nothing finds nothing.)
+        crate::watch::ask_once(&asked);
+        assert_eq!(c.shadow.merge_under_writes_with(c.start, c.len, &mut runs, Locks::Wait), Merged::Done);
+        crate::watch::ask_once_end();
+        let _ = crate::shadow::under_gated();
+        let mut last = 0u32;
+        for round in 0..8u32 {
+            // The title writes a dword in the odd rounds and nothing in the others.
+            if round % 2 == 1 {
+                last = 0x7000 + round;
+                put(last);
+            }
+            crate::watch::ask_once(&asked);
+            let why = c.shadow.under_why(c.start, c.start + c.len);
+            if driven && gate && round % 2 == 0 {
+                assert_eq!(why, "quiet", "round {round}: nothing was written, the ledger says so");
+                assert!(c.shadow.under_quiet(c.start, c.start + c.len), "round {round}");
+            }
+            if driven && gate && round % 2 == 1 {
+                assert!(why.starts_with("a page noted after the whole take"), "round {round}: a dword was written, the ledger says so: {why}");
+                assert!(!c.shadow.under_quiet(c.start, c.start + c.len), "round {round}");
+            }
+            let found = c.shadow.merge_under_writes_with(c.start, c.len, &mut runs, Locks::Wait);
+            crate::watch::ask_once_end();
+            assert_eq!(found, Merged::Done, "gate {gate}, round {round}");
+            assert_eq!(word(c.data), last, "gate {gate}, round {round}: the copy holds the title's last word");
+            held_by_gate[which].push(word(c.data));
+        }
+        let [_, ranges] = crate::shadow::under_gated();
+        if gate && driven {
+            assert!(ranges >= 4, "the rounds in which nothing was written were left alone ({ranges})");
+        } else {
+            assert_eq!(ranges, 0, "gate {gate}: nothing is left alone");
+        }
+    }
+    crate::shadow::under_gate_for_test(None);
+    crate::pagedrive::force_mode(None);
+    assert_eq!(held_by_gate[0], held_by_gate[1], "the copy holds the same after each look with the gate and without it");
 }
 
 /// With a copy held by a thread of a landing, [`merge_under_try_first`] puts the title's bytes into the others

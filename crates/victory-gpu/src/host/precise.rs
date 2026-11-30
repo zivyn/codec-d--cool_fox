@@ -47,6 +47,20 @@ pub(crate) fn narrow() -> bool {
     crate::ab::live_flag!("VICTORY_PRECISE_WRITES")
 }
 
+/// Whether a view that no store of the shader goes through is left undeclared, and every other view declared whole as
+/// before (`VICTORY_PRECISE_VIEWS=1`): the part of the precise declaration that needs no arithmetic on byte ranges.
+/// Under `VICTORY_PRECISE_WRITES` the ranges decide as before.
+pub(crate) fn views() -> bool {
+    crate::ab::live_flag!("VICTORY_PRECISE_VIEWS")
+}
+
+/// Whether the views `VICTORY_PRECISE_VIEWS` leaves out are compared all the same, to say if any was written
+/// (`VICTORY_PRECISE_VIEWS_CHECK=1`; read once; costs the compare of what the switch was to save: not for a timed run).
+pub(crate) fn check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRECISE_VIEWS_CHECK").is_some_and(|v| v == "1"))
+}
+
 /// Whether a part behind a wait that is met in a way not seen before is taken along (`VICTORY_JOIN_WAITS=1`).
 pub(crate) fn waits() -> bool {
     crate::ab::live_flag!("VICTORY_JOIN_WAITS")
@@ -95,6 +109,9 @@ pub(crate) struct Side {
     ranges: Vec<(usize, usize)>,
     /// Whether anything was kept: a list recorded with the switch off declares what it declares.
     on: bool,
+    /// With `VICTORY_PRECISE_VIEWS_CHECK=1`: the views `VICTORY_PRECISE_VIEWS` left undeclared (copy, title address,
+    /// bytes), for the compare to look at without landing anything.
+    dropped: Vec<crate::picked::Range>,
 }
 
 impl Side {
@@ -152,7 +169,7 @@ impl Drop for Entered {
 /// `constants` gives the root constants the title set. Nothing is done unless a switch is on and the shader can
 /// store to buffers at all.
 pub(crate) fn enter(stage: &Stage, compute: bool, constants: &dyn Fn(u8, u32) -> Option<u32>) -> Option<Entered> {
-    if !(narrow() || look()) {
+    if !(narrow() || look() || views()) {
         return None;
     }
     let t = stage.translated();
@@ -195,12 +212,12 @@ pub(crate) fn declare(
     len: u64,
     target: Option<Target>,
 ) {
-    let (look, narrow) = (look(), narrow());
-    if !look && !narrow {
+    let (look, narrow, views) = (look(), narrow(), views());
+    if !look && !narrow && !views {
         shadow.shader_writes(list, address, len);
         return;
     }
-    declare_as(list, shadow, address, len, target, (look, narrow));
+    declare_as(list, shadow, address, len, target, (look, narrow, views));
 }
 
 /// [`declare`] with the switches as given: looking, or narrowing.
@@ -210,7 +227,7 @@ fn declare_as(
     address: u64,
     len: u64,
     target: Option<Target>,
-    (_, narrow): (bool, bool),
+    (look, narrow, views): (bool, bool, bool),
 ) {
     let answer = found(target);
     VIEWS[0].fetch_add(1, Relaxed);
@@ -235,6 +252,11 @@ fn declare_as(
         (None, _) => VIEWS[5].fetch_add(1, Relaxed),
     };
     VIEWS[2].fetch_add(ranges.as_ref().map_or(len, |r| r.iter().map(|&(a, b)| b - a).sum()), Relaxed);
+    if !narrow && no_store(ranges.as_deref()) {
+        // (What `VICTORY_PRECISE_VIEWS` leaves undeclared; counted when looking too, which changes nothing.)
+        DROPPED[0].fetch_add(1, Relaxed);
+        DROPPED[1].fetch_add(len, Relaxed);
+    }
     if narrow {
         match ranges {
             Some(ranges) => {
@@ -243,6 +265,17 @@ fn declare_as(
                 }
             }
             None => shadow.shader_writes(list, address, len),
+        }
+        return;
+    }
+    if views && !look {
+        // Views only: whole, unless the shader's code has no store through the view at all.
+        if no_store(ranges.as_deref()) {
+            if check() {
+                list.deferred().precise.dropped.push((shadow.clone(), address as usize, len as usize));
+            }
+        } else {
+            shadow.shader_writes(list, address, len);
         }
         return;
     }
@@ -260,6 +293,41 @@ fn declare_as(
         }
         None => deferred.precise.add(address as usize, (address + len) as usize),
     }
+}
+
+/// Since the last frame-rate line: views no store of the shader goes through (what `VICTORY_PRECISE_VIEWS` leaves
+/// undeclared, counted under `VICTORY_PRECISE_LOOK` as well) and their bytes, and pieces of them that the check found
+/// changed.
+static DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The views the lists of `runs` left undeclared, each once, for the compare to look at (`check`).
+pub(crate) fn dropped_of(runs: &[&HostList]) -> Vec<crate::picked::Range> {
+    let mut all: Vec<crate::picked::Range> = Vec::new();
+    for list in runs {
+        all.extend(list.deferred().precise.dropped.iter().cloned());
+    }
+    all.sort_by_key(|(shadow, at, len)| (shadow.id(), *at, *len));
+    all.dedup_by(|a, b| a.0.id() == b.0.id() && a.1 == b.1 && a.2 == b.2);
+    all
+}
+
+/// The compare found a piece changed (it begins at `at` of `copy`) in a view `VICTORY_PRECISE_VIEWS` left undeclared:
+/// a shader wrote through it, and what it wrote does not come back to title memory.
+pub(crate) fn dropped_written(copy: &Arc<crate::shadow::Shadow>, at: usize) {
+    let n = DROPPED[2].fetch_add(1, Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        let (start, len) = copy.span();
+        tracing::warn!(
+            hit = n,
+            "VICTORY_PRECISE_VIEWS_CHECK: a piece changed in a view left undeclared: {start:#x}+{len:#x} at +{at:#x}"
+        );
+    }
+}
+
+/// Whether the ranges the shader's code gave for a view say that nothing is stored through it (`None`: not bounded, or
+/// not gone through: it may be anything).
+fn no_store(ranges: Option<&[(u64, u64)]>) -> bool {
+    ranges.is_some_and(<[(u64, u64)]>::is_empty)
 }
 
 /// A part could not be prepared together with `ahead` because `next` reads what they write: whether it could have
@@ -458,6 +526,15 @@ pub(crate) fn groups() -> Option<[u32; 3]> {
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    let dropped: Vec<u64> = DROPPED.iter().map(|v| v.swap(0, Relaxed)).collect();
+    if dropped[0] > 0 {
+        tracing::info!(
+            "views no store of the shader goes through (left undeclared by VICTORY_PRECISE_VIEWS; counted under VICTORY_PRECISE_LOOK too), per frame: {:.1} views, {:.1} MB; looked at by VICTORY_PRECISE_VIEWS_CHECK: {:.2} pieces found changed (0 is what makes the switch sound)",
+            dropped[0] as f64 / frames,
+            dropped[1] as f64 / (1 << 20) as f64 / frames,
+            dropped[2] as f64 / frames,
+        );
+    }
     let views: Vec<u64> = VIEWS.iter().map(|v| v.swap(0, Relaxed)).collect();
     let joins: Vec<u64> = JOINS.iter().map(|v| v.swap(0, Relaxed)).collect();
     let why: Vec<u64> = WHY.iter().map(|v| v.swap(0, Relaxed)).collect();
@@ -549,7 +626,7 @@ mod device_tests {
         let a = host.new_list().unwrap();
         shadow.refresh(&a, base as u64, LEN as u64);
         if narrow {
-            declare_as(&a, &shadow, base as u64, LEN as u64, Some(target), (false, true));
+            declare_as(&a, &shadow, base as u64, LEN as u64, Some(target), (false, true, false));
         } else {
             shadow.gpu_writes(&a, base as u64, LEN as u64);
         }
@@ -642,33 +719,46 @@ mod device_tests {
             out
         };
         let one = Some(Target::Root { slot: 1 });
-        let list = |look: bool, narrow: bool, ranges: Found, target: Option<Target>| {
+        let list = |(look, narrow, views): (bool, bool, bool), ranges: Found, target: Option<Target>| {
             ENTRIES.with(|e| *e.borrow_mut() = vec![(Target::Root { slot: 1 }, ranges)]);
             let list = host.new_list().unwrap();
-            declare_as(&list, &shadow, base as u64, LEN as u64, target, (look, narrow));
+            declare_as(&list, &shadow, base as u64, LEN as u64, target, (look, narrow, views));
             list
         };
         // Narrowing: rounded out to 64 bytes, the two ends clamped to the view.
-        let l = list(false, true, Some(vec![(100, 200), (LEN as u64 - 8, LEN as u64 + 50)]), one);
+        let l = list((false, true, false), Some(vec![(100, 200), (LEN as u64 - 8, LEN as u64 + 50)]), one);
         assert_eq!(declared(&l), vec![(64, 256), (LEN - 64, LEN)]);
         // Nothing stored through it: nothing declared.
-        let l = list(false, true, Some(Vec::new()), one);
+        let l = list((false, true, false), Some(Vec::new()), one);
         assert_eq!(declared(&l), Vec::new());
         // Not bounded, or not a target of the stage: the whole view.
-        let l = list(false, true, None, one);
+        let l = list((false, true, false), None, one);
         assert_eq!(declared(&l), vec![(0, LEN)]);
-        let l = list(false, true, Some(vec![(0, 64)]), Some(Target::Root { slot: 2 }));
+        let l = list((false, true, false), Some(vec![(0, 64)]), Some(Target::Root { slot: 2 }));
         assert_eq!(declared(&l), vec![(0, LEN)]);
-        let l = list(false, true, Some(vec![(0, 64)]), None);
+        let l = list((false, true, false), Some(vec![(0, 64)]), None);
         assert_eq!(declared(&l), vec![(0, LEN)]);
         // Looking: the whole view is declared, and the ranges are kept beside it.
-        let l = list(true, false, Some(vec![(100, 200)]), one);
+        let l = list((true, false, false), Some(vec![(100, 200)]), one);
         assert_eq!(declared(&l), vec![(0, LEN)]);
         {
             let d = l.deferred();
             assert!(d.precise.on);
             assert_eq!(d.precise.ranges, vec![(base + 64, base + 256)]);
         }
+        // Views only: the whole view where the code stores through it or nothing says it does not; nothing where no
+        // store goes through it; the ranges, bounded or not, change nothing.
+        let views = (false, false, true);
+        let l = list(views, Some(Vec::new()), one);
+        assert_eq!(declared(&l), Vec::new());
+        let l = list(views, Some(vec![(100, 200)]), one);
+        assert_eq!(declared(&l), vec![(0, LEN)]);
+        let l = list(views, None, one);
+        assert_eq!(declared(&l), vec![(0, LEN)]);
+        let l = list(views, Some(Vec::new()), Some(Target::Root { slot: 2 }));
+        assert_eq!(declared(&l), vec![(0, LEN)]);
+        let l = list(views, Some(Vec::new()), None);
+        assert_eq!(declared(&l), vec![(0, LEN)]);
         ENTRIES.with(|e| e.borrow_mut().clear());
     }
 }
@@ -676,6 +766,15 @@ mod device_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Views only leaves out a view exactly when the code's ranges are an answer and that answer is empty.
+    #[test]
+    fn a_view_is_left_out_only_when_the_code_says_no_store_goes_through_it() {
+        assert!(no_store(Some(&[])));
+        assert!(!no_store(None), "not bounded or not gone through: anything");
+        assert!(!no_store(Some(&[(0, 64)])));
+        assert!(!no_store(Some(&[(0, 0), (64, 128)])));
+    }
 
     #[test]
     fn a_side_keeps_each_range_once_and_says_it_was_kept() {

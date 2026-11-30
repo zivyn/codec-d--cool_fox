@@ -115,6 +115,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_LAND_AHEAD", Kind::OnByDefault),
     ("VICTORY_LAND_ASIDE", Kind::OnByDefault),
     ("VICTORY_LAND_ECHO", Kind::Flag),
+    ("VICTORY_LAND_FAST", Kind::Count),
     ("VICTORY_LAND_OWN", Kind::Flag),
     ("VICTORY_LAND_OWN_UNTAKEN", Kind::Flag),
     ("VICTORY_LAND_PATCH", Kind::Modes(&["1", "2"])),

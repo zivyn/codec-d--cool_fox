@@ -1047,10 +1047,13 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
-                    #[cfg(feature = "diagnostics")]
-                    let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    // (`VICTORY_LAND_FAST=2`: a look at the fence's value before the event's wait.)
+                    if !fast::fetch_done(&fence, sent) {
+                        fence.SetEventOnCompletion(sent, event)?;
+                        #[cfg(feature = "diagnostics")]
+                        let _card = crate::timeline::card_wait(None);
+                        WaitForSingleObject(event, INFINITE);
+                    }
                     return Ok(behind);
                 }
                 // Behind the sends the ordered thread was given before this (`sendq`), then in the order of the queue: the
@@ -1067,10 +1070,12 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
-                fence.SetEventOnCompletion(sent, event)?;
-                #[cfg(feature = "diagnostics")]
-                let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                if !fast::fetch_done(&fence, sent) {
+                    fence.SetEventOnCompletion(sent, event)?;
+                    #[cfg(feature = "diagnostics")]
+                    let _card = crate::timeline::card_wait(None);
+                    WaitForSingleObject(event, INFINITE);
+                }
                 Ok(after)
             })()
         };
@@ -1226,6 +1231,7 @@ impl Host {
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
     pub(super) fn relay_land(&self, items: Vec<Late>, tail: bool, fetch: &mut Option<RelayFetch>) {
+        let landing = std::time::Instant::now();
         // What an earlier landing still owes is in before this one begins, and
         // so before any signal behind it is told.
         crate::land::owed::finish_all();
@@ -1233,7 +1239,7 @@ impl Host {
         if !crate::land::own::on() && crate::land::owed::kept_count() > 0 {
             crate::land::owed::finish_kept();
         }
-        let landing = std::time::Instant::now();
+        fast::spent(fast::stat::OPENING, landing);
         let _tail = crate::land::tail(tail);
         let (mut card_us, mut pc_us) = (0u64, 0u64);
         let mut stage = crate::timeline::span("landing: what is to be looked through");
@@ -1316,6 +1322,7 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
+        let telling_all = std::time::Instant::now();
         let mut last = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
@@ -1352,15 +1359,23 @@ impl Host {
                 }
             };
         }
+        let after = fast::spent(fast::stat::TELLING, telling_all);
         // The title is told: what was left owed is landed now, here and by the
         // landing's threads, unless a thread of the title has landed it.
         crate::land::owed::run_pending();
+        let mut after = fast::spent(fast::stat::PENDING, after);
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
-            bury(last);
+            // (`VICTORY_LAND_FAST=1`: the frees are another thread's, after the title is told.)
+            if !fast::bury_later(last) {
+                let n = bury(last);
+                fast::count(fast::stat::BURIED, n as u64);
+                after = fast::spent(fast::stat::BURY_HERE, after);
+            }
         }
         stage.next("landing: the rest");
         self.log_messages();
+        let after = fast::spent(fast::stat::MESSAGES, after);
         crate::land::spent(crate::land::stat::REST, telling);
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
         if tail {
@@ -1406,6 +1421,7 @@ impl Host {
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
+        fast::spent(fast::stat::BOOKS, after);
     }
 
     /// After a submission ran, for copies in the card's memory: the pieces

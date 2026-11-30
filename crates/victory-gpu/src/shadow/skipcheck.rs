@@ -29,6 +29,9 @@ pub(crate) enum Skip {
     Prune = 1,
     /// The same stage with both off, which is the walk's own (the old code).
     Walk = 2,
+    /// `VICTORY_LAND_PROPAGATE`: a block the landing gave the copy on the card (and stamped current) is not taken from title
+    /// memory by the refresh; looked at against the copy it was given from ([`Shadow::look_propagated`]).
+    Prop = 3,
 }
 
 impl Skip {
@@ -39,6 +42,7 @@ impl Skip {
                 "the prune of the front flush (VICTORY_REFRESH_PRUNE / VICTORY_REFRESH_PREFETCH)"
             }
             Skip::Walk => "the walk's own prune of the front flush",
+            Skip::Prop => "card-side propagation of landed blocks (VICTORY_LAND_PROPAGATE)",
         }
     }
 }
@@ -56,7 +60,7 @@ const UNBACKED: usize = 5;
 const COUNTERS: usize = 6;
 
 #[cfg(not(test))]
-static COUNTS: [[AtomicU64; COUNTERS]; 3] = [const { [const { AtomicU64::new(0) }; COUNTERS] }; 3];
+static COUNTS: [[AtomicU64; COUNTERS]; 4] = [const { [const { AtomicU64::new(0) }; COUNTERS] }; 4];
 
 /// The gate's: ranges looked at, ranges the journal says hold a page the title wrote since the copy took it, ranges the asking
 /// did not answer for.
@@ -68,7 +72,7 @@ static GATE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 // refreshes.)
 #[cfg(test)]
 thread_local! {
-    static COUNTS: std::cell::Cell<[[u64; COUNTERS]; 3]> = const { std::cell::Cell::new([[0; COUNTERS]; 3]) };
+    static COUNTS: std::cell::Cell<[[u64; COUNTERS]; 4]> = const { std::cell::Cell::new([[0; COUNTERS]; 4]) };
     static GATE: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
@@ -183,7 +187,7 @@ pub(crate) fn line(_frames: f64) {}
 /// The frame line of the checks: what they looked at and found, by lever. Nothing is printed while no check ran.
 #[cfg(not(test))]
 pub(crate) fn line(frames: f64) {
-    let taken: Vec<[u64; COUNTERS]> = (0..3)
+    let taken: Vec<[u64; COUNTERS]> = (0..4)
         .map(|l| std::array::from_fn(|i| COUNTS[l][i].swap(0, Relaxed)))
         .collect();
     let gate: [u64; 3] = std::array::from_fn(|i| GATE[i].swap(0, Relaxed));
@@ -203,10 +207,11 @@ pub(crate) fn line(frames: f64) {
         )
     };
     tracing::info!(
-        "REFRESH_CHECK of what the levers leave out, per frame (bytes against title memory, 256 of each 64 KiB block, under the asking): left out by the dirty lane: {}; by the prune of the front flush (REFRESH_PRUNE / PREFETCH): {}; by the walk's own prune: {}; UNDER_GATE ranges left alone, asked of the journal: {:.0} looked at, {} STALE (must be 0), {:.0} the asking did not answer for (not looked at)",
+        "REFRESH_CHECK of what the levers leave out, per frame (bytes against title memory, 256 of each 64 KiB block, under the asking): left out by the dirty lane: {}; by the prune of the front flush (REFRESH_PRUNE / PREFETCH): {}; by the walk's own prune: {}; by card-side propagation (VICTORY_LAND_PROPAGATE, against the copy the card side was given from): {}; UNDER_GATE ranges left alone, asked of the journal: {:.0} looked at, {} STALE (must be 0), {:.0} the asking did not answer for (not looked at)",
         one(&taken[0]),
         one(&taken[1]),
         one(&taken[2]),
+        one(&taken[3]),
         per(gate[0]),
         gate[1],
         per(gate[2]),
@@ -247,6 +252,75 @@ impl Decision {
 }
 
 impl Shadow {
+    /// The block at `at` (the first 256 bytes of it, or from `at` on) of this copy is ahead: its card side was given another
+    /// copy's bytes on the card, and its CPU side is not title memory's. Title memory is compared with the copy they were given
+    /// from (what its card side holds there, as the landing put the same bytes into title memory and into its CPU side), as
+    /// [`Shadow::look_skipped`] compares a span a lever left out, under the asking `now`: a block that differs under three
+    /// askings in a row with no write of the title's after the asking is STALE (the card side holds bytes that are not title
+    /// memory's, and nothing noted it).
+    pub(crate) fn look_ahead_blocks(&self, from: usize, to: usize, now: u64) {
+        if from >= to {
+            return;
+        }
+        for block in from / PAGE..=(to - 1) / PAGE {
+            if self.is_ahead(block) {
+                self.look_propagated(from.max(block * PAGE), to, now);
+            }
+        }
+    }
+
+    /// [`Shadow::look_ahead_blocks`] of the block at `at` (and the bytes to `to`).
+    pub(crate) fn look_propagated(&self, at: usize, to: usize, now: u64) {
+        const SAMPLE: usize = 256;
+        let Some(source) = self.ahead_source(at / PAGE) else {
+            return;
+        };
+        let (s_start, s_end) = (source.start as usize, (source.start + source.len) as usize);
+        let n = SAMPLE.min(to.saturating_sub(at));
+        if n == 0 || at < s_start || at + n > s_end {
+            return;
+        }
+        let mut title = [0u8; SAMPLE];
+        if !crate::host::read_into(at as *const u8, &mut title[..n]) {
+            return;
+        }
+        // SAFETY: inside the source's mapping (checked above), read only.
+        let theirs = unsafe { std::slice::from_raw_parts(source.data.add(at - s_start).cast_const(), n) };
+        let lever = Skip::Prop;
+        bump(lever, LOOKED);
+        let same = theirs == &title[..n];
+        if !same {
+            bump(lever, DIFFER);
+        }
+        let stale = {
+            let mut map = STREAKS.lock().unwrap_or_else(|e| e.into_inner());
+            let map = map.get_or_insert_with(Default::default);
+            // (Its own keys: the same address may be looked at as a span a lever left out.)
+            differing_streak(map, at ^ (1 << 62), same, || Self::written_after(at, now), now)
+        };
+        if stale {
+            bump(lever, STALE);
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let said = SAID.fetch_add(1, Relaxed) + 1;
+            if said <= 64 || said.is_power_of_two() {
+                tracing::warn!(
+                    said,
+                    lever = lever.name(),
+                    copy = self.id,
+                    source = source.id,
+                    copy_start = format_args!("{:#x}", self.start),
+                    copy_bytes = self.len,
+                    address = format_args!("{at:#x}"),
+                    asking = now,
+                    title_head = format_args!("{:02x?}", &title[..n.min(16)]),
+                    source_head = format_args!("{:02x?}", &theirs[..n.min(16)]),
+                    detail = %self.stale_detail(at),
+                    "a block of a copy that the landing gave its bytes on the card is not title memory's, under three askings in a row, with no write of the title's noted after the asking: the propagation was wrong (VICTORY_REFRESH_CHECK=1)"
+                );
+            }
+        }
+    }
+
     /// A span `[from, to)` of this copy that `lever` left out of a front flush, looked at before the asking stands no more: the
     /// first 256 bytes of every 64 KiB block of it, in title memory and in the copy. Counted by the lever; a block that
     /// differs under three askings in a row, with no write of the title's numbered above them, is looked at once more by the

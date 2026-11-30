@@ -274,6 +274,7 @@ pub(crate) fn log(frames: f64) {
     urgent::line();
     crate::watch::told::line();
     crate::shadow::patch::line(frames);
+    crate::shadow::prop::line(frames);
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if t[0] > 0.0 {
         tracing::info!(
@@ -870,11 +871,16 @@ impl Notes {
     /// [`Notes::flush`], and the other copies over what was written are brought up to date as
     /// [`patch_mode`] says. Only for the threads that land (never the one a guard's fault brought here).
     pub(crate) fn flush_patching(&mut self) {
-        self.flush_with(true, patch_mode());
+        let propagate = if crate::shadow::prop::on() { crate::shadow::prop::MODE_BIT } else { 0 };
+        self.flush_with(true, patch_mode() | propagate);
     }
 
-    /// [`Notes::flush`] with the copy told it holds the pages if `ack`, and the patch in `mode` (see [`patch_mode`]).
+    /// [`Notes::flush`] with the copy told it holds the pages if `ack`, and the patch in `mode` (see [`patch_mode`]);
+    /// with [`crate::shadow::prop::MODE_BIT`] among its bits, the twins of the copy told it holds a block are given the
+    /// block's bytes on the card ([`crate::shadow::prop`]).
     pub(crate) fn flush_with(&mut self, ack: bool, mode: u8) {
+        let propagate = mode & crate::shadow::prop::MODE_BIT != 0;
+        let mode = mode & !crate::shadow::prop::MODE_BIT;
         self.tally.flush();
         if self.pages.is_empty() {
             return;
@@ -889,6 +895,8 @@ impl Notes {
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
         // The copies told they hold a block: not patched.
         let mut told: Vec<*const crate::shadow::Shadow> = Vec::new();
+        // The blocks they were told they hold, for the copies on the card that are given them: (block, before, copy, clean).
+        let mut held_blocks: Vec<(usize, u64, *const crate::shadow::Shadow, bool)> = Vec::new();
         if ack && taken() {
             const PER_BLOCK: usize = BLOCK / PAGE;
             for &(block, before) in &blocks {
@@ -917,9 +925,15 @@ impl Notes {
                         if held && mode != 0 {
                             told.push(copy);
                         }
+                        if held && propagate {
+                            held_blocks.push((block, before, copy, clean));
+                        }
                     }
                 }
             }
+        }
+        if propagate && !held_blocks.is_empty() {
+            crate::shadow::prop::propagate(&held_blocks, now);
         }
         if mode != 0 {
             self.patch(mode, now, &blocks, &told);

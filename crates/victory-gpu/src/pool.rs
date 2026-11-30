@@ -72,12 +72,21 @@ fn staging_hold_ms(strict: bool) -> u64 {
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
+    // VGROW2 (`VICTORY_VRAM_RELIEF`): while the card is pressed (the layer's budget lowered, or its use at the system's) the
+    // blocks of textures keep one empty block, not two: the one that goes is 64 MB of the card the system counts against us.
+    let pressed = crate::relief::look(memory);
+    let textures = crate::relief::spare_limit(pressed, limit);
+    SPARES.store(textures, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        let before = pool.blocks();
+        pool.reclaim(tick, textures, true);
+        if pressed {
+            let went = before.saturating_sub(pool.blocks());
+            crate::relief::STATS[crate::relief::SPARE_FREED].fetch_add(went as u64, Ordering::Relaxed);
+        }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         // (`VICTORY_STAGING_SPARE`, `VICTORY_RAM_LEAN`: fewer.)
@@ -269,6 +278,11 @@ struct Block<B> {
     /// No emptying of it is begun before this (ms): it was tried and still
     /// held pieces that stayed.
     cool: u64,
+    /// While it is being emptied (`VICTORY_VRAM_RELIEF`): the bytes of it in use when they last fell, and when (ms).
+    drain_used: u64,
+    drain_moved_at: u64,
+    /// How many times in a row it was given up (`VICTORY_VRAM_RELIEF`); 0 once it was emptied.
+    fails: u32,
 }
 
 struct Pool<B> {
@@ -526,6 +540,9 @@ impl<B: Clone> Pool<B> {
                 empty_at: 0,
                 draining: 0,
                 cool: 0,
+                drain_used: 0,
+                drain_moved_at: 0,
+                fails: 0,
             });
         i
     }
@@ -561,6 +578,7 @@ impl<B: Clone> Pool<B> {
                 if b.draining != 0 && b.free.whole(BLOCK) {
                     // Emptied: it goes like any empty block past the spare ones.
                     b.draining = 0;
+                    b.fails = 0;
                     COMPACTED[2].fetch_add(1, Ordering::Relaxed);
                 }
                 if !b.free.whole(BLOCK) {
@@ -608,14 +626,54 @@ impl<B: Clone> Pool<B> {
     /// [`DRAIN_MS`] and still holds pieces is left alone for [`COOL_MS`]
     /// (some texture there cannot be moved).
     fn plan_drain(&mut self, now: u64, slack: u64, most: usize) -> usize {
+        self.plan_drain_with(now, slack, most, false)
+    }
+
+    /// [`Pool::plan_drain`]; with `relief` (`VICTORY_VRAM_RELIEF`, the textures' blocks only) it also
+    /// - gives a block up when the bytes in it in use have not fallen for [`crate::relief::STALL_MS`] (a block that does not
+    ///   empty took a minute of one of the four places at a time, and 75 of 106 blocks chosen in 8 minutes of a dayroom run
+    ///   were given up for it), and keeps it out of the choice longer each time in a row ([`crate::relief::cool_for`]);
+    /// - chooses by failures first, then by the bytes in use: the blocks that never failed are tried before the ones that did;
+    /// - says, for the first blocks given up, what was left in them.
+    fn plan_drain_with(&mut self, now: u64, slack: u64, most: usize, relief: bool) -> usize {
         // (A block that holds a texture that cannot be made again never empties: no waiting out the minute for it.)
         let stuck = self.pinned_blocks();
+        let owned = if relief { self.owned_by_block() } else { BTreeMap::new() };
         for (i, b) in self.blocks.iter_mut().enumerate() {
             let Some(b) = b else { continue };
-            let timed_out = now.saturating_sub(b.draining) >= DRAIN_MS;
-            if b.draining != 0 && (timed_out || stuck.contains(&i)) && !b.free.whole(BLOCK) {
+            let used = BLOCK - b.free.free();
+            if relief && b.draining != 0 && used < b.drain_used {
+                b.drain_used = used;
+                b.drain_moved_at = now;
+            }
+            let limit = if relief { DRAIN_MS * 3 } else { DRAIN_MS };
+            let timed_out = now.saturating_sub(b.draining) >= limit;
+            let no_progress = relief && b.draining != 0 && crate::relief::stalled(now, b.drain_moved_at);
+            if b.draining != 0 && (timed_out || no_progress || stuck.contains(&i)) && !b.free.whole(BLOCK) {
                 b.draining = 0;
-                b.cool = now + COOL_MS;
+                if relief {
+                    b.fails = b.fails.saturating_add(1);
+                    b.cool = now + crate::relief::cool_for(b.fails);
+                    let stats = &crate::relief::STATS;
+                    let gave_up = stats[crate::relief::GAVE_UP].fetch_add(1, Ordering::Relaxed) + 1;
+                    stats[crate::relief::LEFT_BYTES].fetch_add(used, Ordering::Relaxed);
+                    if no_progress && !timed_out && !stuck.contains(&i) {
+                        stats[crate::relief::STALLED].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if gave_up <= 24 {
+                        let (textures, bytes, pinned) = owned.get(&i).copied().unwrap_or_default();
+                        tracing::info!(
+                            "pool compaction: block {i} given up (failure {} in a row) with {} MB in use: {textures} textures of the pool ({} MB, {pinned} that cannot be made again), {} MB not a texture's (resting or being let go); {} MB when its bytes in use last fell",
+                            b.fails,
+                            used >> 20,
+                            bytes >> 20,
+                            used.saturating_sub(bytes) >> 20,
+                            b.drain_used >> 20,
+                        );
+                    }
+                } else {
+                    b.cool = now + COOL_MS;
+                }
                 COMPACTED[3].fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -627,19 +685,20 @@ impl<B: Clone> Pool<B> {
         let room: u64 = self.blocks.iter().flatten().filter(|b| b.draining == 0).map(|b| b.free.free()).sum();
         let live_out: u64 = self.blocks.iter().flatten().filter(|b| b.draining != 0).map(|b| BLOCK - b.free.free()).sum();
         let mut left = room.saturating_sub(live_out);
-        let mut candidates: Vec<(u64, usize)> = self
+        // (The blocks that never failed first, then by the bytes in them; with the switch off every block counts as one that never did.)
+        let mut candidates: Vec<(u32, u64, usize)> = self
             .blocks
             .iter()
             .enumerate()
             .filter_map(|(i, b)| {
                 let b = b.as_ref()?;
                 (b.draining == 0 && b.cool <= now && !b.free.whole(BLOCK) && !stuck.contains(&i))
-                    .then_some((BLOCK - b.free.free(), i))
+                    .then_some((if relief { b.fails } else { 0 }, BLOCK - b.free.free(), i))
             })
             .collect();
         candidates.sort_unstable();
         let mut now_draining = draining;
-        for (_, i) in candidates {
+        for (_, _, i) in candidates {
             // Taking this block out takes its room away and puts its pieces in the rest.
             let after = left.saturating_sub(BLOCK);
             if now_draining >= most || after < slack || left < BLOCK {
@@ -647,12 +706,26 @@ impl<B: Clone> Pool<B> {
             }
             if let Some(b) = self.blocks[i].as_mut() {
                 b.draining = now.max(1);
+                b.drain_used = BLOCK - b.free.free();
+                b.drain_moved_at = now.max(1);
             }
             COMPACTED[0].fetch_add(1, Ordering::Relaxed);
             left = after;
             now_draining += 1;
         }
         now_draining
+    }
+
+    /// The textures the pool holds by the block they lie in: how many, their bytes, and how many of them cannot be made again.
+    fn owned_by_block(&self) -> BTreeMap<usize, (u64, u64, u64)> {
+        let mut out: BTreeMap<usize, (u64, u64, u64)> = BTreeMap::new();
+        for (raw, &(block, len)) in &self.owners {
+            let entry = out.entry(block).or_default();
+            entry.0 += 1;
+            entry.1 += len;
+            entry.2 += u64::from(self.pinned.contains(raw));
+        }
+        out
     }
 
     /// The blocks being emptied now ([`Pool::plan_drain`]).
@@ -866,7 +939,7 @@ pub(crate) fn compact_step(now: u64) -> Option<BTreeSet<usize>> {
     }
     let mut pool = lock(&TEXTURES);
     pool.keep_pins(crate::host::trim::pin());
-    pool.plan_drain(now, slack(), DRAIN_AT_ONCE);
+    pool.plan_drain_with(now, slack(), DRAIN_AT_ONCE, crate::relief::on());
     let victims = pool.victims();
     (!victims.is_empty()).then_some(victims)
 }
@@ -887,6 +960,15 @@ pub(crate) fn pin_owner(raw: usize, why: usize) {
 pub(crate) fn pinned_report() -> (usize, usize) {
     let pool = lock(&TEXTURES);
     (pool.pinned.len(), pool.pinned_blocks().len())
+}
+
+/// The free bytes of the blocks of textures: in blocks with nothing in them (they go back at once, past the ones kept) and
+/// in blocks that hold textures (the relief's line).
+pub(crate) fn free_split() -> (u64, u64) {
+    let pool = lock(&TEXTURES);
+    pool.blocks.iter().flatten().fold((0u64, 0u64), |(whole, part), b| {
+        if b.free.whole(BLOCK) { (whole + BLOCK, part) } else { (whole, part + b.free.free()) }
+    })
 }
 
 /// The blocks of textures by how full they are (the census line).
@@ -2531,6 +2613,171 @@ mod tests {
         assert_eq!(pool.draining_blocks(), BTreeSet::from([0]), "not given up at once");
         // And a pin found later (switch on again) is found again from the compaction.
         assert!(pool.pin(0x1000));
+    }
+
+    /// VGROW2: the blocks of a dayroom run after its step: 8 sparse ones that hold something the compaction cannot move,
+    /// and the pool rotates through them a minute at a time. With the relief a block whose bytes in use do not fall is
+    /// given up at 15 s, one that falls is not, a block that failed is tried after the ones that did not, and stays out longer each
+    /// time in a row.
+    #[test]
+    fn a_block_that_does_not_empty_is_given_up_when_it_stops_falling_and_is_tried_last_the_next_time() {
+        let stall = crate::relief::STALL_MS;
+        let live = [8 * MB; 4];
+        let mut pool = pool_with(&live);
+        for (i, &bytes) in live.iter().enumerate() {
+            pool.owners.insert(0x1000 + i, (i, bytes));
+        }
+        assert_eq!(pool.plan_drain_with(T0, 0, 1, true), 1);
+        assert_eq!(pool.draining_blocks(), BTreeSet::from([0]));
+        // Nothing falls: 15 s less a millisecond later it is still at it, at 15 s it is given up and the next is chosen.
+        assert_eq!(pool.plan_drain_with(T0 + stall - 1, 0, 1, true), 1);
+        assert_eq!(pool.draining_blocks(), BTreeSet::from([0]));
+        let before = crate::relief::STATS[crate::relief::GAVE_UP].load(Ordering::Relaxed);
+        assert_eq!(pool.plan_drain_with(T0 + stall, 0, 1, true), 1);
+        assert_eq!(pool.draining_blocks(), BTreeSet::from([1]));
+        assert!(crate::relief::STATS[crate::relief::GAVE_UP].load(Ordering::Relaxed) > before);
+        let first = pool.blocks[0].as_ref().unwrap();
+        assert_eq!(first.fails, 1);
+        assert_eq!(first.cool, T0 + stall + crate::relief::cool_for(1));
+        // The next one's bytes fall (a texture of it went): the 15 s are counted from there.
+        let moved = T0 + stall + 10_000;
+        pool.blocks[1].as_mut().unwrap().free.give(0, 2 * MB);
+        assert_eq!(pool.plan_drain_with(moved, 0, 1, true), 1);
+        assert_eq!(pool.plan_drain_with(moved + stall - 1, 0, 1, true), 1);
+        assert_eq!(pool.draining_blocks(), BTreeSet::from([1]), "it was moving 15 s ago");
+        assert_eq!(pool.plan_drain_with(moved + stall, 0, 1, true), 1);
+        assert_eq!(pool.draining_blocks(), BTreeSet::from([2]), "then it was given up too");
+        // Without the relief the same blocks keep their place for the whole minute, as they did.
+        let mut plain = pool_with(&live);
+        for (i, &bytes) in live.iter().enumerate() {
+            plain.owners.insert(0x1000 + i, (i, bytes));
+        }
+        assert_eq!(plain.plan_drain_with(T0, 0, 1, false), 1);
+        assert_eq!(plain.plan_drain_with(T0 + stall, 0, 1, false), 1);
+        assert_eq!(plain.draining_blocks(), BTreeSet::from([0]));
+        assert_eq!(plain.plan_drain_with(T0 + DRAIN_MS, 0, 1, false), 1);
+        assert_eq!(plain.draining_blocks(), BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn blocks_that_never_failed_are_chosen_before_the_ones_that_did_and_the_cool_off_grows() {
+        let mut pool = pool_with(&[8 * MB, 8 * MB, 8 * MB, 8 * MB]);
+        pool.blocks[0].as_mut().unwrap().fails = 2;
+        // Block 0 has the same bytes as the others and the lowest place: with the relief it is last, without it first.
+        assert_eq!(pool.plan_drain_with(T0, 0, 1, true), 1);
+        assert_eq!(pool.draining_blocks(), BTreeSet::from([1]));
+        let mut plain = pool_with(&[8 * MB, 8 * MB, 8 * MB, 8 * MB]);
+        plain.blocks[0].as_mut().unwrap().fails = 2;
+        assert_eq!(plain.plan_drain_with(T0, 0, 1, false), 1);
+        assert_eq!(plain.draining_blocks(), BTreeSet::from([0]));
+        // A block that fails again after failing once stays out for two cool-offs; one that was emptied starts over.
+        let mut again = pool_with(&[8 * MB, 8 * MB]);
+        {
+            let b = again.blocks[0].as_mut().unwrap();
+            b.fails = 1;
+            b.draining = T0;
+            b.drain_used = 8 * MB;
+            b.drain_moved_at = T0;
+        }
+        let now = T0 + crate::relief::STALL_MS;
+        again.plan_drain_with(now, 0, 1, true);
+        let b = again.blocks[0].as_ref().unwrap();
+        assert_eq!((b.fails, b.draining), (2, 0));
+        assert_eq!(b.cool, now + crate::relief::cool_for(2));
+        assert_eq!(crate::relief::cool_for(2), 2 * crate::relief::cool_for(1));
+        again.blocks[0].as_mut().unwrap().draining = now;
+        again.blocks[0].as_mut().unwrap().free.give(0, 8 * MB);
+        again.reclaim(now + 1000, SPARE_KEPT, true);
+        assert_eq!(again.blocks[0].as_ref().unwrap().fails, 0, "emptied: starts over");
+    }
+
+    /// VGROW2: nothing is cut from a block being emptied by any way a piece is looked for: the ripe blocks, the oldest block
+    /// when none is ripe, and a block made for it when the only room is in the one being emptied.
+    #[test]
+    fn nothing_lands_in_a_block_being_emptied_whether_the_other_blocks_are_ripe_or_not() {
+        let mut pool = pool_with(&[10 * MB, 10 * MB]);
+        pool.blocks[0].as_mut().unwrap().draining = 5;
+        // Block 1 was made after the last submission that finished: not ripe, and the only one that is not being emptied.
+        pool.blocks[1].as_mut().unwrap().made = 9;
+        let ripe = Ripe { started: 9, finished: 3, ahead: 2 };
+        let (piece, _, _) = pool.take_ripe(MB, 1, 1_000, ripe, || None::<u32>).unwrap();
+        assert_eq!(piece.block, 1);
+        // It fills up: a block is made for the next piece, the one being emptied is not used.
+        let rest = pool.blocks[1].as_ref().unwrap().free.free();
+        pool.blocks[1].as_mut().unwrap().free.take(rest, 1).unwrap();
+        let (piece, _, _) = pool.take_ripe(MB, 1, 2_000, ripe, || Some(7u32)).unwrap();
+        assert_eq!(piece.block, 2);
+        let (piece, _, _) = pool.take_standing(MB, 1, 2_000).unwrap();
+        assert_ne!(piece.block, 0);
+        pool.best = true;
+        let (piece, _, _) = pool.take_standing(MB, 1, 2_000).unwrap();
+        assert_ne!(piece.block, 0);
+    }
+
+    /// VGROW2: past the budget the pool keeps one empty block, not two; the ones that held pieces stay.
+    #[test]
+    fn a_pressed_card_lets_the_second_spare_block_go_at_once() {
+        let mut pool = pool_with(&[0, 0, 8 * MB]);
+        pool.reclaim(T0, 2, true);
+        assert_eq!(pool.blocks(), 3, "two spares kept");
+        pool.reclaim(T0, crate::relief::spare_limit(true, 2), true);
+        assert_eq!(pool.blocks(), 2, "one spare and the block with a texture in it");
+        assert!(pool.blocks[2].is_some());
+        // Not pressed: as before.
+        let mut calm = pool_with(&[0, 0, 8 * MB]);
+        calm.reclaim(T0, crate::relief::spare_limit(false, 2), true);
+        assert_eq!(calm.blocks(), 3);
+    }
+
+    /// VGROW2, a model of the blocks of CHK-FLIP2 after its step: 35 blocks, 8 sparse ones that hold 4 MB that cannot move
+    /// (and 6 that can), 4 sparse ones that empty, 23 nearly full. The compaction moves what can move at 48 MB a second (three times
+    /// that with the relief while the card is pressed), four blocks at a time. Without the relief the four blocks that cannot empty hold
+    /// their places for a minute, the next four for another, and a block that can empty is reached after two minutes; with it
+    /// the same blocks are given up at 15 s each and the first clean block is empty before the minute is over.
+    #[test]
+    fn the_compaction_reaches_the_blocks_that_can_empty_in_seconds_and_not_after_two_minutes() {
+        const STAYS: u64 = 4 * MB;
+        /// Seconds until a block that can empty is empty (`None`: not in 400 s), and how many blocks were given up by then.
+        fn run(relief: bool) -> (Option<u64>, u64) {
+            let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+            for i in 0..35usize {
+                let at = pool.add(i as u32, 0);
+                let bytes = if i < 12 { 10 * MB } else { 56 * MB };
+                pool.blocks[at].as_mut().unwrap().free.take(bytes, 1).unwrap();
+                pool.owners.insert(0x1000 + i, (i, bytes));
+            }
+            let per_second = if relief { 3 * 48 * MB } else { 48 * MB };
+            let given_up = || COMPACTED[3].load(Ordering::Relaxed);
+            let before = given_up();
+            for second in 0..400u64 {
+                let now = T0 + second * 1000;
+                pool.plan_drain_with(now, 256 * MB, 4, relief);
+                // What can move leaves the blocks being emptied (the first 4 MB of blocks 0 to 7 never do).
+                let mut budget = per_second;
+                for i in pool.draining_blocks() {
+                    let b = pool.blocks[i].as_mut().unwrap();
+                    let stays = if i < 8 { STAYS } else { 0 };
+                    let used = BLOCK - b.free.free();
+                    if used > stays {
+                        let moved = (used - stays).min(budget);
+                        b.free.give(used - moved, moved);
+                        budget -= moved;
+                    }
+                }
+                pool.reclaim(now, SPARE_KEPT, true);
+                if (8..12).any(|i| pool.blocks[i].as_ref().is_some_and(|b| b.free.whole(BLOCK))) {
+                    return (Some(second), given_up() - before);
+                }
+            }
+            (None, given_up() - before)
+        }
+        let (plain, _) = run(false);
+        let (relieved, _) = run(true);
+        let plain = plain.expect("a block that can empty is reached in the end");
+        let relieved = relieved.expect("and with the relief");
+        assert!(plain >= 100, "{plain} s: two minutes for the eight blocks that cannot empty");
+        assert!(relieved <= 40, "{relieved} s");
+        assert!(relieved * 3 <= plain, "{relieved} s against {plain} s");
     }
 
     #[test]

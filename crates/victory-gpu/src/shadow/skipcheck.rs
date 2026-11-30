@@ -44,7 +44,7 @@ impl Skip {
 }
 
 /// The counters of a lever: spans looked at, blocks looked at, blocks that differ, blocks stale for the third time, spans the
-/// asking did not answer for (not looked at).
+/// asking did not number (looked at by the guards' bits alone).
 const SPANS: usize = 0;
 const LOOKED: usize = 1;
 const DIFFER: usize = 2;
@@ -189,7 +189,7 @@ pub(crate) fn line(frames: f64) {
     let per = |n: u64| n as f64 / frames;
     let one = |t: &[u64; 5]| {
         format!(
-            "{:.0} spans, {:.0} blocks looked at, {:.0} differ now, {} STALE (must be 0), {:.0} spans the asking did not answer for",
+            "{:.0} spans, {:.0} blocks looked at, {:.0} differ now, {} STALE (must be 0), {:.0} of them with no asking standing over them (looked at by the guards' bits)",
             per(t[SPANS]),
             per(t[LOOKED]),
             per(t[DIFFER]),
@@ -198,7 +198,7 @@ pub(crate) fn line(frames: f64) {
         )
     };
     tracing::info!(
-        "REFRESH_CHECK of what the levers leave out, per frame (bytes against title memory, 256 of each 64 KiB block, under the asking): left out by the dirty lane: {}; by the prune of the front flush (REFRESH_PRUNE / PREFETCH): {}; by the walk's own prune: {}; UNDER_GATE ranges left alone, asked of the journal: {:.0} looked at, {} STALE (must be 0), {:.0} the asking did not answer for",
+        "REFRESH_CHECK of what the levers leave out, per frame (bytes against title memory, 256 of each 64 KiB block, under the asking): left out by the dirty lane: {}; by the prune of the front flush (REFRESH_PRUNE / PREFETCH): {}; by the walk's own prune: {}; UNDER_GATE ranges left alone, asked of the journal: {:.0} looked at, {} STALE (must be 0), {:.0} the asking did not answer for (not looked at)",
         one(&taken[0]),
         one(&taken[1]),
         one(&taken[2]),
@@ -219,11 +219,15 @@ impl Shadow {
         if from >= to || self.place.is_some() {
             return;
         }
-        // (The asking that stands: a copy is title memory as of its number. Not asked of the journal: the spans a lever leaves out
-        // lie in what the asking covers, but a copy of view memory is known by the guards' bits and has no number.)
-        let Some((now, _)) = crate::watch::asked_with(from, to, false) else {
-            bump(lever, UNASKED);
-            return;
+        // (The asking that stands: a copy is title memory as of its number. A span that only the guards' bits cover, as memory of
+        // views is, has none: the asking numbers reached so far then; a store through a guarded view opens its guard before it
+        // executes, which `written_after` reads, so the look does not need the number there. Counted apart.)
+        let now = match crate::watch::asked_with(from, to, false) {
+            Some((now, _)) => now,
+            None => {
+                bump(lever, UNASKED);
+                crate::watch::asked_so_far()
+            }
         };
         bump(lever, SPANS);
         static SAID: AtomicU64 = AtomicU64::new(0);

@@ -251,6 +251,20 @@ pub(super) struct Timed {
     spent: [u64; PH],
     /// The thread's CPU time (user + kernel, 100 ns) when a call of several pages began; 0 if not read.
     cpu: u64,
+    /// `VICTORY_TITLE_OWN`: the thread's time until the call ends is booked to our memory calls.
+    _own: OwnScope,
+}
+
+#[cfg(windows)]
+type OwnScope = victory_gpu::syncshim::OwnScope;
+#[cfg(not(windows))]
+type OwnScope = ();
+
+fn own_scope() -> OwnScope {
+    #[cfg(windows)]
+    {
+        victory_gpu::syncshim::own_scope(victory_gpu::syncshim::OWN_MEM)
+    }
 }
 
 /// A call at least this long says where its time went, once, up to [`SLOW_SAID`] times.
@@ -269,6 +283,7 @@ impl Timed {
             nested,
             spent: SPENT.get(),
             cpu: if nested || pages < 8 { 0 } else { thread_cpu() },
+            _own: own_scope(),
         }
     }
 

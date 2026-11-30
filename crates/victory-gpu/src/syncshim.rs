@@ -375,6 +375,8 @@ fn yielded(count_as: C, real: impl FnOnce()) {
     if count_as == C::Sleep0 && fence_yield() {
         return;
     }
+    // (`VICTORY_TITLE_OWN`: the time of a yield is the processor given away: the thread is ready and not running.)
+    let _own = crate::crit::own::scope(crate::crit::own::Cat::Yield);
     if eases() {
         let (streak, sleeps) = next_yield(STREAK.with(Cell::get), micros());
         STREAK.with(|s| s.set(streak));
@@ -816,6 +818,21 @@ fn wrapper(index: usize) -> usize {
 /// spent in our code and not the title's, for the chain of waits.
 pub fn title_call(site: u64, ns: u64, pages: u64) {
     crate::crit::ours(site, ns, pages);
+}
+
+/// The families of our code a title thread can be booked in for `VICTORY_TITLE_OWN` (perf/title6), for the host crate: the
+/// title's memory imports, its file reads, its audio calls.
+pub const OWN_MEM: u8 = 2;
+pub const OWN_FILE: u8 = 8;
+pub const OWN_AUDIO: u8 = 9;
+
+/// The thread is in one of our families until this drops: its time is booked to it, and taken from what it interrupted. One
+/// load of a flag when `VICTORY_TITLE_OWN` is off.
+pub struct OwnScope(#[allow(dead_code)] crate::crit::own::Scope);
+
+/// Enters a family of [`OWN_MEM`], [`OWN_FILE`], [`OWN_AUDIO`].
+pub fn own_scope(family: u8) -> OwnScope {
+    OwnScope(crate::crit::own::scope(crate::crit::own::Cat::from_u8(family)))
 }
 
 /// Whether an import is one of the calls that wait, wake or make what they work on (said once each, with the trace on).

@@ -183,16 +183,19 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
 pub(crate) extern "system" fn completed(this: This) -> u64 {
+    let _own = crate::crit::own::scope(crate::crit::own::Cat::Fence);
     fence(this).cell.value.load(Ordering::Acquire)
 }
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
+    let _own = crate::crit::own::scope(crate::crit::own::Cat::Fence);
     let value = completed(this);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::polled(this as usize, value);
     value
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    let _own = crate::crit::own::scope(crate::crit::own::Cat::Fence);
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.cell.value.load(Ordering::Acquire) >= value {
@@ -292,6 +295,7 @@ extern "system" fn signal_called(this: This, value: u64) -> HRESULT {
     signal(this, value)
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    let _own = crate::crit::own::scope(crate::crit::own::Cat::Fence);
     let _called = crate::timeline::span("a fence set");
     set(this, value);
     // A queue may have waited for it: what it held runs now.

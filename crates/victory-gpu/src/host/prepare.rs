@@ -412,7 +412,7 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
-    pub(super) fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    pub(super) fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(submitlock::Hold<'a>, Sent)> {
         self.submit_with(runs, parts, late, true)
     }
 
@@ -424,7 +424,7 @@ impl Host {
         parts: &[usize],
         late: bool,
         heaps: bool,
-    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    ) -> Option<(submitlock::Hold<'a>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -435,15 +435,23 @@ impl Host {
         // the lock when stage A is not asked for.)
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut phase = crate::crit::phase(crate::crit::p::LOCK);
-        let lock = || {
-            waits::acquire(
-                waits::Wait::SubmitLock,
-                waits::Who::Relay,
-                || self.submitted.try_lock().ok(),
-                || self.submitted.lock().unwrap_or_else(|e| e.into_inner()),
+        // (With `VICTORY_PIPE=split` the lock is two, the gate for the preparing and the order lock for the number, the send and
+        // the flight's registration, and the gate is handed over at the end of the take: `submitlock`. What needs the tail of the
+        // submission before it to be over asks for the order lock, and that is every use of `submitted` as a number below.)
+        let halved = submitlock::eligible(late);
+        // (`VICTORY_PIPE=split,early`: a submitter that finds the gate held prepares, while it waits, what the holder's steps leave
+        // alone: `overlap`. Not for a submission of several parts, whose spans are those of each part.)
+        let early_wanted = halved && late && parts.len() <= 1 && overlap::on();
+        let early_part = || overlap::early(&submitlock::LOCKS.claims, runs);
+        let admit = || {
+            submitlock::Hold::admit_with(
+                &submitlock::LOCKS,
+                &self.submitted,
+                halved,
+                early_wanted.then_some(&early_part as &dyn Fn()),
             )
         };
-        let mut submitted = if late { lock() } else { front::lock_quiet(lock) };
+        let mut submitted = if late { admit() } else { front::lock_quiet(admit) };
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
         for run in runs {
@@ -511,7 +519,7 @@ impl Host {
         // Or the reads are done on the card, behind the flights.
         // Which queue the submission goes to (`VICTORY_ASYNC_COMPUTE=2`): lists of the compute type to the compute queue,
         // the others to the host's; with it on everything is joined to the host's fence by the sequencer ([`lanes`]).
-        let mut route = lanes::Route::begin(self, runs, *submitted + 1);
+        let mut route = if lanes::lists_compute() { lanes::Route::begin(self, runs, *submitted.order() + 1) } else { None };
         if route.is_some() {
             // (The route's own calls on the host queue go behind the sends the ordered thread has been given.)
             sendq::barrier();
@@ -533,6 +541,16 @@ impl Host {
         phase.next(crate::crit::p::PLAN);
         if let (Some(route), Some(own)) = (route.as_mut(), own.as_ref()) {
             route.add_list(own.list());
+        }
+        // What the steps of this submission and the planning's own list will do to host copies and title memory, said to the
+        // submitter that waits for the gate (`VICTORY_PIPE=split,early`): until now the hold stood for everything.
+        if early_wanted && submitted.handing() {
+            let lists: Vec<&HostList> = own
+                .iter()
+                .map(|own| own.list())
+                .chain(runs.iter().copied())
+                .collect();
+            submitted.publish(overlap::said(&submitlock::LOCKS.claims, &lists));
         }
         // The next submission's refreshes of the copies this one does nothing to begin on the thread of
         // `prefetch` now, beside what this one does up to its snapshots (`VICTORY_STAGE_A=1`); they are over
@@ -557,6 +575,9 @@ impl Host {
             early = 0;
             flights_waited = true;
             if relay_exact() && why == WHY_READ {
+                // (The flights it waits for include the one the submission before it is sending: it is in the line when the
+                // tail is over.)
+                submitted.order();
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
                 relay_wait(why, |line| {
@@ -781,6 +802,10 @@ impl Host {
         }
         stage.next("submit: the lists' steps");
         phase.next(crate::crit::p::STEPS);
+        // Steps that run closures of ours may call the host queue or write what the send before reads: after its tail.
+        if submitted.handing() && submitlock::steps_run(runs) {
+            submitted.order();
+        }
         // With the summaries of the lists' steps [`onepass`]: the steps the card's plan takes, for each list in order (a
         // cursor over them, not a look in a table for each fill and copy).
         let takes: Option<Vec<Vec<usize>>> = (front_pass && own.is_some()).then(|| own.as_ref().map(|own| own.by_list(runs)).unwrap_or_default());
@@ -946,7 +971,7 @@ impl Host {
         // What it declares written is in the line before the card is given
         // anything of it (`VICTORY_PENDING_FLIGHT=1`).
         phase.next(crate::crit::p::CARD_PENDING);
-        let pending = (late && pending_flights()).then(|| {
+        let pending = (late && (halved || pending_flights())).then(|| {
             let back = crate::picked::with(declared.clone(), &picked.written);
             let mut ranges: Vec<(usize, usize)> = back.iter().flat_map(|(_, ranges)| ranges.iter().copied()).collect();
             for list in runs {
@@ -977,6 +1002,8 @@ impl Host {
         // a submission sent ahead on the host's queue.
         let sync_fold = late && route.is_none() && ecl::sync_fold();
         phase.next(crate::crit::p::CARD_BEFORE);
+        // The take, the card's sync list and the number come after the tail of the submission before it (the order lock).
+        submitted.order();
         let mut card = self.card_before(&declared, &picked, flown, sync_fold, &mut route, &mut |taken| {
             if told.is_none() {
                 // (Told once, as it may not be offered later either.)
@@ -1013,6 +1040,9 @@ impl Host {
         if by_thread && !given && told.unwrap_or(true) && !front::offer() {
             prefetch::offer(&[]);
         }
+        // The take is done and the places are in the copies: the next submitter may prepare beside the heaps' wait, the send and
+        // the registration of this one (`submitlock`: the order lock is held, the gate goes).
+        submitted.hand_over();
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
             #[cfg(feature = "diagnostics")]

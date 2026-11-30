@@ -2497,6 +2497,15 @@ mod tests {
         Writes(&'static str, Log, Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<(usize, u64)>),
         /// A submission whose lists are not known (the compute lane's gate holds back what it may touch).
         Unknown(&'static str, Log),
+        /// A submission that takes the host's gate and order lock the way `Host::submit` does (`VICTORY_PIPE=split`): it prepares
+        /// (milliseconds), hands the gate over, and sends (milliseconds, then the next number).
+        Held(&'static str, Log, Arc<Rig>, u64, u64),
+    }
+
+    /// The locks and the number of the split submission lock, for [`T::Held`].
+    struct Rig {
+        locks: crate::host::SplitLocks,
+        order: Mutex<u64>,
     }
 
     impl Work for T {
@@ -2522,7 +2531,7 @@ mod tests {
             }
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Round(..) | T::Peek(..) | T::Stamped(..) | T::Writes(..) | T::Unknown(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Round(..) | T::Peek(..) | T::Stamped(..) | T::Writes(..) | T::Unknown(..) | T::Held(..))
         }
         fn waits(&self) -> bool {
             matches!(self, T::Wait(..))
@@ -2672,6 +2681,17 @@ mod tests {
                     for (fence, value) in signals {
                         crate::fence::set(fence as This, value);
                     }
+                }
+                T::Held(name, log, rig, prepare, tail) => {
+                    let mut hold = crate::host::SplitHold::admit(&rig.locks, &rig.order, true);
+                    log.lock().unwrap().push(format!("{name} prepares"));
+                    std::thread::sleep(Duration::from_millis(prepare));
+                    // (Said while the gate is held: the next preparing is said after it.)
+                    log.lock().unwrap().push(format!("{name} prepared"));
+                    hold.hand_over();
+                    std::thread::sleep(Duration::from_millis(tail));
+                    *hold += 1;
+                    log.lock().unwrap().push(format!("{name} sends {}", *hold));
                 }
             }
         }
@@ -4075,5 +4095,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two lanes on the split submission lock (`VICTORY_PIPE=split`, E1): the compute lane's submission prepares while the graphics
+    /// lane's is in its tail (the gate was handed over at the take, the send is not done), and sends after it; each queue's entries are
+    /// done once and in its order, the numbers are taken in the order of the preparings, and every entry gets its turn.
+    #[test]
+    fn two_lanes_on_the_split_submission_lock_prepare_beside_each_others_tails_and_keep_each_queues_order() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(split_lane(false)));
+        std::thread::spawn(move || lane.serve_as(Role::Main));
+        std::thread::spawn(move || lane.serve_as(Role::Compute));
+        let rig = Arc::new(Rig { locks: crate::host::SplitLocks::new(), order: Mutex::new(0) });
+        let log: Log = Default::default();
+        let held = |name: &'static str, prepare: u64, tail: u64| T::Held(name, log.clone(), rig.clone(), prepare, tail);
+        let waits_for = |what: &str| {
+            let began = Instant::now();
+            while !log.lock().unwrap().iter().any(|l| l == what) {
+                assert!(began.elapsed() < Duration::from_secs(20), "waited for {what}: {:?}", log.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // The graphics lane's submission has a long tail: the compute lane's, pushed when that begins, prepares in it.
+        lane.push(1, [held("g1", 5, 120)]);
+        waits_for("g1 prepared");
+        lane.push(9, [held("c1", 5, 5)]);
+        // More of both queues: they take their turns in the order the gate gave them.
+        lane.push(1, [held("g2", 5, 5)]);
+        lane.push(9, [held("c2", 5, 5)]);
+        let began = Instant::now();
+        while log.lock().unwrap().iter().filter(|l| l.contains(" sends ")).count() < 4 {
+            assert!(began.elapsed() < Duration::from_secs(20), "the four did not send: {:?}", log.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let log = log.lock().unwrap().clone();
+        let at = |what: &str| log.iter().position(|l| l == what).unwrap_or_else(|| panic!("{what} is not in {log:?}"));
+        // The overlap: c1 prepared while g1 was in its tail, and sent after it.
+        assert!(at("g1 prepared") < at("c1 prepares") && at("c1 prepares") < at("g1 sends 1"), "{log:?}");
+        assert!(at("g1 sends 1") < at("c1 sends 2"), "{log:?}");
+        // The numbers are the order of the sends, and the order of the preparings (the gate's order).
+        let sends: Vec<&String> = log.iter().filter(|l| l.contains(" sends ")).collect();
+        assert_eq!(sends.len(), 4, "{log:?}");
+        for (i, line) in sends.iter().enumerate() {
+            assert!(line.ends_with(&format!(" {}", i + 1)), "{log:?}");
+        }
+        let prepared: Vec<&str> = log.iter().filter(|l| l.ends_with(" prepares")).map(|l| &l[..2]).collect();
+        let sent: Vec<&str> = sends.iter().map(|l| &l[..2]).collect();
+        assert_eq!(prepared, sent, "{log:?}");
+        // Each queue's entries in its order, and one preparing at a time: a "prepares" comes after the "prepared" before it.
+        let pos = |name: &str| prepared.iter().position(|n| *n == name).unwrap();
+        assert!(pos("g1") < pos("g2") && pos("c1") < pos("c2"), "{log:?}");
+        let mut inside = false;
+        for line in &log {
+            if line.ends_with(" prepares") {
+                assert!(!inside, "two preparings at once: {log:?}");
+                inside = true;
+            } else if line.ends_with(" prepared") {
+                inside = false;
+            }
+        }
+        assert_eq!(*rig.order.lock().unwrap(), 4);
     }
 }

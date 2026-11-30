@@ -4246,6 +4246,12 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
     None
 }
 
+/// Whether the submission lock is split in two (`VICTORY_PIPE=split`, `host::submitlock`): the compute lane then leaves its own turn
+/// to the host's gate and order lock.
+pub(crate) fn submission_lock_split() -> bool {
+    submitlock::on()
+}
+
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
@@ -4255,7 +4261,7 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let mut submitted = submitlock::Hold::exclusive(&submitlock::LOCKS, &host.submitted);
     host.settle(&mut submitted, why);
 }
 
@@ -4291,6 +4297,10 @@ mod prefetch;
 mod front;
 mod front2;
 mod sendq;
+mod submitlock;
+mod overlap;
+#[cfg(test)]
+pub(crate) use submitlock::{Hold as SplitHold, Locks as SplitLocks};
 mod whole;
 mod ecl;
 mod folded;

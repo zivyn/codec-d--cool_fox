@@ -960,9 +960,33 @@ pub(crate) fn ask_once_end() {
     }
 }
 
-/// A submission's asking that stands beside others ([`ask_standing`]).
+/// A submission's asking that stands beside others ([`ask_standing`]): its identity, the number of the asking (the last of the
+/// two it takes, one for the pages its runs found and one for the rest: a page it found carries a number up to this one, and a
+/// higher one only if another asking or our own write noted it again), and how many pages (64 KiB) the kernel said were written
+/// when it asked. Every write the title
+/// makes is found by one kernel call, which clears the bit, so it counts in one asking's `found`: the sum over askings is what
+/// the title wrote, none twice (`VICTORY_PIPE=split,early` tests).
 #[derive(Debug)]
-pub(crate) struct Standing(u64);
+#[allow(dead_code)]
+pub(crate) struct Standing {
+    id: u64,
+    number: u64,
+    found: usize,
+}
+
+impl Standing {
+    /// The number of the asking: pages it found written carry a number up to it in the journal.
+    #[cfg(test)]
+    pub(crate) fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// How many pages the asking found written.
+    #[cfg(test)]
+    pub(crate) fn found(&self) -> usize {
+        self.found
+    }
+}
 
 static STANDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -1020,6 +1044,7 @@ pub(crate) fn ask_standing_since(ranges: &[(usize, usize)], replace: Option<Stan
     }
     // The first part's pages are noted under a number of their own, the rest
     // under another (as `ask_once`'s two parts).
+    let mut pages_found = found.len();
     if !found.is_empty() {
         let mut j = journal_mut();
         let first = next_asking();
@@ -1042,26 +1067,27 @@ pub(crate) fn ask_standing_since(ranges: &[(usize, usize)], replace: Option<Stan
         }
     }
     note_hot(&alone);
+    pages_found += alone.len();
     let mut j = journal_mut();
     let now = next_asking();
     j.ahead_asked = now;
     for (page, parts) in alone {
         j.note(page, parts, now);
     }
-    if let Some(Standing(old)) = replace {
-        j.standing.retain(|s| s.id != old);
+    if let Some(old) = replace {
+        j.standing.retain(|s| s.id != old.id);
     }
     let id = STANDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !asked.is_empty() {
         j.standing.push(Stood { id, ranges: asked });
     }
-    Standing(id)
+    Standing { id, number: now, found: pages_found }
 }
 
 /// The asking `standing` stands no longer: the others do.
 pub(crate) fn end_standing(standing: Standing) {
     let mut j = journal_mut();
-    j.standing.retain(|s| s.id != standing.0);
+    j.standing.retain(|s| s.id != standing.id);
 }
 
 /// No asking that stands answers any longer: title memory was written in a

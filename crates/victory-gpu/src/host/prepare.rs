@@ -24,7 +24,8 @@ static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// Whether the sweep is due: a submission behind flights, with the present sent ahead ([`late_free_present`]), settles them
 /// for it once in [`sweep_force_ms`] (nothing else brings a moment with nothing in the air).
 pub(super) fn sweep_due() -> bool {
-    now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_force_ms()
+    // (With the sweep made by a thread of its own nothing is settled for it: stage A is not declined for it either.)
+    !sweep_aside::on() && now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_force_ms()
 }
 
 impl Host {
@@ -577,7 +578,14 @@ impl Host {
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
-        if sweep_slice::on() {
+        if sweep_aside::on() {
+            // By a thread of its own (`VICTORY_SWEEP_ASIDE`): the lane only says that a round is due, once a second; nothing is
+            // settled for it and none of its work is done here (see `host/sweep_aside.rs`).
+            if !behind && upcheck::on() {
+                upcheck::at_rest(self);
+            }
+            sweep_aside::kick();
+        } else if sweep_slice::on() {
             // In slices (`VICTORY_SWEEP_SLICE`): a bit of the sweep at each submission, with flights in the air, and no settle;
             // what is let go of goes through `retire` (see `host/sweep_slice.rs`).
             if !behind && upcheck::on() {

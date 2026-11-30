@@ -921,7 +921,7 @@ impl Host {
         let mut given = false;
         // The list that brings the copies up to date goes with the submission's own lists, in one call (`VICTORY_SYNC_FOLD`): for
         // a submission sent ahead on the host's queue.
-        let sync_fold = late && route.is_none() && crate::ab::live_flag!("VICTORY_SYNC_FOLD");
+        let sync_fold = late && route.is_none() && ecl::sync_fold();
         let mut card = self.card_before(&declared, &picked, flown, sync_fold, &mut route, &mut |taken| {
             if told.is_none() {
                 // (Told once, as it may not be offered later either.)
@@ -1042,9 +1042,15 @@ impl Host {
             }
             // (`VICTORY_ONE_CALL=1`: one call of `ExecuteCommandLists` for the whole submission, not one for each of the parts it
             // joins: the card cannot idle between two calls of one submission, and the queue is given less calls.)
-            let cuts: Vec<usize> = if crate::ab::live_flag!("VICTORY_ONE_CALL") {
+            let cuts: Vec<usize> = if ecl::one_call() {
+                // (`VICTORY_ECL_BATCH`, the census: the calls this saved, the parts joined and the sync list given with the lists.)
+                crate::drvcall::count(
+                    crate::drvcall::K::ExecuteSaved,
+                    ecl::saved(parts.iter().filter(|&&n| firsts.get(n).is_some()).count(), sync_as.is_some()),
+                );
                 Vec::new()
             } else {
+                crate::drvcall::count(crate::drvcall::K::ExecuteSaved, ecl::saved(0, sync_as.is_some()));
                 parts.iter().filter_map(|&n| firsts.get(n).copied()).collect()
             };
             // (`VICTORY_CARD_GAPS=1`: when the CPU was in the calls that gave the card this work.)
@@ -1073,15 +1079,13 @@ impl Host {
                         {
                             fail(format_args!("a queue could not be told to wait for the heaps' records ({e})"));
                         }
-                        let mut from = 0;
-                        for to in cuts.into_iter().chain([lists.len()]) {
-                            crate::drvcall::count(crate::drvcall::K::ExecuteLists, to.saturating_sub(from) as u64);
+                        for (at, call) in ecl::calls(&cuts, lists.len()).into_iter().enumerate() {
+                            crate::drvcall::count(crate::drvcall::K::ExecuteLists, call.len() as u64);
                             let _called = crate::drvcall::time(crate::drvcall::K::Execute);
-                            match sync_as.filter(|_| from == 0) {
-                                Some(number) => super::landing::with_send(&ON_QUEUE, number, || queue.ExecuteCommandLists(&lists[from..to])),
-                                None => queue.ExecuteCommandLists(&lists[from..to]),
+                            match sync_as.filter(|_| at == 0) {
+                                Some(number) => super::landing::with_send(&ON_QUEUE, number, || queue.ExecuteCommandLists(&lists[call])),
+                                None => queue.ExecuteCommandLists(&lists[call]),
                             }
-                            from = to;
                         }
                         let _called = crate::drvcall::time(crate::drvcall::K::Signal);
                         queue.Signal(&fence, value)
@@ -1119,15 +1123,13 @@ impl Host {
                     {
                         fail(format_args!("a queue could not be told to wait for the heaps' records ({e})"));
                     }
-                    let mut from = 0;
-                    for to in cuts.into_iter().chain([lists.len()]) {
-                        crate::drvcall::count(crate::drvcall::K::ExecuteLists, to.saturating_sub(from) as u64);
+                    for (at, call) in ecl::calls(&cuts, lists.len()).into_iter().enumerate() {
+                        crate::drvcall::count(crate::drvcall::K::ExecuteLists, call.len() as u64);
                         let _called = crate::drvcall::time(crate::drvcall::K::Execute);
-                        match sync_as.filter(|_| from == 0) {
-                            Some(number) => super::landing::with_send(&ON_QUEUE, number, || queue.ExecuteCommandLists(&lists[from..to])),
-                            None => queue.ExecuteCommandLists(&lists[from..to]),
+                        match sync_as.filter(|_| at == 0) {
+                            Some(number) => super::landing::with_send(&ON_QUEUE, number, || queue.ExecuteCommandLists(&lists[call])),
+                            None => queue.ExecuteCommandLists(&lists[call]),
                         }
-                        from = to;
                     }
                     let _called = crate::drvcall::time(crate::drvcall::K::Signal);
                     match route.as_mut() {

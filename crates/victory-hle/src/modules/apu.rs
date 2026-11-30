@@ -1948,7 +1948,8 @@ mod tests {
         drop(turn);
         assert_eq!(shared.help(), Some(true));
         assert_eq!(shared.help(), Some(false));
-        assert_eq!(polled(handle).id.sequence, 5);
+        let sequence = polled(handle).id.sequence;
+        assert_eq!(sequence, 5);
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
 

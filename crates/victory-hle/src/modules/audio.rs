@@ -28,6 +28,7 @@ use crate::{HleModule, hle_export};
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod capture;
+pub mod chain;
 pub mod denormal;
 pub mod live;
 pub mod stats;
@@ -48,6 +49,9 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    /// Which allocation this is: never the same for two blocks of the process,
+    /// so a device address given out again is told from the block it was.
+    generation: u64,
 }
 
 struct Heap {
@@ -59,6 +63,8 @@ struct Heap {
     free: BTreeMap<u32, u32>,
     /// Set by `ApuCreateHeap` or the first allocation: the heap exists.
     created: bool,
+    /// The generation of the last block made.
+    generations: u64,
 }
 
 static HEAP: Mutex<Heap> = Mutex::new(Heap {
@@ -66,6 +72,7 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
     created: false,
+    generations: 0,
 });
 
 /// Device addresses start above 0, which means "none" to titles.
@@ -117,8 +124,17 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
     }
-    heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+    heap.generations += 1;
+    let generation = heap.generations;
+    heap.blocks.insert(
+        ptr as usize,
+        Block {
+            size,
+            apu,
+            layout,
+            generation,
+        },
+    );
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -194,6 +210,54 @@ fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
         // SAFETY: inside a live heap block, which the title and the audio
         // hardware share like on the console.
         .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+}
+
+/// Runs `f` on `len` bytes at a device address, with the heap locked so that
+/// a block the title frees meanwhile is not written after it is gone, and
+/// the generation of the block that holds them; none if one block does not
+/// hold them all.
+fn heap_locked<R>(apu: u32, len: usize, f: impl FnOnce(&mut [u8], u64) -> R) -> Option<R> {
+    let heap = lock(&HEAP);
+    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+    let block = &heap.blocks[&host];
+    let offset = (apu - start) as usize;
+    if offset + len > block.size {
+        return None;
+    }
+    // SAFETY: inside a live heap block, which the title and the audio
+    // hardware share like on the console; the lock holds off its freeing.
+    let bytes = unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) };
+    Some(f(bytes, block.generation))
+}
+
+/// The generation of the heap block holding a device address.
+fn heap_generation(apu: u32) -> Option<u64> {
+    heap_locked(apu, 1, |_, generation| generation)
+}
+
+/// What `heap_put` did.
+#[derive(Debug, PartialEq, Eq)]
+enum Put {
+    /// Not in one block of the heap.
+    Unmapped,
+    /// In the block of this generation; `admit` said no, nothing written.
+    Held(u64),
+    /// Written to the block of this generation.
+    Done(u64),
+}
+
+/// Copies `bytes` to a device address if `admit` (asked the generation of the
+/// block that holds it) says so.
+fn heap_put(apu: u32, bytes: &[u8], admit: impl FnOnce(u64) -> bool) -> Put {
+    heap_locked(apu, bytes.len(), |out, generation| {
+        if admit(generation) {
+            out.copy_from_slice(bytes);
+            Put::Done(generation)
+        } else {
+            Put::Held(generation)
+        }
+    })
+    .unwrap_or(Put::Unmapped)
 }
 
 pub extern "system" fn ApuAlloc(
@@ -312,9 +376,17 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //    9: read block (0-4).
 // Titles read back only the write block, "writable" and the read block,
 // and take whatever lies between read and write.
-// shortcut: each enabled context decodes from a cold state and the overlap
-// buffer is ignored (titles copy it between consecutive contexts of one
-// voice); keep decoder state there if a title's seams turn out audible.
+//
+// The overlap buffer (word 8) is how one voice's consecutive contexts go on
+// from each other: the title copies it from one to the next. With
+// `VICTORY_XMA_CHAIN` (on) a context with one keeps what its decoder carries
+// there when its input runs out (`chain`, in a layout of ours: the title
+// copies it as bytes), instead of flushing it into the output, and a context
+// enabled with one so kept goes on from it, so the seam is not decoded from a
+// cold state. Only inside the heap block holding the buffer.
+// shortcut: a voice that ends on a context with an overlap buffer loses its
+// last half frame (5 ms at 48 kHz), which the next context would have added
+// to; `VICTORY_XMA_CHAIN=0` flushes it as before.
 
 use victory_formats::xma;
 
@@ -338,6 +410,8 @@ struct Voice {
     trace: Trace,
     /// Counts what the voice writes to its ring (`VICTORY_AUDIO_VOICES`).
     meter: Option<voices::Meter>,
+    /// The heap block the ring was in when the voice was enabled.
+    ring: chain::RingWatch,
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -439,8 +513,15 @@ impl Xma {
             context.channels(),
             sample_rate(context),
         );
+        // Going on from the context before it, if that one kept its carry.
+        let decoder = resume_carry(context, context.channels(), sample_rate(context));
+        if decoder.is_some() {
+            tracing::debug!(index, "XMA voice goes on from its overlap buffer");
+        }
+        let ring = context.get(7);
         *slot = Some(Voice {
-            decoder: None,
+            decoder,
+            ring: chain::RingWatch::at(index, ring, heap_generation(ring)),
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
@@ -598,21 +679,43 @@ fn pump(context: Context, voice: &mut Voice) {
         // The write block is the title's too: taken modulo the ring before
         // the first write, which would otherwise land past the ring's end.
         let write = context.field(0, 27, 5) % size;
-        let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-        let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
-            return;
-        };
-        let mut block_peak = 0u16;
-        for pair in out.as_chunks_mut::<2>().0 {
-            let sample = voice.pcm.pop_front().unwrap_or(0);
-            block_peak = block_peak.max(sample.unsigned_abs());
+        let base = context.get(7);
+        let address = base as usize + write as usize * BLOCK_BYTES;
+        // The block, made before it is known to have a place: what is not
+        // written stays in the voice.
+        let mut samples = [0i16; SAMPLES_PER_BLOCK];
+        for (sample, queued) in samples.iter_mut().zip(&voice.pcm) {
+            *sample = *queued;
+        }
+        let mut raw = [0u8; BLOCK_BYTES];
+        for (pair, sample) in raw.as_chunks_mut::<2>().0.iter_mut().zip(&samples) {
             pair.copy_from_slice(&sample.to_le_bytes());
         }
-        if let Some(meter) = &mut voice.meter {
-            let mut samples = [0i16; SAMPLES_PER_BLOCK];
-            for (sample, pair) in samples.iter_mut().zip(out.as_chunks::<2>().0) {
-                *sample = i16::from_le_bytes(*pair);
+        // Written with the heap locked: the title frees a ring (and the heap
+        // gives its address out again, for scratch of its own) while a
+        // decoder that holds a slice of it is still writing.
+        let guard = chain::ring_guard();
+        let ring = &mut voice.ring;
+        match heap_put(address as u32, &raw, |generation| {
+            ring.admits(base, generation, guard)
+        }) {
+            Put::Unmapped => {
+                ring.report_unmapped();
+                return;
             }
+            Put::Held(_) => {
+                ring.report(false);
+                return;
+            }
+            Put::Done(_) if ring.stale => ring.report(true),
+            Put::Done(_) => {}
+        }
+        let mut block_peak = 0u16;
+        for sample in &samples {
+            block_peak = block_peak.max(sample.unsigned_abs());
+        }
+        voice.pcm.drain(..SAMPLES_PER_BLOCK.min(voice.pcm.len()));
+        if let Some(meter) = &mut voice.meter {
             meter.push_i16(&samples);
         }
         voice.trace.peak = voice
@@ -681,6 +784,59 @@ fn sample_rate(context: Context) -> u32 {
     RATES[context.field(1, 27, 2) as usize]
 }
 
+/// Keeps what `decoder` carries in the context's overlap buffer: whether it
+/// was kept (the switch is on, there is a buffer, and one heap block holds
+/// all of it).
+fn save_carry(context: Context, decoder: &xma::Decoder) -> bool {
+    if !chain::enabled() {
+        return false;
+    }
+    let address = context.get(8);
+    let channels = decoder.channels();
+    let kept = address != 0 && {
+        let carry = decoder.carry();
+        let rate = context.field(1, 27, 2) as u8;
+        heap_locked(address, chain::bytes(channels), |out, _| {
+            chain::write(out, &carry, channels, rate, chain::now_ms());
+        })
+        .is_some()
+    };
+    if kept {
+        chain::saved();
+    } else {
+        chain::not_kept();
+    }
+    kept
+}
+
+/// A decoder that goes on from what the context's overlap buffer holds, if a
+/// context of the same channels and rate kept it there a moment ago; the
+/// buffer is gone on from once.
+fn resume_carry(context: Context, channels: usize, rate: u32) -> Option<xma::Decoder> {
+    let address = context.get(8);
+    if !chain::enabled() || address == 0 {
+        return None;
+    }
+    let index = context.field(1, 27, 2) as u8;
+    let carry = heap_locked(address, chain::bytes(channels), |bytes, _| {
+        chain::take(bytes, channels, index, chain::now_ms())
+    })??;
+    let mut decoder = xma::Decoder::new(channels, rate);
+    let resumed = decoder.resume(&carry);
+    if resumed {
+        chain::resumed();
+    }
+    resumed.then_some(decoder)
+}
+
+/// Takes away the carry kept in the context's overlap buffer.
+fn clear_carry(context: Context) {
+    let address = context.get(8);
+    if address != 0 && chain::enabled() {
+        let _ = heap_locked(address, 4, |bytes, _| chain::clear(bytes));
+    }
+}
+
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
 fn decode(context: Context, voice: &mut Voice) -> bool {
@@ -693,6 +849,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             return false;
         }
         voice.ended = false;
+        // The carry kept at the end of this input is not for another context:
+        // this one goes on, with the decoder that kept it too.
+        clear_carry(context);
         if context.field(2, 26, 5) == INPUT_INVALID {
             context.set_field(2, 26, 6, 0);
         }
@@ -701,8 +860,13 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let mut current = context.field(4, 31, 1);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
-            // Out of input: the overlap tail, then nothing.
-            if let Some(decoder) = &mut voice.decoder {
+            // Out of input: what the decoder carries goes to the overlap
+            // buffer for the context after this one (the decoder keeps it
+            // too, should the title refill this one); without a buffer, the
+            // overlap tail, then nothing.
+            if let Some(decoder) = &mut voice.decoder
+                && !save_carry(context, decoder)
+            {
                 let mut tail = Vec::new();
                 decoder.flush(&mut tail);
                 voice.pcm.extend(tail);
@@ -1656,6 +1820,7 @@ mod tests {
                 48_000,
                 Instant::now(),
             )),
+            ring: Default::default(),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -1720,6 +1885,7 @@ mod tests {
             skip: 0,
             ended: false,
             meter: None,
+            ring: Default::default(),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -1751,6 +1917,171 @@ mod tests {
         // No loops left: both frames whole, and on to the third.
         assert_eq!(step(third), 4 * subframe);
         ApuFree(input);
+    }
+
+    fn test_voice(decoder: Option<xma::Decoder>, ring: chain::RingWatch) -> Voice {
+        Voice {
+            decoder,
+            pcm: VecDeque::new(),
+            skip: 0,
+            ended: false,
+            meter: None,
+            ring,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+                room_since: None,
+                playout: Default::default(),
+            },
+        }
+    }
+
+    /// A tone's worth of overlap, as a stereo decoder carries it.
+    fn tone_carry() -> xma::Carry {
+        xma::Carry {
+            block_len: [512, 256],
+            samples: (0..xma::FRAME_SAMPLES)
+                .map(|i| (((i / 2) as f32 * 0.07).sin() * 12_000.0) as i16)
+                .collect(),
+        }
+    }
+
+    /// A context whose input has run out keeps its decoder's carry in its
+    /// overlap buffer instead of flushing it into the output; the next
+    /// context of the voice, given the same buffer, goes on from it, once,
+    /// and only if it is of the same channels and rate. A context that
+    /// goes on after a refill takes the carry away.
+    #[test]
+    fn consecutive_contexts_go_on_through_the_overlap_buffer() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut overlap, mut overlap_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(
+            ApuAlloc(&mut overlap, &mut overlap_apu, 0x800, 0x100, 1),
+            S_OK
+        );
+        let carry = tone_carry();
+        let mut seeded = xma::Decoder::new(2, 48_000);
+        assert!(seeded.resume(&carry));
+
+        // Stereo, 48 kHz, no input valid, an overlap buffer.
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(1, 1 << 31 | 1 << 29 | 3 << 27);
+        context.set(8, overlap_apu);
+        let mut voice = test_voice(Some(seeded), Default::default());
+        assert!(!decode(context, &mut voice), "no tail to play");
+        assert!(voice.ended && voice.pcm.is_empty(), "kept, not flushed");
+
+        let mut next = [0u32; 16];
+        let following = Context(next.as_mut_ptr());
+        following.set(1, 1 << 29 | 3 << 27);
+        following.set(8, overlap_apu);
+        // Other channels or another rate do not take it, and leave it.
+        let (mut mono_words, mut slow_words) = ([0u32; 16], [0u32; 16]);
+        (mono_words[1], mono_words[8]) = (3 << 27, overlap_apu);
+        (slow_words[1], slow_words[8]) = (1 << 29, overlap_apu);
+        assert!(resume_carry(Context(mono_words.as_mut_ptr()), 1, 48_000).is_none());
+        assert!(resume_carry(Context(slow_words.as_mut_ptr()), 2, 24_000).is_none());
+        let decoder = resume_carry(following, 2, 48_000).expect("goes on");
+        assert_eq!(decoder.carry(), carry, "with what the first one carried");
+        assert!(resume_carry(following, 2, 48_000).is_none(), "once");
+
+        // A context that goes on after a refill: the carry is not for another.
+        assert!(save_carry(context, voice.decoder.as_ref().unwrap()));
+        context.set(0, 1 << 20);
+        assert!(decode(context, &mut voice));
+        assert!(!voice.ended);
+        assert!(resume_carry(following, 2, 48_000).is_none(), "taken away");
+        ApuFree(overlap);
+    }
+
+    /// Without room for the carry (no buffer, or one too small for it) the
+    /// context flushes its tail as before.
+    #[test]
+    fn a_context_with_no_room_for_its_carry_flushes_its_tail() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut small, mut small_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut small, &mut small_apu, 0x100, 0x100, 1), S_OK);
+        for address in [0, small_apu] {
+            let mut seeded = xma::Decoder::new(2, 48_000);
+            assert!(seeded.resume(&tone_carry()));
+            let mut words = [0u32; 16];
+            let context = Context(words.as_mut_ptr());
+            context.set(1, 1 << 31 | 1 << 29 | 3 << 27);
+            context.set(8, address);
+            let mut voice = test_voice(Some(seeded), Default::default());
+            assert!(decode(context, &mut voice));
+            assert_eq!(voice.pcm.len(), xma::FRAME_SAMPLES / 2 * 2);
+            assert!(voice.pcm.iter().any(|&s| s != 0));
+        }
+        ApuFree(small);
+    }
+
+    /// A ring that the title freed and the heap gave out again is told from
+    /// the block it was enabled on, by its generation; the heap is locked
+    /// while a block is written, and a block that is held back is not.
+    #[test]
+    fn a_ring_in_another_block_than_the_one_enabled_is_found() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut first, mut first_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut first, &mut first_apu, 0x400, 0x100, 2), S_OK);
+        let was = heap_generation(first_apu).expect("a block");
+        ApuFree(first);
+        let (mut again, mut again_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut again, &mut again_apu, 0x400, 0x100, 2), S_OK);
+        let now = heap_generation(again_apu).expect("a block");
+        assert_ne!(was, now, "never the same block twice");
+
+        // Held back, nothing written; written, said so; not in the heap.
+        assert_eq!(heap_put(again_apu, &[7u8; 16], |_| false), Put::Held(now));
+        // SAFETY: the block just allocated.
+        assert_eq!(unsafe { *again.cast::<u8>() }, 0);
+        assert_eq!(
+            heap_put(again_apu, &[7u8; 16], |g| g == now),
+            Put::Done(now)
+        );
+        // SAFETY: as above.
+        assert_eq!(unsafe { *again.cast::<u8>() }, 7);
+        assert_eq!(
+            heap_put(again_apu + 0x3f8, &[0u8; 16], |_| true),
+            Put::Unmapped
+        );
+        assert_eq!(heap_put(1, &[0u8; 16], |_| true), Put::Unmapped);
+
+        // A voice enabled on the block that was: its blocks go to the ring
+        // (no guard in the test process) and the voice knows it is stale.
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, 4 << 22);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(7, again_apu);
+        let mut voice = test_voice(None, chain::RingWatch::at(5, again_apu, Some(was)));
+        voice.pcm = std::iter::repeat_n(1000i16, 4 * SAMPLES_PER_BLOCK).collect();
+        pump(context, &mut voice);
+        assert!(voice.ring.stale);
+        assert!(voice.pcm.is_empty());
+        // SAFETY: the ring.
+        let ring = unsafe { std::slice::from_raw_parts(again.cast::<u8>(), 0x400) };
+        assert!(
+            ring.chunks_exact(2)
+                .all(|b| i16::from_le_bytes([b[0], b[1]]) == 1000)
+        );
+
+        // Enabled on this block: not stale.
+        let mut voice = test_voice(None, chain::RingWatch::at(5, again_apu, Some(now)));
+        context.set(0, 4 << 22);
+        context.set(1, 1 << 31 | 3 << 27);
+        voice.pcm = std::iter::repeat_n(5i16, 4 * SAMPLES_PER_BLOCK).collect();
+        pump(context, &mut voice);
+        assert!(!voice.ring.stale);
+        ApuFree(again);
     }
 
     #[test]

@@ -2643,6 +2643,9 @@ fn lock_stripe(stripe: usize) -> std::sync::MutexGuard<'static, ()> {
         faultstat::waited_on(holder, began.elapsed());
         if lean::faulting() {
             holds::stat::waited_on(holder_kind, began.elapsed());
+        } else if crate::host::waits::lane() {
+            // (LOCK1: who holds the stripe when the lane waits for it.)
+            holds::stat::lane_waited_on(holder_kind, began.elapsed());
         }
     }
     g
@@ -3080,6 +3083,33 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
 
+/// Whether [`guard`] looks at the sets of the guards without a lock when there is the one lock (`VICTORY_GUARD_PEEK=1`, off;
+/// live in the A/B). With the stripes it always does: the two looks at the top of `guard` (is the first block known, are all
+/// of the range clean) read bits and take nothing, and the lock was held only for the length of the look, let go before
+/// anything is done on the answer, so what it gave was as old as the thing the asking did next either way. With the one lock
+/// every asking about a range that is clean (nearly all of them: 10 GB of view memory a frame, 150,000 blocks) still took it
+/// once to read two words, queued behind the title's faults that open blocks (320 holds of 10 us a frame, the longest 9-12
+/// ms) and its holder's wake-up: the lane waited 1.3 to 6.4 ms a frame for the guards, 10 to 26 waits, the threads it gives
+/// work to 1,200 wait samples more (PLAN2-L12-PROF), and each take is one more place in the queue the faults wait in.
+///
+/// Why a write is not lost: `protect_here` makes a block read-only first and then puts its bits (protected, clean) on, and
+/// `unguard` takes them off first and then gives the write back, so a look that finds a block's clean bit on finds the block
+/// read-only at that instant, whoever is in the middle of changing it: no write of the title's has reached it since the bit
+/// went on. A bit seen on just before the opener takes it off is the answer a look made a moment earlier, under the lock,
+/// would have had; the write that follows is told by the next asking, and a copy that took the block meanwhile took it with an
+/// earlier number and takes it again. (`BESIDE` is set with no lock by whoever puts bytes beside a guard, and read by this look
+/// under the lock all the same.) The stripes' mode makes the same two reads with no lock today.
+fn guard_peek() -> bool {
+    #[cfg(test)]
+    {
+        lean::EXTRA_IN_TEST.get().peek
+    }
+    #[cfg(not(test))]
+    {
+        crate::ab::live_flag!("VICTORY_GUARD_PEEK")
+    }
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -3094,11 +3124,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    // (With the one lock the sets are looked at under it, as they were.)
+    // (With the one lock the sets are looked at under it, as they were: unless `VICTORY_GUARD_PEEK`, see [`guard_peek`].)
     let one_lock = shards() <= 1;
+    let locked_peek = one_lock && !guard_peek();
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
-            let _g = one_lock.then(|| guards_for(first, first + 1, true));
+            let _g = locked_peek.then(|| guards_for(first, first + 1, true));
             SETS.protected.contains(first) || SETS.absent.contains(first)
         });
     if !known && !is_view(start, end) {
@@ -3110,7 +3141,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
-        let _g = one_lock.then(|| guards_for(first, last, true));
+        let _g = locked_peek.then(|| guards_for(first, last, true));
         if first >= last || (SETS.clean.0.all(first, last) && !BESIDE.any(first, last)) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
@@ -6031,6 +6062,40 @@ mod tests {
         drop_views(section, &[guarded, other], SIZE);
     }
 
+    /// LOCK1 (`VICTORY_GUARD_PEEK`): with the one lock, an asking about a range that is clean does not wait for the lock a
+    /// thread holds, and says what the asking that takes the lock says: nothing written; and one about a range with a write
+    /// in it finds the write.
+    #[test]
+    fn a_peek_without_the_lock_does_not_wait_for_it_and_answers_the_same() {
+        use super::lean::{EXTRA_IN_TEST, Extra};
+        const SIZE: usize = 2 * BLOCK;
+        let (section, guarded, other) = views_apart(SIZE);
+        SHARDS_IN_TEST.set(Some(0));
+        let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
+        assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
+        // The one lock held by this thread; another asks about the range, which is clean now.
+        let held = guards_for(guarded / BLOCK, guarded / BLOCK + 1, false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                SHARDS_IN_TEST.set(Some(0));
+                EXTRA_IN_TEST.set(Extra { peek: true, ..Extra::OFF });
+                tx.send(guard(guarded, guarded + SIZE)).unwrap();
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the look waited for a lock that a clean range does not need");
+            assert_eq!(got, Some(Vec::new()), "nothing was written: nothing is told");
+            drop(held);
+        });
+        // A write through the view: its fault opens the block, and the look without the lock tells it, once.
+        EXTRA_IN_TEST.set(Extra { peek: true, ..Extra::OFF });
+        // SAFETY: the guarded view, read-write once the handler has opened the block.
+        unsafe { ((guarded + BLOCK + 8) as *mut u8).write(1) };
+        assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(1)]));
+        assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
+        EXTRA_IN_TEST.set(Extra::OFF);
+        drop_views(section, &[guarded, other], SIZE);
+    }
+
     /// The one lock and the stripes are told apart by what they hold.
     #[test]
     fn what_a_set_of_guards_holds_is_what_it_covers() {
@@ -7005,6 +7070,20 @@ mod many_askers_tests {
         writes_to_views_are_not_lost_extra::<3, 12, 4>(0, MIXED, Lean::OFF, Extra { wait_us: 60, ..Extra::OFF });
     }
 
+    /// LOCK1: with the looks at the top of the asking made with no lock when there is the one lock (`VICTORY_GUARD_PEEK`), in
+    /// the modes of the guards (the one lock, and the mode that changes with the round), with the writes to views through
+    /// three addresses and blocks that rest: no write is lost.
+    #[test]
+    fn no_write_is_lost_when_the_asking_looks_without_the_lock() {
+        use super::lean::{Extra, Lean};
+        let extra = Extra { peek: true, ..Extra::OFF };
+        for (shards, rest) in [(0, 0), (1, 50), (0, 50)] {
+            writes_to_views_are_not_lost_extra::<3, 12, 4>(rest, shards, Lean::OFF, extra);
+            writes_to_views_are_not_lost_extra::<1, 12, 4>(rest, shards, Lean { around: 4, spin_us: 40, batch: true, handoff_us: 0 }, extra);
+        }
+        writes_to_views_are_not_lost_extra::<3, 12, 4>(0, MIXED, Lean::OFF, extra);
+    }
+
     /// GUARD2: with the threads that wrote a block another is opening sleeping behind it in place of the queue of the stripe
     /// (`VICTORY_GUARD_PARK`), in the modes of the guards, with the writes to views through three addresses, blocks that rest,
     /// the other switches that wait or leave blocks open and a limit so short that some run out of it: no write is lost, and
@@ -7060,7 +7139,7 @@ mod many_askers_tests {
         };
         // (With the switches of TITLE5 as well: the faults that look at their block, and the pin.)
         let extra = if lean_on {
-            super::lean::Extra { wait_us: 60, pin_frames: 40, pin_streak: 1, pin_notes: 3, pin_all: false, park_us: 400 }
+            super::lean::Extra { wait_us: 60, pin_frames: 40, pin_streak: 1, pin_notes: 3, pin_all: false, park_us: 400, peek: false }
         } else {
             super::lean::Extra::OFF
         };

@@ -77,6 +77,9 @@ pub(super) mod stat {
     /// A title thread in the fault handler waited `d` for a stripe that a thread doing `kind` held.
     #[inline(always)]
     pub(in crate::watch) fn waited_on(_kind: Kind, _d: Duration) {}
+    /// The lane waited `d` for a stripe that a thread doing `kind` held (LOCK1).
+    #[inline(always)]
+    pub(in crate::watch) fn lane_waited_on(_kind: Kind, _d: Duration) {}
 }
 
 #[cfg(feature = "diagnostics")]
@@ -87,8 +90,9 @@ pub(super) mod stat {
 
     /// Per kind: holds, ns held, the longest hold in ns, holds over 100 us, holds over 500 us.
     static HOLD: [[AtomicU64; 5]; KINDS] = [const { [const { AtomicU64::new(0) }; 5] }; KINDS];
-    /// Per kind of holder: the waits of the title's faults for a stripe it held, ns waited.
-    static WAIT: [[AtomicU64; 2]; KINDS] = [const { [const { AtomicU64::new(0) }; 2] }; KINDS];
+    /// Per kind of holder: the waits of the title's faults for a stripe it held (count, ns waited), and the lane's (LOCK1: count,
+    /// ns waited).
+    static WAIT: [[AtomicU64; 4]; KINDS] = [const { [const { AtomicU64::new(0) }; 4] }; KINDS];
     /// What the thread that took each stripe last was doing.
     static HOLDER: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];
 
@@ -127,19 +131,25 @@ pub(super) mod stat {
         slot[1].fetch_add(d.as_nanos().min(u128::from(u64::MAX)) as u64, Relaxed);
     }
 
+    pub(in crate::watch) fn lane_waited_on(kind: Kind, d: Duration) {
+        let slot = &WAIT[kind as usize];
+        slot[2].fetch_add(1, Relaxed);
+        slot[3].fetch_add(d.as_nanos().min(u128::from(u64::MAX)) as u64, Relaxed);
+    }
+
     /// The line of the log, per frame: for each kind of holder, the holds (a frame, ms in all, the longest, how many over 100
-    /// us and over 500 us) and the waits of the title's faults for a stripe it held (a frame, ms).
+    /// us and over 500 us) and the waits of the title's faults and of the lane for a stripe it held (a frame, ms).
     pub(in crate::watch) fn line(frames: f64) -> String {
         let frames = frames.max(1.0);
         let mut parts = Vec::new();
         for k in 0..KINDS {
             let v: [u64; 5] = std::array::from_fn(|i| HOLD[k][i].swap(0, Relaxed));
-            let w: [u64; 2] = std::array::from_fn(|i| WAIT[k][i].swap(0, Relaxed));
-            if v[0] == 0 && w[0] == 0 {
+            let w: [u64; 4] = std::array::from_fn(|i| WAIT[k][i].swap(0, Relaxed));
+            if v[0] == 0 && w[0] == 0 && w[2] == 0 {
                 continue;
             }
             parts.push(format!(
-                "{}: held {:.1} a frame {:.2} ms in all (longest {:.2} ms, {:.1} over 100 us, {:.1} over 500 us), the title's faults waited for it {:.1} a frame {:.2} ms",
+                "{}: held {:.1} a frame {:.2} ms in all (longest {:.2} ms, {:.1} over 100 us, {:.1} over 500 us), the title's faults waited for it {:.1} a frame {:.2} ms, the lane waited for it {:.1} a frame {:.2} ms",
                 NAMES[k],
                 v[0] as f64 / frames,
                 v[1] as f64 / 1e6 / frames,
@@ -147,7 +157,9 @@ pub(super) mod stat {
                 v[3] as f64 / frames,
                 v[4] as f64 / frames,
                 w[0] as f64 / frames,
-                w[1] as f64 / 1e6 / frames
+                w[1] as f64 / 1e6 / frames,
+                w[2] as f64 / frames,
+                w[3] as f64 / 1e6 / frames
             ));
         }
         format!("the guards' stripes by what holds them (GUARD2): {}", if parts.is_empty() { "none".into() } else { parts.join("; ") })

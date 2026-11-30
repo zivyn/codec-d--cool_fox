@@ -132,6 +132,17 @@ pub(crate) fn asked_so_far() -> u64 {
     ASKED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The number of the last asking whose notes are all made: read with the journal held shared. Every asking takes its number and
+/// notes the pages it found inside one hold of the journal for writing (`next_asking` is called only there, or with nothing to
+/// note), so none is between its number and its notes while a reader holds the journal, and every note numbered up to the
+/// answer has been told to the copies' ledgers' queue (`pagedrive::noted`, inside `Journal::note`): a `pagedrive::drain` after
+/// this call puts them in the ledgers. [`asked_so_far`] reads the counter alone and can include the number of an asking whose
+/// notes are not made yet (DIRTY3).
+pub(crate) fn asking_bound() -> u64 {
+    let _journal = journal();
+    ASKED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// The asking that last found 64 KiB page `page` written (0: none), for the log of a stale copy (STALE41).
 pub(crate) fn journal_written(page: usize) -> u64 {
     journal().written.get(&page).copied().unwrap_or(0)

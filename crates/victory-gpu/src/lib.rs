@@ -166,6 +166,8 @@ mod sites;
 mod owners;
 #[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
+mod tilebatch;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;

@@ -523,6 +523,17 @@ struct Given {
     runs: Vec<(u32, usize, u32, u32)>,
 }
 
+/// Tiles taken from the pool for one level (or the packed tail) and not yet mapped ([`Tiled::map_taken`]): its
+/// subresource, tiles, the level if it has tiles of its own, the heap, its place in the pool and the runs.
+struct Taken {
+    subresource: u32,
+    tiles: u32,
+    level: Option<usize>,
+    heap: ID3D12Heap,
+    index: usize,
+    runs: Vec<(u32, u32)>,
+}
+
 /// A host texture made without memory, and the tiles its levels have been
 /// given.
 pub(crate) struct Tiled {
@@ -999,59 +1010,75 @@ impl Tiled {
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
             wanted.push((first_packed, self.packed, None));
         }
+        // TILEB1: with `VICTORY_TILE_BATCH` the tiles of every level are taken first and the mappings are made in as few
+        // calls as the heaps allow (`crate::tilebatch`); without it, a level is taken and mapped before the next is taken
+        // (one call a level), as before.
+        let batch = crate::tilebatch::on();
+        let mut taken: Vec<Taken> = Vec::new();
         for (subresource, tiles, level) in wanted {
             let class = crate::relief::class_for(tiles, level.is_none(), (crate::priority::KEEP_BYTES / TILE) as u32);
             let Some((heap, index, runs)) = take(device, tiles, class) else {
                 continue;
             };
-            let at = D3D12_TILED_RESOURCE_COORDINATE {
-                X: 0,
-                Y: 0,
-                Z: 0,
-                Subresource: subresource,
+            let piece = Taken {
+                subresource,
+                tiles,
+                level,
+                heap,
+                index,
+                runs,
             };
-            let size = D3D12_TILE_REGION_SIZE {
-                NumTiles: tiles,
-                ..Default::default()
-            };
-            // One region, the subresource's tiles in order, on as many
-            // ranges of the heap as the runs taken.
-            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
-            let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
-            let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
-            let began = std::time::Instant::now();
-            // SAFETY: a live reserved texture and a live heap of ours; one
-            // region of `tiles` tiles from the subresource's first tile;
-            // `runs.len()` ranges whose counts add up to `tiles`, in three
-            // arrays of that length that live through the call.
-            unsafe {
-                queue.UpdateTileMappings(
-                    texture,
-                    1,
-                    Some(&raw const at),
-                    Some(&raw const size),
-                    &heap,
-                    runs.len() as u32,
-                    Some(flags.as_ptr()),
-                    Some(starts.as_ptr()),
-                    Some(counts.as_ptr()),
-                    D3D12_TILE_MAPPING_FLAG_NONE,
-                );
+            if batch {
+                taken.push(piece);
+            } else {
+                self.map_taken(given, queue, texture, std::slice::from_ref(&piece), false);
             }
-            STATS[6].fetch_add(1, Ordering::Relaxed);
-            STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-            match level {
-                Some(level) => given.levels[level] = true,
-                None => given.packed = true,
-            }
-            for &(start, count) in &runs {
-                given.runs.push((subresource, index, start, count));
-            }
-            self.given_at.store(stamp_now(), Ordering::Relaxed);
-            STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
-            STATS[5].fetch_add(1, Ordering::Relaxed);
+        }
+        if !taken.is_empty() {
+            self.map_taken(given, queue, texture, &taken, true);
         }
         self.reshown(given, named)
+    }
+
+    /// Maps the tiles taken for `taken` (`crate::tilebatch::plan_gives`: one call a piece, or with `merge` the pieces
+    /// of one heap in one call) and notes them as given. Called inside the submission-time step, so the mappings are on
+    /// the queue ahead of the list that writes the levels, as every call here always was.
+    fn map_taken(&self, given: &mut Given, queue: &ID3D12CommandQueue, texture: &ID3D12Resource, taken: &[Taken], merge: bool) {
+        use crate::tilebatch::{Kind, Piece, issue, note, plan_gives};
+        let pieces: Vec<Piece> = taken
+            .iter()
+            .map(|t| Piece {
+                sub: t.subresource,
+                tiles: t.tiles,
+                heap: windows::core::Interface::as_raw(&t.heap) as usize,
+                runs: &t.runs,
+            })
+            .collect();
+        for call in plan_gives(&pieces, merge, crate::tilebatch::max_regions()) {
+            let heap = &taken[call.members[0]].heap;
+            debug_assert_eq!(call.heap, pieces[call.members[0]].heap);
+            let began = std::time::Instant::now();
+            // SAFETY (in `issue`): a live reserved texture and a live heap of ours; the regions are the tiles of each
+            // member from its subresource's first tile; the ranges add up to the regions' tiles.
+            issue(queue, texture, Some(heap), &call.regions, &call.ranges, false);
+            let micros = began.elapsed().as_micros() as u64;
+            STATS[6].fetch_add(1, Ordering::Relaxed);
+            STATS[7].fetch_add(micros, Ordering::Relaxed);
+            note(Kind::Give, call.regions.len() as u64, call.tiles(), call.ranges.len() as u64, micros);
+            for &m in &call.members {
+                let t = &taken[m];
+                match t.level {
+                    Some(level) => given.levels[level] = true,
+                    None => given.packed = true,
+                }
+                for &(start, count) in &t.runs {
+                    given.runs.push((t.subresource, t.index, start, count));
+                }
+                self.given_at.store(stamp_now(), Ordering::Relaxed);
+                STATS[2].fetch_add(u64::from(t.tiles) * TILE, Ordering::Relaxed);
+                STATS[5].fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// The first level a view may show, from the levels named (the title's
@@ -1327,67 +1354,57 @@ impl Tiled {
             going.push((first_packed, self.packed));
         }
         let mut freed = 0u64;
-        for (subresource, tiles) in going {
-            let at = D3D12_TILED_RESOURCE_COORDINATE {
-                X: 0,
-                Y: 0,
-                Z: 0,
-                Subresource: subresource,
-            };
-            let size = D3D12_TILE_REGION_SIZE {
-                NumTiles: tiles,
-                ..Default::default()
-            };
-            let flag = D3D12_TILE_RANGE_FLAG_NULL;
-            let start = 0u32;
+        // TILEB1: with `VICTORY_TILE_BATCH` the levels of the texture that go are one call (a region each, a null range
+        // each); without it one call a level, and the level's tiles go back to the pool before the next call.
+        for call in crate::tilebatch::plan_unmaps(&going, crate::tilebatch::on(), crate::tilebatch::max_regions()) {
             // The heap the subresource's first run lies in is named although
             // the range is null (ignored then): every other call of this
             // module names one, and the card test's first run with a null
             // mapping and no heap ended the process on the card.
-            let heap = given
-                .runs
-                .iter()
-                .find(|run| run.0 == subresource)
-                .and_then(|run| heap_at(run.1));
-            // SAFETY: a live reserved texture; one region of the
-            // subresource's `tiles` tiles, on one null range of that many.
-            unsafe {
-                queue.UpdateTileMappings(
-                    texture,
-                    1,
-                    Some(&raw const at),
-                    Some(&raw const size),
-                    heap.as_ref(),
-                    1,
-                    Some(&raw const flag),
-                    Some(&raw const start),
-                    Some(&raw const tiles),
-                    D3D12_TILE_MAPPING_FLAG_NONE,
-                );
-            }
-            STATS[6].fetch_add(1, Ordering::Relaxed);
-            let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = std::collections::BTreeMap::new();
-            given.runs.retain(|&(sub, index, first, count)| {
-                if sub == subresource {
-                    by_heap.entry(index).or_default().push((first, count));
-                    false
-                } else {
-                    true
-                }
+            let heap = call.regions.first().and_then(|&(subresource, _)| {
+                given
+                    .runs
+                    .iter()
+                    .find(|run| run.0 == subresource)
+                    .and_then(|run| heap_at(run.1))
             });
-            for (index, runs) in by_heap {
-                give_back_with(index, &runs, false);
-            }
-            if subresource < first_packed {
-                given.levels[subresource as usize] = false;
-                // Tiles given past the cap of everyone go back to the ledger of the priority.
-                if self.prio.fetch_and(!(1 << subresource), Ordering::Relaxed) & (1 << subresource) != 0 {
-                    crate::roomprio::HELD.release(u64::from(tiles) * TILE);
+            let ranges: Vec<(u32, u32)> = call.regions.clone();
+            let began = std::time::Instant::now();
+            crate::tilebatch::issue(queue, texture, heap.as_ref(), &call.regions, &ranges, true);
+            let micros = began.elapsed().as_micros() as u64;
+            STATS[6].fetch_add(1, Ordering::Relaxed);
+            let tiles_in_call: u64 = call.regions.iter().map(|r| u64::from(r.1)).sum();
+            crate::tilebatch::note(
+                crate::tilebatch::Kind::Unmap,
+                call.regions.len() as u64,
+                tiles_in_call,
+                ranges.len() as u64,
+                micros,
+            );
+            for &(subresource, tiles) in &call.regions {
+                let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = std::collections::BTreeMap::new();
+                given.runs.retain(|&(sub, index, first, count)| {
+                    if sub == subresource {
+                        by_heap.entry(index).or_default().push((first, count));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for (index, runs) in by_heap {
+                    give_back_with(index, &runs, false);
                 }
-            } else {
-                given.packed = false;
+                if subresource < first_packed {
+                    given.levels[subresource as usize] = false;
+                    // Tiles given past the cap of everyone go back to the ledger of the priority.
+                    if self.prio.fetch_and(!(1 << subresource), Ordering::Relaxed) & (1 << subresource) != 0 {
+                        crate::roomprio::HELD.release(u64::from(tiles) * TILE);
+                    }
+                } else {
+                    given.packed = false;
+                }
+                freed += u64::from(tiles) * TILE;
             }
-            freed += u64::from(tiles) * TILE;
         }
         STATS[2].fetch_sub(freed, Ordering::Relaxed);
         self.retiring.fetch_and(!mask, Ordering::Relaxed);
@@ -2153,6 +2170,7 @@ pub(crate) fn status() {
     if s[4] == 0 {
         return;
     }
+    crate::tilebatch::line();
     let heat = if crate::priority::enabled() { census() } else { [(0, 0, 0); 3] };
     let calls = s[6] - BEFORE[0].swap(s[6], Ordering::Relaxed);
     let micros = s[7] - BEFORE[1].swap(s[7], Ordering::Relaxed);

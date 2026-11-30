@@ -458,6 +458,13 @@ pub(super) fn refresh_check() -> bool {
     crate::shadow::skipcheck::on()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own: what runs on this thread between the front flush of `refresh_front_pass` and the look at the copies the lane left
+    /// out (DIRTY3: the title writes and another thread's asking finds it, in the window the look used to ask the journal in).
+    pub(super) static AFTER_FRONT_FLUSH: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Whether the journal looks at what the front flush's steps refer to, once the flush is done ([`check_front`]): whenever
 /// `VICTORY_REFRESH_CHECK=1`. (CHECK1/S2-1: it was `narrow_on() && refresh_check()`, so a row that did not set
 /// `VICTORY_REFRESH_NARROW` did not look at the front flush's skips at all. Turning the narrowing on instead, to get the
@@ -1195,6 +1202,12 @@ impl Batch {
         self.front_go(spans, due, None, pruned);
         // `VICTORY_REFRESH_CHECK` with the lane deciding by copy number: each refresh of the copies left out is looked at by the
         // journal, before the asking stands no more.
+        #[cfg(test)]
+        AFTER_FRONT_FLUSH.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
         if !pass.skipped_refs.is_empty() {
             crate::dirtylane::check_left_out(&pass.copies, &pass.skipped_refs, bound);
         }

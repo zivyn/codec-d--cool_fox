@@ -225,6 +225,38 @@ fn a_copy_made_again_where_a_dropped_one_stood_is_decided_on_its_own_bits() {
     );
 }
 
+/// The window itself, deterministic: the title writes a dword of the copy and an asking finds it between the front flush and the
+/// look (what `AFTER_FRONT_FLUSH` runs). The lane left the copy out rightly (clean as of its asking); the look must not call it stale.
+#[test]
+fn a_write_found_between_the_flush_and_the_look_is_not_a_stale_copy_left_out() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _setting = Setting::new();
+    const LEN: usize = 8 * PAGE;
+    let region = title(LEN, false);
+    let c = settled(region, LEN);
+    let id = c.shadow.ledger().id();
+    let (from, to) = (region + 100, region + LEN - 100);
+    let before = dirtylane::left_out_looks();
+    super::super::batches::AFTER_FRONT_FLUSH.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            write(region + 4 * PAGE + 8, 0x1234);
+            let standing = crate::watch::ask_standing(&[(region, region + LEN)], None);
+            crate::watch::end_standing(standing);
+        }));
+    });
+    crate::watch::ask_once(&[(region, region + LEN)]);
+    let left_out = left_out_whole(&c, from, to);
+    crate::watch::ask_once_end();
+    super::super::batches::AFTER_FRONT_FLUSH.with(|hook| *hook.borrow_mut() = None);
+    let after = dirtylane::left_out_looks();
+    assert!(left_out, "the lane left the clean copy out");
+    assert_eq!(after.0, before.0 + 1, "the refresh was looked at");
+    assert_eq!(after.1, before.1, "a write found after the decision is not stale");
+    assert_eq!(after.2, before.2 + 1, "it is counted apart");
+    assert!(!dirtylane::missed_ids().contains(&id));
+    assert!(dirtylane::acting(), "the lane was not put back to the shadow");
+}
+
 /// The title writes dwords of the copy while other threads ask about it (the prefetch's and the asking beside the planning's
 /// stand for them) and the flushes of the lane, which leaves the copy out whenever it is clean, run one after the other: no
 /// look at the copies left out calls the copy stale, and the lane leaves it out.

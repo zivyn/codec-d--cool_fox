@@ -377,6 +377,9 @@ static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new
 /// `len` bytes at `src` were compared after a submission and `written` of
 /// them put back into title memory.
 pub(crate) fn compared(src: usize, len: usize, written: usize) {
+    if lean(LEAN_RANGES) {
+        return;
+    }
     let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
@@ -385,6 +388,9 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 
 /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
 pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+    if lean(LEAN_RANGES) {
+        return;
+    }
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
@@ -421,7 +427,42 @@ fn block_class(size: usize) -> usize {
     }
 }
 
+/// What `VICTORY_DIAG_LEAN` leaves out of the diagnostics build's own bookkeeping (bits; live in the A/B: the lane
+/// follows the switch once a loop, [`crate::lane7::lane_sync`]). The counters cost the threads they count on:
+/// the lane's profile (PLAN2-L12-PROF) has 7.6 % of its CPU under `copystat::`, the list translators 3.4 %, and none
+/// of it exists in the release exe. Off (0) is the build as it was.
+pub(crate) const LEAN_OWN: u8 = 1;
+/// Bit 2: a list call is not timed (no `Instant` before and after, no `recorded`: the call ladder of the frame account
+/// and of `VICTORY_TIMELINE` stand still).
+pub(crate) const LEAN_CALLS: u8 = 2;
+/// Bit 4: the per-range tables ([`range`], [`compared`]: one global lock and a hash insert for each copy and each piece
+/// compared) are not kept, and their report lines say nothing.
+pub(crate) const LEAN_RANGES: u8 = 4;
+
+static LEAN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The bits `VICTORY_DIAG_LEAN` says (no value, or one that is not a number, is 0; bits above 4 are dropped).
+pub(crate) fn lean_bits_of(text: Option<&str>) -> u8 {
+    text.and_then(|t| t.trim().parse::<u8>().ok()).map_or(0, |n| n & (LEAN_OWN | LEAN_CALLS | LEAN_RANGES))
+}
+
+/// Sets the bits left out from now on (what a phase of the A/B says).
+pub(crate) fn set_lean(bits: u8) {
+    LEAN.store(bits & (LEAN_OWN | LEAN_CALLS | LEAN_RANGES), Relaxed);
+}
+
+/// Whether `bit` of `VICTORY_DIAG_LEAN` is on now. One relaxed load: the allocator asks it.
+#[inline]
+pub(crate) fn lean(bit: u8) -> bool {
+    LEAN.load(Relaxed) & bit != 0
+}
+
 fn own(size: usize, made: bool) {
+    // Not counted while the A/B (or the switch) says so. A block made in one state and let go in the other leaves the
+    // count of our own blocks off by its size: the only reader is the memory map, which the pilot rows turn off.
+    if lean(LEAN_OWN) {
+        return;
+    }
     let class = block_class(size);
     let own = &OWN[bank()].0;
     if made {
@@ -558,6 +599,35 @@ mod command_tests {
         assert_eq!(rows[3], "0.5000\t3.00\t0.300\tcompute\tdispatch [compute aa]");
         assert_eq!(rows[4], "0.3000\t1.00\t0.500\tunknown\tdispatch [compute cc]");
         assert_eq!(queue_name(1), "copy");
+    }
+}
+
+#[cfg(test)]
+mod lean_tests {
+    use super::{LEAN_CALLS, LEAN_OWN, LEAN_RANGES, lean, lean_bits_of};
+
+    #[test]
+    fn the_bits_are_read_from_the_variable() {
+        assert_eq!(lean_bits_of(None), 0);
+        assert_eq!(lean_bits_of(Some("")), 0);
+        assert_eq!(lean_bits_of(Some("x")), 0);
+        assert_eq!(lean_bits_of(Some("1")), LEAN_OWN);
+        assert_eq!(lean_bits_of(Some(" 2 ")), LEAN_CALLS);
+        assert_eq!(lean_bits_of(Some("7")), LEAN_OWN | LEAN_CALLS | LEAN_RANGES);
+        // Bits that mean nothing are dropped, so a value of the form "15" is the three.
+        assert_eq!(lean_bits_of(Some("15")), 7);
+        assert_eq!(lean_bits_of(Some("8")), 0);
+        assert_eq!(lean_bits_of(Some("300")), 0, "not a byte: not read");
+    }
+
+    /// Off is what it was: with no switch set every bit is off (the test that counts blocks while they live, in this
+    /// binary, relies on it), and a phase of the A/B turns the bits on and off by their own.
+    #[test]
+    fn nothing_is_left_out_unless_asked() {
+        assert!(!lean(LEAN_OWN) && !lean(LEAN_CALLS) && !lean(LEAN_RANGES));
+        // (The bits are only set through `set_lean` by the lane's loop; the process-wide value is not touched here:
+        // the tests of the counters run beside this one.)
+        assert_eq!(lean_bits_of(Some("0")), 0);
     }
 }
 

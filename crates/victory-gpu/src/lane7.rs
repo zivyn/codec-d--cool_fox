@@ -41,6 +41,9 @@ pub(crate) fn adopt_this_thread() {
 /// Once a loop of the lane: follows `VICTORY_LANE_ALLOC` (live in the A/B: `VICTORY_AB=10,VICTORY_LANE_ALLOC`), lets the
 /// lane's lists go when it turns off, and says what the lists did every ten seconds while it is on.
 pub(crate) fn lane_sync() {
+    // CPU1B: what the diagnostics build's own counters leave out (`VICTORY_DIAG_LEAN`, live in the A/B).
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::set_lean(crate::ab::live_value!("VICTORY_DIAG_LEAN", u8, crate::copystat::lean_bits_of));
     let on = crate::ab::live_flag!("VICTORY_LANE_ALLOC");
     if on != HEAP.is_on() {
         HEAP.set_on(on);

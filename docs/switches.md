@@ -208,6 +208,7 @@ switch is read.
 | `VICTORY_COPY_BESIDE` | off | no | Copies of title memory put bytes beside the write guards. |
 | `VICTORY_DESC_CACHE` | off | yes | The host descriptor made for a title view of a texture object is kept (65,536 in a CPU-only heap, by record, host copy and first level), and the next slot the title writes the same view into is the copy of it: one `CopyDescriptorsSimple` in place of the `CreateShaderResourceView` and the copy of the staged one. |
 | `VICTORY_DESC_LEAN` | off | yes | A title thread's descriptor write skips locks it need not take: the queue of textures and the spans of placed textures for a slot that is in neither (a constant buffer, a buffer), the lock of the pending slots (`VICTORY_MIRROR_FAST`), and the look at the view a slot never had. |
+| `VICTORY_DIAG_LEAN` | off | yes | Bits of what the diagnostics build's own counters leave out (they cost the threads they count on, and none of it exists in the release exe): 1 the counting allocator does not count our blocks, 2 a list call is not timed (no clock read before and after it), 4 the per-range tables of copies and compares are not kept. Their lines in the log say less in the phases it is on. Diagnostics build only; live in the A/B (perf/cpu1b). |
 | `VICTORY_DROP_EARLY` | off | yes | Leaves out calls that only feed dispatches the host drops. |
 | `VICTORY_DSP_CONVOLVE` | off | no | Computes the audio DSP's mono 1024-frame convolutions (TVs, phone calls, reverb) from the title's own impulse responses; those streams were silence (`VICTORY_DSP_REVERB` stands in only where this does not apply). From VIctory-NVIDIA#77 (Yve), with a faster convolver. |
 | `VICTORY_DSP_REVERB` | off | no | Runs convolution audio streams through a stand-in algorithmic reverb. |
@@ -584,6 +585,7 @@ translation of shaders.
 | `VICTORY_COPY_BESIDE` | off | flag |  | live |  | Copies of title memory put bytes beside the write guards. |
 | `VICTORY_DESC_CACHE` | off | flag |  | live |  | The host descriptor made for a title view of a texture object is kept, by record, host copy (serial) and first level; the next slot written with the same view is a copy of it. |
 | `VICTORY_DESC_LEAN` | off | flag |  | live |  | Title-thread descriptor writes skip the lock of the queue of textures and of the spans of placed textures for a slot that is in neither, the lock of the pending slots, and the look at the view a slot never had. |
+| `VICTORY_DIAG_LEAN` | off | number |  | live | diag | Bits (1, 2, 4, sum) of the diagnostics build's counters that are left out: our blocks, the timing of each list call, the per-range tables (perf/cpu1b). |
 | `VICTORY_COPY_MODE` | guarded copies | text |  |  |  | How title copies run: guarded (default), plain, or none. |
 | `VICTORY_COPY_OVER_TITLE` | on (=0 turns off) | text |  |  |  | First copy into a title texture zeroes or uploads what unwritten parts hold. |
 | `VICTORY_CRASH_SAVE` | n/a | list |  |  |  | Hex rva:len ranges of title memory written to files on a crash. |
@@ -864,6 +866,7 @@ translation of shaders.
 | `VICTORY_ONE_PAD` | on (=0 turns off) | flag |  |  |  | Present all host pads as one player instead of each as its own. |
 | `VICTORY_DUALSENSE` | auto | text |  |  |  | PlayStation pads (DualShock 4, DualSense) read over HID: unset reads them only while XInput lists no pad, `1` beside XInput's pads, `0` neither them nor generic joysticks (feat/input1, tasks\input1.md). Ported from VIctory-NVIDIA. |
 | `VICTORY_JOYSTICK` | on (=0 turns off) | flag |  |  |  | Generic DirectInput pads (the joystick API) read as a console pad while XInput and the PlayStation pads list none; mapping of the common generic layout, not tried on hardware (feat/input1). |
+| `VICTORY_JOYSTICK_BACKOFF` | off | flag |  |  |  | The scan for generic pads waits twice as long after each scan that finds none, up to 16 s (it looks every 2 s otherwise, some 55 ms of processor time a scan: 0.028 core on a machine with no generic pad); a pad that is listed makes it 2 s again (perf/cpu1b). |
 | `VICTORY_MOUSE_CAPTURE` | off | flag |  |  |  | While the title's window has focus the pointer is hidden and kept in it, and the mouse reaches the title as a GameInput mouse device. Ported from VIctory-NVIDIA#989; whether the title reads a mouse is not known. |
 | `VICTORY_MOUSE_WARP` | off | flag |  |  |  | With `VICTORY_MOUSE_CAPTURE`: puts the pointer back at the window's centre after each sample. |
 | `VICTORY_ONE_CALL` | off | flag |  | live |  | A submission joined of several parts is given to the queue in one call of `ExecuteCommandLists`, not one for each part. |

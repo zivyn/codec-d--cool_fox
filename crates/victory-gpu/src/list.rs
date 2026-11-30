@@ -155,13 +155,18 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 #[cfg(windows)]
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
+    // (`VICTORY_DIAG_LEAN` bit 2: the call is not timed, and the frame account's ladder of calls stands still.)
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = (!crate::copystat::lean(crate::copystat::LEAN_CALLS)).then(std::time::Instant::now);
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
+    {
+        if let Some(started) = started {
+            crate::copystat::recorded(started);
+        }
+    }
 }
 
 /// Work of ours at a place in a title list (DLSS in place of the title's

@@ -570,6 +570,9 @@ pub(crate) struct Tiled {
     /// The first level the texture may be given tiles for (`crate::lodfeed`: the levels below it are not sampled
     /// at; 0: all). The levels below it are not held as far as the tiles go.
     floor: AtomicU32,
+    /// The levels `crate::tilecap` left without tiles for later (a bit a level): not a want of room, so they are not a deficit
+    /// (`Tiled::deficit`, `Tiled::denied`) while the cap is engaged.
+    cap_deferred: AtomicU32,
 }
 
 impl Tiled {
@@ -645,6 +648,7 @@ impl Tiled {
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
             floor: AtomicU32::new(0),
+            cap_deferred: AtomicU32::new(0),
         })
     }
 
@@ -980,6 +984,32 @@ impl Tiled {
         self.give_locked(&mut given, queue, device, texture, named, may, false)
     }
 
+    /// Whether the step that gives `level` (`None`: the packed tail) `tiles` tiles may be made now, by `gate` (`crate::tilecap::admit`: its
+    /// `onscreen` is asked only while the cap is engaged). The card's own levels are not capped (a write of the card into a level without
+    /// tiles is lost). A level refused is noted in `cap_deferred`.
+    fn admitted(&self, level: Option<usize>, tiles: u32, gate: &dyn Fn(u32, bool, &dyn Fn() -> bool) -> bool) -> bool {
+        if let Some(level) = level
+            && level < 32
+            && self.card.load(Ordering::Relaxed) & (1 << level) != 0
+        {
+            return true;
+        }
+        let ok = gate(tiles, level.is_none(), &|| self.onscreen(crate::roomprio::onscreen_ms()));
+        if let Some(level) = level.filter(|&l| l < 32) {
+            if ok {
+                self.cap_deferred.fetch_and(!(1 << level), Ordering::Relaxed);
+            } else {
+                self.cap_deferred.fetch_or(1 << level, Ordering::Relaxed);
+            }
+        }
+        ok
+    }
+
+    /// The levels the cap left for later, while it is engaged (what is not a want of room).
+    fn deferred_by_cap(&self, engaged: bool) -> u32 {
+        if engaged { self.cap_deferred.load(Ordering::Relaxed) } else { 0 }
+    }
+
     /// `capped`: the steps of an upload, which a level may wait for (`crate::tilecap`: while the card is full and the frames
     /// are slow, the calls, tiles and runs of a window are bounded, and a level that does not fit is left without tiles for
     /// later, as when the card has no room).
@@ -1007,7 +1037,7 @@ impl Tiled {
             wanted.push((first_packed, self.packed, None));
         }
         for (subresource, tiles, level) in wanted {
-            if capped && !crate::tilecap::admit(tiles, level.is_none(), || self.onscreen(crate::roomprio::onscreen_ms())) {
+            if capped && !self.admitted(level, tiles, &|tiles, always, onscreen| crate::tilecap::admit(tiles, always, || onscreen())) {
                 continue;
             }
             let class = crate::relief::class_for(tiles, level.is_none(), (crate::priority::KEEP_BYTES / TILE) as u32);
@@ -1200,7 +1230,12 @@ impl Tiled {
     /// How many held levels have no tiles (the packed ones count once), and the bytes of tiles the smallest of the
     /// levels with tiles of their own among them would take.
     pub(crate) fn denied(&self) -> (u32, Option<u64>) {
-        let held = self.held.load(Ordering::Relaxed);
+        self.denied_when(crate::tilecap::engaged())
+    }
+
+    /// [`Tiled::denied`] with the cap engaged or not (as [`Tiled::deficit`]).
+    fn denied_when(&self, engaged: bool) -> (u32, Option<u64>) {
+        let held = self.held.load(Ordering::Relaxed) & !self.deferred_by_cap(engaged);
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         let first_packed = self.standard.len() as u32;
         let mut count = 0;
@@ -1238,7 +1273,12 @@ impl Tiled {
 
     /// The bytes of tiles the held levels that have none would take.
     pub(crate) fn deficit(&self) -> u64 {
-        let held = self.held.load(Ordering::Relaxed);
+        self.deficit_when(crate::tilecap::engaged())
+    }
+
+    /// [`Tiled::deficit`] with the cap engaged or not: the levels it left for later are no shortfall of room.
+    fn deficit_when(&self, engaged: bool) -> u64 {
+        let held = self.held.load(Ordering::Relaxed) & !self.deferred_by_cap(engaged);
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         let first_packed = self.standard.len() as u32;
         let mut tiles = 0u64;
@@ -3044,7 +3084,57 @@ void look() {
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
             floor: AtomicU32::new(0),
+            cap_deferred: AtomicU32::new(0),
         }
+    }
+
+    /// TILE1, the product path with the cap engaged (the step of `give_locked` before its mapping call, which needs a card): a level the
+    /// cap refuses is noted, is no shortfall of room while the cap stands, waits under the cap's retry marker, is not asked again until
+    /// the cap lets go (by a look of its own: no step runs), and is admitted and counted again after.
+    #[test]
+    fn a_level_the_cap_defers_is_no_shortfall_waits_for_the_cap_and_is_given_after_it() {
+        use crate::tilecap::{Env, Gate, Limits, RETRY_BIT, retry_released, take_deferred, waiting_cap};
+        let l = Limits { calls: 4, ..Limits::DEFAULT };
+        let budget = 7189u64 << 20;
+        let env = |now: u64, frame: u64, used: u64| Env { now, frame, used, budget };
+        let full = budget * 98 / 100;
+        let gate = Gate::new();
+        let ask = |tiled: &Tiled, e: &Env, level: Option<usize>, tiles: u32| {
+            tiled.admitted(level, tiles, &|tiles, always, onscreen| gate.admit(&l, e, tiles, always, || onscreen()))
+        };
+        let tiled = four_levels();
+        tiled.held.store(0b1111, Ordering::Relaxed);
+        take_deferred();
+        // Not engaged: everything is admitted.
+        assert!(ask(&tiled, &env(1_000, 100, full), Some(0), 64));
+        // The frames are slow with the card at 98 %: engaged. This texture is not on screen: one call a window.
+        assert!(ask(&tiled, &env(1_700, 103, full), Some(0), 64));
+        assert!(gate.engaged());
+        gate.spent(64, 1);
+        assert!(!ask(&tiled, &env(1_700, 103, full), Some(1), 16));
+        assert_eq!(take_deferred(), 1);
+        assert_eq!(tiled.cap_deferred.load(Ordering::Relaxed), 0b10);
+        // The packed tail is always given; a level the card wrote is not capped.
+        assert!(ask(&tiled, &env(1_700, 103, full), None, 1));
+        tiled.card.store(0b100, Ordering::Relaxed);
+        assert!(ask(&tiled, &env(1_700, 103, full), Some(2), 4));
+        assert_eq!(take_deferred(), 0);
+        // The levels that lack tiles: all four. While the cap stands the one it deferred is not a shortfall of room (it would feed the
+        // reclaim of other textures); once it lets go, it is.
+        assert_eq!(tiled.deficit_when(false), 85 * TILE);
+        assert_eq!(tiled.deficit_when(true), 69 * TILE);
+        assert_eq!((tiled.denied_when(false).0, tiled.denied_when(true).0), (4, 3));
+        // It waits under the cap: the marker is set, whatever its own cap was, and it is not asked again while the cap stands.
+        let waits = waiting_cap(u64::MAX, true);
+        assert!(waits & RETRY_BIT != 0);
+        assert!(!retry_released(&gate, &l, &env(2_000, 103, full), waits));
+        // The frames got fast and no mapping is asked for: the cap lets go by the look of the retry itself, after the dwell.
+        assert!(retry_released(&gate, &l, &env(6_000, 400, full), waits));
+        assert!(!gate.engaged());
+        // Asked again, it is admitted and no longer noted.
+        assert!(ask(&tiled, &env(6_100, 401, full), Some(1), 16));
+        assert_eq!(tiled.cap_deferred.load(Ordering::Relaxed), 0);
+        assert_eq!(tiled.deficit_when(true), tiled.deficit_when(false));
     }
 
     /// `four_levels` with every level given its tiles, by hand.
@@ -3380,6 +3470,7 @@ void look() {
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
             floor: AtomicU32::new(0),
+            cap_deferred: AtomicU32::new(0),
         };
         assert_eq!(tiled.claim(1 << 0), 1 << 0);
         let changed = tiled.card_wrote_on(host.queue(), &host.device, &tex, 1 << 0);

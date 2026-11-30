@@ -2178,7 +2178,7 @@ pub(crate) fn retry_allowed(now: u64, cap: u64, steps: bool) -> bool {
 pub(crate) fn may_retry(cap: u64) -> bool {
     // A texture left waiting by the cap on tile mappings (`crate::tilecap`) is asked again when the cap lets go.
     if cap & crate::tilecap::RETRY_BIT != 0 {
-        return crate::tilecap::released();
+        return crate::tilecap::retry_ok(cap);
     }
     let steps = crate::ab::live_value!("VICTORY_LEVELS_RETRY", bool, crate::ab::unless_zero);
     retry_allowed(level_cap_lately(), cap, steps)
@@ -3838,10 +3838,7 @@ impl OnDemand {
         if waiting {
             crate::tiles::STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        waiting.then(|| {
-            let waits = cap.max(extra);
-            if deferred { crate::tilecap::for_retry(waits) } else { waits }
-        })
+        waiting.then(|| crate::tilecap::waiting_cap(cap.max(extra), deferred))
     }
 
     /// The texture has had an upload: [`crate::tiles::pass`] looks at it

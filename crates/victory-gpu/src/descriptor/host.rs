@@ -2486,6 +2486,13 @@ impl HostHeap {
                 crate::tiles::set_hot_want(0);
                 return 0;
             }
+            // TILE1: the cap on tile mappings is looked at again here (a scene that makes no mapping makes no other look), and just after it
+            // let go a pass asks again for the budget of one window, not for all that waited.
+            crate::tilecap::tick();
+            let (pass_count, pass_bytes) = match crate::tilecap::ramp() {
+                Some((count, bytes)) => (count.min(Self::WAITING_A_PASS), bytes.min(crate::priority::UPGRADE_PASS_BYTES)),
+                None => (Self::WAITING_A_PASS, crate::priority::UPGRADE_PASS_BYTES),
+            };
             // By priority ([`crate::priority`]): the textures draws read
             // through a table lately first, the largest shortfall first;
             // what hot textures lack is what the reclaim works toward. A
@@ -2531,9 +2538,9 @@ impl HostHeap {
             crate::tiles::set_hot_want(hot_want);
             let taken = if priority {
                 crate::priority::upgrade_order(&mut eligible);
-                crate::priority::upgrade_batch(&eligible, Self::WAITING_A_PASS, crate::priority::UPGRADE_PASS_BYTES)
+                crate::priority::upgrade_batch(&eligible, pass_count, pass_bytes)
             } else {
-                eligible.len().min(Self::WAITING_A_PASS)
+                eligible.len().min(pass_count)
             };
             let starts: Vec<u64> = eligible[..taken].iter().map(|w| w.id).collect();
             for start in &starts {

@@ -336,7 +336,8 @@ pub(crate) fn run_with(
                 Action::Rescue(ms) => rescue(ms),
             }
         }
-        each(now, &mut dump);
+        // (The clock again: a dump above may have taken seconds.)
+        each(clock_ms(), &mut dump);
     }
 }
 
@@ -1006,6 +1007,38 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("Present has not returned"), "{said:?}");
         assert_eq!(rescued.load(Ordering::SeqCst), 1);
+    }
+
+    /// TILE1: the hook of the loop is called at every look, with a clock that is read again after the dumps, and the way to dump.
+    #[test]
+    fn the_hook_of_the_loop_is_called_at_every_look_with_the_clock_and_the_way_to_dump() {
+        let calls: &'static Calls = Box::leak(Box::new(Calls::new()));
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let dumped = Mutex::new(Vec::<String>::new());
+        let looks = AtomicU32::new(0);
+        let last = AtomicU64::new(0);
+        run_with(
+            Watch::new(config(), clock_ms(), 1, 0),
+            calls,
+            Duration::from_millis(5),
+            stop,
+            || 1,
+            || 0,
+            |why| dumped.lock().unwrap().push(why.to_string()),
+            |_| {},
+            |now, dump| {
+                assert!(now >= last.swap(now, Ordering::SeqCst), "the clock went back");
+                let n = looks.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 2 {
+                    dump("from the hook");
+                }
+                if n == 4 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert_eq!(looks.load(Ordering::SeqCst), 4);
+        assert_eq!(dumped.lock().unwrap().as_slice(), ["from the hook"]);
     }
 
     /// A thread that waits is found by its name and its stack names the function it waits in; the calling thread is not listed,

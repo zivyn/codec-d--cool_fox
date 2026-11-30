@@ -49,9 +49,17 @@ pub(crate) enum Op {
     Staging,
     /// `host::retire_resource`: a resource a slot let go is handed to the line of retired objects.
     Retire,
+    /// `HostHeap::dynamic` and `dynamic_run`: free dynamic slots asked for (the wait for the lock of the slots is in it).
+    Dynamic,
+    /// `RecordHash::of_table` and `of_named`: the title's descriptor records of a table read and hashed.
+    RecordKey,
+    /// The driver's `CreateConstantBufferView` / `CreateShaderResourceView` of a view made in the host's heap (in `make_twinned`).
+    CreateView,
+    /// The driver's `CopyDescriptorsSimple` of one slot made from a descriptor already made (`copy_from`, `copy_to`).
+    CopyDesc,
 }
 
-const N: usize = 14;
+const N: usize = 18;
 const NAMES: [&str; N] = [
     "view_at",
     "shadow lookup",
@@ -67,6 +75,10 @@ const NAMES: [&str; N] = [
     "placed_at",
     "staging",
     "retire",
+    "dynamic_slots",
+    "record_key",
+    "create_view",
+    "copy_descriptor",
 ];
 
 /// One call in this many reads the thread's cycle counter (`VICTORY_LIST_OPS=2`); a power of two.
@@ -556,7 +568,11 @@ mod tests {
         assert_eq!(NAMES[Op::PlacedAt as usize], "placed_at");
         assert_eq!(NAMES[Op::Staging as usize], "staging");
         assert_eq!(NAMES[Op::Retire as usize], "retire");
-        assert_eq!(Op::Retire as usize + 1, N);
+        assert_eq!(NAMES[Op::Dynamic as usize], "dynamic_slots");
+        assert_eq!(NAMES[Op::RecordKey as usize], "record_key");
+        assert_eq!(NAMES[Op::CreateView as usize], "create_view");
+        assert_eq!(NAMES[Op::CopyDesc as usize], "copy_descriptor");
+        assert_eq!(Op::CopyDesc as usize + 1, N);
     }
 
     #[test]

@@ -6732,6 +6732,7 @@ impl RecordHash {
     /// # Safety
     /// The `n` records are readable.
     unsafe fn of_table(table: u64, n: u32, lanes: bool) -> u64 {
+        let _time = crate::opcost::time(crate::opcost::Op::RecordKey);
         if !lanes {
             let mut h = RecordHash::default();
             for k in 0..n {
@@ -6753,6 +6754,7 @@ impl RecordHash {
     /// # Safety
     /// The records of the named entries are readable.
     unsafe fn of_named(table: u64, named: &[(u32, usize)]) -> u64 {
+        let _time = crate::opcost::time(crate::opcost::Op::RecordKey);
         const POSITION: u64 = 0x9e37_79b9_7f4a_7c15;
         let fold = |x: u64, y: u64| {
             let p = u128::from(x) * u128::from(y);

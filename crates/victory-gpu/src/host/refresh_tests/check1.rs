@@ -461,8 +461,9 @@ fn the_journals_rule_at_the_decision_counts_the_writes_up_to_its_asking() {
     let region = title(LEN, false);
     let c = settled(region, LEN);
     let at = region + 3 * PAGE;
+    let whole = (region, region + LEN);
     assert!(
-        !c.shadow.decision_at(at, u64::MAX).stale,
+        !c.shadow.decision_at(at, u64::MAX, whole).stale,
         "a copy taken whole is current"
     );
     write(at + 8, 0x7272);
@@ -472,20 +473,108 @@ fn the_journals_rule_at_the_decision_counts_the_writes_up_to_its_asking() {
     let found = crate::watch::journal_written(at / PAGE);
     assert!(found > 0);
     assert!(
-        c.shadow.decision_at(at, found).stale,
+        c.shadow.decision_at(at, found, whole).stale,
         "a write noted by an asking up to the decision's, after the copy took the page, is stale"
     );
     assert!(
-        !c.shadow.decision_at(at, found - 1).stale,
+        !c.shadow.decision_at(at, found - 1, whole).stale,
         "a write found by an asking after the decision is the next submission's"
     );
     assert!(
-        !c.shadow.decision_at(region + 2 * PAGE, u64::MAX).stale,
+        !c.shadow
+            .decision_at(region + 2 * PAGE, u64::MAX, whole)
+            .stale,
         "a page nobody wrote is current"
     );
     front(&c.shadow, region, LEN, region, region + LEN);
     assert!(
-        !c.shadow.decision_at(at, u64::MAX).stale,
+        !c.shadow.decision_at(at, u64::MAX, whole).stale,
         "the copy took the page again"
+    );
+}
+
+/// PRUNE1: the first and the last block of a span that does not begin and end on a block's edge. The refresh took the span whole
+/// (`ranged` is the span), the pages it holds only in part never got a stamp of their own, and the ledger keeps their entries (no
+/// take settles a page in part): that is the state of the private heap copies of the pilot's levers-off run (4 WARNs, all at the
+/// unaligned start of a span the walk's own prune had left out rightly, the interior blocks of it called current by the same
+/// rule). The rule of the look has to read the range as the refresh and the gate do: for the span, not for the block.
+#[test]
+fn the_ends_of_a_span_that_a_refresh_took_whole_are_current_by_the_span() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _setting = Setting::new(None, false);
+    const LEN: usize = 8 * PAGE;
+    const SKEW: usize = 0x5c00;
+    let region = title(LEN, false);
+    let c = Carded::new(region, LEN, 3);
+    let (from, to) = (region + PAGE + SKEW, region + 5 * PAGE + SKEW);
+    // The first look at fresh write-watched memory finds every page written: the ends are noted, and stay noted (a take of a page in
+    // part settles none).
+    front(&c.shadow, region, LEN, from, to);
+    crate::pagedrive::drain();
+    let span = (from, to);
+    let (first, last) = (from / PAGE, to / PAGE);
+    for at in [from, first * PAGE + PAGE, last * PAGE] {
+        assert!(
+            !c.shadow.decision_at(at, u64::MAX, span).stale,
+            "{at:#x}: a span taken whole, and not written since, is current at its ends too"
+        );
+    }
+    // The title writes the page that the span holds in part; the asking finds it: stale at the decision the asking is below, for
+    // the first block and the last, and not for a decision made before the asking.
+    for page in [first, last] {
+        write(page * PAGE + PAGE - 64, 0x4242);
+        crate::watch::ask_once(&[(region, region + LEN)]);
+        crate::pagedrive::drain();
+        crate::watch::ask_once_end();
+        let found = crate::watch::journal_written(page);
+        let at = if page == first { from } else { last * PAGE };
+        assert!(
+            c.shadow.decision_at(at, found, span).stale,
+            "page {page:#x}: a write after the span was taken is stale by the span too"
+        );
+        assert!(
+            !c.shadow.decision_at(at, found - 1, span).stale,
+            "page {page:#x}: a write found by a later asking is the next submission's"
+        );
+    }
+}
+
+/// PRUNE1, the whole way: the walk's own prune leaves out a span that starts inside a block (as the pilot's private heap copies
+/// are cut), bytes of the copy that are not title memory's differ for three askings, and the journal says the copy current: counted
+/// apart, not STALE. (With the rule that asked for a range that holds the whole block this was the WARN of the pilot's rows.)
+#[test]
+fn a_span_that_starts_inside_a_block_is_not_called_stale_for_the_block() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _setting = Setting::new(None, false);
+    const LEN: usize = 8 * PAGE;
+    let region = title(LEN, false);
+    let c = Carded::new(region, LEN, 3);
+    let (from, to) = (region + PAGE + 0x5c00, region + 5 * PAGE + 0x5c00);
+    front(&c.shadow, region, LEN, from, to);
+    crate::pagedrive::drain();
+    skipcheck::force(Some(true));
+    let before = skipcheck::totals(Skip::Walk);
+    // The copy's bytes are changed with nothing noted, in the first 256 bytes of the span.
+    write(c.data + (from - region) + 8, 0x1357);
+    for _ in 0..5 {
+        front(&c.shadow, region, LEN, from, to);
+    }
+    let after = skipcheck::totals(Skip::Walk);
+    assert!(
+        bytes(c.data + (from - region), 256) != bytes(from, 256),
+        "the walk's prune left the span out and its first bytes still differ"
+    );
+    assert!(
+        after[2] > before[2],
+        "the block did not differ: {before:?} {after:?}"
+    );
+    assert_eq!(
+        after[3], before[3],
+        "the walk's prune was called stale for a span the copy took whole: {before:?} {after:?}"
+    );
+    assert_eq!(
+        after[5],
+        before[5] + 1,
+        "counted apart once, at the third asking: {before:?} {after:?}"
     );
 }

@@ -293,7 +293,7 @@ impl Shadow {
                     differing_streak(map, at, same, || Self::written_after(at, now), now)
                 };
                 if stale {
-                    let decision = self.decision_at(at, bound);
+                    let decision = self.decision_at(at, bound, (from, to));
                     let said = SAID.fetch_add(1, Relaxed) + 1;
                     let loud = said <= 64 || said.is_power_of_two();
                     if decision.stale {
@@ -352,10 +352,20 @@ impl Shadow {
     /// audit, if it had never taken the page, or the page was written after the copy took it by an asking up to the
     /// decision's and after the ledger existed. A write numbered above `bound` (found by an asking made after the decision) is
     /// the next submission's, as in `stale_by`.
-    pub(crate) fn decision_at(&self, at: usize, bound: u64) -> Decision {
+    ///
+    /// `span` is the span the lever left out (PRUNE1). The range a refresh takes whole is the span, whose ends are rarely on a
+    /// block's: the refresh's note (`ranged`) vouches for `[from, to)` and for no more, so a block that the span holds only in
+    /// part (the first and the last) is current by it for the part the span holds (`Shadow::copy_stale` and the gates of the
+    /// prune read `ranged(from, to)` of the span, never of the block). Asking for a range that holds the whole 64 KiB block,
+    /// as this did, found none for those two blocks and called them "never taken": the 4 WARNs of PLAN3-CTRL-CHK, all at the
+    /// unaligned start of a span whose interior blocks the same rule called current.
+    pub(crate) fn decision_at(&self, at: usize, bound: u64, span: (usize, usize)) -> Decision {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let page = at / PAGE;
-        let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+        let (lo, hi) = (
+            (page * PAGE).max(start).max(span.0),
+            ((page + 1) * PAGE).min(end).min(span.1),
+        );
         let ranged = self.ranged(lo, hi);
         let copied = self
             .copied

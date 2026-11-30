@@ -393,6 +393,168 @@ mod tests {
         }
     }
 
+    /// `VICTORY_LAND_FAST=1`: the frees of retired objects go to another thread after the title is told. The same line of
+    /// the title's calls, the same card and the same landing thread, with the frees inline (as before) and with the
+    /// frees handed over and done at some later step: the fences are set in the same order, and an object is freed only
+    /// when the card is past the submission that used it and its flight has landed (`bury`'s rule: the submission's
+    /// number plus the lag is at most the last flight landed), whichever thread frees it and however late; everything is
+    /// freed in the end.
+    #[test]
+    fn frees_handed_to_another_thread_change_no_fence_and_never_run_before_their_flight_landed() {
+        struct Random(u64);
+        impl Random {
+            fn next(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 11) as usize % n.max(1)
+            }
+        }
+        const LAG: u64 = 4;
+        // The told fences, and per object freed: the number it waited for and the last flight landed at that moment.
+        type Run = (Vec<u64>, Vec<(u64, u64)>, usize);
+        let run = |seed: u64, mode: u8, handed: bool| -> Run {
+            let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let mut line: Vec<Late> = Vec::new();
+            let (mut sent, mut completed, mut value) = (0u64, 0u64, 0u64);
+            let (mut told, mut freed): (Vec<u64>, Vec<(u64, u64)>) = (Vec::new(), Vec::new());
+            // The objects retired and not freed, by the number they wait for; what the landing has gone up to; what the
+            // other thread was asked to go up to.
+            let mut retired: Vec<u64> = Vec::new();
+            let (mut landed_max, mut asked, mut done) = (0u64, 0u64, 0u64);
+            let mut retired_total = 0usize;
+            // The free: everything that waited for a number the card and the landing are past, less the lag.
+            let mut free = |upto: u64, landed_max: u64, retired: &mut Vec<u64>| {
+                let upto = upto.saturating_sub(LAG);
+                retired.retain(|&n| {
+                    let go = n <= upto;
+                    if go {
+                        freed.push((n, landed_max));
+                    }
+                    !go
+                });
+            };
+            for _ in 0..500 {
+                match random.next(7) {
+                    0 | 1 => {
+                        sent += 1;
+                        line.push(if random.next(3) == 0 {
+                            bare(sent)
+                        } else {
+                            work(sent)
+                        });
+                        // Objects the title let go of while this submission was the newest: they wait for it.
+                        for _ in 0..random.next(3) {
+                            retired.push(sent);
+                            retired_total += 1;
+                        }
+                    }
+                    2 => {
+                        value += 1;
+                        line.push(signal(1 + random.next(3), value));
+                    }
+                    3 => completed = (completed + random.next(4) as u64).min(sent),
+                    4 if handed && asked > done => {
+                        // The other thread wakes and frees up to what it was asked.
+                        free(asked, landed_max, &mut retired);
+                        done = asked;
+                    }
+                    _ => {
+                        let fences: Vec<Option<u64>> = line
+                            .iter()
+                            .map(|l| match l {
+                                Late::Run(f) => Some(f.fence),
+                                _ => None,
+                            })
+                            .collect();
+                        let n = landable(&fences, completed);
+                        if n == 0 {
+                            continue;
+                        }
+                        let n = cut(&line[..n], mode);
+                        let mut last = 0;
+                        for item in line.drain(..n) {
+                            match item {
+                                Late::Run(f) => last = f.number,
+                                Late::Signal(_, v, _) => told.push(v),
+                                Late::Write(..) => {}
+                            }
+                        }
+                        if last > 0 {
+                            landed_max = last;
+                            if handed {
+                                asked = asked.max(last);
+                            } else {
+                                free(last, landed_max, &mut retired);
+                            }
+                        }
+                    }
+                }
+            }
+            // The card runs everything; it lands; the other thread catches up.
+            completed = sent;
+            while !line.is_empty() {
+                let fences: Vec<Option<u64>> = line
+                    .iter()
+                    .map(|l| match l {
+                        Late::Run(f) => Some(f.fence),
+                        _ => None,
+                    })
+                    .collect();
+                let n = cut(&line[..landable(&fences, completed)], mode);
+                assert!(n > 0, "the line does not move");
+                let mut last = 0;
+                for item in line.drain(..n) {
+                    match item {
+                        Late::Run(f) => last = f.number,
+                        Late::Signal(_, v, _) => told.push(v),
+                        Late::Write(..) => {}
+                    }
+                }
+                if last > 0 {
+                    landed_max = last;
+                    if handed {
+                        asked = asked.max(last);
+                    } else {
+                        free(last, landed_max, &mut retired);
+                    }
+                }
+            }
+            free(asked, landed_max, &mut retired);
+            // What is left waits for a number within the lag of the last (it would go with the next flights).
+            assert!(
+                retired.iter().all(|&n| n + LAG > landed_max),
+                "an object that could have been freed was not"
+            );
+            (told, freed, retired_total)
+        };
+        for mode in [0u8, 1, 2] {
+            for seed in 1..=60u64 {
+                let (told_here, freed_here, total) = run(seed, mode, false);
+                let (told_there, freed_there, total_there) = run(seed, mode, true);
+                assert_eq!(total, total_there);
+                assert_eq!(
+                    told_here, told_there,
+                    "mode {mode} seed {seed}: the same fences in the same order"
+                );
+                for (n, landed) in freed_here.iter().chain(&freed_there) {
+                    assert!(
+                        n + LAG <= *landed,
+                        "mode {mode} seed {seed}: an object waiting for {n} was freed with {landed} landed"
+                    );
+                }
+                // The same objects are freed in the end, whoever frees them.
+                let (mut a, mut b): (Vec<u64>, Vec<u64>) = (
+                    freed_here.iter().map(|f| f.0).collect(),
+                    freed_there.iter().map(|f| f.0).collect(),
+                );
+                a.sort_unstable();
+                b.sort_unstable();
+                assert_eq!(a, b, "mode {mode} seed {seed}");
+            }
+        }
+    }
+
     /// A signal that stands in front of flights the card has run is told with its own flights only.
     #[test]
     fn a_signal_in_front_of_flights_the_card_has_run_is_told_without_them() {

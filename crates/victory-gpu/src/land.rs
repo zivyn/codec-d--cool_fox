@@ -239,7 +239,11 @@ pub(crate) mod stat {
     /// title's own address) and in the loop over the pages that merges them.
     pub(crate) const DIFFER_US: usize = 39;
     pub(crate) const KERNEL_US: usize = 40;
-    pub(crate) const COUNT: usize = 41;
+    /// Of [`NOTES`]: the guards opened and the pages noted before a piece put through the title's own address
+    /// (`watch::landing`), and the note at the end of a job of what was put beside the guards (`Notes::flush_with`).
+    pub(crate) const NOTES_OPEN: usize = 41;
+    pub(crate) const NOTES_FLUSH: usize = 42;
+    pub(crate) const COUNT: usize = 43;
 }
 
 pub(crate) mod owed;
@@ -334,11 +338,14 @@ pub(crate) fn log(frames: f64) {
         tracing::info!(
             "inside the merging jobs per frame, on all threads: {:.2} ms looking for the pages that differ (pieces through the title's \
              address), {:.2} ms in the loop over the pages that merges them (VICTORY_LAND_AHEAD={}: the merge asks for its bytes ahead), \
-             of the {:.2} ms in all",
+             of the {:.2} ms in all; of the guards' time {:.2} ms is the opening before a piece put through the title's address \
+             and {:.2} ms the note at the end of a job of what was put beside the guards",
             ms(stat::DIFFER_US),
             ms(stat::KERNEL_US),
             u8::from(crate::safecopy::ahead()),
             ms(stat::CARD_ALL),
+            ms(stat::NOTES_OPEN),
+            ms(stat::NOTES_FLUSH),
         );
     }
     if unwatch_on() {
@@ -921,7 +928,8 @@ impl Notes {
         self.spans.clear();
         self.landed.clear();
         self.clean.clear();
-        spent(stat::NOTES, noting);
+        let noted = spent(stat::NOTES, noting);
+        count(stat::NOTES_FLUSH, (noted - noting).as_micros() as u64);
     }
 
     /// The other copies over the blocks this job noted take the pages (see [`crate::shadow::patch`]).
@@ -1059,7 +1067,8 @@ unsafe fn piece_at(
         }
         let opening = std::time::Instant::now();
         crate::watch::landing(from, to - from);
-        spent(stat::NOTES, opening);
+        let opened = spent(stat::NOTES, opening);
+        count(stat::NOTES_OPEN, (opened - opening).as_micros() as u64);
     }
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();

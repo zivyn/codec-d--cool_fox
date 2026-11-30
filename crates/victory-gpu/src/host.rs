@@ -26,6 +26,7 @@ use meter::Meter;
 mod batches;
 mod landing;
 mod early;
+mod fast;
 pub(crate) use early::{mode as fence_early_mode, named as fence_early_named};
 mod prepare;
 mod sweep_slice;
@@ -897,7 +898,7 @@ fn bury_lag() -> u64 {
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
-fn bury(finished: u64) {
+fn bury(finished: u64) -> usize {
     let finished = finished.saturating_sub(bury_lag());
     let mut done: Vec<(u64, Retired)> = Vec::new();
     for queue in &RETIRED {
@@ -908,7 +909,9 @@ fn bury(finished: u64) {
         }
     }
     // (Dropped with no queue's lock held.)
+    let n = done.len();
     drop(done);
+    n
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and

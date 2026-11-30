@@ -236,9 +236,11 @@ switch is read.
 | `VICTORY_LAND_AHEAD` | on (=0 turns off) | yes | The landing merge asks for its bytes ahead (the card's, the copy's, title memory: 1 KiB in front, and the head of the next piece); same bytes, fewer stalls. |
 | `VICTORY_LAND_ASIDE` | on (=0 turns off) | yes | Lands a submission's lists aside, on another thread, saving time on the submitting thread. |
 | `VICTORY_LAND_ECHO` | on (=0 turns off) | no | Compares pages 4 KiB at a time and sends up only those that differ from what landed. |
+| `VICTORY_LAND_FAST` | off | no | (perf/land2) A number, the sum of bits: 1, the frees of the host's retired objects (some 20,000 a frame) run on a thread of their own after the title is told, not on the thread that lands flights; 2, the wait for a fetch of card copies' pieces looks at the fence's value for `VICTORY_LAND_SPIN_US` microseconds before it blocks on the event (live in the A/B). The census line `the landing thread's own work per frame` is always printed with the relay's. |
 | `VICTORY_LAND_OWN` | off | yes | Leaves the pieces of shader-written copies that nothing but the title's CPU can read on the card: guarded, landed only when something reads or writes them (integ card propagation, perf/card-propagate). |
 | `VICTORY_LAND_OWN_UNTAKEN` | off | yes | With VICTORY_LAND_OWN, also keeps pieces that other copies lie over when none of those copies ever took their bytes. |
 | `VICTORY_LAND_PATCH` | off | yes | The landing threads take landed pages into the other copies over them (`=2` counts only). |
+| `VICTORY_LAND_SPIN_US` | 150 | no | Microseconds (at most 2000) the fetch's wait looks at the fence's value when `VICTORY_LAND_FAST` has bit 2. |
 | `VICTORY_LAND_TAIL_THREADS` | off | yes | Threads for the tail of a landing; 0 uses the ordinary landing threads (max 16). |
 | `VICTORY_LAND_URGENT` | off | yes | What shaders wrote over the pages a title call is about to map or unmap and is still owed lands before the call takes the readers' lock of title memory, not inside it (perf/land3). |
 | `VICTORY_LANE_ALLOC` | off | yes | (perf/lane7) A thread cache in front of the process heap for the lane and its helper threads: a block under 4 KiB that one lets go of is the next of its size it asks for (the heap was 10 % of the lane's CPU). Blocks of every thread are made in the size of their class whether it is on or not. |
@@ -735,6 +737,7 @@ translation of shaders.
 | `VICTORY_LAND_ASIDE` | on (=0 turns off) | flag |  | live |  | Lands a submission's lists aside, on another thread, saving time on the submitting thread. |
 | `VICTORY_LAND_BESIDE` | on (=0 turns off) | flag |  |  |  | Writes views of guest pages through one of our own mappings. |
 | `VICTORY_LAND_ECHO` | on (=0 turns off) | flag |  | live |  | Compares pages 4 KiB at a time and sends up only those that differ from what landed. |
+| `VICTORY_LAND_FAST` | off | number |  | live |  | Bits (at most 3): 1 the frees of retired objects are done by a thread of their own after the title is told; 2 the wait for a fetch looks at the fence's value for `VICTORY_LAND_SPIN_US` microseconds (150) before it blocks on the event (perf/land2). |
 | `VICTORY_LAND_LAZY` | off | flag |  |  |  | Makes the tail's landing lazy: the guest is told the copy is owed and it lands later. |
 | `VICTORY_LAND_OWN` | off | flag |  | live |  | Leaves the pieces of shader-written copies that nothing but the title's CPU can read on the card: guarded, landed only when something reads or writes them. |
 | `VICTORY_LAND_OWN_FORCED` | 8 | number |  |  |  | How many landings of a copy's kept pieces our own readers may force before the copy lands eagerly for good. |
@@ -744,6 +747,7 @@ translation of shaders.
 | `VICTORY_LAND_QUIET` | off | flag |  |  |  | Leaves large copies out of landings. |
 | `VICTORY_LAND_QUIET_MIN_KB` | 1024 | number |  |  |  | Smallest copy in KiB that quiet landing leaves out. |
 | `VICTORY_LAND_SKIP` | off | flag |  |  |  | Skips landing blocks the guest already had (counted either way). |
+| `VICTORY_LAND_SPIN_US` | 150 | number |  |  |  | Microseconds (at most 2000) the fetch's wait looks at the fence's value with `VICTORY_LAND_FAST` bit 2. |
 | `VICTORY_LAND_TAIL_THREADS` | off | number |  | live |  | Threads for the tail of a landing; 0 uses the ordinary landing threads (max 16). |
 | `VICTORY_LAND_TAKEN` | on (=0 turns off) | flag |  |  |  | Counts a block with one landed copy as taken so the next refresh does not copy it again. |
 | `VICTORY_LAND_THREADS` | cores/4, 1 to 4 | number |  |  |  | Number of landing threads (1 to 16). |

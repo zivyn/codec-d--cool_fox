@@ -185,7 +185,7 @@ pub(crate) fn fault(at: usize, rip: usize, write: bool) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
+pub(crate) enum Kind {
     Title,
     Ours,
     DirectStorage,
@@ -212,7 +212,7 @@ fn seen() -> &'static Mutex<Seen> {
     })
 }
 
-fn kind_of(tid: usize) -> Kind {
+pub(crate) fn kind_of(tid: usize) -> Kind {
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
     use windows_sys::Win32::System::Threading::{
         GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
@@ -243,7 +243,7 @@ fn kind_of(tid: usize) -> Kind {
 }
 
 /// The module and offset an address is in, for the log.
-fn module_of(at: usize) -> String {
+pub(crate) fn module_of(at: usize) -> String {
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         GetModuleFileNameW, GetModuleHandleExW,

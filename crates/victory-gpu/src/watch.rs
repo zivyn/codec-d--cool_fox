@@ -2965,6 +2965,8 @@ pub(crate) fn kernel_reset(at: usize, len: usize) {
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
     let _kind = holds::Tag::new(holds::Kind::Landing);
+    // (`VICTORY_READ_CENSUS`: the pages it watches in this range are written again: that sample ends.)
+    crate::readcensus::before_range(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -3721,9 +3723,23 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 pub fn writing(at: usize, len: usize) {
     let _kind = holds::Tag::new(holds::Kind::Kernel);
     // (The kernel's write into a page owed would fail.)
-    crate::land::owed::land_range(at, len);
+    crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::KernelWrite);
     quiet_touched(at, len);
     open_for_writing(at, len);
+}
+
+/// Before the kernel reads title memory `[at, at + len)` for the title (a file or socket write the runtime passes on,
+/// a save the title asks for, a DirectStorage memory source): what shaders wrote there and a lazy landing owes is
+/// landed first, and the traps `VICTORY_GPUPAGES=shadow` set over it come off. The kernel does not fault into our
+/// handler on such a page: its read fails (`ERROR_NOACCESS`), which the title takes for a failed write. The mirror of
+/// [`writing`] (`kernel_will_write`); call it before the call takes any lock of its own.
+pub fn will_read(at: usize, len: usize) {
+    // (Nothing owed and nothing trapped: the usual case, a few loads.)
+    if !crate::pagetrap::armed() && !crate::land::owed::active() {
+        return;
+    }
+    let _kind = holds::Tag::new(holds::Kind::Kernel);
+    crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::KernelRead);
 }
 
 /// [`writing`] without telling the copies that skip refreshes: the landing
@@ -3757,7 +3773,7 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let _kind = holds::Tag::new(holds::Kind::Kernel);
-    crate::land::owed::land_range(at, len);
+    crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::KernelWrite);
     quiet_touched(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
@@ -4509,7 +4525,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let _told = told::begin(told::Kind::Remapped);
     // (Told of what was unmapped before, as well: nothing owed is left to
     // land over the new memory.)
-    crate::land::owed::land_range(at, len);
+    crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::Remap);
     told::mark(told::Step::Tickets);
     crate::texback::remapped(at, len);
     let mut changed = title_memory_changed(at, len);
@@ -4525,7 +4541,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     let _told = told::begin(told::Kind::Unmapping);
     // What shaders wrote there and is owed lands while it is the same memory.
-    crate::land::owed::land_range(at, len);
+    crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::Remap);
     told::mark(told::Step::Tickets);
     crate::texback::remapped(at, len);
     let g = title_memory_changed(at, len);
@@ -4564,9 +4580,9 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     // What shaders wrote there and is owed lands now, while it is the title's
     // memory: after the free it may be another allocation's.
-    if crate::land::owed::active() {
+    if crate::land::owed::active() || crate::pagetrap::on() {
         let len = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
-        crate::land::owed::land_range(at, len);
+        crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::Remap);
     }
     let first = at / BLOCK;
     let noted = [SETS.protected.range(first..).next(), SETS.absent.range(first..).next(), SETS.foreign.range(first..).next()];
@@ -4688,6 +4704,21 @@ pub(crate) fn install() {
         let _in_handler = lean::Faulting::enter();
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
+        // A page the shadow of the lazy landing trapped hard (`crate::pagetrap`, PAGE_NOACCESS): the first access of
+        // any thread lands here, before anything else (the failing exit of our own copies would turn the page into
+        // zeros). The handler makes it readable and the access goes on; a page that is not ours is passed on.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && r.ExceptionInformation[0] != 8
+            && crate::pagetrap::fault(
+                r.ExceptionInformation[1],
+                r.ExceptionAddress as usize,
+                r.ExceptionInformation[0] == 1,
+            )
+        {
+            probe.is(Kind::Owed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // The first touch of a page the read probe armed (`crate::readprobe`):
         // noted, and the access goes on. Another guard page is not ours.
         if r.ExceptionCode == 0x8000_0001u32 as NTSTATUS && r.NumberParameters >= 2 {
@@ -4695,6 +4726,8 @@ pub(crate) fn install() {
             // (Last: a page of a unit that landed since the touch.)
             let ours = crate::land::owed::fault(r.ExceptionInformation[1])
                 || crate::readprobe::fault(r.ExceptionInformation[1], r.ExceptionAddress as usize, write)
+                || crate::readcensus::fault(r.ExceptionInformation[1], r.ExceptionAddress as usize, write)
+                || crate::pagetrap::fault_guard(r.ExceptionInformation[1], r.ExceptionAddress as usize, write)
                 || crate::land::owed::finished_lately(r.ExceptionInformation[1]);
             probe.is(if ours { Kind::Owed } else { Kind::Passed });
             probe.code(r.ExceptionCode as u32);

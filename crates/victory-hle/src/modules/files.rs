@@ -563,6 +563,30 @@ pub extern "system" fn ReadFile(
     done
 }
 
+// Kernel reads of title memory. What shaders wrote into the buffer and a lazy landing owes (or a trap of
+// `VICTORY_GPUPAGES=shadow` holds) must be in title memory first: the kernel does not fault into our handler on such a
+// page, its read fails (`ERROR_NOACCESS`) and the title takes it for a failed write.
+
+pub extern "system" fn WriteFile(
+    file: *mut c_void,
+    buffer: *const u8,
+    len: u32,
+    written: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    victory_gpu::kernel_will_read(buffer as usize, len as usize);
+    host!("kernel32.dll", "WriteFile": extern "system" fn(*mut c_void, *const u8, u32, *mut u32, *mut c_void) -> i32)(
+        file, buffer, len, written, overlapped,
+    )
+}
+
+pub extern "C" fn fwrite(buffer: *const u8, size: usize, count: usize, stream: File) -> usize {
+    victory_gpu::kernel_will_read(buffer as usize, size.saturating_mul(count));
+    host!("ucrtbase.dll", "fwrite": extern "C" fn(*const u8, usize, usize, File) -> usize)(
+        buffer, size, count, stream,
+    )
+}
+
 /// The host CRT reads large requests straight into the caller's buffer
 /// through the kernel, whose write fails on a guarded block instead of
 /// faulting into the guard. So the bytes are read beside, a chunk at a time
@@ -724,6 +748,8 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(ReadFile),
             hle_export!(fread),
+            hle_export!(WriteFile),
+            hle_export!(fwrite),
             hle_export!(CreateFileW),
             hle_export!(CreateFileA),
             hle_export!(CreateFile2),
@@ -784,6 +810,44 @@ mod tests {
         let handle = file.as_raw_handle().cast();
         assert_ne!(ReadFile(handle, out.as_mut_ptr(), 10, &mut n, std::ptr::null_mut()), 0);
         assert_eq!((&out, n), (b"0123456789", 10));
+    }
+
+    /// The kernel's read of a buffer a lazy landing holds fails (it does not fault into our handler): the shim lands
+    /// first. Red with the host's own call, green with ours.
+    #[test]
+    fn kernel_writes_of_a_trapped_buffer_land_first() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.bin");
+        let file = std::fs::File::create(&path).unwrap();
+        let handle = file.as_raw_handle().cast();
+        // SAFETY: memory of ours, released below.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        }
+        .cast::<u8>();
+        assert!(!page.is_null());
+        // SAFETY: inside the allocation.
+        unsafe { std::ptr::write_bytes(page, 0x5c, 4096) };
+        assert!(victory_gpu::gpupages_trap_for_test(page as usize), "a private read-write page takes the trap");
+        let host_write = host!("kernel32.dll", "WriteFile": extern "system" fn(*mut c_void, *const u8, u32, *mut u32, *mut c_void) -> i32);
+        let mut n = 0u32;
+        assert_eq!(
+            host_write(handle, page, 64, &mut n, std::ptr::null_mut()),
+            0,
+            "red: the host's own write of a trapped page fails"
+        );
+        assert!(victory_gpu::gpupages_trapped_for_test(page as usize));
+        assert_ne!(WriteFile(handle, page, 64, &mut n, std::ptr::null_mut()), 0);
+        assert_eq!(n, 64);
+        assert!(!victory_gpu::gpupages_trapped_for_test(page as usize), "the shim let the page go first");
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0x5c; 64]);
+        // SAFETY: ours.
+        unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
     }
 
     #[test]

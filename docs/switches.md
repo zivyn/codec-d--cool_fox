@@ -689,6 +689,11 @@ translation of shaders.
 | `VICTORY_GEOM_BARRIER` | off | number |  |  |  | (fix/geom1) `=1` a wait for every earlier shader write in front of each draw that follows a dispatch of its list with no wait of the title between. |
 | `VICTORY_GEOM_HOLD` | off | flag |  |  |  | (fix/geom2) Draws with no copy for their vertex or index views are not recorded, views under a flight's shader write are waited for; counted in the geometry line. |
 | `VICTORY_GEOM_LOOK` | off | flag |  |  |  | (fix/geom1) Counts the geometry the draws read (copies, flights, no copy) and the draws after a dispatch with no wait of the title between; one line a second. |
+| `VICTORY_GPUPAGES` | off | text |  |  | diag | PAGES2 S1-SHADOW of option C (the GPU-owned pages of PAGES1): `shadow` traps a few landed pages hard (`PAGE_NOACCESS`, not `PAGE_GUARD`) while the landing stays EAGER, compares each trapped page at the first access with what the landing wrote (a would-be stale read is a page that changed with nothing through the trap), counts what ends a sample (the title, our own threads and readers, the kernel hooks, remaps, a trap the guards undid) and the cost of the faults per frame; a line every 5 s. Takes the place of `VICTORY_READ_CENSUS` (do not name both). Other values are the later stages, not built. |
+| `VICTORY_GPUPAGES_EVERY` | 4 | number |  |  | diag | With `VICTORY_GPUPAGES=shadow`: one landed piece in this many of each class is sampled. |
+| `VICTORY_GPUPAGES_FRAMES` | 8 | number |  |  | diag | With `VICTORY_GPUPAGES=shadow`: frames a sampled page stays trapped before it counts as untouched. |
+| `VICTORY_GPUPAGES_PAGES` | 2 | number |  |  | diag | With `VICTORY_GPUPAGES=shadow`: pages trapped of a sampled piece (at most 16). |
+| `VICTORY_GPUPAGES_SHADOW` | off | flag |  |  | diag | Same as `VICTORY_GPUPAGES=shadow`. |
 | `VICTORY_GPU_LOAD_MS` | 0 (off) | number |  |  |  | Milliseconds of artificial card load added per frame. |
 | `VICTORY_GPU_RO_CHECK` | off | flag |  |  |  | Verification for `VICTORY_GPU_RO_SKIP`: declares full ranges and warns if the compare finds a changed piece in title memory the title asked for GPU-read-only. |
 | `VICTORY_GPU_RO_SKIP` | off | flag |  | live |  | Leaves the pages the title asked for with read-only GPU protection (`PAGE_GRAPHICS_READONLY/EXECUTE/EXECUTE_READ`) out of the ranges shaders are declared to write (the CPU constant ring at the head of the big heap): fewer fills, merges and flight waits. Port of Mikael Jarvinen's VIctory-NVIDIA #1014 (+16% fps on a 3080, one run per arm). |
@@ -875,6 +880,8 @@ translation of shaders.
 | `VICTORY_MESH_TEST` | off | text |  |  |  | Experiment on mesh draws: skip, scissor (one pixel) or keep:<hex> to issue only matching ones. |
 | `VICTORY_NAN_SAFE` | off (0 = no bits) | number | yes |  |  | Set of bits (decimal or 0x hex) choosing where min/max and compares keep NaN-safe behaviour. |
 | `VICTORY_NONFINITE_LIMIT` | 60000 | number |  |  | diag | Magnitude from which a channel counts as extreme when scanning captured pictures for non-finite values. |
+| `VICTORY_NULL_HOST` | off | number |  |  | diag | TIMING ONLY, the picture is wrong and the title may stop (perf/meas1, ARCH3 M3, the floor of the title with the host free). `1`: the title's lists translate to nothing but their ends and bottom-of-pipe writes (no program is made); `2`: also its submissions are dropped, signals set at once, waits skipped, the present a count, no lane work, and a line every 5 s with the time between presents and the process CPU a frame. |
+| `VICTORY_NULL_HOST_PACED` | off | flag |  |  | diag | With `VICTORY_NULL_HOST=2`: the frame clock still holds the title to its interval (otherwise it runs free). |
 | `VICTORY_NOTES` | on, 2 | number |  |  |  | How many notes a copy keeps; clamped 1..64. |
 | `VICTORY_NOTES_VOID` | off | text |  |  |  | With range, void only the notes in the written range instead of all of the copy. |
 | `VICTORY_ONE_PAD` | on (=0 turns off) | flag |  |  |  | Present all host pads as one player instead of each as its own. |
@@ -1011,6 +1018,10 @@ translation of shaders.
 | `VICTORY_RDNA_FLOAT` | on, all bits | number | yes |  |  | Set of bits (decimal or 0x hex) of RDNA float behaviour used when the host is an RDNA card. |
 | `VICTORY_READY_ONCE` | on (=0 turns off) | flag |  | live |  | Skip entries already found ready instead of going through all of them at every draw. |
 | `VICTORY_READ_BACK` | on (=0 turns off) | flag |  |  |  | Make the read-back footprint copies of buffers nobody wrote. |
+| `VICTORY_READ_CENSUS` | off | number |  |  | diag | Read-trap census of the landing (perf/meas1, ARCH3 M2): a few landed pages are guarded (`PAGE_GUARD`, results unchanged) and the first access of a thread, a read or a write, or the next landing, or the end of the window, ends the sample; a line every 5 s says what share of the bytes landings put the title never read, by class of copy. Option C goes at 90 % and stops under 60 %. `=2` (perf/pages2, PAGES2 S0) adds a second line, the gate table of PAGES1 section 1.2: per class the bytes it carries, never read, ours touched (the samples our own threads touched, by thread role), written first, not armable, reads within 1 frame, and whether the class opens. |
+| `VICTORY_READ_CENSUS_EVERY` | 4 | number |  |  | diag | One landed piece in this many of each class is sampled. |
+| `VICTORY_READ_CENSUS_FRAMES` | 8 | number |  |  | diag | Frames a sampled page stays guarded before it counts as untouched. |
+| `VICTORY_READ_CENSUS_PAGES` | 2 | number |  |  | diag | Pages guarded of a sampled piece (at most 16). |
 | `VICTORY_READ_PROBE` | off | flag |  |  |  | Probe pages of buffers only shaders touch to see if the title CPU reads them. |
 | `VICTORY_READ_WATCH` | n/a | flag |  |  |  | Names a past run option in a comment. |
 | `VICTORY_REAL_OCCLUSION` | off | flag |  |  |  | Run occlusion queries on the host instead of faking them. |

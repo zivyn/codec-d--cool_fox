@@ -1106,6 +1106,8 @@ extern "system" fn write_blob(
     let data = if size == 0 {
         Vec::new()
     } else {
+        // What a lazy landing owes there is landed before the copy, outside the locks of this module.
+        victory_gpu::kernel_will_read(data as usize, size);
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };

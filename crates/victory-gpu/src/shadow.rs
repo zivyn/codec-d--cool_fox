@@ -3159,6 +3159,14 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    let put = put_changed_in(at, title, merged);
+    if crate::readcensus::on() {
+        crate::readcensus::landed(crate::readcensus::LEGACY, at, &[(0, merged.len())], put as u64);
+    }
+    put
+}
+
+fn put_changed_in(at: usize, title: &[u8], merged: &[u8]) -> usize {
     crate::watch::landing(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());

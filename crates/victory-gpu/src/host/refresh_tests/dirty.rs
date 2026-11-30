@@ -842,7 +842,7 @@ fn a_dirty_copy_is_left_out_whole_where_its_ledger_holds_no_page_and_only_with_t
         assert!(
             !left_out_whole(
                 &c,
-                &[(region + 3 * PAGE + 8, region + 3 * PAGE + 32)],
+                &[(region + 3 * PAGE, region + 4 * PAGE)],
                 None,
                 None
             ),

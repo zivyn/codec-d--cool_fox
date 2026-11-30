@@ -467,7 +467,8 @@ jobs:
 
   # The cost of the audio DSP's convolution on the runner's CPU, optimized
   # (the unit tests run unoptimized): milliseconds a block, first version
-  # against ours, written to the job summary.
+  # against ours, and what a command of the audio decoder costs the title's
+  # thread by mode (apu_bench), written to the job summary.
   bench-audio:
     if: ${{ inputs.bench_audio }}
     runs-on: windows-latest
@@ -482,13 +483,14 @@ jobs:
         run: |
           set -o pipefail
           cargo test --release -p victory-hle --lib --locked -- --ignored --nocapture --test-threads=1 convolution_bench 2>&1 | tee "$RUNNER_TEMP/bench.log"
+          cargo test --release -p victory-hle --lib --locked -- --ignored --nocapture --test-threads=1 apu_bench 2>&1 | tee -a "$RUNNER_TEMP/bench.log"
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
           {
             echo "## Audio DSP convolution (release, $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null || echo "runner CPU"))"
             echo '```'
-            grep -h "convolution_bench" "$RUNNER_TEMP/bench.log" || true
+            grep -h "convolution_bench\|apu_bench" "$RUNNER_TEMP/bench.log" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

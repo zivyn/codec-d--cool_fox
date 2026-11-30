@@ -82,7 +82,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_FAULT_AROUND", Kind::Count),
     ("VICTORY_FAULT_SPIN", Kind::Count),
     ("VICTORY_FAULT_WAIT", Kind::Count),
-    ("VICTORY_FENCE_EARLY", Kind::Modes(&["1", "2"])),
+    ("VICTORY_FENCE_EARLY", Kind::Modes(&["0", "1", "2"])),
     ("VICTORY_FENCE_FAST", Kind::Count),
     ("VICTORY_FENCE_WAIT", Kind::Count),
     ("VICTORY_FG_MARKERS", Kind::Flag),
@@ -359,9 +359,10 @@ mod tests {
     /// by text (so that a switch made live and left out of [`LIVE`], or the other way round, fails here and not in a
     /// pilot's run).
     fn names_in_sources() -> BTreeSet<String> {
-        const WAYS: [&str; 9] = [
+        const WAYS: [&str; 10] = [
             "live_flag!(",
             "live_flag_on!(",
+            "live_flag_bundle!(",
             "live_value!(",
             "toggled!(",
             "asked_for!(",

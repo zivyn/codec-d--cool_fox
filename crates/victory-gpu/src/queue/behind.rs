@@ -1798,9 +1798,9 @@ fn started() -> bool {
 }
 
 /// Whether the lane, idle at lists not translated yet, has the translation of those that no thread has taken yet go first
-/// (`VICTORY_LIST_URGENT`).
-fn urgent() -> bool {
-    crate::ab::live_flag!("VICTORY_LIST_URGENT")
+/// (`VICTORY_LIST_URGENT`, on unless `=0` since integ51).
+pub(super) fn urgent() -> bool {
+    crate::ab::live_flag_bundle!("VICTORY_LIST_URGENT")
 }
 
 /// Submissions in the line that the host has not begun

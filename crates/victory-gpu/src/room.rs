@@ -538,6 +538,15 @@ fn defaults_line() -> String {
         xma_chain: crate::defaults::xma_chain(),
         cold_workers: crate::pipeline::cold_workers_on(),
         commit_rescue: crate::rescue::as_read(),
+        resident_async: crate::host::resident_async_on(),
+        shared_pool: crate::pool::shared_on(),
+        shared_pool_ahead: crate::pool::shared_ahead(),
+        lock_aside: crate::claims::aside(),
+        list_urgent: crate::queue::urgent(),
+        // (The two the host-side crate reads: the same test of the same variable.)
+        alias_runs: crate::ab::bundle_on(std::env::var_os("VICTORY_ALIAS_RUNS").as_deref()),
+        unmap_later: crate::ab::bundle_on(std::env::var_os("VICTORY_UNMAP_LATER").as_deref()),
+        fence_early: crate::host::fence_early_mode(),
     })
 }
 
@@ -565,12 +574,29 @@ struct Defaults {
     /// Since integ50g: the commit rescue (`VICTORY_COMMIT_RESCUE`; on unless `=0`): a refused commit is asked again after the
     /// host lets go of what it keeps for reuse.
     commit_rescue: bool,
+    /// Since integ51 (the cutscene bundle, on unless `=0`; each of the eight is its own switch): the new memory of the
+    /// buffers is asked to be resident without a thread waiting for it ...
+    resident_async: bool,
+    /// ... the PC's side of the title buffers' copies is cut from blocks of memory made once ...
+    shared_pool: bool,
+    /// ... of which this many blocks of 64 MiB are made at the first screens (28; 0: none) ...
+    shared_pool_ahead: usize,
+    /// ... the tables the recording threads grow are made with their lock let go ...
+    lock_aside: bool,
+    /// ... the lane waiting at lists not translated has them translated first ...
+    list_urgent: bool,
+    /// ... the title's alias maps go by runs of pages ...
+    alias_runs: bool,
+    /// ... the host's unmapping of whole views is done by a worker after the call ...
+    unmap_later: bool,
+    /// ... and a fence is set when its own flights have landed (mode 1; 2 is the other mode, 0 off).
+    fence_early: u8,
 }
 
 /// [`defaults_line`]'s text for the given states. Grep: `switches on by default in this build`.
 fn defaults_text(d: &Defaults) -> String {
     format!(
-        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={}, VICTORY_HEAP_PRIVATE={}, VICTORY_UPLOAD_LEVELS={}, VICTORY_TEX_ONSCREEN={}, VICTORY_ROOM_PRIO={}, VICTORY_TEX_RECHECK_LATE={}, VICTORY_DLSS_ROOM={}, VICTORY_COLD_WORKERS={}, VICTORY_COMMIT_RESCUE={} (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN); off by default, =1 turns on: VICTORY_XMA_CHAIN={}",
+        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={}, VICTORY_HEAP_PRIVATE={}, VICTORY_UPLOAD_LEVELS={}, VICTORY_TEX_ONSCREEN={}, VICTORY_ROOM_PRIO={}, VICTORY_TEX_RECHECK_LATE={}, VICTORY_DLSS_ROOM={}, VICTORY_COLD_WORKERS={}, VICTORY_COMMIT_RESCUE={}, VICTORY_RESIDENT_ASYNC={}, VICTORY_SHARED_POOL={}, VICTORY_SHARED_POOL_AHEAD={}, VICTORY_LOCK_ASIDE={}, VICTORY_LIST_URGENT={}, VICTORY_ALIAS_RUNS={}, VICTORY_UNMAP_LATER={}, VICTORY_FENCE_EARLY={} (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN; SHARED_POOL_AHEAD counts blocks of 64 MiB and needs SHARED_POOL); off by default, =1 turns on: VICTORY_XMA_CHAIN={}",
         u8::from(d.heaps_early),
         u8::from(d.land_unwatch),
         d.page_refresh,
@@ -583,6 +609,14 @@ fn defaults_text(d: &Defaults) -> String {
         u8::from(d.dlss_room),
         u8::from(d.cold_workers),
         u8::from(d.commit_rescue),
+        u8::from(d.resident_async),
+        u8::from(d.shared_pool),
+        d.shared_pool_ahead,
+        u8::from(d.lock_aside),
+        u8::from(d.list_urgent),
+        u8::from(d.alias_runs),
+        u8::from(d.unmap_later),
+        d.fence_early,
         u8::from(d.xma_chain)
     )
 }
@@ -864,10 +898,18 @@ mod tests {
             xma_chain: true,
             cold_workers: true,
             commit_rescue: true,
+            resident_async: true,
+            shared_pool: true,
+            shared_pool_ahead: 28,
+            lock_aside: true,
+            list_urgent: true,
+            alias_runs: true,
+            unmap_later: true,
+            fence_early: 1,
         };
         assert_eq!(
             defaults_text(&on),
-            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1, VICTORY_HEAP_PRIVATE=1, VICTORY_UPLOAD_LEVELS=1, VICTORY_TEX_ONSCREEN=1, VICTORY_ROOM_PRIO=1, VICTORY_TEX_RECHECK_LATE=120, VICTORY_DLSS_ROOM=1, VICTORY_COLD_WORKERS=1, VICTORY_COMMIT_RESCUE=1 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN); off by default, =1 turns on: VICTORY_XMA_CHAIN=1"
+            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1, VICTORY_HEAP_PRIVATE=1, VICTORY_UPLOAD_LEVELS=1, VICTORY_TEX_ONSCREEN=1, VICTORY_ROOM_PRIO=1, VICTORY_TEX_RECHECK_LATE=120, VICTORY_DLSS_ROOM=1, VICTORY_COLD_WORKERS=1, VICTORY_COMMIT_RESCUE=1, VICTORY_RESIDENT_ASYNC=1, VICTORY_SHARED_POOL=1, VICTORY_SHARED_POOL_AHEAD=28, VICTORY_LOCK_ASIDE=1, VICTORY_LIST_URGENT=1, VICTORY_ALIAS_RUNS=1, VICTORY_UNMAP_LATER=1, VICTORY_FENCE_EARLY=1 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN; SHARED_POOL_AHEAD counts blocks of 64 MiB and needs SHARED_POOL); off by default, =1 turns on: VICTORY_XMA_CHAIN=1"
         );
         let off = Defaults {
             heaps_early: false,
@@ -882,9 +924,17 @@ mod tests {
             xma_chain: false,
             cold_workers: false,
             commit_rescue: false,
+            resident_async: false,
+            shared_pool: false,
+            shared_pool_ahead: 0,
+            lock_aside: false,
+            list_urgent: false,
+            alias_runs: false,
+            unmap_later: false,
+            fence_early: 0,
             ..on
         };
-        assert!(defaults_text(&off).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0, VICTORY_HEAP_PRIVATE=0, VICTORY_UPLOAD_LEVELS=0, VICTORY_TEX_ONSCREEN=0, VICTORY_ROOM_PRIO=0, VICTORY_TEX_RECHECK_LATE=0, VICTORY_DLSS_ROOM=0, VICTORY_COLD_WORKERS=0, VICTORY_COMMIT_RESCUE=0 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN); off by default, =1 turns on: VICTORY_XMA_CHAIN=0"));
+        assert!(defaults_text(&off).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0, VICTORY_HEAP_PRIVATE=0, VICTORY_UPLOAD_LEVELS=0, VICTORY_TEX_ONSCREEN=0, VICTORY_ROOM_PRIO=0, VICTORY_TEX_RECHECK_LATE=0, VICTORY_DLSS_ROOM=0, VICTORY_COLD_WORKERS=0, VICTORY_COMMIT_RESCUE=0, VICTORY_RESIDENT_ASYNC=0, VICTORY_SHARED_POOL=0, VICTORY_SHARED_POOL_AHEAD=0, VICTORY_LOCK_ASIDE=0, VICTORY_LIST_URGENT=0, VICTORY_ALIAS_RUNS=0, VICTORY_UNMAP_LATER=0, VICTORY_FENCE_EARLY=0 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN; SHARED_POOL_AHEAD counts blocks of 64 MiB and needs SHARED_POOL); off by default, =1 turns on: VICTORY_XMA_CHAIN=0"));
     }
 
     #[test]

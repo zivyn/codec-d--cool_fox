@@ -470,6 +470,12 @@ pub(crate) fn heaps_early_switch() -> bool {
     behind::heaps_early_switch()
 }
 
+/// The state of `VICTORY_LIST_URGENT` itself (on unless `=0` since integ51), for the line that says what is on by default.
+#[cfg(windows)]
+pub(crate) fn urgent() -> bool {
+    behind::urgent()
+}
+
 /// The round of the heaps' records that was asked for ahead for what our
 /// thread of [`behind`] prepares now, 0 if none (`VICTORY_HEAPS_EARLY`).
 #[cfg(windows)]

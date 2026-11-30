@@ -602,6 +602,11 @@ pub(crate) fn resident_buffer(device: &ID3D12Device, object: &impl Interface) ->
 
 pub(crate) use resq::Ticket;
 
+/// The state of `VICTORY_RESIDENT_ASYNC` itself (on unless `=0`), for the line that says what is on by default.
+pub(crate) fn resident_async_on() -> bool {
+    resq::on()
+}
+
 /// Whether textures are made resident without a thread waiting for the system (`VICTORY_TEX_RESIDENT_ASYNC=1`, which
 /// needs `VICTORY_RESIDENT_ASYNC=1`: the engine and the queues it tells are the buffers'). May change while the title
 /// runs (`VICTORY_AB`): a texture asked for by one way is waited for by that way.

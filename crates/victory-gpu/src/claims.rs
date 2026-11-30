@@ -9,13 +9,13 @@
 
 use std::sync::{Condvar, Mutex};
 
-/// Whether the tables made to grow by one thread are made with their lock let go (`VICTORY_LOCK_ASIDE=1`): the loose
+/// Whether the tables made to grow by one thread are made with their lock let go (`VICTORY_LOCK_ASIDE`, on unless `=0` since integ51): the loose
 /// windows of shadow memory, the staging buffers of textures, the placed textures, the copies of views' own bytes
 /// (`shadow::exact`) and the blocks of the texture pool (`pool::take_aside`). May change while the title runs
 /// (`VICTORY_AB`): each asker decides for itself, and an asker that makes a thing under the lock while another makes
 /// it aside finds the place taken when it comes to put it there and lets its own go.
 pub(crate) fn aside() -> bool {
-    crate::ab::live_flag!("VICTORY_LOCK_ASIDE")
+    crate::ab::live_flag_bundle!("VICTORY_LOCK_ASIDE")
 }
 
 pub(crate) struct Claims {

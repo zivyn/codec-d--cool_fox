@@ -59,6 +59,36 @@ macro_rules! live_flag {
     }};
 }
 
+/// Whether a switch of the cutscene bundle is on (integ51: it won two triples of runs, rule 14): unless its variable is `0`,
+/// in the executable; this crate's own tests read it as before it was a default (off unless `1`), so that they do not depend
+/// on the title's settings. The same as `victory_gpu::ab::bundle_on`.
+fn bundle_on(value: Option<&std::ffi::OsStr>) -> bool {
+    if cfg!(test) { value.is_some_and(|v| v == "1") } else { value.is_none_or(|v| v != "0") }
+}
+
+/// [`live_flag`] for a switch of the cutscene bundle: on unless its variable is `0` ([`bundle_on`]); with `VICTORY_AB`
+/// naming it (diagnostics builds) the A phase is off and the B phase on, as for any flag.
+macro_rules! live_flag_bundle {
+    ($name:literal) => {{
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+            match BIT.get_or_init(|| match victory_gpu::ab::bit($name) {
+                Some(bit) => Err(bit),
+                None => Ok(bundle_on(std::env::var_os($name).as_deref())),
+            }) {
+                Ok(on) => *on,
+                Err(bit) => victory_gpu::ab::on(*bit),
+            }
+        }
+        #[cfg(not(all(windows, feature = "diagnostics")))]
+        {
+            static ON: LazyLock<bool> = LazyLock::new(|| bundle_on(std::env::var_os($name).as_deref()));
+            *ON
+        }
+    }};
+}
+
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: LazyLock<bool> = LazyLock::new(|| {
@@ -1654,7 +1684,7 @@ fn alias_slice() -> usize {
 }
 
 /// Whether an alias map maps runs of pages that are one after the other in their section as ONE view, and tells the GPU
-/// side of what it unmaps and maps by runs (`VICTORY_ALIAS_RUNS=1`; it implies the slices of `VICTORY_ALIAS_SLICE`).
+/// side of what it unmaps and maps by runs (`VICTORY_ALIAS_RUNS`, on unless `=0` since integ51; it implies the slices of `VICTORY_ALIAS_SLICE`).
 ///
 /// A title thread's alias map did, for each page that changes, an unmap of its view and a map of the page (two host calls
 /// that wait for the process's one address-space lock behind the guards' protection changes), a cut of the placeholder
@@ -1682,7 +1712,7 @@ fn alias_runs() -> bool {
     if RUNS.load(Ordering::Relaxed) == 2 {
         return true;
     }
-    live_flag!("VICTORY_ALIAS_RUNS")
+    live_flag_bundle!("VICTORY_ALIAS_RUNS")
 }
 
 /// Tests turn it on for a while (2).

@@ -516,10 +516,11 @@ impl Driver for Dev {
 
 static ENGINE: Engine<Dev> = Engine::new();
 
-/// Whether `VICTORY_RESIDENT_ASYNC=1` (read once: the requests outstanding when it changes would have to be waited for).
+/// Whether `VICTORY_RESIDENT_ASYNC` is on (since integ51 unless `=0`; read once: the requests outstanding when it changes
+/// would have to be waited for).
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENT_ASYNC").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::ab::bundle_on(std::env::var_os("VICTORY_RESIDENT_ASYNC").as_deref()))
 }
 
 /// `VICTORY_RESIDENT_ASYNC_MAX` (256): the most requests outstanding.

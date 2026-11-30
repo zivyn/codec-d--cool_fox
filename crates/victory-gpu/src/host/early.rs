@@ -47,16 +47,24 @@ pub(super) fn stamp(fence: usize, value: u64) -> Told {
     }
 }
 
-/// The switch: 0 off, 1 the thread that lands takes only up to the first signal when flights with work stand behind it,
-/// 2 up to the first signal always. Live in the A/B.
-pub(crate) fn mode() -> u8 {
-    fn of(text: Option<&str>) -> u8 {
-        match text.map(str::trim) {
-            Some("1") => 1,
-            Some("2") => 2,
-            _ => 0,
-        }
+/// What `VICTORY_FENCE_EARLY` is when nothing sets it: 1 since integ51 (the cutscene bundle), as before (0) in this crate's
+/// own tests.
+const UNSET: u8 = if cfg!(test) { 0 } else { 1 };
+
+/// [`mode`] of the variable's text (`None`: not set): `0` is off, `1` and `2` the modes; any other text reads as not set.
+fn of(text: Option<&str>) -> u8 {
+    match text.map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => UNSET,
     }
+}
+
+/// The switch: 0 off, 1 the thread that lands takes only up to the first signal when flights with work stand behind it
+/// (the default since integ51; `=0` turns it off), 2 up to the first signal always. Live in the A/B (the A phase is the
+/// variable not set, the B phase `=0` or `=2`).
+pub(crate) fn mode() -> u8 {
     crate::ab::live_value!("VICTORY_FENCE_EARLY", u8, of)
 }
 
@@ -152,6 +160,13 @@ pub(super) fn told(fence: usize, value: u64, stamps: Told, behind: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `=0` turns the switch off whatever it is when nothing sets it (1 in the executable, 0 in this crate's tests).
+    #[test]
+    fn the_variable_says_the_mode_and_zero_is_off() {
+        assert_eq!([Some("0"), Some("1"), Some(" 2 ")].map(of), [0, 1, 2]);
+        assert_eq!([None, Some(""), Some("yes")].map(of), [UNSET; 3]);
+    }
 
     fn flight(number: u64, ranges: Vec<(usize, usize)>) -> Late {
         Late::Run(Flight {

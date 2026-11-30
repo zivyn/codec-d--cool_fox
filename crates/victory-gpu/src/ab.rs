@@ -426,6 +426,42 @@ pub(crate) fn on_unless_zero(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v != "0")
 }
 
+/// What [`bundle_on`] says for `value`, given whether this is a test build.
+pub(crate) fn bundle_state(value: Option<&std::ffi::OsStr>, tests: bool) -> bool {
+    if tests { value.is_some_and(|v| v == "1") } else { on_unless_zero(value) }
+}
+
+/// Whether a switch of the cutscene bundle (integ51: it won two triples of runs, rule 14) is on: unless its variable is
+/// `0`, in the executable. This crate's own tests read it as before it was a default (off unless `1`: `defaults.rs`),
+/// so that the tests do not depend on the title's settings.
+pub(crate) fn bundle_on(value: Option<&std::ffi::OsStr>) -> bool {
+    bundle_state(value, cfg!(test))
+}
+
+/// [`live_flag_on`] for a switch of the cutscene bundle: on unless its variable is `0` ([`bundle_on`]). With `VICTORY_AB`
+/// naming it (diagnostics builds) the A phase is off and the B phase on, as for any flag.
+macro_rules! live_flag_bundle {
+    ($name:literal) => {{
+        #[cfg(feature = "diagnostics")]
+        {
+            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+            match BIT.get_or_init(|| match $crate::ab::bit($name) {
+                Some(bit) => Err(bit),
+                None => Ok($crate::ab::bundle_on(std::env::var_os($name).as_deref())),
+            }) {
+                Ok(on) => *on,
+                Err(bit) => $crate::ab::on(*bit),
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| $crate::ab::bundle_on(std::env::var_os($name).as_deref()))
+        }
+    }};
+}
+pub(crate) use live_flag_bundle;
+
 /// [`live_flag`] for a switch that became the default (rule 14: it won its screen): on unless its variable is `0`. With
 /// `VICTORY_AB` naming it (diagnostics builds) the A phase is still off and the B phase on, so the A/B can turn it off as an arm.
 macro_rules! live_flag_on {
@@ -817,6 +853,16 @@ fn displayed_text(mean: f32, presents: u64, shown: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_of_the_bundle_is_on_unless_zero_in_the_executable_and_as_before_in_tests() {
+        use std::ffi::OsStr;
+        let read = |text: Option<&str>, tests| bundle_state(text.map(OsStr::new), tests);
+        assert_eq!([None, Some(""), Some("1"), Some("0")].map(|t| read(t, false)), [true, true, true, false]);
+        assert_eq!([None, Some(""), Some("1"), Some("0")].map(|t| read(t, true)), [false, false, true, false]);
+        // (This crate's tests are tests.)
+        assert!(!bundle_on(None) && bundle_on(Some(OsStr::new("1"))));
+    }
 
     #[test]
     fn a_switch_that_is_the_default_is_on_unless_its_variable_is_zero() {

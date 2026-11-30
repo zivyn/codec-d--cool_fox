@@ -1043,6 +1043,10 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     Some((owned, memory.0, piece.start, data))
 }
 
+/// Blocks made ahead when `VICTORY_SHARED_POOL_AHEAD` is not set: 28 (1.8 GB of the PC's memory; the cutscene bundle's
+/// value, integ51). This crate's own tests read it as 0, as before it was a default.
+const AHEAD_DEFAULT: usize = if cfg!(test) { 0 } else { 28 };
+
 /// Blocks of the PC's memory that stay empty past the ones in use ([`shared`]); more while `VICTORY_SHARED_POOL_AHEAD`
 /// made them before the first ask.
 const SHARED_KEPT: usize = 4;
@@ -1058,7 +1062,7 @@ static SHARED_HELD: AtomicU64 = AtomicU64::new(0);
 static SHARED_COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Whether the PC's side of a title buffer's copy is cut from a block of memory made once, and not an allocation of
-/// its own that is made resident and waited for (`VICTORY_SHARED_POOL=1`; off by default, read once).
+/// its own that is made resident and waited for (`VICTORY_SHARED_POOL`; on unless `=0` since integ51, read once).
 ///
 /// Each copy of a title buffer has a buffer in the PC's memory (`Host::shared_buffer`): a committed resource, then
 /// `MakeResident`, then a round trip through the system's mapping queue, one thread at a time through
@@ -1067,9 +1071,9 @@ static SHARED_COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// 6.8 s in six other runs, and the title's present waits for it), and the scene entry makes some 13,000 more at 1 to
 /// 5 ms each. Cut from a block, a copy costs a placed resource and a mapping (tens of microseconds), and the block's
 /// one `MakeResident` and mapping serve its 1,024 pieces of 64 KiB.
-fn shared_on() -> bool {
+pub(crate) fn shared_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_POOL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::ab::bundle_on(std::env::var_os("VICTORY_SHARED_POOL").as_deref()))
 }
 
 /// The largest buffer cut from a block, in bytes: 1 MiB, or `VICTORY_SHARED_POOL_KB` (from 64 KiB to 32 MiB, half a
@@ -1088,14 +1092,15 @@ fn most_of(kib: u64) -> u64 {
 }
 
 /// How many blocks a thread of ours makes at the first ask, while the title waits at its first screens
-/// (`VICTORY_SHARED_POOL_AHEAD`, 0: none, 64 at most).
-fn shared_ahead() -> usize {
+/// (`VICTORY_SHARED_POOL_AHEAD`: [`AHEAD_DEFAULT`] since integ51, 0: none, 64 at most; each block is 64 MiB of the PC's
+/// memory, kept; the maker makes them only while the PC has room: it stops under memory pressure and at a critical commit).
+pub(crate) fn shared_ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *AHEAD.get_or_init(|| {
         std::env::var("VICTORY_SHARED_POOL_AHEAD")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(0)
+            .unwrap_or(AHEAD_DEFAULT)
             .min(64)
     })
 }

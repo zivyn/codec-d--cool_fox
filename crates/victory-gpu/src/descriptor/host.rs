@@ -995,6 +995,7 @@ static WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// same pages. Called with the runtime's own locks held, as [`remapped`] is: it locks one mutex of its own more, and calls
 /// nothing else.
 pub(crate) fn written(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
     const MOST: usize = 1 << 15;
     remapped(at, len);
@@ -1012,27 +1013,25 @@ pub(crate) fn written(at: usize, len: usize) {
         return;
     }
     if ranges.len() >= MOST {
-        ranges.clear();
+        // Full (no pass for a while): the oldest half goes, counted; the newest are what the next pass wants.
+        ranges.drain(..MOST / 2);
+        crate::mosaic4::ALIAS[5].fetch_add((MOST / 2) as u64, Relaxed);
     }
     ranges.push((start, end));
 }
 
-/// The ranges at the other addresses of the pages that the written `ranges` (joined) lie in: the same offsets in every
-/// other view of each 64 KiB page (`crate::inplace::shown_elsewhere`; a page shown in very many views is left out).
-fn alias_ranges(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    const PAGE: u64 = 1 << 16;
-    let mut out = Vec::new();
-    for &(start, end) in ranges {
-        for (page, others) in crate::inplace::shown_elsewhere(start as usize & !(PAGE as usize - 1), end as usize) {
-            let page = page as u64;
-            let (lo, hi) = (start.max(page), end.min(page + PAGE));
-            if lo >= hi {
-                continue;
-            }
-            out.extend(others.iter().map(|&other| (other as u64 + (lo - page), other as u64 + (hi - page))));
-        }
+/// [`written`] for the END of a write (the kernel's read has finished, a landing's copy is in): a slot made due at the
+/// pass after the note in front of the bytes may have seen half of them. Only with `VICTORY_ALIAS_NOTICES=1`.
+pub(crate) fn written_end(at: usize, len: usize) {
+    if crate::mosaic4::alias_on() {
+        written(at, len);
     }
-    out
+}
+
+/// The ranges `written` the last passes left (the cap on the expansion) and the new ones, for the next pass.
+#[cfg(test)]
+fn take_written() -> Vec<(u64, u64)> {
+    std::mem::take(&mut *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -1093,6 +1092,9 @@ struct Waiting {
     /// The moment (`crate::mosaic4::clock`, never 0) from which a look at an uploaded slot is due as well, whichever
     /// of the frame and the moment comes first (`VICTORY_RECHECK_MS`); 0: by the frame alone.
     due_ms: u64,
+    /// The moment (`crate::mosaic4::clock`) the slot was uploaded from memory that read as blank (zeros), 0: it did not.
+    /// Such a source is followed closely (`crate::mosaic4::blank_gap_ms`) and counted when a look finds it filled.
+    blank: u64,
     /// The frame it was written in.
     written: u64,
     /// Which write of the queue put it here: the pass hands it back with
@@ -1141,7 +1143,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         self.bits.put(index);
-        self.slots.insert(index, Waiting { due, due_ms: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     fn remove(&mut self, index: u32) {
@@ -1165,11 +1167,23 @@ impl TextureQueue {
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
     ///   first 3D frames).
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
+        self.due_timed(frame, 0, max, 0).0
+    }
+
+    /// [`TextureQueue::due`] and, in the same walk of the queue, the looks that are due at moment `clock` and not at frame
+    /// `frame` (`VICTORY_RECHECK_MS`; clock 0: none), at most `budget` of them, as [`pick_timed`] chooses: with their write
+    /// numbers, how many the budget left for a later pass, and how many ms overdue the oldest of those was.
+    fn due_timed(&self, frame: u64, clock: u64, max: usize, budget: usize) -> (Vec<(u32, u64)>, Vec<(u32, u64)>, usize, u64) {
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
-            class.push((w.written, index, w.write));
+        let mut timed: Vec<(u8, u64, u32, u64)> = Vec::new();
+        for (&index, w) in self.slots.iter() {
+            if w.due <= frame {
+                let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
+                class.push((w.written, index, w.write));
+            } else if clock != 0 && w.due_ms != 0 && w.due_ms <= clock {
+                timed.push((w.checked.3, w.due_ms, index, w.write));
+            }
         }
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
@@ -1186,7 +1200,8 @@ impl TextureQueue {
             }
         }
         order.truncate(max);
-        order
+        let (timed, left, oldest) = pick_timed(timed, clock, budget);
+        (order, timed, left, oldest)
     }
 
     /// The entry of `index` if it is still the write the pass was handed.
@@ -1270,32 +1285,25 @@ impl TextureQueue {
         }
     }
 
-    /// The looks that are due at moment `clock` and not at frame `frame` (`VICTORY_RECHECK_MS`), at most `budget` of
-    /// them: the slots the shaders sample at first (as `crate::texprio` ranks them), then the ones overdue longest;
-    /// each with its write number; and how many the budget left for a later pass.
+    /// The looks that [`TextureQueue::due_timed`] takes at `clock` within `budget` (for the tests): with the number left.
+    #[cfg(test)]
     fn timed(&self, frame: u64, clock: u64, budget: usize) -> (Vec<(u32, u64)>, usize) {
-        if clock == 0 {
-            return (Vec::new(), 0);
-        }
-        let mut found: Vec<(u64, u32, u64, u64)> = self
-            .slots
-            .iter()
-            .filter(|(_, w)| w.due > frame && w.due_ms != 0 && w.due_ms <= clock)
-            .map(|(&index, w)| (w.due_ms, index, w.write, w.checked.0))
-            .collect();
-        let left = found.len().saturating_sub(budget);
-        if left > 0 {
-            let onscreen = crate::texprio::on();
-            found.sort_by_cached_key(|&(due_ms, _, _, at)| (!(onscreen && crate::lodfeed::seen_within(at, 3)), due_ms));
-            found.truncate(budget);
-        }
-        (found.into_iter().map(|(_, index, write, _)| (index, write)).collect(), left)
+        let (_, timed, left, _) = self.due_timed(frame, clock, 0, budget);
+        (timed, left)
     }
 
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
     /// waiting for such a look.
-    fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
-        self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
+    fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64, u64)> {
+        self.slots.get(&index).filter(|w| w.checked.2 != 0).map(|w| (w.checked.0, w.checked.1, w.checked.2, w.checked.3, w.checked.4, w.blank))
+    }
+
+    /// Slot `index` (as handed out with `write`) was uploaded from memory that read as blank at moment `since`; 0: it did
+    /// not.
+    fn set_blank(&mut self, index: u32, write: u64, since: u64) {
+        if let Some(w) = self.same(index, write) {
+            w.blank = since;
+        }
     }
 
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
@@ -1307,7 +1315,7 @@ impl TextureQueue {
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         self.bits.put(index);
-        self.slots.insert(index, Waiting { due, due_ms: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1334,6 +1342,24 @@ impl TextureQueue {
         }
         c
     }
+}
+
+/// The looks due by their time alone (`(looks so far, due moment, slot, write)` each), at most `budget`, in the order to
+/// serve them: the young chains first (the first looks after an upload are where a late fill is caught, and an old chain
+/// has been looked at already), the longest overdue first within them. Returns them with their write numbers, how many the
+/// budget left, and how many ms overdue the oldest of those was at `clock`. Not a sort of all of them: the ones that are
+/// to wait are cut off first.
+fn pick_timed(mut found: Vec<(u8, u64, u32, u64)>, clock: u64, budget: usize) -> (Vec<(u32, u64)>, usize, u64) {
+    let left = found.len().saturating_sub(budget);
+    let mut oldest = 0;
+    if left > 0 {
+        let nth = budget.saturating_sub(1).min(found.len() - 1);
+        found.select_nth_unstable_by_key(nth, |t| (t.0, t.1));
+        oldest = found[budget..].iter().map(|t| clock.saturating_sub(t.1)).max().unwrap_or(0);
+        found.truncate(budget);
+    }
+    found.sort_unstable_by_key(|t| (t.0, t.1));
+    (found.into_iter().map(|(_, _, index, write)| (index, write)).collect(), left, oldest)
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -2314,17 +2340,19 @@ impl HostHeap {
     /// `texture_slots_due` has them. The last is how many the clock's looks are.
     pub(crate) fn texture_slots_due_at(&self, frame: u64, clock: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5], usize) {
         use std::sync::atomic::Ordering::Relaxed;
+        let budget = if clock == 0 { 0 } else { crate::mosaic4::budget_now(clock) };
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         let census = textures.census(frame);
         if max == 0 {
             return (Vec::new(), census, 0);
         }
-        let rest = textures.due(frame, max);
-        let (mut due, left) = textures.timed(frame, clock, crate::mosaic4::budget());
+        let (rest, mut due, left, oldest) = textures.due_timed(frame, clock, max, budget);
+        drop(textures);
         let timed = due.len();
         if timed != 0 || left != 0 {
             crate::mosaic4::LOOKS[0].fetch_add(timed as u64, Relaxed);
             crate::mosaic4::LOOKS[1].fetch_add(left as u64, Relaxed);
+            crate::mosaic4::LOOKS[2].fetch_max(oldest, Relaxed);
         }
         due.extend(rest);
         (due, census, timed)
@@ -2398,8 +2426,13 @@ impl HostHeap {
     }
 
     /// See [`TextureQueue::checked`].
-    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
+    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64, u64)> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
+    }
+
+    /// See [`TextureQueue::set_blank`].
+    pub(crate) fn texture_slot_blank(&self, index: u32, write: u64, since: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).set_blank(index, write, since);
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -2452,11 +2485,21 @@ impl HostHeap {
         } else {
             let began = std::time::Instant::now();
             join(&mut written);
-            let aliased = alias_ranges(&written);
-            crate::mosaic4::ALIAS[0].fetch_add(written.len() as u64, Relaxed);
-            crate::mosaic4::ALIAS[1].fetch_add(aliased.len() as u64, Relaxed);
+            // Clipped to the views, at most `ALIAS_PAGES` pages a pass, and only what lies in the memory of the placed
+            // textures: a saturated length is a range to the end of the address space.
+            let views = crate::inplace::views_span().map_or((0, 0), |(a, b)| (a as u64, b as u64));
+            let spanned = (SPANNED[0].load(Relaxed), SPANNED[1].load(Relaxed));
+            let made = crate::mosaic4::expand(&written, views, spanned, crate::mosaic4::ALIAS_PAGES, |from, to| {
+                crate::inplace::shown_elsewhere(from, to)
+            });
+            if !made.rest.is_empty() {
+                crate::mosaic4::ALIAS[4].fetch_add(1, Relaxed);
+                WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).extend(made.rest);
+            }
+            crate::mosaic4::ALIAS[0].fetch_add(made.with_aliases, Relaxed);
+            crate::mosaic4::ALIAS[1].fetch_add(made.aliased.len() as u64, Relaxed);
             crate::mosaic4::ALIAS[3].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-            aliased
+            made.aliased
         };
         let (mut slots, mut by_alias): (Vec<u32>, Vec<u32>) = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
@@ -7164,7 +7207,7 @@ mod tests {
 
     /// The notes of memory the runtime maps or writes are one list for the whole process: the tests that take them
     /// go one at a time.
-    static REMAP_TEST: Mutex<()> = Mutex::new(());
+    use crate::mosaic4::TEST_LOCK as REMAP_TEST;
 
     /// MOSAIC4 (`VICTORY_ALIAS_NOTICES`), the proof MOSAIC3 asked for: one pagefile section shown at two addresses, a
     /// placed texture at the second, the runtime's kernel writing through the first. Today the slot at the second is
@@ -7213,16 +7256,17 @@ mod tests {
         }
         assert!(heap.texture_slots_due(u64::MAX, 8).0.is_empty());
         let aliased = crate::mosaic4::ALIAS[2].load(std::sync::atomic::Ordering::Relaxed);
-        // The switch is off: the notice is by address, and the slot is not due (today).
+        // The switch is forced off (whatever the environment says): the notice is by address, and the slot is not due.
+        crate::mosaic4::TEST_FORCE[1].store(2, std::sync::atomic::Ordering::SeqCst);
         let writing = crate::watch::kernel_writing(one + 100, 13);
         drop(writing);
         assert_eq!(heap.texture_slots_remapped(frames), 0, "the notice is by address");
         // The switch is on: the slot at the other address is due from the next frame.
-        crate::mosaic4::TEST_FORCE[1].store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::mosaic4::TEST_FORCE[1].store(1, std::sync::atomic::Ordering::SeqCst);
         let writing = crate::watch::kernel_writing(one + 100, 13);
         drop(writing);
         let made = heap.texture_slots_remapped(frames + 1);
-        crate::mosaic4::TEST_FORCE[1].store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::mosaic4::TEST_FORCE[1].store(0, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(made, 1, "the slot at the alias");
         assert_eq!(heap.texture_slots_due(frames + 1, 8).0, []);
         assert_eq!(heap.texture_slots_due(frames + 2, 8).0.into_iter().map(|d| d.0).collect::<Vec<_>>(), [7]);
@@ -7231,12 +7275,12 @@ mod tests {
         // texture's own address does so with the switch off.
         let (_, write) = heap.texture_slots_due(frames + 2, 8).0[0];
         heap.texture_slot_done(7, write, None);
-        crate::mosaic4::TEST_FORCE[1].store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::mosaic4::TEST_FORCE[1].store(1, std::sync::atomic::Ordering::SeqCst);
         drop(crate::watch::kernel_writing(one + 8192, 100));
         let far = heap.texture_slots_remapped(frames + 3);
         drop(crate::watch::kernel_writing(two + 16, 100));
         let own = heap.texture_slots_remapped(frames + 4);
-        crate::mosaic4::TEST_FORCE[1].store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::mosaic4::TEST_FORCE[1].store(0, std::sync::atomic::Ordering::SeqCst);
         assert_eq!((far, own), (0, 1));
         for view in [one, two] {
             crate::watch::title_memory_remapped(view, SIZE);
@@ -7269,14 +7313,14 @@ mod tests {
             if clock - start >= fill_ms {
                 break;
             }
-            // Clean: the next look, as the pass schedules it.
-            let looks = usize::from(q.checked(1).unwrap().3);
-            let next = looks + 1;
-            let (f, ms) = (frames.get(next).copied(), if clock_on { crate::mosaic4::gap_ms(next) } else { None });
-            if f.is_none() && ms.is_none() {
+            // Clean: the next look, as the pass schedules it (the pass's own function).
+            let looks = q.checked(1).unwrap().3;
+            let blank = q.checked(1).unwrap().5 != 0;
+            let Some((due, looks)) = crate::mosaic4::next_look(looks, blank, || false, None, Some(120), clock_on, &frames, frame, clock)
+            else {
                 break;
-            }
-            q.recheck_by(1, write, crate::mosaic4::due(f, ms, frame, clock), (0x1000, 0x1000), 7, (looks + 1) as u8, 0);
+            };
+            q.recheck_by(1, write, due, (0x1000, 0x1000), 7, looks, 0);
         }
         seen
     }
@@ -7332,6 +7376,127 @@ mod tests {
         // A slot found again by a notice has no time.
         q.changed(1, 6, 6);
         assert!(!q.timed(7, 10_000, 100).0.iter().any(|t| t.0 == 1));
+    }
+
+    /// With a backlog of old looks overdue, a young chain (the first looks after an upload, where a late fill is caught) is
+    /// served in the first pass, new young ones in the pass they become due, and every look is served within a bound of
+    /// passes, none twice.
+    #[test]
+    fn young_looks_are_served_first_and_a_backlog_drains_within_a_bound() {
+        let mut q = TextureQueue::default();
+        for slot in 1..=3000u32 {
+            q.written(slot, 0, 0, false);
+        }
+        for (slot, write) in q.due(0, 5000) {
+            // Old chains (the sixth look), overdue since 100 + slot ms.
+            q.recheck_by(slot, write, (u64::MAX, 100 + u64::from(slot)), (0x1000, 0x1000), 7, 5, 0);
+        }
+        let mut served = std::collections::HashSet::new();
+        let (mut clock, mut passes) = (10_000u64, 0u32);
+        loop {
+            // A young slot comes due in this pass.
+            let young = 6000 + passes;
+            q.written(young, 0, 0, false);
+            let write = q.due(0, 10).iter().find(|d| d.0 == young).unwrap().1;
+            q.recheck_by(young, write, (u64::MAX, clock - 50), (0x1000, 0x1000), 7, 0, 0);
+            let (taken, left) = q.timed(1, clock, 100);
+            assert_eq!(taken[0].0, young, "the young chain is first, behind {left} old looks");
+            for &(slot, write) in &taken {
+                assert!(served.insert(slot), "slot {slot} served twice");
+                // Served: its next look is far.
+                q.recheck_by(slot, write, (u64::MAX, clock + 60_000), (0x1000, 0x1000), 7, 5, 0);
+            }
+            passes += 1;
+            clock += 240;
+            if left == 0 {
+                break;
+            }
+            assert!(passes < 100, "the backlog does not drain");
+        }
+        // 3000 old ones and the young ones of every pass: 100 a pass, so 31 or 32 passes, and every slot was served.
+        assert!((31..=33).contains(&passes), "{passes}");
+        assert!((1..=3000u32).all(|slot| served.contains(&slot)));
+    }
+
+    /// A slot held for lack of room that waits for a look by time only (its frame is never) is brought back by `room`.
+    #[test]
+    fn a_held_slot_with_a_time_only_look_comes_back_when_there_is_room() {
+        let mut q = TextureQueue::default();
+        q.written(1, 0, 0, false);
+        let write = q.due(0, 1)[0].1;
+        q.recheck_by(1, write, (u64::MAX, 500), (0x1000, 0x1000), 7, 5, 0);
+        assert_eq!(q.timed(3, 600, 10).0.len(), 1);
+        q.hold(1, write, 1_000);
+        assert!(q.timed(3, 600, 10).0.is_empty(), "held: no look by time either");
+        assert!(q.due(999, 10).is_empty());
+        assert_eq!(q.room(7), 1);
+        assert_eq!(q.due(7, 10).len(), 1);
+        assert!(q.due(6, 10).is_empty());
+    }
+
+    /// A write at an address no placed texture lies near (below or above all of them) is still kept as written when the
+    /// switch is on: its alias may lie among them. The list that is full loses its oldest half, counted, and keeps the newest.
+    #[test]
+    fn written_ranges_are_kept_whatever_their_address_and_the_oldest_go_when_full() {
+        let _one = REMAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        crate::mosaic4::TEST_FORCE[1].store(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = take_written();
+        let _ = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        let far = usize::MAX - 0x40_0000;
+        written(far, 0x1000);
+        written(0x10, 0x10);
+        let kept = take_written();
+        let told = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        assert!(kept.contains(&(far as u64, far as u64 + 0x1000)) && kept.contains(&(0x10, 0x20)), "{kept:?}");
+        assert!(told.iter().all(|r| r.0 != far as u64 && r.0 != 0x10), "remapped leaves what lies outside the textures: {told:?}");
+        // Full: 32,768 ranges, then 10 more.
+        let dropped = crate::mosaic4::ALIAS[5].load(std::sync::atomic::Ordering::Relaxed);
+        for k in 0..(32_768 + 10) {
+            written(far - 0x1000_0000 + k * 0x2000, 0x1000);
+        }
+        let kept = take_written();
+        crate::mosaic4::TEST_FORCE[1].store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(kept.len() <= 32_768);
+        // (Other tests may note ranges of real addresses meanwhile: only ours, at the top of the address space.)
+        let mine: Vec<_> = kept.iter().filter(|r| r.0 >= (far - 0x1000_0000) as u64).collect();
+        assert_eq!(mine.last().unwrap().0, (far - 0x1000_0000 + (32_768 + 9) * 0x2000) as u64, "the newest is kept");
+        assert!(crate::mosaic4::ALIAS[5].load(std::sync::atomic::Ordering::Relaxed) >= dropped + 16_384);
+    }
+
+    /// Several threads note written ranges while another takes them: none is lost or told twice.
+    #[test]
+    fn written_ranges_noted_by_several_threads_while_a_pass_takes_them_are_all_taken_once() {
+        let _one = REMAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        crate::mosaic4::TEST_FORCE[1].store(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = take_written();
+        const THREADS: usize = 4;
+        const EACH: usize = 500;
+        let base = usize::MAX - (1 << 32);
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let mut taken: Vec<(u64, u64)> = Vec::new();
+        std::thread::scope(|scope| {
+            for t in 0..THREADS {
+                let done = &done;
+                scope.spawn(move || {
+                    for k in 0..EACH {
+                        written(base + t * (1 << 28) + k * 0x4000, 0x1000);
+                    }
+                    done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            while done.load(std::sync::atomic::Ordering::SeqCst) < THREADS {
+                taken.extend(take_written());
+                std::thread::yield_now();
+            }
+        });
+        taken.extend(take_written());
+        crate::mosaic4::TEST_FORCE[1].store(0, std::sync::atomic::Ordering::SeqCst);
+        // (Other tests may note ranges of real addresses meanwhile: only ours, at the top of the address space.)
+        taken.retain(|r| r.0 >= base as u64);
+        taken.sort_unstable();
+        let all = taken.len();
+        taken.dedup();
+        assert_eq!((all, taken.len()), (THREADS * EACH, THREADS * EACH), "none lost, none twice");
     }
 
     #[test]

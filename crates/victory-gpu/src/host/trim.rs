@@ -20,8 +20,8 @@
 //!   `VICTORY_SCRATCH_SHARE` does for them (`shared_args`), without the batch places. It adds a transition between lists
 //!   that the pilot rows must price, so the umbrella does not turn it on.
 //!
-//! `VICTORY_VRAM_TRIM=1` turns on the first two (each keeps its own `=0`). Off, every function here gives what the code did
-//! before it.
+//! `VICTORY_VRAM_TRIM` turns on the first two (each keeps its own `=0`); since VGROW1 it is on unless `VICTORY_VRAM_TRIM=0`
+//! (in this crate's own tests only `=1`). Off, every function here gives what the code did before it.
 
 use std::sync::OnceLock;
 
@@ -56,12 +56,21 @@ fn follows_umbrella(
     }
 }
 
-/// Whether `VICTORY_VRAM_TRIM=1`.
+/// What [`umbrella`] says for the text of `VICTORY_VRAM_TRIM` (`None`: not set) in an executable (`tests` false: on unless
+/// `=0`, VGROW1) or in this crate's own tests (on only for `=1`, as before it was a default: the tests do not depend on
+/// the title's settings).
+fn umbrella_for(value: Option<&std::ffi::OsStr>, tests: bool) -> bool {
+    let text = value.map(|v| v.to_string_lossy());
+    let text = text.as_deref().map(str::trim);
+    if tests { text == Some("1") } else { text != Some("0") }
+}
+
+/// Whether the umbrella `VICTORY_VRAM_TRIM` is on: since VGROW1 it is, unless `VICTORY_VRAM_TRIM=0` (a long run at the
+/// dayroom stood at 7.2 to 7.3 GB of a budget of 7.19, DLSS answered out of VRAM for the rest of the run; the lists'
+/// scratch is the one owner that grows with the play and the pinned blocks keep the compaction from giving the slack back).
 fn umbrella() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_VRAM_TRIM").is_some_and(|v| v.to_string_lossy().trim() == "1")
-    })
+    *ON.get_or_init(|| umbrella_for(std::env::var_os("VICTORY_VRAM_TRIM").as_deref(), cfg!(test)))
 }
 
 /// Whether the lists put the places of their batches densely (`VICTORY_TRIM_PLACES`, or `VICTORY_VRAM_TRIM=1`). Read at any
@@ -271,6 +280,21 @@ mod tests {
                 "{seen:?}"
             );
         }
+    }
+
+    /// VGROW1: in the executable the umbrella is on unless `=0`; in this crate's tests it is on only for `=1`.
+    #[test]
+    fn the_umbrella_is_on_unless_zero_in_the_executable_and_only_for_one_in_the_tests() {
+        use std::ffi::OsStr;
+        let text = |t: &'static str| Some(OsStr::new(t));
+        assert!(umbrella_for(None, false), "unset: on in the executable");
+        assert!(umbrella_for(text("1"), false));
+        assert!(umbrella_for(text(" 1 "), false));
+        assert!(!umbrella_for(text("0"), false), "=0 turns it off");
+        assert!(!umbrella_for(text(" 0"), false));
+        assert!(!umbrella_for(None, true), "unset: off in the tests");
+        assert!(umbrella_for(text("1"), true));
+        assert!(!umbrella_for(text("0"), true));
     }
 
     #[test]

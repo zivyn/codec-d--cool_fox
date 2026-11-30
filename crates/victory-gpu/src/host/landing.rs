@@ -203,7 +203,7 @@ pub(super) fn late_helper() {
             }
         }
         {
-            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let mut submitted = submitlock::Hold::exclusive(&submitlock::LOCKS, &host.submitted);
             // Something newer went up meanwhile: the card is waited for
             // again, the submitting thread is not held up for it.
             if line().target != target {

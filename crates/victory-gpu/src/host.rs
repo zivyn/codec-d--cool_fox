@@ -4201,7 +4201,7 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let mut submitted = submitlock::Hold::exclusive(&submitlock::LOCKS, &host.submitted);
     host.settle(&mut submitted, why);
 }
 
@@ -4237,6 +4237,7 @@ mod prefetch;
 mod front;
 mod front2;
 mod sendq;
+mod submitlock;
 mod whole;
 mod ecl;
 mod folded;

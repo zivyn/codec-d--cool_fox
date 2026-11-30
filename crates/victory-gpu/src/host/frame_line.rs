@@ -58,6 +58,7 @@ pub(super) fn late_line(frames: f64) {
     front::frame_line(frames);
     front2::frame_line(frames);
     sendq::frame_line(frames);
+    submitlock::frame_line(frames);
     whole::frame_line(frames);
     plan::frame_line(frames);
     askaside::line(frames);

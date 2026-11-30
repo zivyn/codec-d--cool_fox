@@ -2718,7 +2718,7 @@ void look() {
         rig.step = "step 4, a level on several ranges of the heap";
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
-        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
+        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1, crate::relief::Class::Keep).expect("a tile")).collect();
         give_back(singles[0].1, &singles[0].2);
         give_back(singles[2].1, &singles[2].2);
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);

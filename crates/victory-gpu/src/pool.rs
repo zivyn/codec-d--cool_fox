@@ -1279,6 +1279,55 @@ pub(crate) unsafe fn texture(
     }
 }
 
+/// The real [`Pool`] of the PC-side pieces ([`shared`]) without a device, for the model of the cutscene set
+/// (`host::resq::tests`): the same `take` (under a lock, a block made there), `give` and rest as `shared_piece` uses.
+#[cfg(test)]
+pub(crate) mod model {
+    use super::*;
+
+    /// Milliseconds a piece given back rests.
+    pub(crate) const REST_MS: u64 = REST;
+
+    pub(crate) struct Shared {
+        pool: Mutex<Pool<u32>>,
+        blocks: AtomicU32,
+    }
+
+    /// A piece cut: where it lies, how long it is, whether that memory was used before, and the piece to give back.
+    pub(crate) struct Cut {
+        pub(crate) block: usize,
+        pub(crate) start: u64,
+        pub(crate) len: u64,
+        pub(crate) again: bool,
+        piece: Piece,
+    }
+
+    impl Shared {
+        pub(crate) fn new() -> Shared {
+            Shared { pool: Mutex::new(Pool::new(SHARED_KEPT)), blocks: AtomicU32::new(0) }
+        }
+
+        /// As `shared_piece` takes it: the pool's lock is held while a block is made (`making` runs there).
+        pub(crate) fn take(&self, size: u64, now: u64, mut making: impl FnMut()) -> Option<Cut> {
+            let len = piece_len(size);
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let (piece, _, again) = pool.take(len, PLACE, now, || {
+                making();
+                Some(self.blocks.fetch_add(1, Ordering::Relaxed))
+            })?;
+            Some(Cut { block: piece.block, start: piece.start, len: piece.len, again, piece })
+        }
+
+        pub(crate) fn give(&self, cut: &Cut, now: u64) {
+            self.pool.lock().unwrap_or_else(|e| e.into_inner()).give(cut.piece, now);
+        }
+
+        pub(crate) fn blocks(&self) -> u32 {
+            self.blocks.load(Ordering::Relaxed)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -301,6 +301,22 @@ impl Watch {
 /// The loop of the watch: a look every `tick`, until `stop` says so. The dump and the rescue are given, so that a test can stand in for them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
+    watch: Watch,
+    calls: &Calls,
+    tick: Duration,
+    stop: &std::sync::atomic::AtomicBool,
+    frame: impl Fn() -> u64,
+    troubles: impl Fn() -> u64,
+    dump: impl FnMut(&str),
+    rescue: impl FnMut(u64),
+) {
+    run_with(watch, calls, tick, stop, frame, troubles, dump, rescue, |_, _| {});
+}
+
+/// [`run`] with `each`, which is called at every look with the clock and the way to dump (TILE1: the hold on the title's watchdog while a
+/// call of `UpdateTileMappings` does not return, `crate::tilecap`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with(
     mut watch: Watch,
     calls: &Calls,
     tick: Duration,
@@ -309,6 +325,7 @@ pub(crate) fn run(
     troubles: impl Fn() -> u64,
     mut dump: impl FnMut(&str),
     mut rescue: impl FnMut(u64),
+    mut each: impl FnMut(u64, &mut dyn FnMut(&str)),
 ) {
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(tick);
@@ -319,6 +336,8 @@ pub(crate) fn run(
                 Action::Rescue(ms) => rescue(ms),
             }
         }
+        // (The clock again: a dump above may have taken seconds.)
+        each(clock_ms(), &mut dump);
     }
 }
 
@@ -332,8 +351,10 @@ pub(crate) fn start() {
             let now = clock_ms();
             let watch = Watch::new(cfg, now, crate::frame::current(), crate::streamline::pacer_troubles());
             // (A dump or a rescue that panics ends the look, not the process.)
+            // (TILE1: while a call of `UpdateTileMappings` does not return, the title's watchdog is held, up to a bound.)
+            let mut tiles = crate::tilecap::hold_on().then(|| crate::tilecap::Watcher::new(crate::tilecap::HoldRule::from_env()));
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(
+                run_with(
                     watch,
                     &PRESENT,
                     Duration::from_millis(250),
@@ -342,6 +363,11 @@ pub(crate) fn start() {
                     crate::streamline::pacer_troubles,
                     dump,
                     crate::streamline::rescue_present,
+                    |now, dump| {
+                        if let Some(tiles) = tiles.as_mut() {
+                            tiles.look(now, dump);
+                        }
+                    },
                 )
             }));
             if ended.is_err() {
@@ -395,6 +421,8 @@ fn dump_of(why: &str, keep: impl Fn(u32) -> bool) {
         *last = Some(Instant::now());
     }
     let number = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    // TILE1: the call of `UpdateTileMappings` in progress, the card and what waits (atomics and try-locks: before any thread is suspended).
+    tracing::warn!("STUCK {number} ({why}): {}", crate::tilecap::report());
     dump_numbered(number, why, keep);
 }
 
@@ -979,6 +1007,38 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("Present has not returned"), "{said:?}");
         assert_eq!(rescued.load(Ordering::SeqCst), 1);
+    }
+
+    /// TILE1: the hook of the loop is called at every look, with a clock that is read again after the dumps, and the way to dump.
+    #[test]
+    fn the_hook_of_the_loop_is_called_at_every_look_with_the_clock_and_the_way_to_dump() {
+        let calls: &'static Calls = Box::leak(Box::new(Calls::new()));
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let dumped = Mutex::new(Vec::<String>::new());
+        let looks = AtomicU32::new(0);
+        let last = AtomicU64::new(0);
+        run_with(
+            Watch::new(config(), clock_ms(), 1, 0),
+            calls,
+            Duration::from_millis(5),
+            stop,
+            || 1,
+            || 0,
+            |why| dumped.lock().unwrap().push(why.to_string()),
+            |_| {},
+            |now, dump| {
+                assert!(now >= last.swap(now, Ordering::SeqCst), "the clock went back");
+                let n = looks.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 2 {
+                    dump("from the hook");
+                }
+                if n == 4 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert_eq!(looks.load(Ordering::SeqCst), 4);
+        assert_eq!(dumped.lock().unwrap().as_slice(), ["from the hook"]);
     }
 
     /// A thread that waits is found by its name and its stack names the function it waits in; the calling thread is not listed,

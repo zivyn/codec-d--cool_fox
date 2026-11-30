@@ -2176,6 +2176,10 @@ pub(crate) fn retry_allowed(now: u64, cap: u64, steps: bool) -> bool {
 /// now; what it changes is which textures are uploaded again, so a phase may leave textures to the next that it
 /// would have had in the other way: for the frame time, not for the picture of the run.)
 pub(crate) fn may_retry(cap: u64) -> bool {
+    // A texture left waiting by the cap on tile mappings (`crate::tilecap`) is asked again when the cap lets go.
+    if cap & crate::tilecap::RETRY_BIT != 0 {
+        return crate::tilecap::retry_ok(cap);
+    }
     let steps = crate::ab::live_value!("VICTORY_LEVELS_RETRY", bool, crate::ab::unless_zero);
     retry_allowed(level_cap_lately(), cap, steps)
 }
@@ -3824,14 +3828,17 @@ impl OnDemand {
         } else {
             (cap, 0)
         };
+        // (TILE1: levels the cap of `crate::tilecap` left for later wait for it to let go: `for_retry`.)
+        crate::tilecap::take_deferred();
         let (changed, waiting) = tiled.uploaded_levels_prio(&self.0.texture, held, untouched, cap, extra, room);
+        let deferred = crate::tilecap::take_deferred() != 0;
         if changed {
             crate::descriptor::host::levels_changed(memory);
         }
         if waiting {
             crate::tiles::STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        waiting.then_some(cap.max(extra))
+        waiting.then(|| crate::tilecap::waiting_cap(cap.max(extra), deferred))
     }
 
     /// The texture has had an upload: [`crate::tiles::pass`] looks at it

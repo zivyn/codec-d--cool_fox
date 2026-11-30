@@ -211,6 +211,8 @@ mod threadcpu;
 #[cfg(windows)]
 mod stuck;
 #[cfg(windows)]
+mod tilecap;
+#[cfg(windows)]
 mod sched;
 #[cfg(windows)]
 mod place;

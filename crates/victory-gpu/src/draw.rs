@@ -313,6 +313,28 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// Whether the pass ahead of a decoration bake sends the first uploads of the textures it makes to the threads that
+/// upload ahead of the lists, and waits for them once at its end (`VICTORY_BAKE_ASYNC=1`, off; live in the A/B).
+///
+/// The pass ran every upload on the list thread that records the bake draw: the read of title memory, the detile into
+/// staging and the copy, one texture after the other (0.3-0.9 ms a megabyte), for as long as `VICTORY_BAKE_TEXTURES_MS`
+/// lets it (1,500 ms: the 1.2-1.8 s frames of the opening cutscene, CUT-CHK frames 2563, 2655, 2679 and 2683, which
+/// finished some 3,000 of 11,000 due textures each), with the other lists that record a bake draw standing at the
+/// same lock. With the switch the list thread makes the host texture and its staging, two threads of ours read,
+/// detile and copy on the copy queue while it goes on to the next one, and the bake waits for the uploads it asked
+/// for and for no others. The bake sees what it saw: a slot is published only after its copy has run, and what the
+/// copy queue cannot take (tabled, not fresh, past its line of bytes) goes into the bake's list as before.
+fn bake_async() -> bool {
+    crate::ab::live_flag!("VICTORY_BAKE_ASYNC") && crate::texture::ahead::on()
+}
+
+/// Whether a slot's first upload goes to the copy queue's threads: the lists' pass does it for a slot shown after its
+/// upload (`late`), the pass ahead of a bake with `VICTORY_BAKE_ASYNC` (`bake_ahead`); never a texture draws read
+/// through a table (`tabled`), nor one that was not made a moment ago (`fresh`).
+fn takes_ahead(late: bool, bake_ahead: bool, tabled: bool, fresh: bool) -> bool {
+    (late || bake_ahead) && !tabled && fresh
+}
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -350,6 +372,67 @@ static BAKE_UPLOAD: std::sync::Mutex<Option<BakeList>> = std::sync::Mutex::new(N
 struct BakeSync {
     publish: Vec<(u32, u64, u64)>,
     keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    /// `VICTORY_BAKE_ASYNC`: the slots whose first upload went to the copy queue's threads
+    /// ([`crate::texture::ahead`]) instead of this list: the upload, the slot, its title record and the key of it.
+    /// Published once the upload has run; the pass waits for them at its end, not slot by slot.
+    ahead: Vec<(std::sync::Arc<crate::texture::ahead::Job>, u32, u64, u64)>,
+}
+
+/// How long a bake waits for the uploads it sent to the copy queue's threads (`VICTORY_BAKE_ASYNC`). A slot whose
+/// upload has not run by then stays on its stand-in, which is what the wait for every upload ahead
+/// ([`crate::texture::ahead::drain`], two seconds) does too; a bake that finds them later says so.
+const BAKE_AHEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Where the time of one bake's pass went, in microseconds, and what it did: the line of a slow one.
+#[derive(Default)]
+struct Parts {
+    /// Waiting for `BAKE_UPLOAD` (another bake's pass).
+    locked: u64,
+    /// `State::flush_for_bake`: the flights and uploads ahead that the bake's inputs wait for.
+    flush: u64,
+    /// `State::heap_textures` on the bake's list.
+    pass: u64,
+    /// The synchronous submission of the bake's list (flights settled, the card's copy), or the settle that stands in for it.
+    execute: u64,
+    /// The wait for the uploads that went to the copy queue's threads (`VICTORY_BAKE_ASYNC`).
+    ahead_wait: u64,
+    /// How many slots went there, and how many of them had not run when the wait ended.
+    ahead: u64,
+    not_there: u64,
+    /// `HEAP_TEXTURES` (textures uploaded in all) at the pass's start.
+    uploaded_before: u64,
+}
+
+impl Parts {
+    /// A line of the first sixty-four bakes that took 150 ms or more of the list thread, then each sixteenth: the
+    /// bake's frame, its total, its parts (they add up to less than the total by the publication), the textures its pass
+    /// took (uploaded in all, as `HEAP_TEXTURES` counts, since its start) and how many of them went to the copy queue.
+    fn report(&self, frame: u64, total: std::time::Duration, uploaded_now: u64) {
+        static SLOW: AtomicU64 = AtomicU64::new(0);
+        if total.as_millis() < 150 {
+            return;
+        }
+        let n = SLOW.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 64 && !n.is_multiple_of(16) {
+            return;
+        }
+        let ms = |us: u64| us as f64 / 1e3;
+        tracing::info!(
+            frame,
+            slow_bakes = n,
+            total_ms = total.as_secs_f64() * 1e3,
+            waited_for_the_lock_ms = ms(self.locked),
+            flush_ms = ms(self.flush),
+            pass_ms = ms(self.pass),
+            submit_and_wait_ms = ms(self.execute),
+            wait_for_the_copy_queue_ms = ms(self.ahead_wait),
+            textures = uploaded_now.saturating_sub(self.uploaded_before),
+            on_the_copy_queue = self.ahead,
+            not_there_after_the_wait = self.not_there,
+            "a slow decoration bake: where its time went (VICTORY_BAKE_ASYNC={})",
+            u8::from(bake_async())
+        );
+    }
 }
 
 /// The pixel shaders of the title's decoration bake (the title:
@@ -3324,6 +3407,7 @@ impl State {
         if is_bake {
             let began = std::time::Instant::now();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+            let locked = began.elapsed();
             let gpu = crate::host::host();
             if bake_slot.is_none()
                 && let Some(gpu) = gpu
@@ -3335,9 +3419,16 @@ impl State {
             }
             let exact = bake_exact();
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
-                let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+                let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new(), ahead: Vec::new() };
+                let mut parts = Parts {
+                    locked: locked.as_micros() as u64,
+                    uploaded_before: HEAP_TEXTURES.load(Ordering::Relaxed),
+                    ..Parts::default()
+                };
+                let flushing = std::time::Instant::now();
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
+                parts.flush = flushing.elapsed().as_micros() as u64;
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
                 let run_pass = left > 0
                     && (first
@@ -3362,10 +3453,13 @@ impl State {
                     }
                     BAKE_SERVED.store(0, Ordering::Relaxed);
                     PASS_BUDGET.set(Some((left, 2 << 30, true)));
+                    let passing = std::time::Instant::now();
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
+                    parts.pass = passing.elapsed().as_micros() as u64;
                     PASS_BUDGET.set(None);
                 }
                 crate::texture::BAKING.set(false);
+                let executing = std::time::Instant::now();
                 if bake_list.has_recorded_work() {
                     bake_list.close();
                     gpu.execute_sync_internal(bake_list);
@@ -3373,8 +3467,33 @@ impl State {
                 } else if !sync.publish.is_empty() {
                     crate::host::settle_for_fence();
                 }
+                parts.execute = executing.elapsed().as_micros() as u64;
                 for (index, handle, key) in sync.publish {
                     let _ = host.publish_uploaded_slot(index, handle, key);
+                }
+                // The uploads that went to the copy queue's threads ran beside the list's own work and its
+                // submission: the slots of those that have run are published now.
+                if !sync.ahead.is_empty() {
+                    let waiting = std::time::Instant::now();
+                    let jobs: Vec<_> = sync.ahead.iter().map(|(job, ..)| job.clone()).collect();
+                    let all = crate::texture::ahead::wait_for(&jobs, BAKE_AHEAD_WAIT);
+                    parts.ahead = sync.ahead.len() as u64;
+                    for (job, index, handle, key) in sync.ahead {
+                        if job.has_run() {
+                            let _ = host.publish_uploaded_slot(index, handle, key);
+                        } else {
+                            parts.not_there += 1;
+                        }
+                    }
+                    parts.ahead_wait = waiting.elapsed().as_micros() as u64;
+                    if !all {
+                        tracing::warn!(
+                            frame,
+                            not_there = parts.not_there,
+                            waited_ms = parts.ahead_wait / 1000,
+                            "a decoration bake gave up waiting for uploads on the copy queue (VICTORY_BAKE_ASYNC=1): their slots stay on their stand-ins"
+                        );
+                    }
                 }
                 host.texture_views_remade();
                 host.texture_slots_flip();
@@ -3383,6 +3502,7 @@ impl State {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+                parts.report(frame, began.elapsed(), HEAP_TEXTURES.load(Ordering::Relaxed));
                 return;
             }
             // Fallback when no host GPU list can be created (e.g. headless tests).
@@ -3703,6 +3823,10 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        // Read once for the pass: a bake that sent some of its uploads to the copy queue waits for them, and a switch
+        // that changed half way must not leave a slot unpublished.
+        let bake_ahead = sync.is_some() && bake_async();
+        let _in_a_bakes_pass = bake_ahead.then(crate::texture::ahead::bake_pass);
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
@@ -4035,7 +4159,8 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            // (A bake's pass, `VICTORY_BAKE_ASYNC`, does the same and waits for the uploads at its end.)
+            let ahead = if takes_ahead(late, bake_ahead, tabled, texture.is_some_and(crate::pool::fresh)) {
                 crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
             } else {
                 None
@@ -4043,7 +4168,8 @@ impl State {
             if let Some(ahead) = &ahead {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
-                if let Some(handle) = heap.handle(index) {
+                // (The bake's slots are published by the bake, after its wait: not by a flip of the lists' kind.)
+                if !sync_bake && let Some(handle) = heap.handle(index) {
                     host.texture_slot_show_ahead(job, index, handle);
                 }
                 if let Taken::New(job) = ahead {
@@ -4082,7 +4208,13 @@ impl State {
                 if let Some(copy) = crate::resource::host_copy(resource) {
                     sync.keep.push(copy);
                 }
-                sync.publish.push((index, handle, key));
+                match &ahead {
+                    // On the copy queue: published when its copy has run (the bake waits for those at its end).
+                    Some(crate::texture::ahead::Taken::New(job) | crate::texture::ahead::Taken::Known(job)) => {
+                        sync.ahead.push((job.clone(), index, handle, key));
+                    }
+                    None => sync.publish.push((index, handle, key)),
+                }
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
@@ -6956,6 +7088,37 @@ mod frontend_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Which first uploads go to the copy queue's threads: the lists' pass does it for the slots it shows after
+    /// their upload, a bake's pass only with `VICTORY_BAKE_ASYNC`, and neither for a texture draws read through a
+    /// table or one that was not made a moment ago (the bake then uploads it in its own list, as before).
+    #[test]
+    fn a_bakes_pass_sends_uploads_ahead_only_with_its_switch() {
+        // (late, bake_ahead, tabled, fresh)
+        assert!(!super::takes_ahead(false, false, false, true), "a bake's pass without the switch: its own list");
+        assert!(super::takes_ahead(false, true, false, true), "a bake's pass with it");
+        assert!(super::takes_ahead(true, false, false, true), "the lists' pass, as before");
+        assert!(!super::takes_ahead(false, true, true, true), "tabled");
+        assert!(!super::takes_ahead(false, true, false, false), "not fresh");
+        assert!(!super::takes_ahead(true, false, true, true) && !super::takes_ahead(true, false, false, false));
+    }
+
+    /// The bake's published slots: what its own list uploaded (published after the list has run) and what went to the
+    /// copy queue (published after its wait, those that have run) are two lists, and a texture goes into one only.
+    /// A model of the pass's choice for a run of slots.
+    #[test]
+    fn a_slot_of_a_bake_is_published_by_one_of_two_ways() {
+        let kinds = [(false, true), (true, true), (false, false), (true, false)];
+        let (mut own, mut ahead) = (Vec::new(), Vec::new());
+        for (slot, (tabled, fresh)) in kinds.into_iter().enumerate() {
+            if super::takes_ahead(false, true, tabled, fresh) {
+                ahead.push(slot);
+            } else {
+                own.push(slot);
+            }
+        }
+        assert_eq!((own, ahead), (vec![1, 2, 3], vec![0]));
+    }
+
     /// `VICTORY_UNWATCHED_FRAMES` while the title runs: a copy is refreshed at once after a change of the value, whichever way.
     #[test]
     fn the_refresh_of_unwatched_copies_follows_the_value_at_each_frame() {

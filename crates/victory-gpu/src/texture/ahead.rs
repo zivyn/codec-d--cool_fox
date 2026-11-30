@@ -33,6 +33,43 @@ pub(crate) const LISTED: u8 = 3;
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
 const MOST: u64 = 96 << 20;
+/// The same for the pass ahead of a decoration bake that sends its uploads
+/// here (`VICTORY_BAKE_ASYNC`): it needs 100 MB and more of textures at
+/// once and waits for them, so the lists' line is too short for it.
+const BAKE_MOST: u64 = 384 << 20;
+
+thread_local! {
+    /// Whether this thread is in the pass ahead of a decoration bake that
+    /// sends its uploads here ([`bake_pass`]).
+    static BAKE_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the pass of this thread ahead of a decoration bake as one whose
+/// uploads come here (the line of bytes on their way is longer, [`most_for`]);
+/// undone when the guard is dropped.
+pub(crate) fn bake_pass() -> BakePass {
+    BAKE_PASS.set(true);
+    BakePass
+}
+
+/// What [`bake_pass`] gives back.
+pub(crate) struct BakePass;
+
+impl Drop for BakePass {
+    fn drop(&mut self) {
+        BAKE_PASS.set(false);
+    }
+}
+
+/// The bytes of title memory on their way at most: [`MOST`], a third of it
+/// on a PC with little memory, and [`BAKE_MOST`] for a bake's pass.
+fn most_for(limited_ram: bool, bake: bool) -> u64 {
+    match (limited_ram, bake) {
+        (true, _) => 32 << 20,
+        (false, true) => BAKE_MOST,
+        (false, false) => MOST,
+    }
+}
 /// Bytes and textures of one submission at most.
 const BATCH: (u64, usize) = (16 << 20, 64);
 
@@ -56,6 +93,11 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    /// Whether the copy has run (its texture is [`there`]).
+    pub(crate) fn has_run(&self) -> bool {
+        self.copy.ahead.load(Relaxed) == DONE
+    }
+
     /// Calls `f` when the copy has run: now if it has.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
@@ -104,7 +146,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    let most = most_for(crate::residency::limited_host_ram(), BAKE_PASS.get());
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
@@ -166,6 +208,28 @@ pub(crate) fn drain() -> usize {
             .0;
     }
     waiting
+}
+
+/// Waits until the copies of `jobs` have run and their callbacks have been
+/// called, for `limit` at most; whether they have. The pass ahead of a bake
+/// waits for its own uploads and no others (`drain` waits for all that are on
+/// their way, and gives up after two seconds whatever the state of them).
+pub(crate) fn wait_for(jobs: &[Arc<Job>], limit: std::time::Duration) -> bool {
+    if jobs.is_empty() {
+        return true;
+    }
+    let mine: std::collections::HashSet<u64> = jobs.iter().map(|job| job.copy.serial).collect();
+    let started = std::time::Instant::now();
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if !way.iter().any(|(serial, _)| mine.contains(serial)) {
+            return true;
+        }
+        let Some(left) = limit.checked_sub(started.elapsed()) else {
+            return false;
+        };
+        way = LANDED.wait_timeout(way, left.min(std::time::Duration::from_millis(50))).unwrap_or_else(|e| e.into_inner()).0;
+    }
 }
 
 /// A list is about to record an upload into `copy`: one on its way here runs
@@ -570,5 +634,57 @@ mod tests {
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
         assert_eq!(drain(), 0);
+    }
+    /// A texture the title fills, made now (`None`: the pool made it too long ago for a first upload to go ahead).
+    fn fresh_placed(seed: u8) -> Option<This> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays for the test.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(at, seed, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc)?;
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture)?;
+        crate::pool::fresh(&copy.texture).then_some(texture)
+    }
+
+    /// The pass ahead of a decoration bake (`VICTORY_BAKE_ASYNC`) has a longer line of bytes on their way than the
+    /// lists' passes, only while it is in its pass, and a PC with little memory keeps its short one.
+    #[test]
+    fn a_bakes_pass_has_a_longer_line_of_bytes_on_their_way() {
+        assert_eq!(most_for(false, false), MOST);
+        assert!(most_for(false, true) > MOST);
+        assert_eq!(most_for(true, true), most_for(true, false));
+        assert!(!BAKE_PASS.get());
+        {
+            let _pass = bake_pass();
+            assert!(BAKE_PASS.get());
+        }
+        assert!(!BAKE_PASS.get());
+    }
+
+    /// The bake's wait: it ends when ITS uploads have run (the slots are then published), not before, and an upload
+    /// of another pass that is still on its way does not hold it.
+    #[test]
+    fn a_bake_waits_for_its_own_uploads_and_no_others() {
+        let Some(_host) = crate::host::host() else { return };
+        let (Some(mine), Some(other)) = (fresh_placed(0x11), fresh_placed(0x22)) else { return };
+        let Some(Taken::New(job)) = claim(mine, 0, u64::MAX) else { panic!("not taken") };
+        let Some(Taken::New(not_mine)) = claim(other, 0, u64::MAX) else { panic!("not taken") };
+        let wait = std::time::Duration::from_secs(20);
+        assert!(wait_for(&[], wait), "nothing to wait for");
+        // Not sent yet: the wait runs out, and says so.
+        assert!(!wait_for(&[job.clone()], std::time::Duration::from_millis(120)));
+        assert!(!job.has_run());
+        send(&job);
+        assert!(wait_for(&[job.clone()], wait), "its upload has run");
+        assert!(job.has_run() && there(mine));
+        // The other one is still on its way, and does not matter.
+        assert!(!not_mine.has_run() && !there(other));
+        assert!(wait_for(&[job.clone()], wait));
+        send(&not_mine);
+        assert!(wait_for(&[not_mine.clone(), job], wait) && not_mine.has_run());
     }
 }

@@ -1498,6 +1498,12 @@ pub(crate) fn set_hot_want(bytes: u64) {
     STATS[17].store(bytes, Ordering::Relaxed);
 }
 
+/// What [`set_hot_want`] last said: the bytes of tiles hot (on-screen) textures lack (`VICTORY_PLACE_AUTO` gives room back
+/// for them before the reclaim takes it from other textures).
+pub(crate) fn hot_want() -> u64 {
+    STATS[17].load(Ordering::Relaxed)
+}
+
 /// Once for each texture pass (`draw.rs` `heap_textures`), with the card's
 /// room (`resource::headroom_lately`): gives back what the policy of
 /// [`crate::priority`] says. Bounded: the tiles of the levels begun earlier

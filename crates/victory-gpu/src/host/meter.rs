@@ -269,6 +269,7 @@ impl Lines {
         spans::line(frames);
         bus::line(frames);
         crate::heat::line(frames);
+        crate::shadow::place_line();
         crate::echo::line(frames);
         crate::shadow::back_line(frames);
         crate::pagedrive::line(frames);

@@ -464,6 +464,8 @@ fn card_limits() -> (u64, u64) {
         if card_all() {
             min_bytes = 0;
         }
+        // (`VICTORY_PLACE_AUTO`: the budget the layer counts, for the room it keeps for windows before any is made.)
+        crate::placeauto::note_budget(vram_budget.unwrap_or(0));
         tracing::info!(
             vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
@@ -557,10 +559,39 @@ pub(crate) fn card_room_kept() -> u64 {
     );
     // (The big ones' too, until one comes: the small ones used up all of the
     // rest before it did.)
-    if big_first() {
+    let kept = if big_first() {
         kept + big_reserve(CARD_BIG[0].load(Ordering::Relaxed), CARD_BIG[1].load(Ordering::Relaxed))
     } else {
         kept
+    };
+    // (`VICTORY_PLACE_AUTO`: what is left of the windows' pool is kept as well, so that the textures do not fill it first.)
+    kept + window_reserve()
+}
+
+/// The bytes of the windows' pool of `VICTORY_PLACE_AUTO` that no copy holds yet (0 with the switch off).
+fn window_reserve() -> u64 {
+    if !crate::placeauto::on() {
+        return 0;
+    }
+    crate::placeauto::reserve(
+        crate::placeauto::budget(),
+        crate::room::distressed(),
+        WINDOW_CARD_BYTES
+            .load(Ordering::Relaxed)
+            .saturating_add(crate::heat::promoted_bytes()),
+        crate::placeauto::config(),
+    )
+}
+
+/// The line of `VICTORY_PLACE_AUTO` for the frame line (nothing with the switch off).
+pub(crate) fn place_line() {
+    if let Some(text) = crate::placeauto::line(
+        small::held(),
+        small::limits().most,
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+        crate::heat::promoted_bytes(),
+    ) {
+        tracing::info!("{text}");
     }
 }
 
@@ -906,6 +937,10 @@ fn window_line() -> u64 {
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     let most = window_card_most();
+    // (`VICTORY_PLACE_AUTO` sizes the pool by the room the card gives, unless `VICTORY_CARD_WINDOWS_MB` says a number.)
+    if most == 0 && crate::placeauto::on() {
+        return window_room_auto(size);
+    }
     if most == 0 || !cards() {
         return None;
     }
@@ -920,6 +955,49 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     }
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let buffer = host.uav_buffer(size);
+    if buffer.is_none() {
+        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    buffer
+}
+
+/// [`window_room_for`] with `VICTORY_PLACE_AUTO`: a window goes to the card while the pool (a share of the budget the layer
+/// counts) has room for it, the card stays under the line of `crate::placeauto` and the governor has not lowered the budget.
+fn window_room_auto(size: u64) -> Option<ID3D12Resource> {
+    if !cards() {
+        return None;
+    }
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    let memory = host.video_memory();
+    let [budget, used, ..] = memory?;
+    crate::placeauto::note_budget(budget);
+    let config = crate::placeauto::config();
+    let distressed = crate::room::distressed();
+    let held = WINDOW_CARD_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(crate::heat::promoted_bytes());
+    if !crate::placeauto::window_admits(budget, used, size, held, distressed, config)
+        || crate::room::denies(memory, size, crate::room::Kind::CardCopy)
+    {
+        crate::placeauto::refused(size);
+        return None;
+    }
+    // (Counted before it is made, so that windows made at once do not pass the pool together.)
+    let most = crate::placeauto::budgets(budget, distressed, config).windows;
+    let before = WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+    if before
+        .saturating_add(crate::heat::promoted_bytes())
+        .saturating_add(size)
+        > most
+    {
+        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        crate::placeauto::refused(size);
         return None;
     }
     let buffer = host.uav_buffer(size);

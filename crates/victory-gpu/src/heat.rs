@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 /// Whether copies are moved by heat (`VICTORY_HEAT=1`). May change while the title runs (`VICTORY_AB`): off, the next
 /// pass puts back what was promoted and moves nothing.
 pub(crate) fn on() -> bool {
-    crate::ab::live_flag!("VICTORY_HEAT")
+    crate::ab::live_flag!("VICTORY_HEAT") || crate::placeauto::heat_on()
 }
 
 const MIB: f64 = 1_048_576.0;
@@ -61,6 +61,9 @@ pub(crate) struct Params {
     /// What a bind of a range costs besides its bytes, microseconds (`VICTORY_HEAT_BIND_US`, 1): the latency of the
     /// first loads of a pass.
     pub bind_us: f64,
+    /// Whether the copies on the card that went there first come, first served may be given back when the card is over its
+    /// line or short of room for the textures, coldest first, as the promoted ones are (`VICTORY_PLACE_AUTO`; off here).
+    pub give_first_come: bool,
 }
 
 impl Params {
@@ -90,6 +93,7 @@ impl Params {
             cold_s: num("VICTORY_HEAT_COLD_S", 10),
             swap: get("VICTORY_HEAT_SWAP").is_none_or(|v| v != "0"),
             bind_us: float("VICTORY_HEAT_BIND_US", 1.0),
+            give_first_come: false,
         }
     }
 
@@ -288,11 +292,12 @@ pub(crate) fn plan(cands: &[Cand], room: i64, over: u64, p: &Params) -> Plan {
     let mut plan = Plan::default();
     let mut demoted: Vec<u64> = Vec::new();
     let order = |a: &&Cand, b: &&Cand| a.score().total_cmp(&b.score()).then(a.id.cmp(&b.id));
-    // Over the line: what this switch put on the card goes first.
+    // Over the line: what this switch put on the card goes first (and, with `give_first_come`, the first-come copies that can
+    // move too: all of them, the coldest first).
     if over > 0 {
         let mut ours: Vec<&Cand> = cands
             .iter()
-            .filter(|c| c.on_card && c.promoted && c.movable)
+            .filter(|c| c.on_card && (c.promoted || p.give_first_come) && c.movable)
             .collect();
         ours.sort_by(order);
         let mut freed = 0u64;

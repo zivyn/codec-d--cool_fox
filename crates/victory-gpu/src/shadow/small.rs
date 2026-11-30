@@ -67,10 +67,21 @@ pub(super) fn limits_from(mb: Option<&str>, kb: Option<&str>) -> Limits {
 pub(super) fn limits() -> Limits {
     static LIMITS: std::sync::OnceLock<Limits> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
-        limits_from(
+        let l = limits_from(
             std::env::var("VICTORY_CARD_SMALL_MB").ok().as_deref(),
             std::env::var("VICTORY_CARD_SMALL_KB").ok().as_deref(),
-        )
+        );
+        // `VICTORY_PLACE_AUTO`: with no number of its own the budget is a share of the budget the layer counts (the
+        // governor's back-off and DLSS's margin are in it), the hottest class funded first (`crate::placeauto`).
+        if l.most == 0 && crate::placeauto::on() {
+            let budget = crate::host::host()
+                .and_then(|h| h.video_memory())
+                .map_or(0, |m| m[0]);
+            let most =
+                crate::placeauto::budgets(budget, false, crate::placeauto::config()).small;
+            return Limits { most, ..l };
+        }
+        l
     })
 }
 

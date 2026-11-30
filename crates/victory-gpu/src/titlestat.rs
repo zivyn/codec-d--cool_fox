@@ -1,4 +1,4 @@
-//! Where the title's own frame goes: `VICTORY_TITLE_STATS=1` (or `=<path>`, which also writes `<path>.frames.csv` and
+//! Where the title's own frame goes: `VICTORY_TITLE_STATS=1` (or `=<path>`, which also writes `<path>.own.csv` (not `.frames.csv`: `VICTORY_CRIT` writes that, and two writers of one name left the short new rows over the head of the old file, TITLE6) and
 //! `<path>.threads.csv`).
 //!
 //! TITLE1. The title's frame is ~93 ms on the machine and the console runs the same code in under 33 ms; the profiles say
@@ -471,7 +471,7 @@ pub(crate) fn present() -> PresentSpan {
         prev_exit: None,
         window: Window::default(),
         csv: csv_open(
-            "frames",
+            "own",
             "frame,period_ms,gate_ms,own_ms,run_ms,other_ms,w_objects_ms,w_addresses_ms,w_conditions_ms,w_sleeps_ms,w_yields_ms,polls",
         ),
         count: 0,

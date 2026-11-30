@@ -8,6 +8,8 @@ use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+mod ahead;
+#[cfg(windows)]
 mod behind;
 #[cfg(windows)]
 pub(crate) mod timelines;

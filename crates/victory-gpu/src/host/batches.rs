@@ -949,6 +949,8 @@ impl Batch {
     /// among what is refreshed ahead, so that the steps that name it do not refresh it again, and is not refreshed (nor
     /// looked at) here.
     pub(super) fn refresh_front_skipping(&mut self, runs: &[&HostList], parts: &[usize], skip: Option<&front2::Certified>) {
+        // (The lane that decides by copy number needs the pass over the steps: without it, it acts as stage 2.)
+        crate::dirtylane::no_pass();
         // (With `VICTORY_LEAN_STEPS` the thread's kept table and list, emptied: the copies' holds are let go at the
         // end, with the list of what the steps touch, whichever way they go out of this function.)
         thread_local! {
@@ -1056,18 +1058,32 @@ impl Batch {
     pub(super) fn refresh_front_pass(&mut self, pass: &mut onepass::Pass, parts: &[usize]) {
         let mut due = Vec::new();
         let wide = wide_textures();
-        pass.front_spans(parts, refresh_narrow_gap(), |staging| {
-            if wide && self.texture_due(staging) {
-                due.push(staging.clone());
-            }
-        });
+        // The lane driven by the pages written (`VICTORY_DIRTY_LANE=2`, `=3`): made first, the notes of the asking are in the ledgers
+        // and the table of the asking runs is read before anything is decided. With `=3` the copies whose records say they hold
+        // nothing new are decided by number while the spans are made, and have no span at all (`Pass::skipped`).
+        self.front_written = std::mem::take(&mut pass.written);
+        let mut act = crate::dirtylane::Act::begin(&self.front_written);
+        if let Some(act) = act.as_mut() {
+            act.check_refs(refresh_check());
+        }
+        {
+            let lane = act.as_mut().filter(|act| act.stage3()).map(|act| act as &mut dyn crate::dirtylane::Lane3);
+            pass.front_spans(
+                parts,
+                refresh_narrow_gap(),
+                |staging| {
+                    if wide && self.texture_due(staging) {
+                        due.push(staging.clone());
+                    }
+                },
+                lane,
+            );
+        }
         // Those a copy noted as holding nothing new are left out before the copies are held (a hold and a let go of each of
         // the 9,000 spans a frame, on the submitting thread): the same ones `front_go` would leave out, in the same order.
         const FEW: usize = 256;
-        // The lane driven by the pages written (`VICTORY_DIRTY_LANE=2`): the spans a copy's dense record says hold nothing new
+        // With `=2` (and `=3`, for the spans of the copies it kept): the spans a copy's dense record says hold nothing new
         // are left out here too, before the copies are held (they stay among what is ahead, below, as the prune's do).
-        self.front_written = std::mem::take(&mut pass.written);
-        let mut act = crate::dirtylane::Act::begin(&self.front_written);
         let acted: Vec<(u32, usize, usize)>;
         let live: &[(u32, usize, usize)] = match act.as_mut() {
             Some(act) => {
@@ -1102,7 +1118,16 @@ impl Batch {
         for &(number, from, to) in &pass.spans {
             self.ahead_idx.put(number as usize, from, to, &mut self.unsorted);
         }
+        // (The copies the lane left out whole: what is ahead for each is the one range of all its refreshes.)
+        for &(number, from, to) in &pass.skipped {
+            self.ahead_idx.put(number as usize, from, to, &mut self.unsorted);
+        }
         self.front_go(spans, due, None, pruned);
+        // `VICTORY_REFRESH_CHECK` with the lane deciding by copy number: each refresh of the copies left out is looked at by the
+        // journal, before the asking stands no more.
+        if !pass.skipped_refs.is_empty() {
+            crate::dirtylane::check_left_out(&pass.copies, &pass.skipped_refs);
+        }
     }
 
     /// The refreshes in front of the steps: `spans` (the copies' ranges) and the textures `due` brought up to date, on

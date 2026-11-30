@@ -13,9 +13,17 @@
 //! memory byte for byte at every submission whose asking the title does not write through (the model's exact rounds); and the
 //! rules of stage 2: a span a title copy of the submission writes is never left out, the audited flush leaves nothing out, and
 //! a take where the record said clean puts the lane back to the shadow.
+//!
+//! LANE10 stage 3 (`VICTORY_DIRTY_LANE=3`, forced on the test's thread, with the pass over the steps): the same model with the front flush
+//! made from the pass, where a copy whose record says clean and every refresh of which is held, covered and not written is left out
+//! WHOLE before any span is made; and the rules of stage 3: a copy a title copy of the submission writes in, or a list gives to
+//! shaders, or that the record does not hold in every refresh, is kept whole; the audited flush leaves nothing out and a take of
+//! pages the ledger lost, from a copy it would have left out, puts the lane back to the shadow.
 
+use super::super::Step;
+use super::super::onepass::Pass;
 use super::alias::many_views;
-use super::{Batch, Carded, ONE, PAGE, Random, memory, title};
+use super::{Batch, Carded, ONE, PAGE, Random, front_by_pass, memory, title};
 use crate::dirtylane::{self, Act, Why};
 use crate::shadow::Shadow;
 use std::sync::Arc;
@@ -44,6 +52,13 @@ impl Driven {
         dirtylane::force_acting(Some(every));
         Driven::on()
     }
+
+    /// The same, and the lane decides by copy number (`VICTORY_DIRTY_LANE=3`, through the pass over the steps).
+    fn acting3(every: u64) -> Driven {
+        dirtylane::force_acting(Some(every));
+        dirtylane::force_stage3();
+        Driven::on()
+    }
 }
 
 impl Drop for Driven {
@@ -62,19 +77,29 @@ fn bytes(at: usize, len: usize) -> &'static [u8] {
 
 #[test]
 fn the_index_skips_only_what_a_copy_holds_through_aliases_and_writers() {
-    model(false);
+    model(false, false);
 }
 
 /// The same model with the lane acting: what the index says clean is left out of the flush, and after each submission of the
 /// exact rounds every copy still holds title memory in all of the spans.
 #[test]
 fn the_acting_lane_leaves_out_only_what_a_copy_holds_through_aliases_and_writers() {
-    model(true);
+    model(true, false);
 }
 
-fn model(acting: bool) {
+/// The same with the lane deciding by copy number: the front flush of each submission is made from the pass over its steps, and
+/// a copy all of whose refreshes the record holds is left out whole.
+#[test]
+fn the_lane_deciding_by_copy_number_leaves_out_only_what_a_copy_holds_through_aliases_and_writers()
+{
+    model(true, true);
+}
+
+fn model(acting: bool, stage3: bool) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let _driven = if acting {
+    let _driven = if acting && stage3 {
+        Driven::acting3(0)
+    } else if acting {
         Driven::acting(0)
     } else {
         Driven::on()
@@ -157,11 +182,21 @@ fn model(acting: bool) {
                 }
             }
         }
-        let list = spans
-            .iter()
-            .map(|&(c, from, to)| (copies[c].shadow.clone(), from, to))
-            .collect();
-        Batch::default().front_go(list, Vec::new(), None, false);
+        if stage3 {
+            // (Each span is a refresh of the copy in a list of the pass; the steps after find what is ahead by number, which this
+            // model does not play: what it checks is what the front flush leaves in the copies.)
+            let refs: Vec<_> = spans
+                .iter()
+                .map(|&(c, from, to)| (copies[c].shadow.clone(), from, to - from))
+                .collect();
+            front_by_pass(&mut Batch::default(), &refs, None);
+        } else {
+            let list = spans
+                .iter()
+                .map(|&(c, from, to)| (copies[c].shadow.clone(), from, to))
+                .collect();
+            Batch::default().front_go(list, Vec::new(), None, false);
+        }
         crate::watch::ask_once_end();
         if exact {
             for &(c, from, to) in &spans {
@@ -502,4 +537,157 @@ fn a_flight_declared_to_a_copy_is_in_its_record_until_it_is_copied_back() {
     );
     let id = c.shadow.ledger().id();
     assert!(!dirtylane::missed_ids().contains(&id));
+}
+
+/// Whether the lane left the copy `c` out whole in the front flush of a submission, made from the pass over its steps, that refreshes
+/// `refs` of it and, if `given`, gives `(address, bytes)` of it to shaders and, if `copy`, makes a title copy of `(address, bytes)`.
+fn left_out_whole(
+    c: &Carded,
+    refs: &[(usize, usize)],
+    given: Option<(usize, usize)>,
+    copy: Option<(usize, usize)>,
+) -> bool {
+    let mut steps: Vec<Step> = refs
+        .iter()
+        .map(|&(from, to)| Step::Refresh(c.shadow.clone(), from, to - from))
+        .collect();
+    if let Some((at, len)) = given {
+        steps.push(Step::GpuWrite(c.shadow.clone(), at, len));
+    }
+    if let Some((dst, len)) = copy {
+        steps.push(Step::Copy(dst, 0x1000, len));
+    }
+    let mut pass = Pass::default();
+    pass.add(&[steps]);
+    Batch::default().refresh_front_pass(&mut pass, &[]);
+    pass.skipped
+        .iter()
+        .any(|&(n, ..)| Arc::ptr_eq(&pass.copies[n as usize], &c.shadow))
+}
+
+/// The copy is left out whole only if no list gives it to shaders, its record is clean and holds every one of its refreshes, the
+/// asking covers them and no title copy of the submission writes in a page of any of them; a copy that is not stays whole in the
+/// flush (its clean refreshes too), and what the walk then does is the old walk's.
+#[test]
+fn a_copy_is_left_out_whole_only_if_every_refresh_of_it_holds() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _driven = Driven::acting3(0);
+    const LEN: usize = 8 * PAGE;
+    let region = title(LEN, false);
+    let c = settled(region, LEN);
+    let whole = (region + 100, region + LEN - 100);
+    let (left_before, _) = dirtylane::stage3_totals();
+    assert!(
+        left_out_whole(&c, &[whole], None, None),
+        "a clean, covered copy is left out whole"
+    );
+    assert!(
+        left_out_whole(
+            &c,
+            &[
+                (region + PAGE, region + 2 * PAGE),
+                (region + 5 * PAGE + 7, region + 6 * PAGE),
+                (region + PAGE + 5, region + PAGE + 9)
+            ],
+            None,
+            None
+        ),
+        "three refreshes, all held: left out"
+    );
+    assert!(dirtylane::stage3_totals().0 >= left_before + 2);
+    // A list gives it to shaders: kept.
+    assert!(
+        !left_out_whole(&c, &[whole], Some((region + PAGE, 100)), None),
+        "a copy given to shaders is kept"
+    );
+    // A title copy of the submission writes eight bytes of the third page.
+    let write = Some((region + 2 * PAGE + 8, 8));
+    assert!(
+        !left_out_whole(&c, &[whole], None, write),
+        "a refresh that shares a page with a title copy: kept"
+    );
+    assert!(
+        !left_out_whole(
+            &c,
+            &[
+                (region, region + PAGE),
+                (region + 2 * PAGE, region + 3 * PAGE)
+            ],
+            None,
+            write
+        ),
+        "one of two refreshes shares the page: the whole copy is kept"
+    );
+    assert!(
+        left_out_whole(
+            &c,
+            &[
+                (region + 3 * PAGE, region + LEN),
+                (region, region + 2 * PAGE)
+            ],
+            None,
+            write
+        ),
+        "refreshes of the clean pages: left out"
+    );
+    // A copy never taken (a second copy over the same memory): its record is not known watched.
+    let fresh = Carded::new(region, LEN, 3);
+    assert_ne!(
+        dirtylane::flags(fresh.shadow.dirty_slot()) & dirtylane::UNWATCHED,
+        0
+    );
+    assert!(
+        !left_out_whole(&fresh, &[whole], None, None),
+        "a copy not known to be watched is kept"
+    );
+    crate::watch::ask_once_end();
+    let missed = dirtylane::missed_ids();
+    assert!(!missed.contains(&c.shadow.ledger().id()));
+    assert!(!missed.contains(&fresh.shadow.ledger().id()));
+}
+
+/// The audited flush of the lane deciding by copy number leaves nothing out and counts the copy it would have left out whole; a
+/// take of pages written since the copy took them, from that copy, where its record says clean (a record that lost its bit: made
+/// here) puts the lane back to the shadow, with the copy among the misses.
+#[test]
+fn an_audited_flush_by_copy_number_leaves_nothing_out_and_a_lost_page_puts_the_lane_back_to_the_shadow()
+ {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _driven = Driven::acting3(1);
+    const LEN: usize = 8 * PAGE;
+    let region = title(LEN, false);
+    let c = settled(region, LEN);
+    let slot = c.shadow.dirty_slot();
+    let (_, would_before) = dirtylane::stage3_totals();
+    let found_before: u64 = dirtylane::missed_total().iter().sum();
+    assert!(
+        !left_out_whole(&c, &[(region + 100, region + LEN - 100)], None, None),
+        "an audited flush leaves nothing out"
+    );
+    assert!(
+        dirtylane::stage3_totals().1 > would_before,
+        "the audited flush counted the copy it would have left out"
+    );
+    assert!(dirtylane::acting(), "nothing was found yet");
+    // The title writes a dword; the next submission's asking finds it and the ledger holds the page; the record's bit is lost.
+    // SAFETY: a dword of the test's own memory.
+    unsafe { ((region + 3 * PAGE + 8) as *mut u32).write_volatile(0x7171) };
+    crate::watch::ask_once(&[(region, region + LEN)]);
+    crate::pagedrive::drain();
+    assert_eq!(dirtylane::decide(slot, region, region + LEN), Why::Dirty);
+    dirtylane::clear(slot, dirtylane::DIRTY);
+    assert!(!left_out_whole(&c, &[(region, region + LEN)], None, None));
+    crate::watch::ask_once_end();
+    assert!(
+        !dirtylane::acting(),
+        "the walk took a page the record said was clean: back to the shadow"
+    );
+    assert!(
+        dirtylane::missed_total().iter().sum::<u64>() > found_before,
+        "the take was counted among the would-be misses"
+    );
+    assert!(
+        bytes(c.data, LEN) == bytes(region, LEN),
+        "the audited flush took the page"
+    );
 }

@@ -742,7 +742,9 @@ impl Host {
         phase.next(crate::crit::p::AHEAD);
         // (The records of the pass go with what is ahead by number of copy: they are used together or not at all.)
         // (Not with stage A: its thread does the front refreshes.)
-        let front_pass = staged_number.is_none() && pass.is_some() && refresh_front() && !refresh_sizing() && !refresh_check();
+        // (`VICTORY_REFRESH_CHECK` looks at the steps by address, so it takes the front without the pass; with the lane deciding by copy
+        // number it keeps the pass and looks at each refresh of the copies the lane left out instead: `dirtylane::check_left_out`.)
+        let front_pass = staged_number.is_none() && pass.is_some() && refresh_front() && !refresh_sizing() && (!refresh_check() || crate::dirtylane::stage3());
         if staged_number.is_some() {
             // (Done by the thread of stage A.)
         } else if refresh_front() {

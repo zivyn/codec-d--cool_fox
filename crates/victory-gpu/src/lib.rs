@@ -160,6 +160,8 @@ pub mod streamline;
 #[cfg(windows)]
 mod heat;
 #[cfg(windows)]
+mod placeauto;
+#[cfg(windows)]
 mod hotkeys;
 #[cfg(windows)]
 mod pace;

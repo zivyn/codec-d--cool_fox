@@ -3797,6 +3797,40 @@ void main(uint3 group : SV_GroupID) {
         assert_eq!((empty, all), (cases.iter().filter(|c| !c.2).count() as u32, cases.len() as u32));
     }
 
+    /// REVIEW53: `batch::PREDICATION_OP` leaves a command out when the clamp's word is 0 and runs it when it is 1 (the word is 1
+    /// for a record that runs work): the way `VICTORY_INDIRECT_PREDICATE` uses it. The other operation does the reverse, which
+    /// the execution had before (`NOT_EQUAL_ZERO` left out every execution that did something).
+    #[test]
+    fn warp_predication_runs_a_command_for_a_word_of_one_and_leaves_it_out_for_zero() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let (pred, pred_ptr, _) = warp.shared_buffer(256);
+        let (_hits, hits_ptr, hits_gpu) = warp.shared_buffer(256);
+        for (op, word, runs) in [
+            (batch::PREDICATION_OP, 1u64, true),
+            (batch::PREDICATION_OP, 0, false),
+            (D3D12_PREDICATION_OP_NOT_EQUAL_ZERO, 1, false),
+            (D3D12_PREDICATION_OP_NOT_EQUAL_ZERO, 0, true),
+        ] {
+            // SAFETY: mapped buffers the list has not read yet; an open list; the worker's root signature and pipeline.
+            unsafe {
+                pred_ptr.cast::<u64>().write_volatile(word);
+                hits_ptr.cast::<u32>().write_volatile(0);
+                warp.list.SetComputeRootSignature(&warp.worker.root);
+                warp.list.SetPipelineState(&warp.worker.pso);
+                warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                warp.list.SetPredication(&pred, 0, op);
+                warp.list.Dispatch(1, 1, 1);
+                warp.list.SetPredication(None::<&ID3D12Resource>, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            }
+            warp.submit_and_wait();
+            // SAFETY: the list has run; a mapped word.
+            let hits = unsafe { hits_ptr.cast::<u32>().read_volatile() };
+            assert_eq!(hits, u32::from(runs), "operation {} with the word {word}", op.0);
+        }
+    }
+
     /// Two batches through a host list, twice (the second recording finds
     /// the scratch buffer as the first one's end left it): executions with
     /// nothing between them read what they asked for, of two source buffers,

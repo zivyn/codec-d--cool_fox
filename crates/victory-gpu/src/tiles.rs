@@ -1152,7 +1152,10 @@ impl Tiled {
         let retiring = self.retiring.load(Ordering::Relaxed);
         let (idle, known) = self.quiet_ms(now);
         let given_ago = now.saturating_sub(self.given_at.load(Ordering::Relaxed));
-        let settled = known && idle >= SETTLED_IDLE_MS && given_ago >= SETTLED_GIVEN_MS;
+        // (REVIEW53: silent for longer than the room priority's window of "on screen", whatever its setting is.)
+        let settled = known
+            && idle >= SETTLED_IDLE_MS.max(crate::roomprio::onscreen_ms() + 1000)
+            && given_ago >= SETTLED_GIVEN_MS;
         let first_packed = self.standard.len() as u32;
         let keep = (crate::priority::KEEP_BYTES / TILE) as u32;
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
@@ -1837,7 +1840,16 @@ pub(crate) fn free_split() -> (u64, u64) {
 fn evacuate() {
     use crate::relief::{self, Step};
     static LAST: AtomicU64 = AtomicU64::new(0);
+    // (REVIEW53: what a texture's silence means, and how it is asked for again, is the room priority's: without it a level taken
+    // back is not asked for when the texture is on screen, only when the card has room, and "silent" would be a guess.)
     if !relief::on() {
+        return;
+    }
+    if !crate::roomprio::acting() {
+        // (A live flip of the room priority off: the heap being emptied is open to takes again.)
+        if DRAINING.swap(usize::MAX, Ordering::Relaxed) != usize::MAX {
+            *EVAC.lock().unwrap_or_else(|e| e.into_inner()) = relief::Evac::new();
+        }
         return;
     }
     let now = crate::host::now_ms();

@@ -5948,16 +5948,23 @@ impl HostList {
         }
         if args.packed {
             let closed = args.jobs.swap(0, Ordering::Relaxed);
+            let before = args.cursor.clone();
             let (index, at) = args.cursor.next(closed);
-            trim::STATS[2].fetch_add(1, Ordering::Relaxed);
-            trim::STATS[3].fetch_add(u64::from(closed), Ordering::Relaxed);
             if index == args.dense.len() {
-                let made = host()?.uav_buffer(trim::BUFFER_BYTES)?;
+                let Some(made) = host().and_then(|h| h.uav_buffer(trim::BUFFER_BYTES)) else {
+                    // (REVIEW53: no buffer for the batch: the cursor is as it was, so that the next batch finds the buffer it
+                    // is given in the state its place says, and the jobs of the batch before it are counted again.)
+                    args.cursor = before;
+                    args.jobs.store(closed, Ordering::Relaxed);
+                    return None;
+                };
                 name(&made, || format!("indirect batches, packed {:#x}", trim::BUFFER_BYTES));
                 trim::STATS[0].fetch_add(1, Ordering::Relaxed);
                 trim::STATS[1].fetch_add(trim::BUFFER_BYTES, Ordering::Relaxed);
                 args.dense.push(made);
             }
+            trim::STATS[2].fetch_add(1, Ordering::Relaxed);
+            trim::STATS[3].fetch_add(u64::from(closed), Ordering::Relaxed);
             args.used += 1;
             let buffer = args.dense[index].clone();
             // (A buffer's first batch of a recording finds it as the recording before left it, common; the later ones

@@ -128,6 +128,9 @@ pub(super) fn hand(at: usize, size: usize) -> bool {
     let mut q = queue();
     if !q.started {
         q.started = true;
+        // The readers of title memory in place finish the views of their bytes that are handed over before they look
+        // at them: a view the host still has is a page they are told is there, and the worker may take it from under them.
+        victory_gpu::set_unmap_finisher(await_range);
         match std::thread::Builder::new()
             .name("title-unmap".into())
             .spawn(work)
@@ -667,6 +670,56 @@ mod tests {
         force(0);
         await_all();
         assert_eq!(pending(), 0);
+    }
+
+    /// A read of title memory in place (the hash of a streamed texture, G52-1) that holds the readers' lock finds the
+    /// views of its bytes that were handed to the worker already unmapped: a view the host still has is a page that is
+    /// told to be there, and the worker takes it from under the read ("reserved, never committed"). The worker stands
+    /// inside its call for another view, so that the one behind it in the queue is still mapped for the host when the
+    /// read begins; a read of other bytes leaves it be.
+    #[test]
+    fn a_read_in_place_finds_the_views_handed_over_in_its_bytes_unmapped() {
+        let (heap, pages) = views(4);
+        let (first, second, other) = (heap, heap + PAGE, heap + 3 * PAGE);
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *STALL.lock().unwrap() = Some(Stall {
+            at: first,
+            entered,
+            release,
+        });
+        force(2);
+        // Views handed over (two by one call, one by another): the worker takes the first and stands in its host call.
+        assert_eq!(
+            XMemMapPhysicalPages(heap as *mut c_void, 2, std::ptr::null()),
+            heap as *mut c_void
+        );
+        assert_eq!(
+            XMemMapPhysicalPages(other as *mut c_void, 1, std::ptr::null()),
+            other as *mut c_void
+        );
+        force(0);
+        let waited = entered_rx.recv_timeout(std::time::Duration::from_secs(20));
+        let seen = waited.is_ok().then(|| {
+            let still = state(second);
+            // Reading other bytes finishes nothing of the second.
+            drop(victory_gpu::title_memory_reading_of(heap + 2 * PAGE, PAGE));
+            let kept = state(second);
+            let reading = victory_gpu::title_memory_reading_of(second, PAGE);
+            let gone = state(second);
+            drop(reading);
+            (still, kept, gone)
+        });
+        // Released before any assert, so that a failure does not leave the worker standing.
+        release_tx.send(()).unwrap();
+        waited.expect("the worker took the first view");
+        let (still, kept, gone) = seen.unwrap();
+        assert_eq!(still, MEM_COMMIT, "the host still has the view that was handed over");
+        assert_eq!(kept, MEM_COMMIT, "a read of other bytes does not unmap it");
+        assert_eq!(gone, MEM_RESERVE, "a read of its bytes found it still there");
+        await_range(heap, 4 * PAGE);
+        assert_eq!(state(other), MEM_RESERVE);
+        end(heap, &pages);
     }
 
     #[test]

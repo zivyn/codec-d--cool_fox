@@ -4348,6 +4348,28 @@ pub fn title_memory_reading_of(at: usize, len: usize) -> Reading {
     reading(Some((at, len)), std::panic::Location::caller())
 }
 
+/// What finishes the host's unmapping of views the title took away that a worker has not done yet (`VICTORY_UNMAP_LATER`),
+/// for the bytes `[at, at + len)` (`len` 0: all of them): see [`set_unmap_finisher`].
+static UNMAP_FINISHER: std::sync::OnceLock<fn(usize, usize)> = std::sync::OnceLock::new();
+
+/// The runtime tells how to finish the unmappings it handed to a worker (`xmem/later.rs`). A change of mapping the title
+/// makes is done under the readers' lock, but the host's unmapping of a view taken away may come after it, from a worker:
+/// until then the view is still there for the host, and a read in place that asked whether a page was mapped (and was
+/// told yes) and holds the lock takes an access violation when the worker unmaps the view under it (G52-1: the hash of a
+/// streamed texture in `Staging::refresh`, "reserved, never committed"). A reader finishes those of its bytes first.
+pub fn set_unmap_finisher(finish: fn(usize, usize)) {
+    let _ = UNMAP_FINISHER.set(finish);
+}
+
+/// A reader holds its lock now: the unmappings handed to a worker that lie in its bytes are done before it looks at the
+/// memory. No change of mapping can hand one more while the lock is held.
+fn finish_unmaps(range: Option<(usize, usize)>) {
+    if let Some(finish) = UNMAP_FINISHER.get() {
+        let (at, len) = range.unwrap_or((0, 0));
+        finish(at, len);
+    }
+}
+
 fn reading(range: Option<(usize, usize)>, site: &'static std::panic::Location<'static>) -> Reading {
     let asked = std::time::Instant::now();
     let striped = reads_striped();
@@ -4364,6 +4386,7 @@ fn reading(range: Option<(usize, usize)>, site: &'static std::panic::Location<'s
     let waited = asked.elapsed();
     mapping_stats::read_waited(waited);
     crate::lockstat::note(crate::lockstat::id::MAPPING_READ, (waited.as_micros() > 20).then_some(waited));
+    finish_unmaps(range);
     holding_begins(striped);
     Reading { held, since: std::time::Instant::now(), site }
 }
@@ -4385,6 +4408,7 @@ pub fn title_memory_reading_now_of(at: usize, len: usize) -> Option<Reading> {
 fn reading_now(range: Option<(usize, usize)>, site: &'static std::panic::Location<'static>) -> Option<Reading> {
     let striped = reads_striped();
     let held = |held| {
+        finish_unmaps(range);
         holding_begins(striped);
         Some(Reading { held, since: std::time::Instant::now(), site })
     };

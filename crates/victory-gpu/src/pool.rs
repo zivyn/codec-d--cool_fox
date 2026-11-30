@@ -332,34 +332,7 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        if self.best {
-            // The block with the least free that still has room: blocks fill
-            // up one after the other, and those with a few pieces left in
-            // them are the ones that empty.
-            let fullest = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| Some((i, b.as_ref()?)))
-                .filter(|(_, b)| b.draining == 0 && ripe.is(b) && b.free.fits(len, align))
-                .min_by_key(|(i, b)| (b.free.free(), *i))
-                .map(|(i, _)| i);
-            if let Some(i) = fullest {
-                found = self.blocks[i].as_mut().and_then(|b| b.free.take(len, align)).map(|start| (i, start));
-            }
-        } else {
-            for (i, block) in self.blocks.iter_mut().enumerate() {
-                if let Some(block) = block
-                    && block.draining == 0
-                    && ripe.is(block)
-                    && let Some(start) = block.free.take(len, align)
-                {
-                    found = Some((i, start));
-                    break;
-                }
-            }
-        }
+        let mut found = self.find(len, align, ripe);
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> = self
@@ -397,11 +370,64 @@ impl<B: Clone> Pool<B> {
                 self.add(memory, ripe.started);
             }
         }
+        self.cut(i, start, len)
+    }
+
+    /// Where a piece of `len` bytes is cut from a block that stands and is ripe, if one has room.
+    fn find(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
+        let mut found = None;
+        if self.best {
+            // The block with the least free that still has room: blocks fill
+            // up one after the other, and those with a few pieces left in
+            // them are the ones that empty.
+            let fullest = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| Some((i, b.as_ref()?)))
+                .filter(|(_, b)| b.draining == 0 && ripe.is(b) && b.free.fits(len, align))
+                .min_by_key(|(i, b)| (b.free.free(), *i))
+                .map(|(i, _)| i);
+            if let Some(i) = fullest {
+                found = self.blocks[i].as_mut().and_then(|b| b.free.take(len, align)).map(|start| (i, start));
+            }
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && block.draining == 0
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// The piece of `len` bytes at `start` of block `i` (the place is taken from its free ranges already).
+    fn cut(&mut self, i: usize, start: u64, len: u64) -> Option<(Piece, B, bool)> {
         let block = self.blocks[i].as_mut()?;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         block.empty_at = 0;
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
+    }
+
+    /// A piece from a block that stands, never making one (the caller made them aside, [`top_up`]).
+    fn take_standing(&mut self, len: u64, align: u64, now: u64) -> Option<(Piece, B, bool)> {
+        if len == 0 || len > BLOCK / 2 {
+            return None;
+        }
+        self.rested(now);
+        let (i, start) = self.find(len, align, Ripe::ALL)?;
+        self.cut(i, start, len)
+    }
+
+    /// Blocks with nothing in them that are not being emptied.
+    fn empty(&self) -> usize {
+        self.blocks.iter().flatten().filter(|b| b.draining == 0 && b.free.whole(BLOCK)).count()
     }
 
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
@@ -929,7 +955,65 @@ fn shared_ahead() -> usize {
 }
 
 fn shared_kept() -> usize {
-    SHARED_KEPT.max(shared_ahead())
+    SHARED_KEPT.max(shared_ahead()).max(shared_ready())
+}
+
+/// How many empty blocks, resident and mapped, a thread of ours keeps standing (`VICTORY_SHARED_POOL_READY`, 2; 0:
+/// none, and the ask that finds no room makes the block itself under the pool's lock, as before; 8 at most).
+///
+/// A block is a `CreateHeap`, a synchronous `MakeResident` of 64 MiB (3 to 5 ms a batch with the card at its budget,
+/// more for a block) and a round trip through the mapping queue. Made by the ask that found no room, with the pool's
+/// lock held, every other ask for a piece and every buffer let go of anywhere waited for it, and `shadow::exact` holds
+/// the global `EXACT` across `shared_buffer`, so every thread that needs a view's bytes waited too (REVCUT S2-1). Now
+/// the ask never makes a block: it cuts from one that stands, or, when none has room, is an allocation of its own (what
+/// the pool was made to avoid, but only until the thread has made the next block), and wakes the thread.
+fn shared_ready() -> usize {
+    static READY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *READY.get_or_init(|| {
+        std::env::var("VICTORY_SHARED_POOL_READY").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2).min(8)
+    })
+}
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The ask's way: a piece from a block that stands (never making one, no call to the system with the lock held), and
+/// whether fewer than `target` empty blocks stand now, so that the maker is to wake.
+fn cut_standing<B: Clone>(pool: &Mutex<Pool<B>>, len: u64, now: u64, target: usize) -> (Option<(Piece, B, bool)>, bool) {
+    let mut pool = locked(pool);
+    let cut = pool.take_standing(len, PLACE, now);
+    let low = pool.empty() < target;
+    (cut, low)
+}
+
+/// The maker's way: makes blocks until `target` empty ones stand, each made with NO lock held (`make` is the
+/// `CreateHeap`, the `MakeResident` and the mapping), and added to the pool only when it returns, so that no piece is
+/// cut from a block before it is resident and mapped. Stops when `go_on` says so or `make` fails (then the second
+/// is true). How many blocks it made, and whether one failed.
+fn top_up<B: Clone>(
+    pool: &Mutex<Pool<B>>,
+    target: usize,
+    mut go_on: impl FnMut() -> bool,
+    mut make: impl FnMut() -> Option<B>,
+) -> (usize, bool) {
+    let mut made = 0;
+    loop {
+        {
+            let mut pool = locked(pool);
+            // (A block past what the pool keeps would be let go again at once.)
+            pool.most = pool.most.max(target);
+            if pool.empty() >= target {
+                return (made, false);
+            }
+        }
+        if !go_on() {
+            return (made, false);
+        }
+        let Some(block) = make() else { return (made, true) };
+        locked(pool).add(block, 0);
+        made += 1;
+    }
 }
 
 /// Buffers lie at multiples of 64 KiB in a heap.
@@ -947,6 +1031,7 @@ fn pooled(size: u64, most: u64) -> bool {
 
 /// A block: a custom heap in the PC's memory, resident and mapped when this returns.
 fn make_shared_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let began = std::time::Instant::now();
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: BLOCK,
         Properties: D3D12_HEAP_PROPERTIES {
@@ -973,8 +1058,9 @@ fn make_shared_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
     let n = SHARED_COUNT[1].fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_multiple_of(8) {
         tracing::info!(
-            "memory for the PC's side of the copies of title buffers (VICTORY_SHARED_POOL): block {n} of {} MiB made, {} pieces cut so far, {} MB held",
+            "memory for the PC's side of the copies of title buffers (VICTORY_SHARED_POOL): block {n} of {} MiB made in {:.1} ms (by the maker, with no lock held), {} pieces cut so far, {} MB held",
             BLOCK >> 20,
+            began.elapsed().as_secs_f64() * 1000.0,
             SHARED_COUNT[0].load(Ordering::Relaxed),
             SHARED_HELD.load(Ordering::Relaxed) >> 20
         );
@@ -982,11 +1068,43 @@ fn make_shared_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
     heap
 }
 
-/// Makes the first blocks while the title is at its first screens: one thread, below normal.
-fn warm_once() {
+/// Asks that found no block with room and were made as allocations of their own meanwhile.
+static SHARED_BEHIND: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the maker is wanted (fewer empty blocks stand than [`shared_ready`]), and the thread's bed.
+static MAKER: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+static MAKER_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Wakes the maker (and starts it at the first call).
+fn wake_maker() {
+    start_maker();
+    if !MAKER_WANTED.swap(true, Ordering::AcqRel) {
+        *locked(&MAKER.0) = true;
+        MAKER.1.notify_one();
+    }
+}
+
+/// How many empty blocks the maker stands now: `VICTORY_SHARED_POOL_READY`, one under memory pressure, none while the
+/// PC is short of commit.
+fn ready_target() -> usize {
+    let ready = shared_ready();
+    if crate::residency::critical_commit() {
+        0
+    } else if crate::residency::pressured() {
+        ready.min(1)
+    } else {
+        ready
+    }
+}
+
+/// Starts the maker, once: one thread, below normal. First the blocks of `VICTORY_SHARED_POOL_AHEAD` (the title sits
+/// at its first screens; it stops under pressure), then, while it lives, the blocks the asks wake it for
+/// ([`shared_ready`]); both with no lock held across a call to the system.
+fn start_maker() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    let n = shared_ahead();
-    if n == 0 {
+    let ahead = shared_ahead();
+    let ready = shared_ready();
+    if ahead == 0 && ready == 0 {
         return;
     }
     ONCE.call_once(|| {
@@ -996,19 +1114,36 @@ fn warm_once() {
             unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
-            let Some(host) = crate::host::host() else { return };
-            let mut made = 0;
-            for _ in 0..n {
-                if crate::residency::pressured() || crate::residency::critical_commit() {
-                    break;
+            let host = loop {
+                if let Some(host) = crate::host::host() {
+                    break host;
                 }
-                let Some(heap) = make_shared_block(&host.device) else { break };
-                let mut pool = lock(&SHARED);
-                pool.most = shared_kept();
-                pool.add(heap, 0);
-                made += 1;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            };
+            let calm = || !crate::residency::pressured() && !crate::residency::critical_commit();
+            if ahead > 0 {
+                let (made, _) = top_up(&SHARED, ahead, calm, || make_shared_block(&host.device));
+                tracing::info!(made, asked = ahead, "blocks of memory for the copies of title buffers made ahead (VICTORY_SHARED_POOL_AHEAD)");
             }
-            tracing::info!(made, asked = n, "blocks of memory for the copies of title buffers made ahead (VICTORY_SHARED_POOL_AHEAD)");
+            if ready == 0 {
+                return;
+            }
+            loop {
+                {
+                    let mut wanted = locked(&MAKER.0);
+                    while !*wanted {
+                        wanted = MAKER.1.wait(wanted).unwrap_or_else(|e| e.into_inner());
+                    }
+                    *wanted = false;
+                }
+                MAKER_WANTED.store(false, Ordering::Release);
+                let (_, failed) = top_up(&SHARED, ready_target(), || !crate::residency::critical_commit(), || make_shared_block(&host.device));
+                if failed {
+                    // Not again at once (the pool's own back-off for a block that is refused): the asks are
+                    // allocations of their own meanwhile.
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            }
         });
     });
 }
@@ -1021,14 +1156,33 @@ pub(crate) fn shared(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resou
     if !shared_on() || !pooled(size, shared_most()) || crate::residency::critical_commit() {
         return None;
     }
-    warm_once();
+    start_maker();
     shared_piece(host, size)
 }
 
 /// [`shared`] without the switch.
 fn shared_piece(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let len = piece_len(size);
-    let (piece, heap, again) = lock(&SHARED).take(len, PLACE, now(), || make_shared_block(&host.device))?;
+    let (piece, heap, again) = if shared_ready() == 0 {
+        // (The old way, for the A/B: the block is made under the pool's lock by the ask that found no room.)
+        lock(&SHARED).take(len, PLACE, now(), || make_shared_block(&host.device))?
+    } else {
+        let (cut, low) = cut_standing(&SHARED, len, now(), ready_target());
+        if low {
+            wake_maker();
+        }
+        match cut {
+            Some(cut) => cut,
+            None => {
+                // No block with room stands: an allocation of its own (the caller's), not a wait for the block.
+                let n = SHARED_BEHIND.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!("asks for a piece of a block that found none standing and were made as allocations of their own: {n}");
+                }
+                return None;
+            }
+        }
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -1280,50 +1434,101 @@ pub(crate) unsafe fn texture(
 }
 
 /// The real [`Pool`] of the PC-side pieces ([`shared`]) without a device, for the model of the cutscene set
-/// (`host::resq::tests`): the same `take` (under a lock, a block made there), `give` and rest as `shared_piece` uses.
+/// (`host::resq::tests`): the same `cut_standing` (the ask's way: a block that stands, never one made), `top_up` (the
+/// maker's way: blocks made with no lock held, added when resident and mapped), `give` and rest as `shared_piece` and
+/// the maker thread use.
 #[cfg(test)]
 pub(crate) mod model {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     /// Milliseconds a piece given back rests.
     pub(crate) const REST_MS: u64 = REST;
 
+    /// The empty blocks the maker keeps standing (`VICTORY_SHARED_POOL_READY`).
+    pub(crate) const READY: usize = 2;
+
     pub(crate) struct Shared {
         pool: Mutex<Pool<u32>>,
         blocks: AtomicU32,
+        wanted: AtomicBool,
+        /// The blocks whose making is over (resident and mapped): the numbers a block is called by.
+        resident: Mutex<BTreeSet<u32>>,
+        behind: AtomicU64,
     }
 
-    /// A piece cut: where it lies, how long it is, whether that memory was used before, and the piece to give back.
+    /// A piece cut: where it lies, how long it is, whether that memory was used before, whether its block was
+    /// resident and mapped when it was cut, and the piece to give back.
     pub(crate) struct Cut {
         pub(crate) block: usize,
         pub(crate) start: u64,
         pub(crate) len: u64,
         pub(crate) again: bool,
+        pub(crate) resident: bool,
         piece: Piece,
     }
 
     impl Shared {
         pub(crate) fn new() -> Shared {
-            Shared { pool: Mutex::new(Pool::new(SHARED_KEPT)), blocks: AtomicU32::new(0) }
+            Shared {
+                pool: Mutex::new(Pool::new(SHARED_KEPT)),
+                blocks: AtomicU32::new(0),
+                wanted: AtomicBool::new(false),
+                resident: Mutex::new(BTreeSet::new()),
+                behind: AtomicU64::new(0),
+            }
         }
 
-        /// As `shared_piece` takes it: the pool's lock is held while a block is made (`making` runs there).
-        pub(crate) fn take(&self, size: u64, now: u64, mut making: impl FnMut()) -> Option<Cut> {
+        /// As `shared_piece` takes it: from a block that stands, and the maker is woken when fewer than [`READY`]
+        /// empty ones stand. `None`: no block has room, the ask is an allocation of its own.
+        pub(crate) fn take(&self, size: u64, now: u64) -> Option<Cut> {
             let len = piece_len(size);
-            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            let (piece, _, again) = pool.take(len, PLACE, now, || {
-                making();
-                Some(self.blocks.fetch_add(1, Ordering::Relaxed))
-            })?;
-            Some(Cut { block: piece.block, start: piece.start, len: piece.len, again, piece })
+            let (cut, low) = cut_standing(&self.pool, len, now, READY);
+            if low {
+                self.wanted.store(true, Ordering::Release);
+            }
+            let Some((piece, memory, again)) = cut else {
+                self.behind.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            let resident = locked(&self.resident).contains(&memory);
+            Some(Cut { block: piece.block, start: piece.start, len: piece.len, again, resident, piece })
         }
 
         pub(crate) fn give(&self, cut: &Cut, now: u64) {
-            self.pool.lock().unwrap_or_else(|e| e.into_inner()).give(cut.piece, now);
+            locked(&self.pool).give(cut.piece, now);
+        }
+
+        /// Whether the maker was asked for (and not since): what the thread's bed is.
+        pub(crate) fn wanted(&self) -> bool {
+            self.wanted.swap(false, Ordering::AcqRel)
+        }
+
+        /// One round of the maker: blocks are made until [`READY`] empty ones stand, `making` being the residency
+        /// call (it runs with no lock of the pool held). How many it made.
+        pub(crate) fn make_round(&self, mut making: impl FnMut()) -> usize {
+            top_up(
+                &self.pool,
+                READY,
+                || true,
+                || {
+                    let id = self.blocks.fetch_add(1, Ordering::Relaxed);
+                    making();
+                    // Resident and mapped: only now does the pool get to see it.
+                    locked(&self.resident).insert(id);
+                    Some(id)
+                },
+            )
+            .0
         }
 
         pub(crate) fn blocks(&self) -> u32 {
             self.blocks.load(Ordering::Relaxed)
+        }
+
+        /// Asks that found no block standing.
+        pub(crate) fn behind(&self) -> u64 {
+            self.behind.load(Ordering::Relaxed)
         }
     }
 }
@@ -1364,6 +1569,134 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    /// The ask never makes a block: with none standing it gets nothing (an allocation of its own) and the maker is
+    /// wanted; a block made aside is cut from at once; a refused one leaves the pool as it was.
+    #[test]
+    fn an_ask_never_makes_a_block_and_the_maker_stands_the_spare_ones() {
+        let pool: Mutex<Pool<u32>> = Mutex::new(Pool::new(SHARED_KEPT));
+        let (cut, low) = cut_standing(&pool, PLACE, 0, 2);
+        assert!(cut.is_none() && low, "no block stands: nothing to cut, the maker is wanted");
+        assert_eq!(locked(&pool).blocks(), 0, "the ask made no block");
+        // A refused block (the call failed): reported, nothing added, no spare counted.
+        assert_eq!(top_up(&pool, 2, || true, || None), (0, true));
+        assert_eq!(locked(&pool).blocks(), 0);
+        // The maker stops when told to, then makes the two spare blocks.
+        assert_eq!(top_up(&pool, 2, || false, || Some(1)), (0, false));
+        let next = std::cell::Cell::new(10);
+        let make = || {
+            next.set(next.get() + 1);
+            Some(next.get())
+        };
+        assert_eq!(top_up(&pool, 2, || true, make), (2, false));
+        assert_eq!(locked(&pool).empty(), 2);
+        // Nothing more is made while two stand.
+        assert_eq!(top_up(&pool, 2, || true, || panic!("made one too many")), (0, false));
+        // A cut from one of them leaves one empty: the maker is wanted again, and makes exactly one.
+        let (cut, low) = cut_standing(&pool, 3 * PLACE, 0, 2);
+        let (piece, memory, again) = cut.expect("a block stands");
+        assert!((11..=12).contains(&memory) && !again && piece.len == 3 * PLACE);
+        assert!(low);
+        assert_eq!(top_up(&pool, 2, || true, make), (1, false));
+        assert_eq!(locked(&pool).blocks(), 3);
+        // The pool keeps what the maker stands (the room() governor keeps more than that).
+        assert!(locked(&pool).most >= 2);
+        // A piece that is too large for a block is none of the pool's.
+        assert!(cut_standing(&pool, BLOCK, 0, 2).0.is_none());
+    }
+
+    /// REVCUT S2-1: a block is made with no lock of the pool held. Three threads cut pieces and give them back while
+    /// the maker makes a block; the residency call (`making`) waits until they have cut pieces meanwhile, which they
+    /// could not if the pool's lock were held across it (the wait times out and the test fails). No piece comes from
+    /// a block before it is resident and mapped.
+    #[test]
+    fn a_block_is_made_with_no_lock_held_while_asks_cut_and_give_pieces_meanwhile() {
+        use std::sync::atomic::AtomicBool;
+        let shared = model::Shared::new();
+        // Two spare blocks stand (made before any ask).
+        assert_eq!(shared.make_round(|| {}), model::READY);
+        let clock = AtomicU64::new(T0);
+        let cuts = AtomicU64::new(0);
+        let cuts_while_making = AtomicU64::new(0);
+        let making_now = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
+        let not_resident = AtomicU64::new(0);
+        let mut rounds = 0;
+        let mut timed_out = false;
+        std::thread::scope(|s| {
+            for t in 0..3u64 {
+                let (shared, clock, cuts, stop, not_resident) = (&shared, &clock, &cuts, &stop, &not_resident);
+                let (making_now, cuts_while_making) = (&making_now, &cuts_while_making);
+                s.spawn(move || {
+                    // Each holds its last eight pieces: the first block is never empty while it runs.
+                    let mut ring: std::collections::VecDeque<model::Cut> = std::collections::VecDeque::new();
+                    let mut i = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let now = clock.fetch_add(25, Ordering::Relaxed);
+                        match shared.take(PLACE * (1 + (i + t) % 4), now) {
+                            Some(cut) => {
+                                if !cut.resident {
+                                    not_resident.fetch_add(1, Ordering::Relaxed);
+                                }
+                                cuts.fetch_add(1, Ordering::Relaxed);
+                                if making_now.load(Ordering::Relaxed) {
+                                    cuts_while_making.fetch_add(1, Ordering::Relaxed);
+                                }
+                                ring.push_back(cut);
+                            }
+                            None => std::thread::yield_now(),
+                        }
+                        if ring.len() > 8
+                            && let Some(old) = ring.pop_front()
+                        {
+                            shared.give(&old, clock.load(Ordering::Relaxed));
+                        }
+                        i += 1;
+                    }
+                    for cut in ring {
+                        shared.give(&cut, clock.load(Ordering::Relaxed));
+                    }
+                });
+            }
+            // The maker: wakes when asked, makes the next spare block with the cutters running. Until it is asked,
+            // the title goes on: large pieces (half a block) use the spare blocks up.
+            let began = std::time::Instant::now();
+            let mut big = Vec::new();
+            while rounds < 3 && began.elapsed() < std::time::Duration::from_secs(60) {
+                if !shared.wanted() {
+                    match shared.take(BLOCK / 2, clock.fetch_add(25, Ordering::Relaxed)) {
+                        Some(cut) => big.push(cut),
+                        None => std::thread::yield_now(),
+                    }
+                    continue;
+                }
+                let made = shared.make_round(|| {
+                    making_now.store(true, Ordering::Relaxed);
+                    let before = cuts.load(Ordering::Relaxed);
+                    let waited = std::time::Instant::now();
+                    while cuts.load(Ordering::Relaxed) < before + 50 {
+                        if waited.elapsed() > std::time::Duration::from_secs(10) {
+                            timed_out = true;
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    making_now.store(false, Ordering::Relaxed);
+                });
+                rounds += usize::from(made > 0);
+                if timed_out {
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            drop(big);
+        });
+        assert!(!timed_out, "no piece could be cut while a block was being made: a lock was held across the call");
+        assert_eq!(rounds, 3, "the maker was woken by the asks and made a block each time");
+        assert!(cuts_while_making.load(Ordering::Relaxed) >= 120, "pieces were cut while blocks were being made");
+        assert_eq!(not_resident.load(Ordering::Relaxed), 0, "a piece was cut from a block before it was resident and mapped");
+        assert!(shared.blocks() >= model::READY as u32 + 3);
     }
 
     /// What the governor trims ([`crate::ram`]): empty blocks past the ones kept go at once even with a hold, the
@@ -1681,6 +2014,8 @@ mod tests {
     fn buffers_cut_from_a_block_are_buffers_of_their_own() {
         let Some(host) = crate::host::host() else { return };
         let sizes = [1u64, 4096, 65_536, 70_000, 1 << 20, 256, 100_000];
+        // (An ask never makes a block: two stand, as the maker leaves them.)
+        top_up(&SHARED, 2, || true, || make_shared_block(&host.device));
         let before = SHARED_HELD.load(Ordering::Relaxed);
         let mut got = Vec::new();
         for (i, &size) in sizes.iter().cycle().take(40).enumerate() {

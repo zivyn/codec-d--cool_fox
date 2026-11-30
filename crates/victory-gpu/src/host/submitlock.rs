@@ -166,7 +166,7 @@ impl Drop for Turn<'_> {
 }
 
 /// The counters of a lock pair, since the last frame-rate line.
-pub(super) struct Locks {
+pub(crate) struct Locks {
     gate: Gate,
     stats: [AtomicU64; 18],
     /// When the order section of the last submitter that held it began and ended (nanoseconds since [`epoch`]).
@@ -201,7 +201,7 @@ const HAND_WAIT: usize = 16;
 const EXCL_N: usize = 17;
 
 impl Locks {
-    pub(super) const fn new() -> Locks {
+    pub(crate) const fn new() -> Locks {
         Locks {
             gate: Gate::new(),
             stats: [const { AtomicU64::new(0) }; 18],
@@ -247,7 +247,7 @@ fn us(since: Instant) -> u64 {
 
 /// What a submission holds of the submission lock: the gate, then the order lock, and for what it needs of the old lock (`*hold`,
 /// `&mut *hold`) a `u64`, the last value signalled, which is the order lock's: asking for it takes the order lock.
-pub(super) struct Hold<'a> {
+pub(crate) struct Hold<'a> {
     locks: &'a Locks,
     order_lock: &'a Mutex<u64>,
     /// `None` after the hand-over.
@@ -261,7 +261,7 @@ pub(super) struct Hold<'a> {
 
 impl<'a> Hold<'a> {
     /// The gate, and with `split` false the order lock too at once (what the old lock was).
-    pub(super) fn admit(locks: &'a Locks, order_lock: &'a Mutex<u64>, split: bool) -> Hold<'a> {
+    pub(crate) fn admit(locks: &'a Locks, order_lock: &'a Mutex<u64>, split: bool) -> Hold<'a> {
         let began = Instant::now();
         let turn = waits::acquire(
             waits::Wait::SubmitLock,
@@ -347,7 +347,7 @@ impl<'a> Hold<'a> {
 
     /// The last value signalled on the host's fence, which only the order lock's holder may read and change. Asking takes the
     /// order lock if the hold has not got it: after the tail of the submission before it.
-    pub(super) fn order(&mut self) -> &mut u64 {
+    pub(crate) fn order(&mut self) -> &mut u64 {
         if self.order.is_none() {
             let early = self.handing();
             self.take_order(early);
@@ -360,7 +360,7 @@ impl<'a> Hold<'a> {
 
     /// The take is done and the places are in the copies: the order lock is taken (it is the next thing a submission needs), and the
     /// gate is let go, so that the next submitter prepares beside the heaps' wait, the send and the registration of this one.
-    pub(super) fn hand_over(&mut self) {
+    pub(crate) fn hand_over(&mut self) {
         if !self.handing() {
             return;
         }

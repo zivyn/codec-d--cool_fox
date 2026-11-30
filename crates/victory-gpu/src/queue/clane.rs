@@ -266,6 +266,13 @@ pub(super) fn turn() -> Option<Held<'static>> {
     if !on() {
         return None;
     }
+    // With the submission lock split (`VICTORY_PIPE=split`, `host::submitlock`) the host's own gate is the first come, first
+    // served lock around the preparing of a submission and its order lock is the one around its send: this turn is not taken
+    // then, so the preparing of one lane goes on beside the send and the registration of the other's. (A submission cut in two
+    // by `execute_parts` takes the gate once for each half; the title's waits and the gate above are what keep its order.)
+    if crate::host::submission_lock_split() {
+        return None;
+    }
     let began = Instant::now();
     let held = TURN.take();
     let waited = began.elapsed().as_micros() as u64;

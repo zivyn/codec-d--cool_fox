@@ -223,7 +223,12 @@ pub extern "system" fn XMemVirtualAlloc(
     // what we hold that is optional is let go of and the call is made again, for a bounded time.
     if at.is_null()
         && kind & MEM_COMMIT != 0
-        && victory_gpu::rescue::is_memory_error(std::io::Error::last_os_error().raw_os_error())
+        && victory_gpu::rescue::is_commit_refusal(
+            std::io::Error::last_os_error().raw_os_error(),
+            // (A 32-bit request with no room below 4 GiB: not enough address space, not a PC out of commit; the guards
+            // below make way for it.)
+            constrained && highest < FOUR_GIB,
+        )
         && let Some(again) = victory_gpu::rescue::retry("virtual memory", size, true, || {
             let at = allocate(&mut parameter);
             (!at.is_null()).then_some(at as usize)

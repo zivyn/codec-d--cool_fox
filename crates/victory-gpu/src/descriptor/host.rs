@@ -3498,7 +3498,7 @@ impl HostHeap {
                 if let Some(view) = views.only.get(&words)
                     && view.made.window.as_ref().is_some_and(|w| self.window_ok(index, w))
                 {
-                    let listed = self.listed_from(index, view, twins, views.start, views.step);
+                    let listed = self.listed_from(index, view, twins, views.step);
                     super::window::count(super::window::SKIPPED);
                     return Some(listed);
                 }
@@ -3506,10 +3506,10 @@ impl HostHeap {
             }
             if let Some(view) = views.made.get(&words) {
                 views.counts[0] += 1;
-                return Some(self.listed_from(index, view, twins, views.start, views.step));
+                return Some(self.listed_from(index, view, twins, views.step));
             }
             let view = views.make(words)?;
-            let listed = self.listed_from(index, &view, twins, views.start, views.step);
+            let listed = self.listed_from(index, &view, twins, views.step);
             views.made.insert(words, view);
             Some(listed)
         })
@@ -3517,7 +3517,7 @@ impl HostHeap {
 
     /// Slot `index` made as the view `view` is, by copying its descriptor
     /// (from the thread's heap that begins at `start`, `step` bytes a slot).
-    fn listed_from(&self, index: u32, view: &ListView, twins: bool, start: usize, step: usize) -> Listed {
+    fn listed_from(&self, index: u32, view: &ListView, twins: bool, step: usize) -> Listed {
         let made = &*view.made;
         if made.at == u32::MAX {
             // A window only: the slot keeps the descriptor it has.
@@ -3525,7 +3525,7 @@ impl HostHeap {
             self.write_window(index, made.window.clone());
             return view.listed;
         }
-        let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
+        let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: made.src + i as usize * step };
         self.copy_from(index, slot(made.at));
         if made.twin && twins {
             self.copy_from(self.raw + index, slot(made.at + 1));
@@ -7263,6 +7263,12 @@ thread_local! {
         const { std::cell::RefCell::new((false, Vec::new())) };
 }
 
+thread_local! {
+    /// The destinations and the sources of the copies of a table, as the call takes them ([`copies_flush`]).
+    static COPY_LISTS: std::cell::RefCell<(Vec<D3D12_CPU_DESCRIPTOR_HANDLE>, Vec<D3D12_CPU_DESCRIPTOR_HANDLE>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 /// Descriptors copied together, and the calls that did it, since the last frame line.
 pub(crate) static BATCHED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -7279,14 +7285,25 @@ pub(crate) fn copies_flush() {
             return;
         }
         if let Some(host) = host() {
-            let (to, from): (Vec<_>, Vec<_>) = c.1.iter().copied().unzip();
-            let n = to.len() as u32;
-            // SAFETY: slots of our heap and of this thread's heap, one descriptor to each range.
-            unsafe {
-                host.device.CopyDescriptors(n, to.as_ptr(), None, n, from.as_ptr(), None, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-            };
-            BATCHED[0].fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
-            BATCHED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // (The two lists are this thread's, kept from one table to the next.)
+            COPY_LISTS.with(|lists| {
+                let mut lists = lists.borrow_mut();
+                let (to, from) = &mut *lists;
+                to.clear();
+                from.clear();
+                for &(t, f) in &c.1 {
+                    to.push(t);
+                    from.push(f);
+                }
+                let n = to.len() as u32;
+                // SAFETY: slots of our heap and of a CPU-only heap (this thread's or the shared store's), one descriptor to
+                // each range; the sources are held by the entries the table's views were found in.
+                unsafe {
+                    host.device.CopyDescriptors(n, to.as_ptr(), None, n, from.as_ptr(), None, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                };
+                BATCHED[0].fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+                BATCHED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
         }
         c.1.clear();
     });
@@ -7324,16 +7341,105 @@ struct ListMade {
     /// The window of a buffer view ([`super::window`]); with `at` past the slots, the view is a window only: no
     /// descriptor was made.
     window: Option<super::window::Noted>,
+    /// The address of the CPU-only heap `at` is a slot of (a thread's own, or the shared store's).
+    src: usize,
+    /// What the descriptor was made for, when it is in the shared store (`VICTORY_BINDLESS`).
+    valid: Valid,
+    /// The slot pair in the shared store, until the last that holds this lets go ([`super::persist`]).
+    #[allow(dead_code)]
+    lease: Option<super::persist::Lease>,
+}
+
+// SAFETY: a view's words, the host resource it shows (free-threaded COM), the shadow of a buffer (an `Arc`), and the slot
+// of a heap that is written once, before the entry is published, and only read after.
+unsafe impl Send for ListMade {}
+// SAFETY: as above.
+unsafe impl Sync for ListMade {}
+
+/// What a descriptor of the shared store stands for (`VICTORY_BINDLESS`; the rules of VIEW_CACHE and DESC_CACHE).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Valid {
+    /// Made in a slot of the thread's own for one recording.
+    Local,
+    /// A buffer view: the state of the copies of title memory when it was made ([`crate::shadow::stamp`]) and the
+    /// addresses its copy was found on.
+    Buffer { stamp: u64, lo: u64, hi: u64 },
+    /// A view of a texture object: the host copy's serial and the first level it was shown from.
+    Texture { serial: u64, first: u32 },
+}
+
+/// The first level a view of `resource` is made to show: `u32::MAX` for a texture that is not made level by level.
+fn shown_level(copy: &crate::resource::HostTexture, resource: crate::object::This) -> u32 {
+    if copy.tiled.is_some() {
+        crate::resource::first_shown(resource).unwrap_or(u32::MAX - 1)
+    } else {
+        u32::MAX
+    }
+}
+
+impl Valid {
+    /// Whether what was made for `view` holds still.
+    fn holds(&self, view: &View) -> bool {
+        match *self {
+            Valid::Local => false,
+            Valid::Buffer { stamp, lo, hi } => crate::shadow::still(stamp, lo, hi),
+            Valid::Texture { serial, first } => {
+                let View::Shader(resource, _) = *view else {
+                    return false;
+                };
+                let resource = resource as crate::object::This;
+                crate::resource::host_copy(resource)
+                    .is_some_and(|copy| copy.serial == serial && shown_level(&copy, resource) == first)
+            }
+        }
+    }
+}
+
+/// The descriptors of the views of lists' tables that all threads and recordings share (`VICTORY_BINDLESS`): a heap of
+/// the CPU's they are made in, at stable slots, and the table that says which view is in which ([`super::persist`]).
+struct Shared {
+    heap: super::persist::CpuHeap,
+    table: super::persist::Table<ListMade>,
+    next_sweep: std::sync::atomic::AtomicU64,
+}
+
+static SHARED_STORE: std::sync::OnceLock<Option<Shared>> = std::sync::OnceLock::new();
+
+/// The shared store, made on first use (`None`: the device would not make its heap).
+fn shared() -> Option<&'static Shared> {
+    SHARED_STORE.get_or_init(make_shared).as_ref()
+}
+
+fn make_shared() -> Option<Shared> {
+    use super::persist::{PAIRS, SHARDS};
+    let heap = super::persist::CpuHeap::new(SHARDS as u32 * PAIRS * 2)?;
+    Some(Shared { heap, table: super::persist::Table::new(SHARDS, PAIRS), next_sweep: Default::default() })
+}
+
+/// The store, if it was made (what only looks does not make it).
+fn shared_made() -> Option<&'static Shared> {
+    SHARED_STORE.get().and_then(Option::as_ref)
+}
+
+/// The title freed the views of entries `(entry, generation)` (a resource it released): the descriptors made for them
+/// are dropped. A recording that holds one keeps its slot until it lets go.
+pub(crate) fn forget_shared(dead: &[(u32, u32)]) {
+    let Some(store) = shared_made() else { return };
+    for &(entry, generation) in dead {
+        if store.table.forget(super::persist::key([0, entry, generation])) {
+            super::persist::count(super::persist::DIED);
+        }
+    }
 }
 
 struct ListView {
-    made: std::rc::Rc<ListMade>,
+    made: std::sync::Arc<ListMade>,
     /// What is known of it in this recording.
     listed: Listed,
 }
 
 impl ListView {
-    fn of(made: std::rc::Rc<ListMade>) -> ListView {
+    fn of(made: std::sync::Arc<ListMade>) -> ListView {
         let listed = Listed { kind: made.kind, texture: made.texture, ready: (crate::host::gens::Stamp::NEVER, 0, false), tabled: None };
         ListView { made, listed }
     }
@@ -7428,7 +7534,7 @@ struct ListViews {
     /// The records of this recording made as windows only (`VICTORY_BINDLESS_HOST=2`), and the ones that cannot be.
     only: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     no_only: std::collections::HashSet<[u32; 3], std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    over: Over<std::rc::Rc<ListMade>>,
+    over: Over<std::sync::Arc<ListMade>>,
     /// Slots of this recording's own taken so far.
     local: u32,
     /// Since the thread began, for [`view_cache_line`]: found in this recording, kept from before, stale, made (buffer
@@ -7438,6 +7544,9 @@ struct ListViews {
     /// What [`view_cache`] said when this recording began: the whole recording goes by it (the switch may change while
     /// the title runs, `VICTORY_AB`, and the kept views' slots are begun again only by a recording that begins with it).
     mode: u8,
+    /// The same for `VICTORY_BINDLESS` ([`super::persist::mode`]): 0 the views are this thread's, 1 they are made once
+    /// for all threads and recordings, 2 and each one found is compared with one made again.
+    shared: u8,
 }
 
 /// [`ListViews::counts`] of all threads, as they are handed over.
@@ -7512,6 +7621,7 @@ impl ListViews {
                 counts: [0; 8],
                 sent: [0; 8],
                 mode: 0,
+                shared: 0,
             })
         }
     }
@@ -7534,9 +7644,14 @@ impl ListViews {
         self.only.clear();
         self.no_only.clear();
         self.local = 0;
-        self.mode = view_cache();
+        self.shared = super::persist::mode();
+        // (With the store on it keeps the views: this thread keeps none of its own.)
+        self.mode = if self.shared != 0 { 0 } else { view_cache() };
         if self.mode != 0 && self.over.begin(view_clock(), Self::KEEP_SLOTS) {
             self.counts[7] += 1;
+        }
+        if let Some(store) = shared_made() {
+            super::persist::tick(&store.table, view_clock(), &store.next_sweep);
         }
     }
 
@@ -7547,7 +7662,21 @@ impl ListViews {
         // (Before anything is looked at: a change after it makes what is made stale at once.)
         let stamp = crate::shadow::stamp();
         let mut again = None;
-        if cache != 0 {
+        let key = super::persist::key(words);
+        let store = if self.shared != 0 { shared() } else { None };
+        if let Some(store) = store {
+            if let Some(found) = store.table.find(key, view_clock()) {
+                if found.valid.holds(&found.view) && (self.shared < 2 || self.same_as_new(&found)) {
+                    super::persist::count(super::persist::HIT);
+                    self.counts[1] += 1;
+                    return Some(ListView::of(found));
+                }
+                // Stale (or not the view made again): it goes, and the view is made in a slot of its own below.
+                super::persist::count(super::persist::STALE);
+                self.counts[2] += 1;
+                store.table.remove_if(key, &found);
+            }
+        } else if cache != 0 {
             match self.over.find(&words, crate::shadow::still, |m| m.at) {
                 Found::Hit(made) => {
                     let made = made.clone();
@@ -7570,26 +7699,73 @@ impl ListViews {
             return None;
         }
         let keep = cache != 0 && view_elements(&view).is_some();
-        let at = match again.filter(|_| keep) {
-            Some(at) => at,
-            None => match keep.then(|| self.over.slots(Self::KEEP_SLOTS)).flatten() {
-                Some(at) => at,
-                None => {
-                    if self.local + 2 > Self::LOCAL_SLOTS {
-                        return None;
-                    }
-                    let at = Self::KEEP_SLOTS + self.local;
-                    self.local += 2;
-                    at
-                }
-            },
+        // What the store keeps: a buffer view (as VIEW_CACHE does) and a view of a texture object that has its host
+        // copy. (The copy is asked for before the view is made: one made in its place meanwhile has another serial,
+        // which is the safe way round.)
+        let buffer = view_elements(&view).is_some();
+        let copy = match &view {
+            View::Shader(resource, _) if store.is_some() && !buffer => {
+                let resource = *resource as crate::object::This;
+                crate::resource::host_copy(resource).map(|c| (c.serial, shown_level(&c, resource)))
+            }
+            _ => None,
+        };
+        let lease = store.filter(|_| buffer || copy.is_some()).and_then(|store| store.table.lease(key));
+        let (src, at) = match (&lease, store) {
+            (Some(lease), Some(store)) => (store.heap.start(), lease.pair() * 2),
+            _ => {
+                let at = match again.filter(|_| keep) {
+                    Some(at) => at,
+                    None => match keep.then(|| self.over.slots(Self::KEEP_SLOTS)).flatten() {
+                        Some(at) => at,
+                        None => {
+                            if self.local + 2 > Self::LOCAL_SLOTS {
+                                return None;
+                            }
+                            let at = Self::KEEP_SLOTS + self.local;
+                            self.local += 2;
+                            at
+                        }
+                    },
+                };
+                (self.start, at)
+            }
+        };
+        let (to, twin_to) = match (&lease, store) {
+            (Some(_), Some(store)) => (store.heap.at(at), store.heap.at(at + 1)),
+            _ => (self.slot(at), self.slot(at + 1)),
         };
         super::window::clear();
-        let kept = make_twinned(&view, self.slot(at), Some(self.slot(at + 1)))?;
-        self.counts[if keep { 3 } else { 4 }] += 1;
+        let kept = make_twinned(&view, to, Some(twin_to))?;
+        let valid = lease.is_some().then(|| match copy {
+            Some((serial, first)) => {
+                // (The first level a texture is shown from may have moved while it was made: not kept then.)
+                let now = match &view {
+                    View::Shader(resource, _) => {
+                        let resource = *resource as crate::object::This;
+                        crate::resource::host_copy(resource).map(|c| (c.serial, shown_level(&c, resource)))
+                    }
+                    _ => None,
+                };
+                (now == Some((serial, first))).then_some(Valid::Texture { serial, first })
+            }
+            None => {
+                // The addresses its copy was found on: the view's own, and the whole buffer it is of.
+                let (mut lo, mut hi) = (u64::MAX, 0u64);
+                for (at, len) in [buffer_range(&view), buffer_extent(&view)].into_iter().flatten() {
+                    (lo, hi) = (lo.min(at), hi.max(at.saturating_add(len.max(1))));
+                }
+                if lo >= hi {
+                    (lo, hi) = (0, u64::MAX);
+                }
+                Some(Valid::Buffer { stamp, lo, hi })
+            }
+        });
+        let valid = valid.flatten();
+        self.counts[if keep || (store.is_some() && buffer) { 3 } else { 4 }] += 1;
         let texture = is_texture_view(&view);
         super::window::count(if texture { super::window::OTHERS_MADE } else { super::window::BUFFERS_MADE });
-        let made = std::rc::Rc::new(ListMade {
+        let made = std::sync::Arc::new(ListMade {
             twin: twinned(&view),
             stride_word: view_stride_word(&view),
             kind: crate::draw::view_kind(&view),
@@ -7598,7 +7774,17 @@ impl ListViews {
             at,
             kept,
             window: super::window::take(),
+            src,
+            valid: valid.unwrap_or(Valid::Local),
+            lease,
         });
+        if let (Some(store), Some(_)) = (store, valid) {
+            // (If another thread made it first, this one's is this recording's own, and its slot goes back when the
+            // recording lets go of it.)
+            if store.table.publish(key, &made, view_clock()) {
+                super::persist::count(super::persist::MADE);
+            }
+        }
         // (Only one that lies in the part of the heap that is kept.)
         if keep && at < Self::KEEP_SLOTS {
             // The addresses its copy was found on: the view's own, and the whole buffer it is of.
@@ -7629,7 +7815,7 @@ impl ListViews {
         super::window::set_only(false);
         made?;
         let window = super::window::take()?;
-        let made = std::rc::Rc::new(ListMade {
+        let made = std::sync::Arc::new(ListMade {
             twin: false,
             stride_word: view_stride_word(&view),
             kind: crate::draw::view_kind(&view),
@@ -7638,6 +7824,9 @@ impl ListViews {
             at: u32::MAX,
             kept: None,
             window: Some(window),
+            src: self.start,
+            valid: Valid::Local,
+            lease: None,
         });
         Some(ListView::of(made))
     }
@@ -7648,22 +7837,34 @@ impl ListViews {
         use windows::core::Interface;
         let scratch = Self::KEEP_SLOTS + Self::LOCAL_SLOTS;
         self.counts[5] += 1;
+        let shared = made.lease.is_some();
+        if shared {
+            super::persist::count(super::persist::COMPARED);
+        }
         let fresh = make_twinned(&made.view, self.slot(scratch), Some(self.slot(scratch + 1)));
         let step = self.step.min(64);
         let (mut a, mut b) = ([0u8; 64], [0u8; 64]);
         let alike = fresh
             .as_ref()
             .is_some_and(|fresh| fresh.as_ref().map(Interface::as_raw) == made.kept.as_ref().map(Interface::as_raw))
-            && (0..2).all(|i| {
-                crate::host::read_into(self.slot(made.at + i).ptr as *const u8, &mut a[..step])
+            // (The raw twin is written only for the views that have one.)
+            && (0..if made.twin { 2 } else { 1 }).all(|i| {
+                crate::host::read_into((made.src + (made.at + i) as usize * self.step) as *const u8, &mut a[..step])
                     && crate::host::read_into(self.slot(scratch + i).ptr as *const u8, &mut b[..step])
                     && a[..step] == b[..step]
             });
         if !alike {
             self.counts[6] += 1;
+            if shared {
+                super::persist::count(super::persist::DIFFERING);
+            }
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                tracing::warn!(view = ?made.view, "a buffer view kept from an earlier list is not the one made now (VICTORY_VIEW_CACHE=2)");
+                tracing::warn!(
+                    view = ?made.view,
+                    shared,
+                    "a view kept from an earlier list is not the one made now (VICTORY_VIEW_CACHE=2, VICTORY_BINDLESS=2)"
+                );
             }
         }
         alike
@@ -7904,6 +8105,101 @@ mod view_cache_tests {
         TEST_VIEW_CACHE.store(u8::MAX, Relaxed);
         crate::shadow::pin_world_for_test(None);
         assert_eq!((c[1], c[2], c[3], c[7]), (1, 1, 2, 0), "{c:?}");
+    }
+}
+
+#[cfg(test)]
+mod bindless_tests {
+    use super::*;
+
+    /// A buffer view of memory the title placed: the record words that name it, and the view.
+    fn placed_buffer(addr: u64) -> ([u32; 3], View) {
+        let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&[10, 1, 0, 0, 64, 0, 0, 0, 0, 0]);
+        (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
+        let view = View::Placed(true, resource, desc);
+        let mut slot_mem = [0u32; 8];
+        crate::descriptor::record(slot_mem.as_mut_ptr() as u64, view.clone());
+        ([slot_mem[0], slot_mem[1], slot_mem[2]], view)
+    }
+
+    /// What a view of a record is made of in this thread's recordings: made, found (kept from before), stale, compared,
+    /// differing.
+    fn counts() -> [u64; 8] {
+        LIST_VIEWS.with(|v| v.borrow().as_ref().map_or([0; 8], |v| v.counts))
+    }
+
+    #[test]
+    fn what_a_descriptor_stands_for_holds_while_the_copies_do() {
+        let (_, view) = placed_buffer(0x7000_0000);
+        crate::shadow::pin_world_for_test(Some(100));
+        let buffer = Valid::Buffer { stamp: 100, lo: 0, hi: u64::MAX };
+        assert!(buffer.holds(&view));
+        crate::shadow::pin_world_for_test(Some(101));
+        assert!(!buffer.holds(&view));
+        crate::shadow::pin_world_for_test(None);
+        // Made for one recording only: never found again. A texture's is of a view of a texture.
+        assert!(!Valid::Local.holds(&view));
+        assert!(!Valid::Texture { serial: 1, first: u32::MAX }.holds(&view));
+    }
+
+    /// On the host GPU: a view is made once for every thread and recording; it is made again when the copies it was found
+    /// on change and when the title freed its resource; and a slot a recording holds is not given to another view.
+    #[test]
+    fn a_view_is_made_once_for_all_threads_and_recordings() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let memory = vec![0u64; 1 << 11];
+        let (words, _) = placed_buffer((memory.as_ptr() as u64).next_multiple_of(4096));
+        let s = heap.dynamic(8).unwrap();
+        crate::shadow::pin_world_for_test(Some(100));
+        super::super::persist::TEST_MODE.with(|m| m.set(Some(2)));
+
+        // Recording 1 makes it, recording 2 finds it and compares it with one made again.
+        let made = heap.make_listed(0xb1d0_0001, words, s, false).is_some();
+        if !made {
+            // The view did not make on this adapter: nothing to keep.
+            return;
+        }
+        assert_eq!(counts()[1], 0);
+        assert_eq!(counts()[3], 1, "{:?}", counts());
+        assert!(heap.make_listed(0xb1d0_0002, words, s + 1, false).is_some());
+        let c = counts();
+        assert_eq!((c[1], c[3], c[5], c[6]), (1, 1, 1, 0), "{c:?}");
+
+        // Another thread (its own views: nothing of the first's) finds the same descriptor without making one.
+        let other = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    crate::shadow::pin_world_for_test(Some(100));
+                    super::super::persist::TEST_MODE.with(|m| m.set(Some(1)));
+                    assert!(heap.make_listed(0xb1d0_0003, words, s + 2, false).is_some());
+                    counts()
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!((other[1], other[3]), (1, 0), "{other:?}");
+
+        // The copies it was found on changed: stale, made again (and a recording that holds the old one keeps its slot).
+        crate::shadow::pin_world_for_test(Some(101));
+        let before = counts();
+        assert!(heap.make_listed(0xb1d0_0004, words, s + 3, false).is_some());
+        let c = counts();
+        assert_eq!((c[1] - before[1], c[2] - before[2], c[3] - before[3]), (0, 1, 1), "{c:?}");
+        assert!(heap.make_listed(0xb1d0_0005, words, s + 4, false).is_some());
+        assert_eq!(counts()[1] - before[1], 1);
+
+        // The title freed the resource the view was of: the next recording makes it again.
+        let before = counts();
+        forget_shared(&[(words[1], words[2])]);
+        assert!(heap.make_listed(0xb1d0_0006, words, s + 5, false).is_some());
+        let c = counts();
+        assert_eq!((c[1] - before[1], c[3] - before[3]), (0, 1), "{c:?}");
+        crate::shadow::pin_world_for_test(None);
+        super::super::persist::TEST_MODE.with(|m| m.set(None));
     }
 }
 

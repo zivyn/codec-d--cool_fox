@@ -5269,7 +5269,8 @@ impl State {
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays). (With the filter the descriptors the views give are copied
             // together at the end.)
-            let filtering = self.filter_mode() == 1;
+            // (The shared store's views are copied together too: one call of the driver for the table, `VICTORY_BINDLESS`.)
+            let filtering = self.filter_mode() == 1 || crate::descriptor::persist::mode() != 0;
             crate::descriptor::host::copies_hold(filtering);
             let fill = overlay::Fill {
                 list,

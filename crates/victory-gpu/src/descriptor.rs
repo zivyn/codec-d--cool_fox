@@ -20,6 +20,8 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub(crate) mod lifetimes;
 #[cfg(windows)]
+pub(crate) mod persist;
+#[cfg(windows)]
 pub(crate) mod sparse;
 #[cfg(windows)]
 pub(crate) mod usage;
@@ -1853,6 +1855,9 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    // The entries freed, with the generation they had: the descriptors the shared store made for them go (`VICTORY_BINDLESS`).
+    #[cfg(windows)]
+    let mut dead = Vec::new();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1867,6 +1872,13 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
+        #[cfg(windows)]
+        dead.push((i, generation));
+    }
+    #[cfg(windows)]
+    {
+        drop(views);
+        host::forget_shared(&dead);
     }
 }
 

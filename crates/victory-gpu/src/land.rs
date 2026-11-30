@@ -1156,6 +1156,11 @@ unsafe fn piece_at(
     tally.missing += missing;
     tally.put_pieces += u64::from(dwords > 0);
     notes.missing += missing;
+    // The copy is done: the slots at this memory (and, with `VICTORY_ALIAS_NOTICES`, at the other addresses of its pages)
+    // are told again, for a pass that took the note made before it (`watch::landing`).
+    if beside.is_none() && new_pages > 0 {
+        crate::descriptor::host::written_end(title, end);
+    }
     dwords * 4
 }
 

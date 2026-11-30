@@ -13,18 +13,23 @@
 //!   lies at that address, and not those that show the same pages at another address. [`ALIAS`] counts what
 //!   `HostHeap::texture_slots_remapped` does about it when `VICTORY_ALIAS_NOTICES=1`.
 //!
-//! The looks that are due only by their time are taken in a pass by a budget ([`budget`], on-screen slots first, then the
-//! longest overdue), so a slow frame that has many of them does not pay for all at once.
+//! The looks that are due only by their time are taken in a pass by a budget ([`budget_now`]: more of them in a slow
+//! frame), the young chains first (the first looks after an upload are where a late fill is caught), then the longest
+//! overdue; a look is not stopped by the pass's byte budget of uploads (only an upload is). The expansion of a written
+//! range to the other addresses of its pages is bounded per pass ([`ALIAS_PAGES`]) and filtered to the memory the placed
+//! textures lie in ([`expand`]).
 
 use std::collections::HashSet;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// `VICTORY_RECHECK_MS=1`: the looks are also due by time ([`gap_ms`]). Live in the A/B.
 pub(crate) fn clock_on() -> bool {
     #[cfg(test)]
-    if TEST_FORCE[0].load(Relaxed) {
-        return true;
+    match TEST_FORCE[0].load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
     }
     crate::ab::live_flag!("VICTORY_RECHECK_MS")
 }
@@ -33,16 +38,17 @@ pub(crate) fn clock_on() -> bool {
 /// Live in the A/B.
 pub(crate) fn alias_on() -> bool {
     #[cfg(test)]
-    if TEST_FORCE[1].load(Relaxed) {
-        return true;
+    match TEST_FORCE[1].load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
     }
     crate::ab::live_flag!("VICTORY_ALIAS_NOTICES")
 }
 
-/// A test turns a switch on for the process (the variables are read once).
+/// A test sets a switch for the process (the variables are read once): 0 as the environment says, 1 on, 2 off.
 #[cfg(test)]
-pub(crate) static TEST_FORCE: [std::sync::atomic::AtomicBool; 2] =
-    [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+pub(crate) static TEST_FORCE: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
 
 /// Milliseconds since each upload for the looks, by default: 0.25, 0.75, 2, 4, 8, 14, 22, 32 and 60 s. The first five are
 /// where the frame schedule has looks too (4, 16, 56, 176, 576 frames: at 80 ms a frame 0.3, 1.3, 4.5, 14, 46 s); the rest
@@ -115,6 +121,23 @@ pub(crate) fn budget() -> usize {
     })
 }
 
+/// The budget of a pass whose frame took `frame_ms` since the pass before: [`budget`], and up to four times that in a
+/// slow frame (a look costs microseconds; the slow frame is the one that has the looks to make).
+pub(crate) fn budget_for(frame_ms: u64) -> usize {
+    budget() * (frame_ms / 32).clamp(1, 4) as usize
+}
+
+/// [`budget_for`] the time since the pass before, which this call notes (`clock` is [`clock`]).
+pub(crate) fn budget_now(clock: u64) -> usize {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let before = LAST.swap(clock, Relaxed);
+    budget_for(if before == 0 {
+        0
+    } else {
+        clock.saturating_sub(before)
+    })
+}
+
 /// A clock for the looks: milliseconds since the first call, plus one, so that no moment is 0 (0 is "no time").
 pub(crate) fn clock() -> u64 {
     crate::host::now_ms() + 1
@@ -129,13 +152,126 @@ pub(crate) fn due(frames: Option<u64>, ms: Option<u64>, frame: u64, clock: u64) 
     )
 }
 
-/// Looks taken by their time alone (due before their frames), and looks left for a later pass by the budget.
-pub(crate) static LOOKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// What the pass does after a look (`next`): the (frame, moment) of the next look and the number of clean looks so far, or
+/// `None` at the end of the schedule. `looks` is the number of clean looks so far (the look just made is the `looks`-th),
+/// `late` says (asked only at the end of the table) whether the slot was ever found changed late, `every` is
+/// `VICTORY_HEAP_RECHECK_EVERY`, `late_every` `VICTORY_TEX_RECHECK_LATE`, both in frames; `frames` the frame schedule.
+/// The one function the pass and the tests use.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn next_look(
+    looks: u8,
+    late: impl FnOnce() -> bool,
+    every: Option<u64>,
+    late_every: Option<u64>,
+    clock_on: bool,
+    frames: &[u64],
+    frame: u64,
+    clock: u64,
+) -> Option<((u64, u64), u8)> {
+    let next = usize::from(looks) + 1;
+    let (by_frames, by_time) = (
+        frames.get(next).copied(),
+        if clock_on { gap_ms(next) } else { None },
+    );
+    if by_frames.is_some() || by_time.is_some() {
+        return Some((due(by_frames, by_time, frame, clock), looks + 1));
+    }
+    // The end of the schedule: the late looks of a slot that was found changed late (`VICTORY_RECHECK_MS`: by frames or
+    // by `late_ms`, whichever is first), and the diagnostic every-N-frames one.
+    let late = late();
+    let by_frames = every.or_else(|| late_every.filter(|_| late));
+    let by_time = if clock_on && late { late_ms() } else { None };
+    (by_frames.is_some() || by_time.is_some())
+        .then(|| (due(by_frames, by_time, frame, clock), looks))
+}
 
-/// Since the start, for `VICTORY_ALIAS_NOTICES`: written ranges of a pass that had pages shown at other addresses; ranges
-/// at those other addresses given to the slot search; slots made due only by them (not due by the address written);
-/// microseconds the expansion took.
-pub(crate) static ALIAS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Looks handed to the pass because they were due by their time alone; looks of that kind left for a later pass by the
+/// budget; the oldest one left, in ms overdue, at its worst (the line says it).
+pub(crate) static LOOKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Since the start, for `VICTORY_ALIAS_NOTICES`: 0, written ranges of a pass that had pages shown at other addresses; 1,
+/// ranges at those addresses given to the slot search (joined); 2, slots made due only by them (not due by the address
+/// written); 3, microseconds the expansion took; 4, passes that left part of the written ranges for the next one (the cap
+/// [`ALIAS_PAGES`]); 5, written ranges dropped because the list was full (the oldest half goes).
+pub(crate) static ALIAS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The most 64 KiB pages of written ranges one pass expands to aliases (512 MiB); the rest of a range waits for the next
+/// pass. A saturated length (`fread`'s size times count) is a range to the end of the address space.
+pub(crate) const ALIAS_PAGES: u64 = 8192;
+
+/// What [`expand`] made of the written ranges.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Expanded {
+    /// The ranges at the other addresses of the pages that were written, inside the placed textures' memory, joined.
+    pub aliased: Vec<(u64, u64)>,
+    /// The part of the written ranges not looked at (the cap): for the next pass.
+    pub rest: Vec<(u64, u64)>,
+    /// Written ranges that had a page shown at another address.
+    pub with_aliases: u64,
+}
+
+/// The written `ranges` (address, end), expanded to the same offsets in every other view of each 64 KiB page they touch
+/// (`shown`: what `inplace::shown_elsewhere` says of `[start, end)`). Only what can matter is walked: a range is clipped to
+/// `views` (below and above no page is shown anywhere), at most `pages` pages are looked at (the rest of a range, and the
+/// ranges after, are `rest`), and an alias outside `spanned` (the memory the placed textures lie in) is dropped. The result
+/// is joined, so the slot search is one lookup a run of pages.
+pub(crate) fn expand(
+    ranges: &[(u64, u64)],
+    views: (u64, u64),
+    spanned: (u64, u64),
+    mut pages: u64,
+    mut shown: impl FnMut(usize, usize) -> Vec<(usize, Vec<usize>)>,
+) -> Expanded {
+    const PAGE: u64 = 1 << 16;
+    let mut out = Expanded::default();
+    for &(start, end) in ranges {
+        let (start, end) = (start.max(views.0), end.min(views.1));
+        if start >= end {
+            continue;
+        }
+        let first = start & !(PAGE - 1);
+        let wanted = (end - first).div_ceil(PAGE);
+        if pages == 0 {
+            out.rest.push((start, end));
+            continue;
+        }
+        let take = wanted.min(pages);
+        pages -= take;
+        let stop = if take < wanted {
+            first + take * PAGE
+        } else {
+            end
+        };
+        if stop < end {
+            out.rest.push((stop, end));
+        }
+        let mut any = false;
+        for (page, others) in shown(first as usize, stop as usize) {
+            let page = page as u64;
+            let (lo, hi) = (start.max(page), stop.min(page + PAGE));
+            if lo >= hi {
+                continue;
+            }
+            any = true;
+            for other in others {
+                let (a, b) = (other as u64 + (lo - page), other as u64 + (hi - page));
+                if b > spanned.0 && a < spanned.1 {
+                    out.aliased.push((a, b));
+                }
+            }
+        }
+        out.with_aliases += u64::from(any);
+    }
+    out.aliased.sort_unstable();
+    out.aliased.dedup_by(|next, last| {
+        if next.0 > last.1 {
+            return false;
+        }
+        last.1 = last.1.max(next.1);
+        true
+    });
+    out
+}
 
 /// Of the slots made due only by an alias, those the pass served, and those it uploaded bytes for (the rest found the
 /// memory as the host copy held it).
@@ -148,8 +284,11 @@ pub(crate) static LATE_SEEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new
 static PENDING: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 static PENDING_N: AtomicUsize = AtomicUsize::new(0);
 
-/// `slots` were made due only by an alias.
+/// `slots` were made due only by an alias (instrumentation of the diagnostics build: nothing otherwise).
 pub(crate) fn alias_made_due(slots: &[u32]) {
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
     let mut set = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     let set = set.get_or_insert_with(HashSet::new);
     if set.len() > 1 << 16 {
@@ -222,15 +361,19 @@ pub(crate) fn used() -> bool {
 
 /// The memory line's text.
 pub(crate) fn line() -> String {
-    let [timed, deferred] = [0, 1].map(|i| LOOKS[i].load(Relaxed));
-    let [ranges, expanded, slots, us] = [0, 1, 2, 3].map(|i| ALIAS[i].load(Relaxed));
+    let [timed, deferred, oldest] = [0, 1, 2].map(|i| LOOKS[i].load(Relaxed));
+    let [ranges, expanded, slots, us, capped, dropped] =
+        [0, 1, 2, 3, 4, 5].map(|i| ALIAS[i].load(Relaxed));
     let [served, uploaded] = [0, 1].map(|i| SERVED[i].load(Relaxed));
     let [seen, aliased] = [0, 1].map(|i| LATE_SEEN[i].load(Relaxed));
     format!(
-        "mosaic4: looks by the clock (VICTORY_RECHECK_MS={}): {timed} looks taken by their time alone, {deferred} left for a \
-         later pass by the budget of {}; alias notices (VICTORY_ALIAS_NOTICES={}): {ranges} written ranges had pages shown \
-         elsewhere, {expanded} ranges at those addresses, {slots} slots made due only by them ({served} served, {uploaded} \
-         of them uploaded), {:.1} ms; late findings described: {seen} seen, {aliased} with pages shown elsewhere",
+        "mosaic4: looks by the clock (VICTORY_RECHECK_MS={}): {timed} looks handed to the passes because they were due by \
+         their time alone, {deferred} left for a later pass by the budget of {} (x1 to x4 by the frame time), the oldest one \
+         left was {oldest} ms overdue at its worst; alias notices (VICTORY_ALIAS_NOTICES={}): {ranges} written ranges had pages \
+         shown elsewhere, {expanded} joined ranges at those addresses, {slots} slots made due only by them ({served} served, \
+         {uploaded} of them uploaded, counted in the diagnostics build), {:.1} ms, {capped} passes left part of the written \
+         ranges for the next (cap of {ALIAS_PAGES} pages), {dropped} written ranges dropped (list full); late findings \
+         described: {seen} seen, {aliased} with pages shown elsewhere",
         u8::from(clock_on()),
         budget(),
         u8::from(alias_on()),
@@ -238,9 +381,139 @@ pub(crate) fn line() -> String {
     )
 }
 
+/// The tests that set the switches or read the lists that all of them share go one at a time.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_can_be_forced_on_and_off_whatever_the_environment_says() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for which in 0..2 {
+            let on = |w: usize| if w == 0 { clock_on() } else { alias_on() };
+            TEST_FORCE[which].store(1, Relaxed);
+            assert!(on(which));
+            TEST_FORCE[which].store(2, Relaxed);
+            assert!(!on(which));
+            TEST_FORCE[which].store(0, Relaxed);
+        }
+    }
+
+    /// The decision after a clean look: the frames' five looks, the table's past them, the late looks of a slot found late, and
+    /// the end.
+    #[test]
+    fn the_next_look_follows_the_frames_the_table_and_the_late_rule() {
+        let frames = [4u64, 12, 40, 120, 400];
+        let next = |looks, late, clock_on| {
+            next_look(
+                looks,
+                || late,
+                None,
+                Some(120),
+                clock_on,
+                &frames,
+                100,
+                5_000,
+            )
+        };
+        // Without the clock: frames only, then the late looks if late, else the end.
+        assert_eq!(next(0, false, false), Some(((112, 0), 1)));
+        assert_eq!(next(3, false, false), Some(((500, 0), 4)));
+        assert_eq!(next(4, false, false), None);
+        assert_eq!(next(4, true, false), Some(((220, 0), 4)));
+        // With it: both, then the table alone, then the late rule with its own time, then the end.
+        assert_eq!(next(0, false, true), Some(((112, 5_500), 1)));
+        assert_eq!(next(4, false, true), Some(((u64::MAX, 5_000 + 6_000), 5)));
+        let last = (DEFAULT_TABLE_MS.len() - 1) as u8;
+        assert_eq!(next(last, false, true), None);
+        assert_eq!(next(last, true, true), Some(((220, 5_000 + 8_000), last)));
+        // The diagnostic every-N-frames look applies to every slot.
+        assert_eq!(
+            next_look(4, || false, Some(7), None, false, &frames, 100, 5_000),
+            Some(((107, 0), 4))
+        );
+    }
+
+    /// A written range of the whole address space (a saturated length) is clipped to the views, cut at the cap of pages with the
+    /// rest left for the next pass, and asks for one window of pages; the aliases outside the placed textures are dropped and
+    /// those that touch are joined.
+    #[test]
+    fn a_huge_written_range_is_clipped_capped_filtered_and_joined() {
+        const P: u64 = 1 << 16;
+        let views = (0x10_0000u64, 0x10_0000 + 100_000 * P);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let shown = |from: usize, to: usize| {
+            calls.borrow_mut().push((from, to));
+            // Every page of the window is shown again at 0x4000_0000 + its offset from the first view's start.
+            (from..to)
+                .step_by(P as usize)
+                .map(|page| (page, vec![0x4000_0000 + (page - 0x10_0000)]))
+                .collect::<Vec<_>>()
+        };
+        let spanned = (0x4000_0000u64, 0x4000_0000 + 20 * P);
+        let made = expand(&[(0x1000, u64::MAX)], views, spanned, 50, shown);
+        let calls = calls.into_inner();
+        assert_eq!(calls.len(), 1, "one window, not the address space");
+        assert_eq!(calls[0], (0x10_0000usize, 0x10_0000 + 50 * P as usize));
+        assert_eq!(made.rest.len(), 1);
+        assert_eq!(made.rest[0].1, views.1);
+        // The aliases of the 50 pages are 0x4000_0000 + k * 64 KiB: the first 20 lie in the textures' memory, one run.
+        assert_eq!(made.aliased, vec![(0x4000_0000, 0x4000_0000 + 20 * P)]);
+        assert_eq!(made.with_aliases, 1);
+        // With no pages left, ranges are all left.
+        let none = expand(&[(0x20_0000, 0x30_0000)], views, spanned, 0, |_, _| {
+            panic!("no walk")
+        });
+        assert_eq!(
+            (none.aliased.len(), none.rest),
+            (0, vec![(0x20_0000, 0x30_0000)])
+        );
+        // No views at all: nothing is asked.
+        let nothing = expand(&[(0, u64::MAX)], (0, 0), spanned, 8192, |_, _| {
+            panic!("no walk")
+        });
+        assert_eq!(nothing, Expanded::default());
+    }
+
+    /// A range that straddles two pages with different alias sets gets the same offsets of each.
+    #[test]
+    fn a_range_that_straddles_two_pages_is_moved_to_each_pages_aliases() {
+        const P: u64 = 1 << 16;
+        let a = 0x20_0000u64;
+        let shown = |_: usize, _: usize| {
+            vec![
+                (a as usize, vec![0x900_0000usize]),
+                ((a + P) as usize, vec![0xa00_0000usize, 0xb00_0000]),
+            ]
+        };
+        let made = expand(
+            &[(a + P - 0x100, a + P + 0x80)],
+            (0, u64::MAX),
+            (0, u64::MAX),
+            10,
+            shown,
+        );
+        assert_eq!(
+            made.aliased,
+            vec![
+                (0x900_0000 + P - 0x100, 0x900_0000 + P),
+                (0xa00_0000, 0xa00_0080),
+                (0xb00_0000, 0xb00_0080)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_budget_grows_with_the_frame_time_up_to_four_times() {
+        assert_eq!(budget_for(0), budget());
+        assert_eq!(budget_for(31), budget());
+        assert_eq!(budget_for(64), 2 * budget());
+        assert_eq!(budget_for(240), 4 * budget());
+        assert_eq!(budget_for(5_000), 4 * budget());
+    }
 
     #[test]
     fn the_table_is_the_default_unless_the_text_is_a_rising_list_of_milliseconds() {
@@ -288,6 +561,7 @@ mod tests {
         assert!(LATE_SEEN[0].load(Relaxed) >= before + 1000);
     }
 
+    #[cfg(feature = "diagnostics")]
     #[test]
     fn slots_made_due_by_an_alias_are_counted_when_served() {
         alias_made_due(&[900_001, 900_002]);

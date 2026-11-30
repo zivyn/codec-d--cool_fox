@@ -3887,9 +3887,16 @@ impl State {
         let bake_ahead = sync.is_some() && bake_async();
         let _in_a_bakes_pass = bake_ahead.then(crate::texture::ahead::bake_pass);
         for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+            // `VICTORY_RECHECK_MS`: the byte budget of uploads stops the uploads, not the looks (a look reads 48 KiB and
+            // uploads nothing; a look that finds a change leaves its slot for a pass with bytes to spare). The time of
+            // the pass stops both.
+            let over = SPENT.load(Ordering::Relaxed) >= bytes_at_most;
+            if began.elapsed() > span || (over && clock == 0) {
                 served = false;
                 break;
+            }
+            if over {
+                served = false;
             }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -3937,29 +3944,29 @@ impl State {
                     // The next look is due in the frames of `RECHECK_FRAMES` or, with `VICTORY_RECHECK_MS`, when the
                     // time of `crate::mosaic4::gap_ms` has passed, whichever is first (which also lets the schedule go
                     // on past the frames' five looks).
-                    let next = usize::from(looks) + 1;
-                    let clock_on = crate::mosaic4::clock_on();
-                    let frames = RECHECK_FRAMES.get(next).copied();
-                    let ms = if clock_on { crate::mosaic4::gap_ms(next) } else { None };
-                    if frames.is_some() || ms.is_some() {
-                        let due = crate::mosaic4::due(frames, ms, frame, crate::mosaic4::clock());
-                        host.texture_slot_recheck_by(index, write, due, (at, len), print, looks + 1, uploaded);
-                    } else {
-                        // `VICTORY_HEAP_RECHECK_EVERY=<frames>` (diagnostic, off): after the
-                        // last scheduled look the memory is still looked at that often, for
-                        // the whole run; the title may fill it later than the schedule.
-                        // `VICTORY_TEX_RECHECK_LATE=<frames>`: the same for the slots that were found changed late
-                        // (`VICTORY_RECHECK_MS`: or when `VICTORY_RECHECK_LATE_MS` have passed, whichever is first).
-                        let late = changed::was_late(index);
-                        let frames = recheck_every().or_else(|| changed::late_every().filter(|_| late));
-                        let ms = if clock_on && late { crate::mosaic4::late_ms() } else { None };
-                        if frames.is_some() || ms.is_some() {
-                            let due = crate::mosaic4::due(frames, ms, frame, crate::mosaic4::clock());
-                            host.texture_slot_recheck_by(index, write, due, (at, len), print, looks, uploaded);
-                        } else {
-                            host.texture_slot_done(index, write, None);
+                    // (`VICTORY_HEAP_RECHECK_EVERY=<frames>` (diagnostic, off): after the last scheduled look the
+                    // memory is still looked at that often, for the whole run. `VICTORY_TEX_RECHECK_LATE=<frames>`: the
+                    // same for the slots that were found changed late; with the clock, or when
+                    // `VICTORY_RECHECK_LATE_MS` have passed, whichever is first.)
+                    match crate::mosaic4::next_look(
+                        looks,
+                        || changed::was_late(index),
+                        recheck_every(),
+                        changed::late_every(),
+                        crate::mosaic4::clock_on(),
+                        &RECHECK_FRAMES,
+                        frame,
+                        crate::mosaic4::clock(),
+                    ) {
+                        Some((due, looks)) => {
+                            host.texture_slot_recheck_by(index, write, due, (at, len), print, looks, uploaded)
                         }
+                        None => host.texture_slot_done(index, write, None),
                     }
+                    continue;
+                }
+                // Past the byte budget the look has seen the change and the upload waits: the slot stays due.
+                if over {
                     continue;
                 }
                 if recheck_soon() {
@@ -4022,6 +4029,10 @@ impl State {
                         );
                     }
                 }
+            }
+            // Past the byte budget only the looks go on (`VICTORY_RECHECK_MS`).
+            if over {
+                continue;
             }
             let mut partly = None;
             let mut there = None;

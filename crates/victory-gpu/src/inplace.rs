@@ -761,6 +761,15 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     out
 }
 
+/// The lowest address and the end of the highest view the title has now (`None`: no view): below and above, no page is
+/// shown anywhere, so a written range is clipped to this before it is walked page by page (`crate::mosaic4::expand`).
+pub(crate) fn views_span() -> Option<(usize, usize)> {
+    let v = views();
+    let (&first, _) = v.views.iter().next()?;
+    let end = v.views.iter().map(|(base, view)| base.saturating_add(view.0)).max()?;
+    Some((first, end))
+}
+
 /// Whether any physical page is shown at more than one address now (`crate::pagedrive` tells the copies of every view
 /// of a page when one is noted written, and looks for views only if there are any).
 pub(crate) fn any_aliases() -> bool {

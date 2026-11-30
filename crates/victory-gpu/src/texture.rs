@@ -3012,6 +3012,33 @@ mod allocation_costs {
 mod fingerprint_tests {
     use super::{fingerprint, fingerprint_parts};
 
+    /// MOSAIC4: a texture uploaded while its memory was all zeros (a black face) is found by a look when the title fills it:
+    /// the fingerprint of zeros is not the fingerprint of anything filled in a window it reads, whatever the window; a fill
+    /// that stays outside the three windows is the blind spot that is documented (MOSAIC3 a3).
+    #[test]
+    fn a_zero_filled_texture_that_is_filled_later_has_another_fingerprint() {
+        const LEN: usize = 1 << 20;
+        let mut memory = vec![0u8; LEN];
+        let at = memory.as_ptr() as u64;
+        let zeros = fingerprint(at, LEN as u64);
+        assert!(zeros != 0);
+        for (name, offset) in [("start", 100usize), ("middle", (LEN / 2 & !0xfff) + 50), ("end", LEN - 10)] {
+            memory[offset] = 1;
+            assert_ne!(fingerprint(at, LEN as u64), zeros, "a fill in the {name} window");
+            memory[offset] = 0;
+            assert_eq!(fingerprint(at, LEN as u64), zeros);
+        }
+        // Small textures are read whole: any byte.
+        let mut small = vec![0u8; 20 << 10];
+        let zeros = fingerprint(small.as_ptr() as u64, small.len() as u64);
+        small[small.len() - 1] = 9;
+        assert_ne!(fingerprint(small.as_ptr() as u64, small.len() as u64), zeros);
+        // The blind spot, between the windows.
+        memory[300_000] = 1;
+        let untouched = vec![0u8; LEN];
+        assert_eq!(fingerprint(at, LEN as u64), fingerprint(untouched.as_ptr() as u64, LEN as u64));
+    }
+
     /// The windows say which part of a texture's memory changed, and the fingerprint is the same number as before.
     #[test]
     fn the_windows_of_a_fingerprint_name_the_part_that_changed() {

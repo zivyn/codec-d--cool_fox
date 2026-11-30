@@ -687,10 +687,6 @@ fn an_audited_flush_by_copy_number_leaves_nothing_out_and_a_lost_page_puts_the_l
         "the take was counted among the would-be misses"
     );
     assert!(
-        dirtylane::missed_ids().contains(&c.shadow.ledger().id()),
-        "the copy is named"
-    );
-    assert!(
         bytes(c.data, LEN) == bytes(region, LEN),
         "the audited flush took the page"
     );

@@ -2127,16 +2127,24 @@ impl State {
             }
             count = slot + 1;
             if v.address == 0 || v.size == 0 {
+                if crate::geom::look() {
+                    crate::geom::add(crate::geom::C::EmptySlot, 1);
+                }
                 continue;
             }
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+            let Some(shadow) = crate::geom::find(v.address, u64::from(v.size)) else {
                 if crate::geom::look() {
                     crate::geom::add(crate::geom::C::NoCopy, 1);
                 }
+                if crate::geom::hold() {
+                    // (`VICTORY_GEOM_HOLD`: not a vertex slot that reads zeros.)
+                    crate::geom::add(crate::geom::C::HoldSkipped, 1);
+                    return false;
+                }
                 continue;
             };
-            if crate::geom::look() {
-                crate::geom::view(false, u64::from(v.size), shadow.geom_look(v.address, u64::from(v.size)));
+            if !Self::geom_view(&mut self.geom, list, &shadow, false, v.address, v.size) {
+                return false;
             }
             shadow.refresh(list, v.address, u64::from(v.size));
             *view = D3D12_VERTEX_BUFFER_VIEW {
@@ -2151,14 +2159,17 @@ impl State {
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+            let Some(shadow) = crate::geom::find(v.address, u64::from(v.size)) else {
                 if crate::geom::look() && v.address != 0 {
                     crate::geom::add(crate::geom::C::NoCopy, 1);
                 }
+                if crate::geom::hold() && v.address != 0 {
+                    crate::geom::add(crate::geom::C::HoldSkipped, 1);
+                }
                 return false;
             };
-            if crate::geom::look() {
-                crate::geom::view(true, u64::from(v.size), shadow.geom_look(v.address, u64::from(v.size)));
+            if !Self::geom_view(&mut self.geom, list, &shadow, true, v.address, v.size) {
+                return false;
             }
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
@@ -5774,6 +5785,42 @@ impl State {
             crate::geom::add(C::Barriers, 1);
             // SAFETY: an open list; a UAV barrier names no resource.
             unsafe { list.list.ResourceBarrier(&[crate::geom::uav_barrier()]) };
+        }
+    }
+
+    /// A vertex or index view (`index`) of the draw about to be recorded, on `shadow`: counted (`VICTORY_GEOM_LOOK`),
+    /// and with `VICTORY_GEOM_HOLD` a view longer than its copy says the draw is not to be recorded (false), and a
+    /// view under a shader write of a submission in the air gets a wait for every earlier shader write first (once
+    /// until the next dispatch or wait of the title: [`crate::geom::Pending::covered`]).
+    fn geom_view(geom: &mut crate::geom::Pending, list: &HostList, shadow: &crate::shadow::Shadow, index: bool, address: u64, size: u32) -> bool {
+        use crate::geom::{self, C, Hold};
+        if !geom::look() && !geom::hold() {
+            return true;
+        }
+        let seen = shadow.geom_look(address, u64::from(size));
+        if geom::look() {
+            geom::view(index, u64::from(size), seen);
+        }
+        let short = u64::from(size) > shadow.left(address);
+        if short {
+            geom::add(C::Short, 1);
+        }
+        if !geom::hold() {
+            return true;
+        }
+        match geom::decide(short, seen.0, geom.covered()) {
+            Hold::Draw => true,
+            Hold::Wait => {
+                geom.cover();
+                geom::add(C::HoldWaits, 1);
+                // SAFETY: an open list; a UAV barrier names no resource.
+                unsafe { list.list.ResourceBarrier(&[geom::uav_barrier()]) };
+                true
+            }
+            Hold::Skip => {
+                geom::add(C::HoldSkipped, 1);
+                false
+            }
         }
     }
 

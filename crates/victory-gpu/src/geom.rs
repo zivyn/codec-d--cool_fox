@@ -1,7 +1,8 @@
 //! GEOM1: torn polygons in the opening cutscene's phone close-up (spikes and stretched triangles with the right
 //! textures: the positions or the indices of a few vertices are wrong, not the textures).
 //!
-//! Nothing here changes what is drawn unless `VICTORY_GEOM_BARRIER` is 1 or 2. Two switches, both off by default:
+//! Nothing here changes what is drawn unless `VICTORY_GEOM_BARRIER` is 1 or 2 or `VICTORY_GEOM_HOLD` is on. Three switches,
+//! all off by default:
 //!
 //! - `VICTORY_GEOM_LOOK=1`: counts what the geometry of a frame is read from and says it in one line a second
 //!   (`geometry reads per frame ...`): the vertex and index views of draws (how many, how many bytes), and of
@@ -21,6 +22,13 @@
 //!   Costs card time only where the title left such a draw without a wait. `=2` also puts the wait in front of
 //!   the first draw of every list, for what an earlier list wrote (lists of one queue overlap on the card, and the
 //!   host answers the title's fences by queue order and by a wait of the CPU for values, not by a barrier).
+//! - `VICTORY_GEOM_HOLD=1` (GEOM2): a draw whose vertex or index view has no copy that covers it is not recorded
+//!   (the copy is looked for again a few times first, with a short pause: a card at its budget refuses a copy in
+//!   bursts), instead of reading zeros (a vertex at the origin is a spike to the origin, a fan across the frame);
+//!   and a view that lies under a shader write of a submission in the air gets a wait for every earlier shader write
+//!   in front of the draw (once until the next dispatch or wait of the title). Each case is counted in the line.
+//!
+//! The decisions are the pure functions [`decide`], [`retry`] and [`Pending::covered`].
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,9 +61,18 @@ pub(crate) enum C {
     /// (off an element of their copy, or refused by the host): a shader reads zeros through either.
     ViewsNoCopy,
     ViewsNull,
+    /// A vertex or index view longer than the copy that holds it (the rest is read as zeros).
+    Short,
+    /// A vertex slot the input layout reads that the title left empty (address or size 0).
+    EmptySlot,
+    /// `VICTORY_GEOM_HOLD`: a copy found only on a later try, draws not recorded for want of a copy or for a short
+    /// view, and waits put in front of draws that read what a flight in the air writes.
+    HoldRetried,
+    HoldSkipped,
+    HoldWaits,
 }
 
-const KINDS: usize = 13;
+const KINDS: usize = 18;
 
 /// Since the last line, and since the start.
 static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
@@ -91,9 +108,74 @@ pub(crate) fn barrier_on() -> bool {
     barrier_mode() > 0
 }
 
+/// Whether `VICTORY_GEOM_HOLD=1` (read once): a draw with no copy for its geometry is held back, a view under a
+/// flight's shader write is waited for.
+pub(crate) fn hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GEOM_HOLD"))
+}
+
 /// Whether the draws and dispatches are followed at all.
 pub(crate) fn active() -> bool {
-    look() || barrier_on()
+    look() || barrier_on() || hold()
+}
+
+/// What `VICTORY_GEOM_HOLD` does about one geometry view of a draw.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Hold {
+    /// Record the draw as it is.
+    Draw,
+    /// Put a wait for every earlier shader write in front of it, then record it.
+    Wait,
+    /// Do not record it: its geometry would be read as zeros.
+    Skip,
+}
+
+/// The decision for a view: `short` the copy ends before the view does, `flight` a submission in the air declared a
+/// shader write over it, `covered` a wait of the title or of ours already follows the last dispatch of the list.
+pub(crate) fn decide(short: bool, flight: bool, covered: bool) -> Hold {
+    if short {
+        Hold::Skip
+    } else if flight && !covered {
+        Hold::Wait
+    } else {
+        Hold::Draw
+    }
+}
+
+/// How many more times a missing copy is looked for, and the pause before each (milliseconds).
+const TRIES: u32 = 2;
+const PAUSE_MS: u64 = 1;
+
+/// `look` until it finds something, at most [`TRIES`] more times, with `pause` before each: `(found, tries used)`.
+pub(crate) fn retry<T>(
+    mut look: impl FnMut() -> Option<T>,
+    mut pause: impl FnMut(),
+) -> (Option<T>, u32) {
+    for used in 1..=TRIES {
+        pause();
+        if let found @ Some(_) = look() {
+            return (found, used);
+        }
+    }
+    (None, TRIES)
+}
+
+/// The copy of the title memory `[address, address + len)` a draw's vertex or index view reads (as
+/// `shadow::find_any`); with `VICTORY_GEOM_HOLD` a missing one is looked for again ([`retry`]) before it is given up.
+pub(crate) fn find(address: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    let found = crate::shadow::find_any(address, len);
+    if found.is_some() || !hold() {
+        return found;
+    }
+    let (found, _) = retry(
+        || crate::shadow::find_any(address, len),
+        || std::thread::sleep(std::time::Duration::from_millis(PAUSE_MS)),
+    );
+    if found.is_some() {
+        add(C::HoldRetried, 1);
+    }
+    found
 }
 
 /// Counted (only with `VICTORY_GEOM_LOOK=1`, or a barrier put in).
@@ -157,6 +239,9 @@ pub(crate) struct Pending {
     by: usize,
     /// Whether the list's first draw has been given its turn (`VICTORY_GEOM_BARRIER=2`).
     begun: bool,
+    /// A wait (the title's, or ours) came after the last dispatch of the list: shader writes before it are waited
+    /// for. False at the start of a list (what earlier lists wrote is not).
+    covered: bool,
 }
 
 impl Pending {
@@ -165,12 +250,24 @@ impl Pending {
         self.dispatches = self.dispatches.saturating_add(1);
         self.seen = false;
         self.by = by;
+        self.covered = false;
+    }
+
+    /// Whether a wait already follows the last dispatch of the list.
+    pub(crate) fn covered(&self) -> bool {
+        self.covered
+    }
+
+    /// A wait of ours (`VICTORY_GEOM_HOLD`) goes in now.
+    pub(crate) fn cover(&mut self) {
+        self.covered = true;
     }
 
     /// The title waited (a barrier, a barrier group, a pipeline sync or a wait of the list).
     pub(crate) fn waited(&mut self) {
         *self = Pending {
             begun: self.begun,
+            covered: true,
             ..Pending::default()
         };
     }
@@ -203,6 +300,7 @@ impl Pending {
             // (The caller asks `by()` before this, to name the pair.)
             *self = Pending {
                 begun: self.begun,
+                covered: true,
                 ..Pending::default()
             };
         }
@@ -253,7 +351,11 @@ fn text(now: &[u64; KINDS], total: &[u64; KINDS], frames: f64) -> String {
         "geometry reads per frame (VICTORY_GEOM_LOOK=1): {:.1} vertex views ({:.2} MB), {:.1} index views ({:.2} MB); of them under a \
          flight's shader write {:.1}, on a GPU-only copy {:.1}, on a copy in the PC's memory {:.1}, with no copy at all (read as zeros) {:.1}; \
          {:.1} draws after a dispatch with no wait of the title between ({:.1} runs), {:.1} waits put in front of them \
-         (VICTORY_GEOM_BARRIER=1); buffer views of tables made with no copy {:.1}, left null {:.1};          since the start: no copy {}, draws after a dispatch with no wait {} ({} runs), waits put {}, views with no copy {}, left null {}",
+         (VICTORY_GEOM_BARRIER=1); buffer views of tables made with no copy {:.1}, left null {:.1}; \
+         views longer than their copy {:.1}, empty vertex slots the layout reads {:.1}; \
+         (VICTORY_GEOM_HOLD=1) draws held back {:.1}, copies found on a later try {:.1}, waits put for views under a flight {:.1}; \
+         since the start: no copy {}, draws after a dispatch with no wait {} ({} runs), waits put {}, views with no copy {}, left null {}, \
+         short {}, empty slots {}, held back {}, found on a later try {}, hold waits {}",
         f(C::VertexViews),
         mb(C::VertexBytes),
         f(C::IndexViews),
@@ -267,12 +369,22 @@ fn text(now: &[u64; KINDS], total: &[u64; KINDS], frames: f64) -> String {
         f(C::Barriers),
         f(C::ViewsNoCopy),
         f(C::ViewsNull),
+        f(C::Short),
+        f(C::EmptySlot),
+        f(C::HoldSkipped),
+        f(C::HoldRetried),
+        f(C::HoldWaits),
         total[C::NoCopy as usize],
         total[C::Unsynced as usize],
         total[C::Runs as usize],
         total[C::Barriers as usize],
         total[C::ViewsNoCopy as usize],
         total[C::ViewsNull as usize],
+        total[C::Short as usize],
+        total[C::EmptySlot as usize],
+        total[C::HoldSkipped as usize],
+        total[C::HoldRetried as usize],
+        total[C::HoldWaits as usize],
     )
 }
 
@@ -382,6 +494,87 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("since the start: no copy 9,"), "{line}");
+    }
+
+    #[test]
+    fn a_short_view_is_skipped_and_a_view_under_a_flight_waits_once() {
+        assert_eq!(decide(false, false, false), Hold::Draw);
+        assert_eq!(decide(false, false, true), Hold::Draw);
+        assert_eq!(decide(false, true, true), Hold::Draw);
+        assert_eq!(decide(false, true, false), Hold::Wait);
+        // A view that does not reach its end is skipped whatever else is true.
+        assert_eq!(decide(true, true, true), Hold::Skip);
+        assert_eq!(decide(true, false, false), Hold::Skip);
+    }
+
+    #[test]
+    fn a_wait_covers_the_draws_until_the_next_dispatch() {
+        let mut p = Pending::default();
+        // The start of a list: what earlier lists wrote is not waited for.
+        assert!(!p.covered());
+        assert_eq!(decide(false, true, p.covered()), Hold::Wait);
+        p.cover();
+        assert_eq!(decide(false, true, p.covered()), Hold::Draw);
+        // A dispatch writes again: the next view under a flight waits again.
+        p.dispatched(3);
+        assert_eq!(decide(false, true, p.covered()), Hold::Wait);
+        // The title's own wait covers it, and so does the barrier of `VICTORY_GEOM_BARRIER`.
+        p.waited();
+        assert!(p.covered());
+        p.dispatched(3);
+        assert!(!p.covered());
+        assert_eq!(p.draw(true), Verdict::First { wait: true });
+        assert!(p.covered());
+        // A wait of the title leaves no dispatch pending.
+        p.dispatched(3);
+        p.waited();
+        assert_eq!(p.draw(false), Verdict::Ordered);
+    }
+
+    #[test]
+    fn a_missing_copy_is_looked_for_again_a_few_times_and_the_try_that_finds_it_is_said() {
+        let mut calls = 0;
+        let mut pauses = 0;
+        let (found, used) = retry(
+            || {
+                calls += 1;
+                (calls == 2).then_some(7)
+            },
+            || pauses += 1,
+        );
+        assert_eq!((found, used, calls, pauses), (Some(7), 2, 2, 2));
+        // Found on the first retry: one pause.
+        let mut pauses = 0;
+        assert_eq!(retry(|| Some(1), || pauses += 1), (Some(1), 1));
+        assert_eq!(pauses, 1);
+        // Never found: given up after the tries, each with its pause.
+        let mut pauses = 0;
+        let (found, used) = retry(|| None::<u8>, || pauses += 1);
+        assert_eq!((found, used, pauses), (None, TRIES, TRIES));
+    }
+
+    #[test]
+    fn the_line_names_what_the_hold_did() {
+        let mut now = [0u64; KINDS];
+        let mut total = [0u64; KINDS];
+        now[C::HoldSkipped as usize] = 6;
+        now[C::HoldRetried as usize] = 2;
+        now[C::HoldWaits as usize] = 4;
+        now[C::Short as usize] = 2;
+        now[C::EmptySlot as usize] = 8;
+        total[C::HoldSkipped as usize] = 11;
+        let line = text(&now, &total, 2.0);
+        assert!(
+            line.contains("draws held back 3.0, copies found on a later try 1.0, waits put for views under a flight 2.0"),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "views longer than their copy 1.0, empty vertex slots the layout reads 4.0"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("held back 11,"), "{line}");
     }
 
     #[test]

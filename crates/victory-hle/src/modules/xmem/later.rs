@@ -74,13 +74,13 @@ pub(super) fn force(value: u8) {
 }
 
 /// Whether a call that takes whole views away and maps nothing hands their host unmapping to the worker
-/// (`VICTORY_UNMAP_LATER=1`). Read once per call.
+/// (`VICTORY_UNMAP_LATER`, on unless `=0` since integ51). Read once per call.
 pub(super) fn wanted() -> bool {
     #[cfg(test)]
     if FORCED.get() == 2 {
         return true;
     }
-    live_flag!("VICTORY_UNMAP_LATER")
+    live_flag_bundle!("VICTORY_UNMAP_LATER")
 }
 
 /// Views whose host unmapping is not done.

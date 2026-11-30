@@ -81,11 +81,13 @@ pub(crate) struct Extra {
     pub(crate) pin_all: bool,
     /// `VICTORY_GUARD_PARK`, microseconds.
     pub(crate) park_us: u64,
+    /// `VICTORY_GUARD_PEEK` (LOCK1).
+    pub(crate) peek: bool,
 }
 
 #[cfg(test)]
 impl Extra {
-    pub(crate) const OFF: Extra = Extra { wait_us: 0, pin_frames: 0, pin_streak: 3, pin_notes: 6, pin_all: false, park_us: 0 };
+    pub(crate) const OFF: Extra = Extra { wait_us: 0, pin_frames: 0, pin_streak: 3, pin_notes: 6, pin_all: false, park_us: 0, peek: false };
 }
 
 #[cfg(test)]

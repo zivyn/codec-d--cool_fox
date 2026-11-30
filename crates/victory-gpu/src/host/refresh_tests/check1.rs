@@ -406,3 +406,86 @@ fn the_look_at_the_front_flush_does_not_need_the_narrowing() {
     );
     crate::watch::ask_once_end();
 }
+
+/// WARN1: bytes of the copy that are not title memory's with nothing noted (what a landing's merge, a write of a view nobody knows
+/// or a hot block of the title's leaves: the 67 WARNs a run of the pilot's, on a dozen copies, with the levers off as well as on).
+/// The journal says the copy is current, so a refresh without the lever would take nothing there either: the lever is not the
+/// one called stale. It is counted apart, and said in an INFO.
+#[test]
+fn bytes_that_differ_with_the_journal_saying_the_copy_current_are_not_the_levers_fault() {
+    for by_number in [false, true] {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _setting = Setting::new(Some(0), by_number);
+        const LEN: usize = 8 * PAGE;
+        let region = title(LEN, false);
+        let c = settled(region, LEN);
+        skipcheck::force(Some(true));
+        let before = skipcheck::totals(Skip::Lane);
+        write(c.data + 3 * PAGE + 8, 0x1357);
+        for _ in 0..5 {
+            if by_number {
+                front_given(&c.shadow, region, LEN, region + 100, region + LEN - 100);
+            } else {
+                front(&c.shadow, region, LEN, region + 100, region + LEN - 100);
+            }
+        }
+        let after = skipcheck::totals(Skip::Lane);
+        assert!(
+            bytes(c.data, LEN) != bytes(region, LEN),
+            "by number {by_number}: the lane left the span out and the copy still differs"
+        );
+        assert!(
+            after[2] > before[2],
+            "by number {by_number}: the block did not differ: {before:?} {after:?}"
+        );
+        assert_eq!(
+            after[3], before[3],
+            "by number {by_number}: the lane was called stale for a difference the journal does not back: {before:?} {after:?}"
+        );
+        assert_eq!(
+            after[5],
+            before[5] + 1,
+            "by number {by_number}: counted apart once, at the third asking: {before:?} {after:?}"
+        );
+    }
+}
+
+/// The rule of the look as of the decision: a page the title wrote after the copy took it is stale for the decisions made at
+/// or after the asking that found it, and not for one made before (the write is the next submission's); a copy that took it
+/// again is current.
+#[test]
+fn the_journals_rule_at_the_decision_counts_the_writes_up_to_its_asking() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _setting = Setting::new(Some(0), false);
+    const LEN: usize = 8 * PAGE;
+    let region = title(LEN, false);
+    let c = settled(region, LEN);
+    let at = region + 3 * PAGE;
+    assert!(
+        !c.shadow.decision_at(at, u64::MAX).stale,
+        "a copy taken whole is current"
+    );
+    write(at + 8, 0x7272);
+    crate::watch::ask_once(&[(region, region + LEN)]);
+    crate::pagedrive::drain();
+    crate::watch::ask_once_end();
+    let found = crate::watch::journal_written(at / PAGE);
+    assert!(found > 0);
+    assert!(
+        c.shadow.decision_at(at, found).stale,
+        "a write noted by an asking up to the decision's, after the copy took the page, is stale"
+    );
+    assert!(
+        !c.shadow.decision_at(at, found - 1).stale,
+        "a write found by an asking after the decision is the next submission's"
+    );
+    assert!(
+        !c.shadow.decision_at(region + 2 * PAGE, u64::MAX).stale,
+        "a page nobody wrote is current"
+    );
+    front(&c.shadow, region, LEN, region, region + LEN);
+    assert!(
+        !c.shadow.decision_at(at, u64::MAX).stale,
+        "the copy took the page again"
+    );
+}

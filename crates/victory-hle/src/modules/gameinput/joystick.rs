@@ -129,6 +129,20 @@ pub(super) fn known_vendor(vendor: u16) -> bool {
 /// Asking about an empty joystick id is slow; look for new pads this often.
 const SCAN: Duration = Duration::from_secs(2);
 
+/// The longest wait between scans when no pad has been found for a while (`VICTORY_JOYSTICK_BACKOFF=1`).
+const SCAN_MAX: Duration = Duration::from_secs(16);
+
+/// The wait before the next scan, after `empty` scans in a row that found no pad listed. Without the backoff it is
+/// [`SCAN`] always (a scan of the 16 ids takes some 55 ms of processor time in `winmm`, so a scan every 2 s is 0.028 core
+/// for a machine that has no generic pad); with it the wait doubles for each empty scan, up to [`SCAN_MAX`]. A pad that
+/// is listed makes it [`SCAN`] again (the scan then also finds a second pad, and one that stopped answering).
+pub(super) fn scan_wait(backoff: bool, empty: u32) -> Duration {
+    if !backoff {
+        return SCAN;
+    }
+    SCAN.saturating_mul(1u32 << empty.min(3)).min(SCAN_MAX)
+}
+
 /// The scan thread sleeps through its turns once the poll has not asked for
 /// this long (a PlayStation pad took over, or the title stopped polling).
 const IDLE_AFTER: Duration = Duration::from_secs(6);
@@ -160,6 +174,11 @@ impl Roster {
     /// The poll asks for the list at `now`.
     pub fn touch(&mut self, now: Instant) {
         self.polled = Some(now);
+    }
+
+    /// Whether no pad is listed.
+    pub fn is_empty(&self) -> bool {
+        self.found.is_empty()
     }
 
     /// Whether the scan should look for pads at `now`: the poll asked
@@ -210,7 +229,7 @@ mod host {
         JOYCAPSW, JOYERR_NOERROR, JOYINFOEX, joyGetDevCapsW, joyGetNumDevs, joyGetPosEx,
     };
 
-    use super::{Found, PadState, Range, Roster, SCAN, convert, known_vendor};
+    use super::{Found, PadState, Range, Roster, convert, known_vendor};
 
     /// `JOY_RETURNALL`: every axis, the hat and the buttons.
     const RETURN_ALL: u32 = 0xFF;
@@ -295,13 +314,23 @@ mod host {
         }
     }
 
+    /// `VICTORY_JOYSTICK_BACKOFF=1`: the scan waits longer after each scan that finds no pad ([`scan_wait`]).
+    fn backoff() -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("VICTORY_JOYSTICK_BACKOFF").is_ok_and(|v| v.trim() == "1")
+        });
+        *ON
+    }
+
     /// The scan thread: looks every [`SCAN`] while the poll is asking.
     fn scan_loop() {
+        let mut empty = 0u32;
         loop {
             if roster().wanted(Instant::now()) {
                 scan();
+                empty = if roster().is_empty() { empty.saturating_add(1) } else { 0 };
             }
-            std::thread::sleep(SCAN);
+            std::thread::sleep(super::scan_wait(backoff(), empty));
         }
     }
 
@@ -526,6 +555,27 @@ mod tests {
         roster.copy_to(&mut out);
         assert_eq!((out.capacity(), out.as_ptr()), (room, at));
         assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn the_scan_waits_longer_each_time_it_finds_nothing_if_asked_to() {
+        // Off: always the same wait, however many scans found nothing.
+        for empty in [0, 1, 5, u32::MAX] {
+            assert_eq!(scan_wait(false, empty), SCAN);
+        }
+        // On: 2 s, 4, 8, 16, then no more; a pad found (0 empty scans) is the 2 s again.
+        let waits: Vec<u64> = (0..7).map(|n| scan_wait(true, n).as_secs()).collect();
+        assert_eq!(waits, [2, 4, 8, 16, 16, 16, 16]);
+        assert_eq!(scan_wait(true, u32::MAX), SCAN_MAX);
+        assert!(scan_wait(true, 3) <= SCAN_MAX);
+    }
+
+    #[test]
+    fn a_roster_says_whether_it_lists_a_pad() {
+        let mut roster = Roster::new();
+        assert!(roster.is_empty());
+        assert!(roster.add(Found { id: 3, ranges: [Range::DEFAULT; 4] }));
+        assert!(!roster.is_empty());
     }
 
     #[test]

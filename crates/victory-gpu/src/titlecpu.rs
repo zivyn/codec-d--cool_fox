@@ -14,6 +14,10 @@
 //! - `spread`: console core `c` is host processor `order[c % n]`, where the order lists each core's first logical processor
 //!   before any core's second, and the first core (where the interrupts land) last: eight console cores land on six cores'
 //!   first processors and two cores' second, not on four cores.
+//! - `reserve` (perf/sched1, with `VICTORY_PLACE=8`): the title is left as it asked but for the last core of the machine,
+//!   which the lane is to have to itself: its logical processors are taken out of every mask the title asks for (a mask
+//!   that would be left with none gets all the others) and out of the ideal processors it names. A hard affinity beats the
+//!   CPU sets of the process, so this is the only way a pin of the title cannot reach the lane's core.
 //!
 //! Read once, when the title's imports are bound: the A/B is by two processes (not live).
 
@@ -30,12 +34,14 @@ pub(crate) enum Mode {
     Pass,
     Free,
     Spread,
+    Reserve,
 }
 
 pub(crate) fn parse_mode(text: Option<&str>) -> Mode {
     match text.map(str::trim) {
         Some("free") => Mode::Free,
         Some("spread") => Mode::Spread,
+        Some("reserve") => Mode::Reserve,
         _ => Mode::Pass,
     }
 }
@@ -87,6 +93,44 @@ fn order() -> &'static [u8] {
             .map(|c| c.sets.iter().map(|s| s.logical).collect())
             .collect();
         spread_order(&cores)
+    })
+}
+
+/// What `reserve` leaves of a mask the title asked for: without the processors of the reserved core. A mask with none of
+/// them is as asked; one that would be left with no processor of the machine gets every processor but those; bits that
+/// are not processors of the machine are kept (the system refuses such a call as it does without the switch).
+pub(crate) fn strip(mask: u64, reserved: u64, all: u64) -> u64 {
+    if mask & reserved == 0 {
+        return mask;
+    }
+    let left = mask & !reserved;
+    if left & all == 0 {
+        all & !reserved
+    } else {
+        left
+    }
+}
+
+/// The ideal processor `reserve` gives where the title asked for `ideal`: that, unless it is a processor of the reserved
+/// core, then the first processor of the machine that is not.
+pub(crate) fn ideal_outside(ideal: u32, reserved: u64, all: u64) -> u32 {
+    if ideal >= 64 || reserved >> ideal & 1 == 0 {
+        return ideal;
+    }
+    (0..64u32)
+        .find(|p| (all & !reserved) >> p & 1 == 1)
+        .unwrap_or(ideal)
+}
+
+/// The processors of the core `reserve` keeps for the lane (the one `reserve::plan` gives a machine whose threads have no
+/// pin: the last), as a mask; 0 when the machine is too small for it (then nothing is taken out of any mask).
+fn reserved() -> u64 {
+    static R: OnceLock<u64> = OnceLock::new();
+    *R.get_or_init(|| {
+        let topo =
+            crate::place::topology(&crate::sched::system_cpu_sets(), &crate::place::os_cores());
+        crate::reserve::plan(&topo, &[], None)
+            .map_or(0, |p| crate::reserve::core_mask(&topo, p.core))
     })
 }
 
@@ -194,6 +238,7 @@ unsafe extern "system" fn set_thread_affinity_mask(h: Handle, mask: usize) -> us
         Mode::Pass => mask,
         Mode::Free => all_mask(),
         Mode::Spread => map_mask(mask as u64, order()) as usize,
+        Mode::Reserve => strip(mask as u64, reserved(), all_mask() as u64) as usize,
     };
     // SAFETY: the caller's own call, with the mask the mode gives.
     unsafe { real(h, asked) }
@@ -207,6 +252,7 @@ unsafe extern "system" fn set_thread_ideal_processor(h: Handle, ideal: u32) -> u
         // 64 asks for the ideal processor without changing it.
         Mode::Free => 64,
         Mode::Spread => map_index(ideal, order()),
+        Mode::Reserve => ideal_outside(ideal, reserved(), all_mask() as u64),
     };
     // SAFETY: the caller's own call.
     unsafe { real(h, asked) }
@@ -264,6 +310,15 @@ unsafe extern "system" fn set_thread_ideal_processor_ex(
             // SAFETY: the caller's own call, with the processor the mode gives.
             unsafe { real(h, &mapped, previous) }
         }
+        (Mode::Reserve, Some(a)) if a.group == 0 => {
+            let mapped = ProcessorNumber {
+                group: 0,
+                number: ideal_outside(u32::from(a.number), reserved(), all_mask() as u64) as u8,
+                reserved: 0,
+            };
+            // SAFETY: the caller's own call, with the processor the mode gives.
+            unsafe { real(h, &mapped, previous) }
+        }
         // SAFETY: the caller's own call.
         _ => unsafe { real(h, ideal, previous) },
     }
@@ -310,6 +365,15 @@ unsafe extern "system" fn set_thread_group_affinity(
         (Mode::Spread, Some(a)) if a.group == 0 => {
             let mapped = GroupAffinity {
                 mask: map_mask(a.mask as u64, order()) as usize,
+                group: 0,
+                reserved: [0; 3],
+            };
+            // SAFETY: the caller's own call, with the mask the mode gives.
+            unsafe { real(h, &mapped, previous) }
+        }
+        (Mode::Reserve, Some(a)) if a.group == 0 => {
+            let mapped = GroupAffinity {
+                mask: strip(a.mask as u64, reserved(), all_mask() as u64) as usize,
                 group: 0,
                 reserved: [0; 3],
             };
@@ -426,6 +490,7 @@ mod tests {
         assert_eq!(parse_mode(None), Mode::Pass);
         assert_eq!(parse_mode(Some("free")), Mode::Free);
         assert_eq!(parse_mode(Some(" spread ")), Mode::Spread);
+        assert_eq!(parse_mode(Some("reserve")), Mode::Reserve);
         assert_eq!(parse_mode(Some("1")), Mode::Pass);
         assert_eq!(parse_mode(Some("")), Mode::Pass);
     }
@@ -472,6 +537,36 @@ mod tests {
         assert_eq!(map_index(3, &order), 8);
         assert_eq!(map_index(13, &order), u32::from(order[1]));
         assert_eq!(map_index(5, &[]), 5);
+    }
+
+    /// What the title asks on this machine (eight job workers on processors 0 to 7, the render side on console cores 8 and up,
+    /// which the system refuses, a thread on the last core's processors) with the last core reserved.
+    #[test]
+    fn reserve_takes_the_lanes_core_out_of_every_mask_and_leaves_the_rest() {
+        let (all, core5) = (0xfffu64, 0xc00u64);
+        // Not touching the core: as asked.
+        assert_eq!(strip(0xff, core5, all), 0xff);
+        assert_eq!(strip(0x3ff, core5, all), 0x3ff);
+        // Touching it: without it.
+        assert_eq!(strip(0xfff, core5, all), 0x3ff);
+        assert_eq!(strip(0xf00, core5, all), 0x300);
+        // Only on it: every other processor, never an empty mask.
+        assert_eq!(strip(0xc00, core5, all), 0x3ff);
+        assert_eq!(strip(0x400, core5, all), 0x3ff);
+        // Bits the machine does not have stay, so the system refuses the call as it does without the switch.
+        assert_eq!(strip(0x1f00, core5, all), 0x1300);
+        assert_eq!(strip(0x2000, core5, all), 0x2000);
+        // No reserved core (a small machine): nothing changes.
+        assert_eq!(strip(0xfff, 0, all), 0xfff);
+        // Ideal processors: off the core, to the first processor that is not on it.
+        assert_eq!(ideal_outside(3, core5, all), 3);
+        assert_eq!(ideal_outside(10, core5, all), 0);
+        assert_eq!(ideal_outside(11, core5, all), 0);
+        assert_eq!(ideal_outside(12, core5, all), 12);
+        assert_eq!(ideal_outside(64, core5, all), 64);
+        assert_eq!(ideal_outside(10, 0, all), 10);
+        // The machine's own table: the core it reserves has processors of the machine, or none on a machine too small.
+        assert_eq!(reserved() & !(all_mask() as u64), 0);
     }
 
     /// `GetLogicalProcessorInformation` and its `Ex` form bound as the title's imports (and said, as with

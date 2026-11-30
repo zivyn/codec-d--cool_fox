@@ -633,7 +633,14 @@ fn apply(now: Caps, was: Caps) -> Caps {
 /// The commit rescue's first tier ([`crate::rescue`]): everything kept for reuse that a lock that is free lets go of: scratch
 /// chunks no list holds, memory the submissions send up with and the empty blocks of staging. The bytes.
 pub(crate) fn let_go_pools() -> u64 {
-    crate::host::trim_spare_nowait(0) + crate::host::trim_send_nowait(0) + crate::pool::trim_staging(0)
+    let_go_pools_to(caps(Level::Critical))
+}
+
+/// The same, down to `caps` instead of to nothing (the rescue's trim in advance at `Tight`: what the level keeps stays).
+pub(crate) fn let_go_pools_to(caps: Caps) -> u64 {
+    crate::host::trim_spare_nowait(caps.scratch)
+        + crate::host::trim_send_nowait(caps.send)
+        + crate::pool::trim_staging(caps.staging_blocks)
 }
 
 /// The commit rescue's last tier: the staging pieces textures keep as the reference of an unchanged texture, and the blocks

@@ -6,6 +6,10 @@
 //! Anything that is not understood says anywhere: a shader whose code was not gone through, title memory by address,
 //! a view picked by a computed index or by a root constant, a table that is not set, a view of a kind not listed here.
 //! Constant buffers in tables are not counted: they are copied to memory of the list's own when the list is submitted.
+//!
+//! A shader whose analysis is not made yet is "not gone through" (every view it can store through counts whole) and its
+//! analysis is asked of a background thread: this runs on the recording threads, which never make the analysis
+//! themselves (for a few programs it takes more than ten seconds, and the title's frame waits for its list).
 
 use victory_shader::footprint::{Bind, Footprint, Target};
 use victory_shader::{ResourceType, RootType};
@@ -34,7 +38,7 @@ impl State {
                 }
             }
             if !t.host.root_indexed_views.is_empty() {
-                let picked = picked(stage.shader.footprint().map(|f| &**f), stores, true);
+                let picked = picked(stage.shader.footprint_ready().map(|f| &**f), stores, true);
                 if picked.reads {
                     access.read_anywhere();
                 }
@@ -43,7 +47,7 @@ impl State {
                 }
             }
             let threads = if compute { t.threads } else { Some([u32::MAX; 3]) };
-            let (Some(footprint), Some(threads)) = (stage.shader.footprint(), threads) else {
+            let (Some(footprint), Some(threads)) = (stage.shader.footprint_ready(), threads) else {
                 // Not analysed: every view bound counts whole, read and (if it can store) written.
                 self.views(&mut access, stage, compute, None, stores);
                 continue;

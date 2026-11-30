@@ -599,7 +599,6 @@ pub(crate) fn open_batch(
     let c = batch_clamp()?;
     let budget = list.budget()?;
     let (jobs, at) = list.scratch(batch::MEMORY)?;
-    let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
@@ -617,6 +616,9 @@ pub(crate) fn open_batch(
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }
+    // (The place is taken last, once nothing that can refuse is left: a place given to a pass that is then not recorded would
+    // leave the state the next batch finds its buffer in wrong, `VICTORY_TRIM_PLACES`.)
+    let (dst, base, before) = list.batch_place()?;
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     #[cfg(feature = "diagnostics")]
@@ -624,7 +626,13 @@ pub(crate) fn open_batch(
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
-    Some((unsafe { batch::Table::new(at, base, ids) }, dst))
+    let table = unsafe { batch::Table::new(at, base, ids) };
+    // (A list that packs its batches, `VICTORY_TRIM_PLACES`, is told how many jobs this one holds.)
+    let table = match list.batch_counter() {
+        Some(jobs) => table.counting(jobs),
+        None => table,
+    };
+    Some((table, dst))
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the
@@ -3052,6 +3060,34 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 assert_eq!((wrong, word(4 + runs as usize)), (None, 0), "every group once, asked for {asked}");
             }
         }
+    }
+
+    /// A table that was told to count tells how many jobs it has after each one it adds (what the list that packs
+    /// its batches puts the next batch after: `VICTORY_TRIM_PLACES`), whether the job is new, a record again
+    /// (not a new job: the count stays) or one of a run folded into one.
+    #[test]
+    fn a_table_counts_its_jobs_for_the_list_that_packs_its_batches() {
+        use batch::{TABLE, Table};
+        let jobs = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let read = || jobs.load(std::sync::atomic::Ordering::Relaxed);
+        let mut memory = vec![0xffff_ffffu32; TABLE as usize / 4 + 1];
+        // SAFETY: the vector holds the table and outlives its use.
+        let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 0, [7, 9, 0, 0]) }.counting(jobs.clone());
+        assert_eq!(read(), 0, "no job yet");
+        t.place(7, 64, 10).unwrap();
+        assert_eq!(read(), 1);
+        t.place(9, 64, 10).unwrap();
+        t.place(7, 64, 10).unwrap();
+        assert_eq!(read(), 2, "the same record again is not another job");
+        t.place_unique(7, 128, 10).unwrap();
+        t.place_unique(7, 128, 10).unwrap();
+        assert_eq!(read(), 4, "a run's executions are jobs of their own");
+        // One that does not count says nothing and works as before.
+        let mut memory = vec![0xffff_ffffu32; TABLE as usize / 4 + 1];
+        // SAFETY: as above.
+        let mut plain = unsafe { Table::new(memory.as_mut_ptr().cast(), 64, [7, 0, 0, 0]) };
+        assert_eq!(plain.place(7, 64, 10), Some(64));
+        assert_eq!(read(), 4);
     }
 
     /// What a batch's table says of records added to it: one job per

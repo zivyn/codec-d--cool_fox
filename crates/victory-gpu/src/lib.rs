@@ -208,6 +208,8 @@ mod place;
 #[cfg(windows)]
 mod placefirst;
 #[cfg(windows)]
+mod reserve;
+#[cfg(windows)]
 mod crit;
 #[cfg(windows)]
 mod drvcall;

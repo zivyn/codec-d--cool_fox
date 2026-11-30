@@ -143,6 +143,12 @@ pub(super) trait Work: Send {
     /// Called with the queue it is the line's entry of, just before it is done
     /// (or, joined, just before the submission that took it along).
     fn seen(&self, _queue: usize) {}
+    /// Whether it goes before older entries of other queues once it is free to go (`VICTORY_FENCE_FAST`, `bits`): 1 for
+    /// the cheap ones that move a queue on (a signal, a wait), 2 for the entries of the queue the title runs beside the
+    /// graphics queue. Never before an older entry of its own queue: only the first of each queue is asked.
+    fn early(&self, _queue: usize, _bits: u64) -> u8 {
+        0
+    }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
 }
@@ -558,7 +564,9 @@ impl<W: Work> Lane<W> {
                     if state.items.is_empty() {
                         let began = Instant::now();
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
-                        crate::host::waits::idle(crate::host::waits::Wait::IdleTitle, began.elapsed().as_nanos() as u64);
+                        let idle_ns = began.elapsed().as_nanos() as u64;
+                        crate::host::waits::idle(crate::host::waits::Wait::IdleTitle, idle_ns);
+                        super::ahead::idle(idle_ns);
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours (what it stands at is counted: the lists not translated, a fence, a value).
@@ -572,7 +580,9 @@ impl<W: Work> Lane<W> {
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
-                        crate::host::waits::idle(stands, began.elapsed().as_nanos() as u64);
+                        let idle_ns = began.elapsed().as_nanos() as u64;
+                        crate::host::waits::idle(stands, idle_ns);
+                        super::ahead::idle(idle_ns);
                         if out.timed_out() {
                             break;
                         }
@@ -1014,9 +1024,14 @@ impl<W: Work> Lane<W> {
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
+        self.step_with(limit, fast())
+    }
+
+    fn step_with(&self, limit: u64, bits: u64) -> bool {
         let mut phase = crate::crit::phase(crate::crit::p::STEP);
         // Each queue's first entry, oldest first, and whether the pin holds it back.
-        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool, bool)> = Vec::new();
+        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool, bool, u8)> = Vec::new();
+        // (`VICTORY_FENCE_FAST`: which of the first entries of the queues go before older ones of other queues.)
         // Whether one of them stands for others not known yet.
         let mut folded = false;
         // Whether an entry is pinned (named past an older one that is held) and waits for its turn.
@@ -1036,7 +1051,7 @@ impl<W: Work> Lane<W> {
                 if !heads.iter().any(|h| h.1 == e.queue) {
                     // What calls the host (a submission, a present) other than the pinned one waits for it.
                     let held = only.is_some_and(|n| e.number != n && ((e.what.runs() && !e.what.folded()) || e.what.shows()));
-                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows(), held));
+                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows(), held, e.what.early(e.queue, bits)));
                     folded |= e.what.folded();
                 }
             }
@@ -1044,14 +1059,22 @@ impl<W: Work> Lane<W> {
         let Some(&(first, ..)) = heads.first() else {
             return false;
         };
-        let ready = heads.iter().find(|(number, _, ask, shows, held)| {
+        let free = |(number, _, ask, shows, held, _): &(u64, usize, Option<W::Ask>, bool, bool, u8)| {
             !held
                 && match ask {
                     Some(ask) => W::met(ask),
                     // A present comes behind everything given before it.
                     None => !shows || *number == first || !super::forces(),
                 }
-        });
+        };
+        // The oldest first of the entries that go ahead of older ones (`VICTORY_FENCE_FAST`), then the oldest.
+        let ahead = if bits != 0 && heads.iter().any(|h| h.5 != 0) { heads.iter().find(|h| h.5 != 0 && free(*h)) } else { None };
+        let ready = ahead.or_else(|| heads.iter().find(|h| free(*h)));
+        if let Some(head) = ahead {
+            if head.0 != first {
+                FAST[usize::from(head.5)].fetch_add(1, Relaxed);
+            }
+        }
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
@@ -1236,7 +1259,10 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            &Ask::Wait(fence, value) => {
+                crate::fence::completed(fence as This) >= value
+                    || (fast() & FAST_WAIT != 0 && crate::host::precise::signalled(fence, value))
+            }
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -1317,11 +1343,26 @@ impl Work for Job {
 
     fn seen(&self, queue: usize) {
         match self {
-            &Job::Wait(fence, value) => super::timelines::wait(queue, fence, value),
+            &Job::Wait(fence, value) => {
+                if crate::fence::completed(fence as This) < value {
+                    FAST[0].fetch_add(1, Relaxed);
+                }
+                super::timelines::wait(queue, fence, value)
+            }
             Job::Value(wait) => super::timelines::value_wait(queue, wait),
             &Job::Signal(fence, value) => super::timelines::signal(queue, fence, value),
             _ => {}
         }
+    }
+
+    fn early(&self, queue: usize, bits: u64) -> u8 {
+        if bits & FAST_COMPUTE != 0 && !self.shows() && !matches!(self, Job::Value(..)) && is_compute(queue) {
+            return 2;
+        }
+        if bits & FAST_CHEAP != 0 && matches!(self, Job::Signal(..) | Job::Wait(..)) {
+            return 1;
+        }
+        0
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
@@ -1496,6 +1537,7 @@ impl Work for Job {
                 // (A frame of the lane is over: what it waited for in it goes to the percentiles.)
                 IN_PRESENT.set(false);
                 crate::host::waits::frame_done();
+                super::ahead::frame_over();
                 crate::crit::lane_present(shown.frame, true);
                 QUEUED.fetch_sub(1, Relaxed);
             }
@@ -1505,6 +1547,34 @@ impl Work for Job {
 }
 
 static LANE: Lane<Job> = Lane::new();
+
+/// `VICTORY_FENCE_FAST` (a number; live in the A/B): bit 1, a queue's wait for a fence is met when the signal that sets it
+/// stands in the line of the flights in the air (the host runs both of the title's queues on one queue, in the line's
+/// order, so what the queue is given next runs after the work the signal stands behind: `host::precise::signalled`),
+/// not only when the landing of that work has set the fence; bit 2, a signal or a wait of a queue that is free to go
+/// goes before older entries of other queues (it costs nothing and moves its queue on); bit 4, the first entry of the
+/// compute queue that is free to go goes before older entries of other queues. Each queue keeps its own order, and an
+/// entry whose ask is not met waits as ever.
+const FAST_WAIT: u64 = 1;
+const FAST_CHEAP: u64 = 2;
+const FAST_COMPUTE: u64 = 4;
+
+fn fast() -> u64 {
+    fn of(text: Option<&str>) -> u64 {
+        text.map(str::trim).and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) & 7
+    }
+    crate::ab::live_value!("VICTORY_FENCE_FAST", u64, of)
+}
+
+/// What `VICTORY_FENCE_FAST` did since the last line: waits done that the fence's value did not meet (the order of the
+/// host's queue did, or a present forced them), and the cheap and the compute entries that went before an older entry
+/// of another queue (indices 1 and 2 are what [`Work::early`] says).
+static FAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether `queue` is the title's compute queue.
+fn is_compute(queue: usize) -> bool {
+    super::timelines::is_compute(queue)
+}
 
 /// Since the last frame-rate line: what ended a submission's taking of the ones behind it along (each submission
 /// that was prepared with others in reach ends in one of these): see the constants.
@@ -1728,9 +1798,9 @@ fn started() -> bool {
 }
 
 /// Whether the lane, idle at lists not translated yet, has the translation of those that no thread has taken yet go first
-/// (`VICTORY_LIST_URGENT`).
-fn urgent() -> bool {
-    crate::ab::live_flag!("VICTORY_LIST_URGENT")
+/// (`VICTORY_LIST_URGENT`, on unless `=0` since integ51).
+pub(super) fn urgent() -> bool {
+    crate::ab::live_flag_bundle!("VICTORY_LIST_URGENT")
 }
 
 /// Submissions in the line that the host has not begun
@@ -1870,7 +1940,8 @@ pub(super) fn present(
     let began = Instant::now();
     let waiting_from = crate::crit::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-    LANE.wait_presents(frames_most());
+    // (`VICTORY_SUBMIT_AHEAD`: one more present while the lane has stood idle for the title, `ahead`.)
+    LANE.wait_presents(frames_most() + super::ahead::extra());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     crate::crit::title_present_ret(frame, if waiting_from == 0 { 0 } else { crate::crit::ticks().saturating_sub(waiting_from) });
 }
@@ -1913,6 +1984,7 @@ pub(super) fn line(frames: f64) {
         s[RAMPED] / frames
     );
     crate::host::waits::report(frames, ms(BUSY));
+    super::ahead::line(frames);
     let t: Vec<f64> = STOPS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
         "what ended the joining of parts, per frame (VICTORY_JOIN_PARTS, VICTORY_JOIN_WIDE_MB): a wait for a value not met {:.1}, a wait for a fence          nothing along signals {:.1}, the most parts {:.1}, the most lists {:.1}, a copy or a step of ours in the next part {:.1}, the next part reads          what the parts along write {:.1} (of them {:.1} only because of a range of 4 MiB or more declared writable), a present {:.1}, a call not          translated yet or parts along {:.1}, nothing more in the line {:.1}",
@@ -1931,6 +2003,16 @@ pub(super) fn line(frames: f64) {
         tracing::info!(
             "the line behind the title, per present: {:.1} ms from the title's present call to the present done by our thread              (VICTORY_SUBMIT_FRAMES lets the title be that many frames ahead)",
             s[LAG] / 1000.0 / s[PRESENTS]
+        );
+    }
+    let f: Vec<u64> = FAST.iter().map(|c| c.swap(0, Relaxed)).collect();
+    if fast() != 0 || f.iter().any(|&n| n != 0) {
+        tracing::info!(
+            "the line's fence lever, per frame (VICTORY_FENCE_FAST={}): {:.2} waits done that the fence's value did not meet (the              signal stood in the line of the flights in the air, or a present forced them), {:.2} signals or waits and {:.2} entries              of the compute queue that went before an older entry of another queue",
+            fast(),
+            f[0] as f64 / frames,
+            f[1] as f64 / frames,
+            f[2] as f64 / frames
         );
     }
     crate::host::precise::line(frames);
@@ -2068,6 +2150,16 @@ mod tests {
                 other => Err(other),
             }
         }
+        fn early(&self, queue: usize, bits: u64) -> u8 {
+            // (Queue 9 stands for the compute queue.)
+            if bits & FAST_COMPUTE != 0 && queue == 9 && !self.shows() {
+                return 2;
+            }
+            if bits & FAST_CHEAP != 0 && matches!(self, T::Signal(..) | T::Wait(..)) {
+                return 1;
+            }
+            0
+        }
         fn go(self, forced: bool) {
             match self {
                 T::Wait(..) => {
@@ -2122,6 +2214,73 @@ mod tests {
     fn look(lane: &Lane<T>) {
         let limit = lane.lock().next;
         lane.look(limit);
+    }
+
+    fn look_bits(lane: &Lane<T>, bits: u64) {
+        let limit = lane.lock().next;
+        while lane.step_with(limit, bits) {}
+    }
+
+    /// `VICTORY_FENCE_FAST` bit 2: a signal or a wait that is first in its queue and free to go goes before older entries of
+    /// other queues; never before an older entry of its own queue, and a wait that is not met stays where it is. Off, the
+    /// oldest goes first as before.
+    #[test]
+    fn the_cheap_entries_of_a_queue_go_before_older_ones_of_other_queues_and_never_before_their_own() {
+        let run = |name, log: &Log| T::Run(name, log.clone());
+        let (log, f) = (Log::default(), fence());
+        let lane = Lane::new();
+        lane.push(1, [run("a1", &log), run("a2", &log)]);
+        lane.push(2, [T::Signal(f, 1, log.clone())]);
+        look_bits(&lane, 0);
+        assert_eq!(*log.lock().unwrap(), ["a1", "a2", "signal 1"]);
+        let (log, f) = (Log::default(), fence());
+        let lane = Lane::new();
+        lane.push(1, [run("a1", &log), run("a2", &log)]);
+        lane.push(2, [T::Signal(f, 1, log.clone())]);
+        look_bits(&lane, FAST_CHEAP);
+        assert_eq!(*log.lock().unwrap(), ["signal 1", "a1", "a2"]);
+        // Behind an older entry of its own queue it stays, and a wait that is not met holds its queue.
+        let (log, f) = (Log::default(), fence());
+        let lane = Lane::new();
+        lane.push(1, [run("a1", &log)]);
+        lane.push(2, [run("b1", &log), T::Signal(f, 1, log.clone())]);
+        lane.push(3, [T::Wait(f, 1), run("c1", &log)]);
+        look_bits(&lane, FAST_CHEAP);
+        assert_eq!(*log.lock().unwrap(), ["a1", "b1", "signal 1", "c1"]);
+        assert_eq!(value(f), 1);
+        // The title's calls come in while it goes: a queue that has the oldest entry still goes in its own order.
+        let (log, f) = (Log::default(), fence());
+        let lane = Lane::new();
+        lane.push(3, [T::Wait(f, 1), run("c1", &log)]);
+        look_bits(&lane, FAST_CHEAP | FAST_COMPUTE);
+        assert!(log.lock().unwrap().is_empty(), "the wait is not met: nothing of its queue goes");
+        lane.push(2, [T::Signal(f, 1, log.clone())]);
+        look_bits(&lane, FAST_CHEAP);
+        assert_eq!(*log.lock().unwrap(), ["signal 1", "c1"]);
+    }
+
+    /// `VICTORY_FENCE_FAST` bit 4: the compute queue's first entry that is free to go goes before older entries of the
+    /// graphics queue, in its own order; off, the oldest first.
+    #[test]
+    fn the_compute_queue_goes_before_older_entries_of_the_graphics_queue_in_its_own_order() {
+        let run = |name, log: &Log| T::Run(name, log.clone());
+        for (bits, expected) in [(0, ["a1", "a2", "c1", "c2"]), (FAST_COMPUTE, ["c1", "c2", "a1", "a2"])] {
+            let log = Log::default();
+            let lane = Lane::new();
+            lane.push(1, [run("a1", &log), run("a2", &log)]);
+            lane.push(9, [run("c1", &log), run("c2", &log)]);
+            look_bits(&lane, bits);
+            assert_eq!(*log.lock().unwrap(), expected, "bits {bits}");
+        }
+        // A present of the graphics queue still comes behind what was given before it.
+        let log = Log::default();
+        let lane = Lane::new();
+        lane.push(1, [run("a1", &log), T::Present("shown", log.clone())]);
+        lane.push(9, [run("c1", &log)]);
+        look_bits(&lane, FAST_COMPUTE);
+        let log = log.lock().unwrap();
+        assert!(log.iter().position(|e| e == "a1") < log.iter().position(|e| e == "shown"), "{log:?}");
+        assert_eq!(log.len(), 3);
     }
 
     /// A queue's order is kept, a wait for another queue's signal holds only

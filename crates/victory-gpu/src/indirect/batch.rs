@@ -222,6 +222,9 @@ pub(crate) struct Table {
     times: Vec<u32>,
     /// The job of a record (source, offset, kind).
     known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// Where the jobs it has are counted for the list, if the list packs its batches (`VICTORY_TRIM_PLACES`): the next
+    /// batch of the recording begins after them.
+    counted: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
 }
 
 impl Table {
@@ -235,6 +238,19 @@ impl Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
         Table { at: at as usize, base, sources, ..Table::default() }
+    }
+
+    /// This table tells `jobs` how many jobs it has, each time it adds one.
+    pub(crate) fn counting(mut self, jobs: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Table {
+        self.counted = Some(jobs);
+        self
+    }
+
+    /// A job was added: `n` jobs now.
+    fn counted(&self, n: u32) {
+        if let Some(jobs) = &self.counted {
+            jobs.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -271,6 +287,7 @@ impl Table {
             to.add(3).write_volatile(0);
             table.write_volatile(i + 1);
         }
+        self.counted(i + 1);
         Some(place(i))
     }
 
@@ -300,6 +317,7 @@ impl Table {
             to.add(3).write_volatile(0);
             table.write_volatile(i + 1);
         }
+        self.counted(i + 1);
         Some(u64::from(self.base + i * SLOT))
     }
 

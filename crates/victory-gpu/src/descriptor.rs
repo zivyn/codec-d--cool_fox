@@ -1794,6 +1794,9 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
+    // (Textures whose memory was asked for without waiting, VICTORY_TEX_RESIDENT_ASYNC, that the system has made
+    // resident since: their slots are made now, not before.)
+    crate::resource::settle_pending();
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
         let handles = WAITING

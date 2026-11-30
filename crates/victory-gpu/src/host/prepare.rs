@@ -24,7 +24,8 @@ static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// Whether the sweep is due: a submission behind flights, with the present sent ahead ([`late_free_present`]), settles them
 /// for it once in [`sweep_force_ms`] (nothing else brings a moment with nothing in the air).
 pub(super) fn sweep_due() -> bool {
-    now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_force_ms()
+    // (With the sweep made by a thread of its own nothing is settled for it: stage A is not declined for it either.)
+    !sweep_aside::on() && now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_force_ms()
 }
 
 impl Host {
@@ -508,6 +509,7 @@ impl Host {
         // (`VICTORY_STAGE_A_PLAN`: checked against the line, which must not have had a submission registered since), or they
         // are planned here.
         let planned = staged.as_mut().and_then(front::Front::take_plan);
+        phase.next(crate::crit::p::PLAN_STEPS);
         let own = match planned {
             Some((taken, generation)) => {
                 plan::check(generation);
@@ -516,6 +518,7 @@ impl Host {
             None if late && staged_number.is_none() => self.card_steps(runs, on_compute),
             None => None,
         };
+        phase.next(crate::crit::p::PLAN);
         if let (Some(route), Some(own)) = (route.as_mut(), own.as_ref()) {
             route.add_list(own.list());
         }
@@ -577,7 +580,14 @@ impl Host {
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
-        if sweep_slice::on() {
+        if sweep_aside::on() {
+            // By a thread of its own (`VICTORY_SWEEP_ASIDE`): the lane only says that a round is due, once a second; nothing is
+            // settled for it and none of its work is done here (see `host/sweep_aside.rs`).
+            if !behind && upcheck::on() {
+                upcheck::at_rest(self);
+            }
+            sweep_aside::kick();
+        } else if sweep_slice::on() {
             // In slices (`VICTORY_SWEEP_SLICE`): a bit of the sweep at each submission, with flights in the air, and no settle;
             // what is let go of goes through `retire` (see `host/sweep_slice.rs`).
             if !behind && upcheck::on() {
@@ -764,7 +774,12 @@ impl Host {
         let mut hand: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
         // The lists' preludes folded into one list ahead of all of them (`VICTORY_PRELUDE_FOLD`): only for a submission sent
         // ahead and not routed to the compute queue (read once: the decision is for the whole submission).
-        let mut fold = (late && route.is_none() && crate::ab::live_flag!("VICTORY_PRELUDE_FOLD"))
+        // The same, placed at as few places as the moves allow (`VICTORY_PRELUDE_STAB`; it wins over the fold).
+        let mut stab = (late && route.is_none() && crate::ab::live_flag!("VICTORY_PRELUDE_STAB"))
+            .then(folded::Stab::<D3D12_RESOURCE_BARRIER>::default);
+        // The places in `lists` kept for the lists of moves of `stab`, recorded after the walk: the run, the place.
+        let mut slots: Vec<(usize, usize)> = Vec::new();
+        let mut fold = (stab.is_none() && late && route.is_none() && crate::ab::live_flag!("VICTORY_PRELUDE_FOLD"))
             .then(folded::Fold::<D3D12_RESOURCE_BARRIER>::default);
         for (n, list) in runs.iter().enumerate() {
             if staged_number.is_none() {
@@ -777,15 +792,28 @@ impl Host {
                 }
             }
             firsts.push(lists.len());
-            let prelude = match fold.as_mut() {
-                Some(fold) => match list.prelude_folding(n, &mut hand, fold) {
+            let mut slot = false;
+            let prelude = match (stab.as_mut(), fold.as_mut()) {
+                (Some(stab), _) => match list.prelude_stabbing(n, &mut hand, stab) {
+                    folded::Stabbed::List(prelude) => Some(prelude),
+                    folded::Stabbed::Slot => {
+                        slot = true;
+                        None
+                    }
+                    folded::Stabbed::Nothing => None,
+                },
+                (None, Some(fold)) => match list.prelude_folding(n, &mut hand, fold) {
                     folded::Pre::List(prelude) => Some(prelude),
                     folded::Pre::Folded | folded::Pre::Nothing => None,
                 },
-                None => list.prelude(&mut hand),
+                (None, None) => list.prelude(&mut hand),
             };
-            if let Some(prelude) = prelude {
-                lists.push(Some(prelude));
+            if prelude.is_some() || slot {
+                if slot {
+                    slots.push((n, lists.len()));
+                }
+                // (A slot is `None` until the walk is over and the moves put into it are known.)
+                lists.push(prelude);
                 #[cfg(feature = "diagnostics")]
                 {
                     kinds.push(spans::lap::PRELUDE);
@@ -803,6 +831,16 @@ impl Host {
             });
             #[cfg(feature = "diagnostics")]
             labels.push(if spans::laps_wanted() { list.with_pipeline_names(spans::label_of) } else { 0 });
+        }
+        // The lists of moves of the places `stab` chose, now that every move that reached back into them is in.
+        if let Some(stab) = stab.as_ref() {
+            for (&(n, at), (place, moves)) in slots.iter().zip(stab.boundaries()) {
+                debug_assert_eq!(n, *place);
+                match runs[n].fold_record(moves) {
+                    Some(prelude) => lists[at] = Some(prelude),
+                    None => fail(format_args!("no host list for a state prelude")),
+                }
+            }
         }
         // The moves the folded preludes made ahead, in the one list that goes first.
         if let Some(fold) = fold.as_ref()
@@ -869,6 +907,7 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
+        phase.next(crate::crit::p::CARD_DECLARE);
         let mut picked = crate::picked::declare(runs);
         if precise::views() && precise::check() {
             // (What `VICTORY_PRECISE_VIEWS` left undeclared is only looked at: nothing lands, a change found is said.)
@@ -892,6 +931,7 @@ impl Host {
         }
         // What it declares written is in the line before the card is given
         // anything of it (`VICTORY_PENDING_FLIGHT=1`).
+        phase.next(crate::crit::p::CARD_PENDING);
         let pending = (late && pending_flights()).then(|| {
             let back = crate::picked::with(declared.clone(), &picked.written);
             let mut ranges: Vec<(usize, usize)> = back.iter().flat_map(|(_, ranges)| ranges.iter().copied()).collect();
@@ -921,7 +961,8 @@ impl Host {
         let mut given = false;
         // The list that brings the copies up to date goes with the submission's own lists, in one call (`VICTORY_SYNC_FOLD`): for
         // a submission sent ahead on the host's queue.
-        let sync_fold = late && route.is_none() && crate::ab::live_flag!("VICTORY_SYNC_FOLD");
+        let sync_fold = late && route.is_none() && ecl::sync_fold();
+        phase.next(crate::crit::p::CARD_BEFORE);
         let mut card = self.card_before(&declared, &picked, flown, sync_fold, &mut route, &mut |taken| {
             if told.is_none() {
                 // (Told once, as it may not be offered later either.)
@@ -937,6 +978,7 @@ impl Host {
                 }
             }
         });
+        phase.next(crate::crit::p::CARD);
         // The snapshots given away are done before the copies the lists put into host copies are written, and
         // before the lists go anywhere (what it waits is still the snapshots' time of the frame line).
         #[cfg(feature = "diagnostics")]
@@ -1042,9 +1084,15 @@ impl Host {
             }
             // (`VICTORY_ONE_CALL=1`: one call of `ExecuteCommandLists` for the whole submission, not one for each of the parts it
             // joins: the card cannot idle between two calls of one submission, and the queue is given less calls.)
-            let cuts: Vec<usize> = if crate::ab::live_flag!("VICTORY_ONE_CALL") {
+            let cuts: Vec<usize> = if ecl::one_call() {
+                // (`VICTORY_ECL_BATCH`, the census: the calls this saved, the parts joined and the sync list given with the lists.)
+                crate::drvcall::count(
+                    crate::drvcall::K::ExecuteSaved,
+                    ecl::saved(parts.iter().filter(|&&n| firsts.get(n).is_some()).count(), sync_as.is_some()),
+                );
                 Vec::new()
             } else {
+                crate::drvcall::count(crate::drvcall::K::ExecuteSaved, ecl::saved(0, sync_as.is_some()));
                 parts.iter().filter_map(|&n| firsts.get(n).copied()).collect()
             };
             // (`VICTORY_CARD_GAPS=1`: when the CPU was in the calls that gave the card this work.)
@@ -1073,15 +1121,13 @@ impl Host {
                         {
                             fail(format_args!("a queue could not be told to wait for the heaps' records ({e})"));
                         }
-                        let mut from = 0;
-                        for to in cuts.into_iter().chain([lists.len()]) {
-                            crate::drvcall::count(crate::drvcall::K::ExecuteLists, to.saturating_sub(from) as u64);
+                        for (at, call) in ecl::calls(&cuts, lists.len()).into_iter().enumerate() {
+                            crate::drvcall::count(crate::drvcall::K::ExecuteLists, call.len() as u64);
                             let _called = crate::drvcall::time(crate::drvcall::K::Execute);
-                            match sync_as.filter(|_| from == 0) {
-                                Some(number) => super::landing::with_send(&ON_QUEUE, number, || queue.ExecuteCommandLists(&lists[from..to])),
-                                None => queue.ExecuteCommandLists(&lists[from..to]),
+                            match sync_as.filter(|_| at == 0) {
+                                Some(number) => super::landing::with_send(&ON_QUEUE, number, || queue.ExecuteCommandLists(&lists[call])),
+                                None => queue.ExecuteCommandLists(&lists[call]),
                             }
-                            from = to;
                         }
                         let _called = crate::drvcall::time(crate::drvcall::K::Signal);
                         queue.Signal(&fence, value)
@@ -1119,15 +1165,13 @@ impl Host {
                     {
                         fail(format_args!("a queue could not be told to wait for the heaps' records ({e})"));
                     }
-                    let mut from = 0;
-                    for to in cuts.into_iter().chain([lists.len()]) {
-                        crate::drvcall::count(crate::drvcall::K::ExecuteLists, to.saturating_sub(from) as u64);
+                    for (at, call) in ecl::calls(&cuts, lists.len()).into_iter().enumerate() {
+                        crate::drvcall::count(crate::drvcall::K::ExecuteLists, call.len() as u64);
                         let _called = crate::drvcall::time(crate::drvcall::K::Execute);
-                        match sync_as.filter(|_| from == 0) {
-                            Some(number) => super::landing::with_send(&ON_QUEUE, number, || queue.ExecuteCommandLists(&lists[from..to])),
-                            None => queue.ExecuteCommandLists(&lists[from..to]),
+                        match sync_as.filter(|_| at == 0) {
+                            Some(number) => super::landing::with_send(&ON_QUEUE, number, || queue.ExecuteCommandLists(&lists[call])),
+                            None => queue.ExecuteCommandLists(&lists[call]),
                         }
-                        from = to;
                     }
                     let _called = crate::drvcall::time(crate::drvcall::K::Signal);
                     match route.as_mut() {

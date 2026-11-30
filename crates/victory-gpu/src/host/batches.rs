@@ -183,6 +183,10 @@ pub(super) struct Batch {
     /// With `VICTORY_REFRESH_CHECK` (CHECK1/S2-2): the spans a lever left out of the front flush that is being made, and which
     /// lever, looked at by bytes when the flush is done (`Batch::front_go`).
     pub(super) left: Vec<LeftOut>,
+    /// With `VICTORY_REFRESH_CHECK`: the asking the decisions of the flush that is being made are as of (`Act::bound`, or the
+    /// bound read before the decisions when the lane does not act); `refresh_front_pass` leaves it for `front_go`, which looks at
+    /// what was left out by the journal's rule as of that asking (WARN1). 0: not set.
+    pub(super) left_bound: u64,
 }
 
 /// A span of a copy that a lever left out of a front flush (`VICTORY_REFRESH_CHECK`).
@@ -456,6 +460,13 @@ pub(super) fn narrow_on() -> bool {
 pub(super) fn refresh_check() -> bool {
     // (The same switch as the copies' own look after a refresh, and a test's own for its thread: `shadow::skipcheck`.)
     crate::shadow::skipcheck::on()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own: what runs on this thread between the front flush of `refresh_front_pass` and the look at the copies the lane left
+    /// out (DIRTY3: the title writes and another thread's asking finds it, in the window the look used to ask the journal in).
+    pub(super) static AFTER_FRONT_FLUSH: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Whether the journal looks at what the front flush's steps refer to, once the flush is done ([`check_front`]): whenever
@@ -1105,6 +1116,9 @@ impl Batch {
         if let Some(act) = act.as_mut() {
             act.check_refs(refresh_check());
         }
+        if refresh_check() {
+            self.left_bound = act.as_ref().map_or_else(crate::watch::asking_bound, |act| act.bound());
+        }
         {
             let lane = act.as_mut().filter(|act| act.stage3()).map(|act| act as &mut dyn crate::dirtylane::Lane3);
             pass.front_spans(
@@ -1177,6 +1191,7 @@ impl Batch {
         } else {
             live.iter().map(|&(number, from, to)| (pass.copies[number as usize].clone(), from, to)).collect()
         };
+        let bound = act.as_ref().map_or(u64::MAX, |act| act.bound());
         self.act = act;
         self.front = true;
         if !self.pass_used {
@@ -1194,8 +1209,14 @@ impl Batch {
         self.front_go(spans, due, None, pruned);
         // `VICTORY_REFRESH_CHECK` with the lane deciding by copy number: each refresh of the copies left out is looked at by the
         // journal, before the asking stands no more.
+        #[cfg(test)]
+        AFTER_FRONT_FLUSH.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
         if !pass.skipped_refs.is_empty() {
-            crate::dirtylane::check_left_out(&pass.copies, &pass.skipped_refs);
+            crate::dirtylane::check_left_out(&pass.copies, &pass.skipped_refs, bound);
         }
     }
 
@@ -1234,6 +1255,15 @@ impl Batch {
         // (`VICTORY_REFRESH_CHECK`: the spans a lever leaves out are looked at by bytes when the flush is done, CHECK1/S2-2; those
         // `refresh_front_pass` left out are here already.)
         let noting = refresh_check();
+        // (The asking the decisions are as of: the pass's, read before it decided, or this flush's own.)
+        let bound = if noting {
+            match std::mem::take(&mut self.left_bound) {
+                0 => act.as_ref().map_or_else(crate::watch::asking_bound, |act| act.bound()),
+                set => set,
+            }
+        } else {
+            0
+        };
         let mut left = std::mem::take(&mut self.left);
         let lean = self.lean;
         if let Some(act) = act.as_mut().filter(|act| !act.filtered) {
@@ -1361,7 +1391,7 @@ impl Batch {
         }
         // What the lane and the prune left out: the bytes of each span against title memory, under the asking that stands.
         for (shadow, from, to, lever) in &left {
-            shadow.look_skipped(*from, *to, *lever);
+            shadow.look_skipped(*from, *to, *lever, bound);
         }
         if ahead {
             crate::watch::ask_ahead_done();

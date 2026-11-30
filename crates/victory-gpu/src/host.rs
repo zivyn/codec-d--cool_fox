@@ -26,9 +26,11 @@ use meter::Meter;
 mod batches;
 mod landing;
 mod early;
+mod fast;
 pub(crate) use early::{mode as fence_early_mode, named as fence_early_named};
 mod prepare;
 mod sweep_slice;
+mod sweep_aside;
 mod card_sync;
 #[cfg(test)]
 mod tests;
@@ -527,7 +529,10 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let _time = crate::opcost::time(crate::opcost::Op::Resident);
     let started = std::time::Instant::now();
     // (`VICTORY_LIST_OPS`: which line of the code asked, and where the memory is.)
-    let site = crate::opcost::sites_on().then(|| (std::panic::Location::caller(), resident_home(object)));
+    // (The caller is read here: in the closure `Location::caller()` is the closure's own line, which is what every
+    // row of `new memory made resident by the line that asked` said, `host.rs:530`, in the cutscene's rows.)
+    let caller = std::panic::Location::caller();
+    let site = crate::opcost::sites_on().then(|| (caller, resident_home(object)));
     let object: ID3D12Pageable = object.cast()?;
     let made = if batch_residency() {
         // One call for everything asked while another runs (`combine`): the
@@ -593,6 +598,37 @@ pub(crate) fn resident_buffer(device: &ID3D12Device, object: &impl Interface) ->
         }
     }
     resident(device, object).map(|()| false)
+}
+
+pub(crate) use resq::Ticket;
+
+/// The state of `VICTORY_RESIDENT_ASYNC` itself (on unless `=0`), for the line that says what is on by default.
+pub(crate) fn resident_async_on() -> bool {
+    resq::on()
+}
+
+/// Whether textures are made resident without a thread waiting for the system (`VICTORY_TEX_RESIDENT_ASYNC=1`, which
+/// needs `VICTORY_RESIDENT_ASYNC=1`: the engine and the queues it tells are the buffers'). May change while the title
+/// runs (`VICTORY_AB`): a texture asked for by one way is waited for by that way.
+pub(crate) fn tex_async() -> bool {
+    resq::on() && wait_resident() && crate::ab::live_flag!("VICTORY_TEX_RESIDENT_ASYNC")
+}
+
+/// [`resident`] and [`mapped`] for a texture (RESID1), when [`tex_async`]: the system is asked without waiting for it
+/// and every queue that runs our lists waits for the answer, so a list sent after this returns runs after the memory
+/// is resident. `Ok(Some(ticket))`: on its way; **no slot of a descriptor heap may show the texture, and no thread may
+/// wait for the texture's memory by reading it, before `ticket.done()`**: lists already in the air read the slots by
+/// index and a queue wait cannot protect them (runs n08, n11 and n15 were that), which is why the textures kept the old
+/// way when the buffers did not. `Ok(None)`: not taken (the switch is off, back pressure, the breaker, the system
+/// refused the ask, `VICTORY_RESIDENT_ASYNC_DENY` and the card over its budget): the caller makes it resident and mapped
+/// the old way. The mapping round trip is not made: the fence is signalled after it, as for the buffers.
+pub(crate) fn resident_texture(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<Option<Ticket>> {
+    if !tex_async() {
+        return Ok(None);
+    }
+    let _time = crate::opcost::time(crate::opcost::Op::Resident);
+    let object: ID3D12Pageable = object.cast()?;
+    resq::resident_ticket(device, object)
 }
 
 /// A queue that runs our lists, made: it waits for the memory `VICTORY_RESIDENT_ASYNC=1` asks for (`resq`).
@@ -897,7 +933,7 @@ fn bury_lag() -> u64 {
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
-fn bury(finished: u64) {
+fn bury(finished: u64) -> usize {
     let finished = finished.saturating_sub(bury_lag());
     let mut done: Vec<(u64, Retired)> = Vec::new();
     for queue in &RETIRED {
@@ -908,7 +944,9 @@ fn bury(finished: u64) {
         }
     }
     // (Dropped with no queue's lock held.)
+    let n = done.len();
     drop(done);
+    n
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -1492,6 +1530,13 @@ fn batches_per_buffer() -> u32 {
 struct BatchArgs {
     places: Vec<(ID3D12Resource, u64)>,
     used: u32,
+    /// `VICTORY_TRIM_PLACES`: the buffers of the list's own that its batches are packed in, one after the other
+    /// (`trim`), the cursor of the recording, whether the recording is packed, and how many jobs the batch last
+    /// opened has put in its table so far.
+    dense: Vec<ID3D12Resource>,
+    cursor: trim::Cursor,
+    packed: bool,
+    jobs: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// A host command list and its allocator, always used together.
@@ -4193,12 +4238,14 @@ mod front;
 mod front2;
 mod sendq;
 mod whole;
+mod ecl;
 mod folded;
 pub(crate) mod pools;
 mod plan;
 pub(crate) mod relax;
 mod scratch;
 pub(crate) mod shared_args;
+pub(crate) mod trim;
 mod send;
 pub(crate) mod direct;
 mod stage;
@@ -5721,7 +5768,7 @@ impl HostList {
         // The words are zeroed in the list before its first clamp and copied out when it closes, and the
         // list gives the buffer back in the common state: lists of a group take turns on one set of words
         // (`VICTORY_SCRATCH_SHARE`, `host::shared_args`).
-        if shared_args::on() {
+        if trim::budget_shared() {
             return shared_args::buffer(shared_args::Kind::Budget, self.compute, self.share_group());
         }
         let buffer = host()?.uav_buffer(256)?;
@@ -5822,9 +5869,45 @@ impl HostList {
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
+        self.batch_place_in(None)
+    }
+
+    /// [`HostList::batch_place`], with the way of the recording named (`Some(true)`: packed, `VICTORY_TRIM_PLACES`; a
+    /// recording that has begun keeps the way it began in).
+    pub(crate) fn batch_place_in(&self, packed: Option<bool>) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::{JOBS, SLOT};
         let slot = u64::from(JOBS * SLOT);
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+        if args.used == 0 && !args.cursor.begun() {
+            // A recording begins: the way it goes is read now (live under `VICTORY_AB`), and the buffers of the other way
+            // go (the recording before it has run: a list is reset only after its submissions did).
+            let packed = packed.unwrap_or_else(|| trim::places() && !shared_args::on());
+            args.packed = packed;
+            if packed {
+                args.places = Vec::new();
+            } else {
+                args.dense = Vec::new();
+            }
+        }
+        if args.packed {
+            let closed = args.jobs.swap(0, Ordering::Relaxed);
+            let (index, at) = args.cursor.next(closed);
+            trim::STATS[2].fetch_add(1, Ordering::Relaxed);
+            trim::STATS[3].fetch_add(u64::from(closed), Ordering::Relaxed);
+            if index == args.dense.len() {
+                let made = host()?.uav_buffer(trim::BUFFER_BYTES)?;
+                name(&made, || format!("indirect batches, packed {:#x}", trim::BUFFER_BYTES));
+                trim::STATS[0].fetch_add(1, Ordering::Relaxed);
+                trim::STATS[1].fetch_add(trim::BUFFER_BYTES, Ordering::Relaxed);
+                args.dense.push(made);
+            }
+            args.used += 1;
+            let buffer = args.dense[index].clone();
+            // (A buffer's first batch of a recording finds it as the recording before left it, common; the later ones
+            // as the batch before them left it, even one that took no bytes: the offset does not say.)
+            let state = if args.cursor.fresh() { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+            return Some((buffer, at as u32, state));
+        }
         let k = args.used as usize;
         if k == args.places.len() {
             // Shared with the lists of the group while the group's buffer has places left
@@ -5856,6 +5939,13 @@ impl HostList {
         Some((buffer, at as u32, state))
     }
 
+    /// Where the jobs of the batch just opened are counted, if the recording is packed (`VICTORY_TRIM_PLACES`): the next
+    /// batch of the recording begins after them.
+    pub(crate) fn batch_counter(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU32>> {
+        let args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+        args.packed.then(|| args.jobs.clone())
+    }
+
     /// The group of lists this one shares scratch with (`VICTORY_SCRATCH_SHARE`).
     fn share_group(&self) -> usize {
         shared_args::group_of(self.list.as_raw() as usize)
@@ -5868,6 +5958,19 @@ impl HostList {
         let used = std::mem::take(&mut args.used) as usize;
         let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
         let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        if args.packed {
+            // Packed: the buffers the cursor went through, each used from its start.
+            args.jobs.store(0, Ordering::Relaxed);
+            let through = args.cursor.finish().min(args.dense.len());
+            for buffer in &args.dense[..through] {
+                barriers.push(transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON));
+            }
+            if !barriers.is_empty() {
+                // SAFETY: an open list and live buffers this recording left in `INDIRECT_ARGUMENT`.
+                unsafe { self.list.ResourceBarrier(&barriers) };
+            }
+            return;
+        }
         for (buffer, _) in &args.places[..used.min(args.places.len())] {
             let raw = buffer.as_raw();
             if !seen.contains(&raw) {

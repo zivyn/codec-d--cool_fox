@@ -461,7 +461,10 @@ const S3_WOULD: usize = 58;
 /// `VICTORY_REFRESH_CHECK`: refs of left out copies looked at, and found written since the copy took them.
 const S3_CHECKED: usize = 59;
 const S3_STALE: usize = 60;
-const N: usize = 61;
+/// Refreshes of copies left out whose pages were written after the copy took them by an asking made after the decision (the
+/// next submission's, not counted stale).
+const S3_NEWER: usize = 61;
+const N: usize = 62;
 
 static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -784,6 +787,9 @@ pub(crate) struct Act {
     stage3: bool,
     /// `VICTORY_REFRESH_CHECK`: the refs of the copies left out are looked at after the flush.
     checking: bool,
+    /// The asking whose notes the decisions of this flush had in the ledgers ([`crate::watch::asking_bound`], read before the
+    /// drain): what the journal says was written by an asking after it is for the next submission (DIRTY3).
+    bound: u64,
     /// Copies decided, copies left out, their refs, the audit's would-be, the kept by [`Rej`].
     s3: [u64; 12],
 }
@@ -796,6 +802,13 @@ impl Act {
             return None;
         }
         let began = Instant::now();
+        // DIRTY3, in this order: the bound (every note numbered up to it is queued for the ledgers), the table of the asking runs
+        // that stand (the notes of every asking it holds are queued: an asking publishes its runs after it noted what it found),
+        // then the drain. With the drain first, an asking made between it and the table had its runs in the table and its notes
+        // not in the ledgers, and a span only it covered was left out on a ledger that did not know what it found.
+        let bound = crate::watch::asking_bound();
+        let mut cover = crate::watch::Coverage::default();
+        cover.take();
         // (The notes of the asking are in the ledgers when this returns, as the walk's own looks need.)
         crate::pagedrive::drain();
         static FLUSHES_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -804,8 +817,6 @@ impl Act {
         if audit {
             AUDITING.fetch_add(1, SeqCst);
         }
-        let mut cover = crate::watch::Coverage::default();
-        cover.take();
         count(ACT_RUNS, cover.len() as u64);
         // (A title copy into a section view writes the pages other views show at their own addresses too.)
         let written = if written.is_empty() {
@@ -829,8 +840,14 @@ impl Act {
             filtered: false,
             stage3: stage3(),
             checking: false,
+            bound,
             s3: [0; 12],
         })
+    }
+
+    /// The asking the flush's decisions are made as of (see the field).
+    pub(crate) fn bound(&self) -> u64 {
+        self.bound
     }
 
     /// Whether this flush decides by copy number (stage 3).
@@ -982,35 +999,60 @@ impl Drop for Act {
 }
 
 /// `VICTORY_REFRESH_CHECK` with stage 3: each refresh `(copy number, from, to)` of a copy the lane left out whole is looked at by
-/// what the journal says (`Shadow::stale_in`: whole pages of it written since the copy took them, under the asking that stands):
-/// it must be none. A copy the journal calls stale where the record said clean is a would-be miss (WARN, back to the shadow).
+/// what the journal says (`Shadow::stale_by`: whole pages of it written since the copy took them, by an asking numbered up to
+/// `bound`, the asking the flush's decisions were made as of): it must be none. A copy the journal calls stale where the record
+/// said clean is a would-be miss (WARN, back to the shadow). A write found by a LATER asking is not one (DIRTY3: the check used to
+/// ask the journal as it stands after the flush, with every asking made meanwhile by any thread, and called a copy stale for a
+/// write the title made after the decision, which the next submission takes as the walk does).
 pub(crate) fn check_left_out(
     copies: &[std::sync::Arc<crate::shadow::Shadow>],
     refs: &[(u32, usize, usize)],
+    bound: u64,
 ) {
-    let (mut looked, mut stale) = (0u64, 0u64);
+    let (mut looked, mut stale, mut newer) = (0u64, 0u64, 0u64);
     for &(number, from, to) in refs {
         let Some(shadow) = copies.get(number as usize) else {
             continue;
         };
-        if let Some((_, s)) = shadow.stale_in(from, to) {
+        if let Some(s) = shadow.stale_by(from, to, bound) {
             looked += 1;
-            if s > 0 {
+            newer += u64::from(s.newer > 0);
+            if s.stale() > 0 {
                 stale += 1;
                 count(MISS_JOURNAL, 1);
+                let (page, taken, write) = s.first.unwrap_or_default();
                 missed(
                     shadow.ledger().id(),
-                    "REFRESH_CHECK: a refresh of a copy the lane left out holds pages the journal says were written since the copy took them",
+                    &format!(
+                        "REFRESH_CHECK: a refresh of a copy the lane left out holds pages the journal says were written since the copy took them (page {page:#x}: the copy holds it by asking {taken}, the journal says written by asking {write}, the decision was made as of asking {bound}, the copy's ledger exists since asking {}; {} of {} pages looked at: never taken {}, landed {}, written {}, of them not in the ledger {}; written by a later asking {}, before the ledger {})",
+                        shadow.ledger().since(),
+                        s.stale(),
+                        s.looked,
+                        s.never,
+                        s.landed,
+                        s.written,
+                        s.unnoted,
+                        s.newer,
+                        s.before,
+                    ),
                     from,
                     to,
                     Why::Skip,
-                    &[0, 0, s as u64, 0],
+                    &[s.never, s.landed, s.written, s.unnoted],
                 );
             }
         }
     }
     count(S3_CHECKED, looked);
     count(S3_STALE, stale);
+    count(S3_NEWER, newer);
+}
+
+/// What the look at the copies stage 3 left out has found since the start (tests): refreshes looked at, stale, and found written
+/// by an asking made after the decision (not counted stale).
+#[cfg(test)]
+pub(crate) fn left_out_looks() -> (u64, u64, u64) {
+    (total(S3_CHECKED), total(S3_STALE), total(S3_NEWER))
 }
 
 /// What the acting lane did since the start (tests): spans left out (and copies left out whole by stage 3), audited flushes,
@@ -1081,9 +1123,9 @@ fn stage3_line(frames: f64) {
     let per = |n: u64| n as f64 / frames;
     let (left, refs, would) = (take(S3_LEFT), take(S3_REFS), take(S3_WOULD));
     let rej = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| per(take(S3_REJ + i)));
-    let (checked, stale) = (take(S3_CHECKED), take(S3_STALE));
+    let (checked, stale, newer) = (take(S3_CHECKED), take(S3_STALE), take(S3_NEWER));
     tracing::info!(
-        "dirty lane, stage 3 (VICTORY_DIRTY_LANE=3, by copy number before the spans are built), per frame: {:.0} copies decided: left out whole {:.0} ({:.0} %, their {:.0} refreshes never made spans); an audited flush would have left out {:.0}; kept: given to shaders {:.0}, no record {:.0}, unwatched {:.0}, flight {:.0}, dirty {:.0}, a refresh not held {:.0}, written by a title copy {:.0}, open (no asking or guard covers it) {:.0}; REFRESH_CHECK of the refreshes left out: {checked} looked at, {stale} stale (must be 0)",
+        "dirty lane, stage 3 (VICTORY_DIRTY_LANE=3, by copy number before the spans are built), per frame: {:.0} copies decided: left out whole {:.0} ({:.0} %, their {:.0} refreshes never made spans); an audited flush would have left out {:.0}; kept: given to shaders {:.0}, no record {:.0}, unwatched {:.0}, flight {:.0}, dirty {:.0}, a refresh not held {:.0}, written by a title copy {:.0}, open (no asking or guard covers it) {:.0}; REFRESH_CHECK of the refreshes left out: {checked} looked at, {stale} stale (must be 0), {newer} written by an asking after the decision (for the next submission, not stale)",
         per(copies),
         per(left),
         if copies > 0 {

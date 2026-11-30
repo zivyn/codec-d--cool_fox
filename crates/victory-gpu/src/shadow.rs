@@ -4965,6 +4965,33 @@ fn differing_streak(
     *times == 3
 }
 
+/// What [`Shadow::stale_by`] found in the whole pages of a range, in pages.
+#[derive(Default, Debug)]
+pub(crate) struct Stale {
+    /// Pages looked at.
+    pub(crate) looked: u64,
+    /// Never taken (the record said the copy held them).
+    pub(crate) never: u64,
+    /// Written at or below the bound, after the copy took them: landed lately, and the others.
+    pub(crate) landed: u64,
+    pub(crate) written: u64,
+    /// Of those, pages the copy's ledger does not hold (a note that was lost on the way to it).
+    pub(crate) unnoted: u64,
+    /// Written after the copy took them, by an asking made after the bound: not the decision's to hold.
+    pub(crate) newer: u64,
+    /// Written after the copy took them, before its ledger existed: the copy took the page after the write.
+    pub(crate) before: u64,
+    /// The first stale page, the asking the copy holds it by and the asking that found it written.
+    pub(crate) first: Option<(usize, u64, u64)>,
+}
+
+impl Stale {
+    /// Pages the decision should have held.
+    pub(crate) fn stale(&self) -> u64 {
+        self.never + self.landed + self.written
+    }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -6689,6 +6716,59 @@ impl Shadow {
             }
         }
         Some((looked, stale))
+    }
+
+    /// [`Shadow::stale_in`] for the look at what the lane left out (`dirtylane::check_left_out`), with the rule of the lane's own
+    /// audit (`copy_stale`'s `journal_says`): only a write numbered at or below `bound` counts (the asking whose notes the lane's
+    /// decision had in the ledgers, `watch::asking_bound` read before the drain), and not one made before the copy's ledger
+    /// existed (`Ledger::since`: the copy took the page after it). A write found by an asking made after the decision (the title
+    /// writes all the time; another thread's asking, the prefetch's, a landing's note finds it, and the journal says it at once)
+    /// is for the next submission, as it is for the walk, and is counted apart (`newer`). `None`: the kernel would have to be
+    /// asked.
+    pub(crate) fn stale_by(&self, from: usize, to: usize, bound: u64) -> Option<Stale> {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        let mut found = Stale::default();
+        if from >= to || self.place.is_some() {
+            return Some(found);
+        }
+        let (_, written) = crate::watch::asked(from, to)?;
+        let base = start / PAGE;
+        let since = self.ledger.since();
+        let ranged = self.ranged(from, to);
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, last) = (from.div_ceil(PAGE), to / PAGE);
+        for page in first..last {
+            let taken = copied.get(page - base).copied().unwrap_or(0).max(ranged);
+            let write = written.binary_search_by_key(&page, |w| w.0).map_or(0, |i| written[i].1);
+            found.looked += 1;
+            let stale = if taken == 0 {
+                found.never += 1;
+                true
+            } else if write <= taken {
+                false
+            } else if write > bound {
+                found.newer += 1;
+                false
+            } else if write <= since {
+                found.before += 1;
+                false
+            } else {
+                if crate::watch::landed_lately(page * PAGE, PAGE, 2) {
+                    found.landed += 1;
+                } else {
+                    found.written += 1;
+                }
+                if self.ledger.noted(page).is_none() {
+                    found.unnoted += 1;
+                }
+                true
+            };
+            if stale {
+                found.first.get_or_insert((page, taken, write));
+            }
+        }
+        Some(found)
     }
 
     /// `VICTORY_BUFFER_PROBE=<hex address>,...`: for a buffer the list names, once in a while, what
@@ -9375,10 +9455,12 @@ fn make_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
-/// Copies of single buffer views' own bytes ([`exact`]), by (start,
-/// bytes), each with the asking that last took it; and the askings so far.
-#[allow(clippy::type_complexity)]
-static EXACT: crate::lockstat::Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> =
+/// The askings so far, and the copies of single buffer views' own bytes ([`exact`]), by (start, bytes), each with the
+/// asking that last took it.
+type ExactState = (u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>);
+
+/// [`ExactState`], locked.
+static EXACT: crate::lockstat::Mutex<ExactState> =
     crate::lockstat::Mutex::new(crate::lockstat::id::EXACT, (0, BTreeMap::new()));
 
 /// Since the last frame line: askings for such copies, and copies made.
@@ -9401,16 +9483,36 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    /// Copies kept before the idle ones are looked for, and the askings an
-    /// idle one stays for.
-    const MANY: usize = 256;
-    const LATELY: u64 = 512;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
+    if crate::claims::aside() {
+        // The copy is made with the table free (`VICTORY_LOCK_ASIDE`): the one table every recording thread asks
+        // through for a view off its buffer's elements stood for a whole resident-and-mapped (a MakeResident of
+        // 3 to 5 ms with the card at its budget, a hundred with it past) of every other thread's copy.
+        return crate::claims::find_or_make(
+            &EXACT_MAKING,
+            (address, len),
+            || EXACT.lock().unwrap_or_else(|e| e.into_inner()),
+            |state: &mut ExactState| {
+                let (tick, map) = state;
+                *tick += 1;
+                let now = *tick;
+                let (shadow, used) = map.get_mut(&(address, len))?;
+                *used = now;
+                shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+                Some(shadow.clone())
+            },
+            || exact_made(address, len),
+            |state: &mut ExactState, shadow| {
+                let (tick, map) = state;
+                exact_put(map, address, len, shadow, *tick)
+            },
+        );
+    }
     let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
     let (tick, map) = &mut *guard;
     *tick += 1;
@@ -9420,12 +9522,34 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         return Some(shadow.clone());
     }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
+    exact_evict(map, now);
+    let shadow = exact_made(address, len)?;
+    Some(exact_insert(map, address, len, shadow, now))
+}
+
+/// The copies of views' own bytes being made ([`exact`], `VICTORY_LOCK_ASIDE`).
+static EXACT_MAKING: crate::claims::Claims = crate::claims::Claims::new();
+
+/// The buffer and the copy of the bytes `[address, address + len)` ([`exact`]): the slow part, with its own wait.
+fn exact_made(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some(Arc::new(Shadow::new(buffer, data, gpu, address, len)))
+}
+
+/// Copies kept before the idle ones are looked for, and the askings an idle one stays for ([`exact`]).
+const EXACT_MANY: usize = 256;
+const EXACT_LATELY: u64 = 512;
+
+/// Of the copies of [`exact`], the ones held by the map alone (no list), whose buffer is shown by no slot, and not asked
+/// for lately are let go once there are many.
+fn exact_evict(map: &mut BTreeMap<(u64, u64), (Arc<Shadow>, u64)>, now: u64) {
+    if map.len() >= EXACT_MANY {
         let before = map.len();
         map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + EXACT_LATELY > now
         });
         if map.len() != before {
             moved(8);
@@ -9433,17 +9557,34 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             changed(0, u64::MAX);
         }
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
-    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+}
+
+/// `shadow` is the copy of `[address, address + len)`, put in the map of [`exact`] and counted.
+fn exact_insert(
+    map: &mut BTreeMap<(u64, u64), (Arc<Shadow>, u64)>,
+    address: u64,
+    len: u64,
+    shadow: Arc<Shadow>,
+    now: u64,
+) -> Arc<Shadow> {
     map.insert((address, len), (shadow.clone(), now));
     moved(8);
     changed(address, address.saturating_add(len));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
-    Some(shadow)
+    shadow
+}
+
+/// [`exact_evict`] and [`exact_insert`], for a copy made with the map free.
+fn exact_put(
+    map: &mut BTreeMap<(u64, u64), (Arc<Shadow>, u64)>,
+    address: u64,
+    len: u64,
+    shadow: Arc<Shadow>,
+    now: u64,
+) -> Arc<Shadow> {
+    exact_evict(map, now);
+    exact_insert(map, address, len, shadow, now)
 }
 
 /// Copies of single views' bytes made since the start.

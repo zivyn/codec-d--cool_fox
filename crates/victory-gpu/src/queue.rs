@@ -8,6 +8,8 @@ use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+mod ahead;
+#[cfg(windows)]
 mod behind;
 #[cfg(windows)]
 pub(crate) mod timelines;
@@ -466,6 +468,12 @@ pub(crate) fn no_drain_here() {
 #[cfg(windows)]
 pub(crate) fn heaps_early_switch() -> bool {
     behind::heaps_early_switch()
+}
+
+/// The state of `VICTORY_LIST_URGENT` itself (on unless `=0` since integ51), for the line that says what is on by default.
+#[cfg(windows)]
+pub(crate) fn urgent() -> bool {
+    behind::urgent()
 }
 
 /// The round of the heaps' records that was asked for ahead for what our

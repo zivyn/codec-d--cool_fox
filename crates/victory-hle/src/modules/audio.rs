@@ -710,7 +710,9 @@ fn pump(context: Context, voice: &mut Voice, peers: Peers) {
                 ring.report(false);
                 return;
             }
-            Put::Done(_) if ring.stale => ring.report(true),
+            Put::Done(_) if ring.stale => {
+                ring.report(true);
+            }
             Put::Done(_) => {}
         }
         let mut block_peak = 0u16;

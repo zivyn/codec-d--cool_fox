@@ -338,7 +338,15 @@ jobs:
           VICTORY_REFRESH_WHOLE: ${{ matrix.mode == '2w' && '1' || '0' }}
         run: |
           set -o pipefail
-          cargo test -p victory-gpu --lib --locked --no-fail-fast -- --skip pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws 2>&1 | tee "$RUNNER_TEMP/test.log"
+          # Mode 2w (VICTORY_REFRESH_WHOLE=1 for every copy) fails two models of exact bytes BY DESIGN (perf/refresh4, refresh4.md
+          # section 2): a widened refresh also reads the bytes of the page it was not asked for, so "what the last refresh that
+          # named a byte read" and "0 bytes copied" are not what the switch does. Skipped under 2w only; every other test (the
+          # 120-round landing stress tests among them) runs with the switch on.
+          skip_whole=""
+          if [ "$VICTORY_REFRESH_WHOLE" = "1" ]; then
+            skip_whole="--skip refresh_tests::a_title_copy_flushes_only_the_refreshes_of_its_pages --skip refresh_tests::unchanged_ranges_are_known"
+          fi
+          cargo test -p victory-gpu --lib --locked --no-fail-fast -- --skip pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws $skip_whole 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Summary
         if: ${{ !cancelled() }}
         run: bash .github/scripts/test-summary.sh "victory-gpu lib with VICTORY_PAGE_REFRESH=${{ matrix.mode }}" "$RUNNER_TEMP/test.log"

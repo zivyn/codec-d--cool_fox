@@ -501,7 +501,7 @@ pub(super) fn resident(
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 
     #[derive(Clone, Debug, PartialEq)]
     enum Ev {
@@ -1122,5 +1122,453 @@ mod tests {
             engine.reap(&dev);
             assert_eq!(engine.outstanding(), 0, "the ask is done and let go");
         }
+    }
+
+    // ----- REVCUT: the levers of the cutscene together (RESIDENT_ASYNC, SHARED_POOL, LOCK_ASIDE) -----
+
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    struct GFence {
+        reached: AtomicU64,
+    }
+
+    /// What a list names: a buffer made with an ask of the system, or the piece of a block (by the holder's number).
+    enum Named {
+        Buffer(u32),
+        Piece(u64),
+    }
+
+    enum Item {
+        Wait(Arc<GFence>, u64),
+        List(Vec<Named>, Vec<Arc<Held>>),
+    }
+
+    /// The card and the system, as the engine sees them: every queue runs its items in order, a wait stands until its
+    /// fence is reached, a list runs when it is at the front. The system finishes the asks in any order, late.
+    #[derive(Default)]
+    struct Gpu {
+        queues: Mutex<std::collections::BTreeMap<u32, std::collections::VecDeque<Item>>>,
+        pending: Mutex<Vec<(Vec<u32>, Arc<GFence>, u64)>>,
+        resident: Mutex<std::collections::HashSet<u32>>,
+    }
+
+    impl Driver for Arc<Gpu> {
+        type Object = u32;
+        type Fence = Arc<GFence>;
+        type Queue = u32;
+
+        fn new_fence(&self) -> windows::core::Result<Arc<GFence>> {
+            Ok(Arc::new(GFence {
+                reached: AtomicU64::new(0),
+            }))
+        }
+
+        fn enqueue(
+            &self,
+            objects: &[u32],
+            fence: &Arc<GFence>,
+            value: u64,
+        ) -> windows::core::Result<()> {
+            locked(&self.pending).push((objects.to_vec(), fence.clone(), value));
+            Ok(())
+        }
+
+        fn wait(&self, queue: &u32, fence: &Arc<GFence>, value: u64) -> windows::core::Result<()> {
+            locked(&self.queues)
+                .entry(*queue)
+                .or_default()
+                .push_back(Item::Wait(fence.clone(), value));
+            Ok(())
+        }
+
+        fn completed(&self, fence: &Arc<GFence>) -> u64 {
+            fence.reached.load(SeqCst)
+        }
+
+        fn release(&self, fence: &Arc<GFence>, value: u64) {
+            fence.reached.fetch_max(value, SeqCst);
+        }
+
+        fn now(&self, objects: &[u32]) -> windows::core::Result<()> {
+            locked(&self.resident).extend(objects.iter().copied());
+            Ok(())
+        }
+    }
+
+    struct Live {
+        holder: u64,
+        block: usize,
+        start: u64,
+        len: u64,
+    }
+
+    /// What the title's side holds: the real pool of the PC-side pieces, a clock the threads move, the pieces out, the
+    /// pieces resting, and what went wrong.
+    struct World {
+        pool: crate::pool::model::Shared,
+        clock: AtomicU64,
+        live: Mutex<Vec<Live>>,
+        resting: Mutex<Vec<(usize, u64, u64, u64)>>,
+        violations: Mutex<Vec<String>>,
+        recycled: AtomicU64,
+    }
+
+    impl World {
+        fn now(&self) -> u64 {
+            self.clock.load(SeqCst)
+        }
+
+        fn violate(&self, what: String) {
+            locked(&self.violations).push(what);
+        }
+    }
+
+    /// A piece of a block held by lists and by its maker: given back to the pool when the last of them goes, as the
+    /// buffer's hook does.
+    struct Held {
+        id: u64,
+        cut: crate::pool::model::Cut,
+        world: Arc<World>,
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let now = self.world.now();
+            locked(&self.world.live).retain(|l| l.holder != self.id);
+            locked(&self.world.resting).push((
+                self.cut.block,
+                self.cut.start,
+                self.cut.len,
+                now + crate::pool::model::REST_MS,
+            ));
+            self.world.pool.give(&self.cut, now);
+        }
+    }
+
+    impl Gpu {
+        /// One step: the system may finish an ask (any of them; all of them when `finish_all`), then one queue goes on
+        /// by one item if it can.
+        fn step(&self, world: &World, dice: &mut Dice, finish_all: bool) {
+            // (While the clock is low the system finishes nothing: the queues stand behind their waits for longer than
+            // a piece rests.)
+            let hold = !finish_all && world.now() < 3000;
+            loop {
+                let done = {
+                    let mut pending = locked(&self.pending);
+                    if hold || pending.is_empty() || !(finish_all || dice.below(3) == 0) {
+                        None
+                    } else {
+                        let i = dice.below(pending.len() as u64) as usize;
+                        Some(pending.swap_remove(i))
+                    }
+                };
+                let Some((objects, fence, value)) = done else {
+                    break;
+                };
+                locked(&self.resident).extend(objects);
+                fence.reached.fetch_max(value, SeqCst);
+                if !finish_all {
+                    break;
+                }
+            }
+            let item = {
+                let mut queues = locked(&self.queues);
+                let ids: Vec<u32> = queues.keys().copied().collect();
+                if ids.is_empty() {
+                    return;
+                }
+                let id = ids[dice.below(ids.len() as u64) as usize];
+                let Some(queue) = queues.get_mut(&id) else {
+                    return;
+                };
+                let ready = match queue.front() {
+                    None => false,
+                    Some(Item::Wait(fence, value)) => fence.reached.load(SeqCst) >= *value,
+                    Some(Item::List(..)) => true,
+                };
+                if ready { queue.pop_front() } else { None }
+            };
+            if let Some(Item::List(names, held)) = item {
+                for name in &names {
+                    match name {
+                        Named::Buffer(o) => {
+                            if !locked(&self.resident).contains(o) {
+                                world.violate(format!("a list ran before buffer {o} was resident"));
+                            }
+                        }
+                        Named::Piece(id) => {
+                            if !locked(&world.live).iter().any(|l| l.holder == *id) {
+                                world.violate(format!(
+                                    "a list ran over piece {id} after it was given back"
+                                ));
+                            }
+                        }
+                    }
+                }
+                // The list is done: its references go.
+                drop(held);
+            }
+        }
+
+        fn drained(&self) -> bool {
+            locked(&self.pending).is_empty() && locked(&self.queues).values().all(|q| q.is_empty())
+        }
+    }
+
+    struct Table {
+        windows: Mutex<std::collections::BTreeMap<u64, u32>>,
+        making: crate::claims::Claims,
+    }
+
+    const TOGETHER: Limits = Limits {
+        max: 6,
+        stale: Duration::from_secs(3600),
+        slow: Duration::from_secs(3600),
+    };
+
+    /// `Host::shared_buffer`'s committed way with `VICTORY_RESIDENT_ASYNC=1`: the ask is taken (every queue waits), or
+    /// refused by the back pressure and made the old way.
+    fn made_resident(engine: &Engine<Arc<Gpu>>, gpu: &Arc<Gpu>, id: u32) {
+        if !engine.request(gpu, id, &TOGETHER).unwrap() {
+            gpu.now(&[id]).unwrap();
+        }
+    }
+
+    fn sent(
+        gpu: &Gpu,
+        queues: &AtomicU32,
+        dice: &mut Dice,
+        names: Vec<Named>,
+        held: Vec<Arc<Held>>,
+    ) {
+        let queue = 1 + dice.below(u64::from(queues.load(SeqCst))) as u32;
+        locked(&gpu.queues)
+            .entry(queue)
+            .or_default()
+            .push_back(Item::List(names, held));
+    }
+
+    /// A piece cut from a block as `pool::shared_piece` does (the block made under the pool's lock, resident when it
+    /// stands), with the checks that nothing is cut that another buffer holds or that rests.
+    fn piece_cut(world: &Arc<World>, dice: &mut Dice, id: u64) -> Option<Arc<Held>> {
+        let size = 65536 * (1 + dice.below(16));
+        let cut = world.pool.take(size, world.now(), || {
+            std::thread::sleep(Duration::from_micros(200))
+        })?;
+        let now = world.now();
+        {
+            let mut live = locked(&world.live);
+            if live.iter().any(|l| {
+                l.block == cut.block && l.start < cut.start + cut.len && cut.start < l.start + l.len
+            }) {
+                world.violate(format!(
+                    "block {} at {:#x}: cut while a buffer holds it",
+                    cut.block, cut.start
+                ));
+            }
+            if locked(&world.resting).iter().any(|r| {
+                r.0 == cut.block && r.1 < cut.start + cut.len && cut.start < r.1 + r.2 && r.3 > now
+            }) {
+                world.violate(format!(
+                    "block {} at {:#x}: cut again before it rested",
+                    cut.block, cut.start
+                ));
+            }
+            live.push(Live {
+                holder: id,
+                block: cut.block,
+                start: cut.start,
+                len: cut.len,
+            });
+        }
+        if cut.again {
+            world.recycled.fetch_add(1, SeqCst);
+        }
+        Some(Arc::new(Held {
+            id,
+            cut,
+            world: world.clone(),
+        }))
+    }
+
+    struct Rig<'a> {
+        world: &'a Arc<World>,
+        engine: &'a Engine<Arc<Gpu>>,
+        gpu: &'a Arc<Gpu>,
+        table: &'a Table,
+        queues: &'a AtomicU32,
+    }
+
+    /// A thread of the title's side: pieces of blocks, buffers asked for, and windows made with the table's lock let go
+    /// (`VICTORY_LOCK_ASIDE`: a claim on the key), each named by lists that are sent only after it is made.
+    fn thread_of_the_title(rig: &Rig<'_>, t: u32, round: u32, iters: u32) {
+        let mut dice = Dice(
+            0x9E37_79B9_7F4A_7C15
+                ^ (u64::from(t) + 1).wrapping_mul(0xD1B5_4A32_D192_ED03)
+                ^ u64::from(round),
+        );
+        for i in 0..iters {
+            rig.world.clock.fetch_add(20, SeqCst);
+            if round == 0 && t == 0 && i == iters / 3 {
+                // A queue made while the others ask.
+                rig.engine.register(rig.gpu, 5);
+                rig.queues.store(5, SeqCst);
+            }
+            let lists = 1 + dice.below(3);
+            match dice.below(5) {
+                0..=2 => {
+                    let id = (u64::from(round) * 1000 + u64::from(t)) * 1_000_000 + u64::from(i);
+                    if let Some(held) = piece_cut(rig.world, &mut dice, id) {
+                        for _ in 0..lists {
+                            sent(
+                                rig.gpu,
+                                rig.queues,
+                                &mut dice,
+                                vec![Named::Piece(id)],
+                                vec![held.clone()],
+                            );
+                        }
+                    }
+                }
+                3 => {
+                    let id = (round * 4 + t) * 10_000 + i;
+                    made_resident(rig.engine, rig.gpu, id);
+                    for _ in 0..lists {
+                        sent(
+                            rig.gpu,
+                            rig.queues,
+                            &mut dice,
+                            vec![Named::Buffer(id)],
+                            Vec::new(),
+                        );
+                    }
+                }
+                _ => {
+                    let key = dice.below(6);
+                    let found = locked(&rig.table.windows).get(&key).copied();
+                    let id = match found {
+                        Some(id) => id,
+                        None => match rig.table.making.claim((key, 0), || {}) {
+                            // The maker was done when this stopped waiting: the window is in the table.
+                            None => match locked(&rig.table.windows).get(&key).copied() {
+                                Some(id) => id,
+                                None => continue,
+                            },
+                            Some(_claim) => {
+                                let id = 1_000_000 + (round * 4 + t) * 10_000 + i;
+                                made_resident(rig.engine, rig.gpu, id);
+                                *locked(&rig.table.windows).entry(key).or_insert(id)
+                            }
+                        },
+                    };
+                    for _ in 0..lists {
+                        sent(
+                            rig.gpu,
+                            rig.queues,
+                            &mut dice,
+                            vec![Named::Buffer(id)],
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// RESIDENT_ASYNC, SHARED_POOL and LOCK_ASIDE together: four threads cut pieces from the real pool (a block made
+    /// resident under its lock, as the pool does), ask for buffers and make windows aside, a queue is made meanwhile,
+    /// the system answers late and in any order (not at all for the first 3 s of the model's clock), and the card runs
+    /// the queues. No list runs before its buffer is resident; no piece is cut while a buffer holds it or before it
+    /// rested, though lists stand behind waits for longer than a piece rests; and every ask is let go in the end.
+    #[test]
+    fn the_cutscene_set_together_never_runs_a_list_before_its_memory_or_over_a_piece_that_came_back()
+     {
+        let world = Arc::new(World {
+            pool: crate::pool::model::Shared::new(),
+            clock: AtomicU64::new(1000),
+            live: Mutex::new(Vec::new()),
+            resting: Mutex::new(Vec::new()),
+            violations: Mutex::new(Vec::new()),
+            recycled: AtomicU64::new(0),
+        });
+        let gpu = Arc::new(Gpu::default());
+        let engine = Engine::<Arc<Gpu>>::new();
+        let table = Table {
+            windows: Mutex::new(std::collections::BTreeMap::new()),
+            making: crate::claims::Claims::new(),
+        };
+        let queues = AtomicU32::new(4);
+        for q in 1..=4 {
+            engine.register(&gpu, q);
+        }
+        let stop = AtomicBool::new(false);
+        let began = Instant::now();
+        std::thread::scope(|outer| {
+            let card = outer.spawn(|| {
+                let mut dice = Dice(0x1234_5678_9ABC_DEF1);
+                loop {
+                    let stopping = stop.load(SeqCst);
+                    gpu.step(&world, &mut dice, stopping);
+                    if stopping && gpu.drained() {
+                        break;
+                    }
+                    assert!(
+                        began.elapsed() < Duration::from_secs(120),
+                        "the card never drained its queues"
+                    );
+                    std::thread::yield_now();
+                }
+            });
+            let rig = Rig {
+                world: &world,
+                engine: &engine,
+                gpu: &gpu,
+                table: &table,
+                queues: &queues,
+            };
+            for round in 0..3u32 {
+                std::thread::scope(|inner| {
+                    for t in 0..4u32 {
+                        let rig = &rig;
+                        inner.spawn(move || thread_of_the_title(rig, t, round, 120));
+                    }
+                });
+                // Everything sent is run (the system answers), and then the pieces rest and come again.
+                while !gpu.drained() {
+                    assert!(
+                        began.elapsed() < Duration::from_secs(120),
+                        "the queues stand"
+                    );
+                    std::thread::yield_now();
+                }
+                world.clock.fetch_add(3000, SeqCst);
+            }
+            stop.store(true, SeqCst);
+            card.join().unwrap();
+        });
+        let violations = locked(&world.violations).clone();
+        assert!(violations.is_empty(), "{violations:#?}");
+        engine.reap(&gpu);
+        assert_eq!(engine.outstanding(), 0, "every ask is done and let go");
+        assert!(
+            locked(&world.live).is_empty(),
+            "every piece came back to the pool"
+        );
+        assert!(
+            world.recycled.load(SeqCst) > 0,
+            "memory was cut again (the model has teeth)"
+        );
+        assert!(engine.counts[count::ASKED].load(SeqCst) > 0);
+        assert!(world.pool.blocks() >= 1);
     }
 }

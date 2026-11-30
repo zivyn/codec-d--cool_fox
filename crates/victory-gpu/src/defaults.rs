@@ -52,12 +52,17 @@ pub fn on_unless_off(text: Option<&str>) -> bool {
     !text.is_some_and(|t| matches!(t.trim(), "0" | "off" | "false"))
 }
 
-/// Whether `VICTORY_XMA_CHAIN` is on (it is unless the variable says `0`, `off` or `false`): the XMA contexts of a
+/// A switch that is off unless its variable is `1`, `on` or `true`.
+pub fn on_if_on(text: Option<&str>) -> bool {
+    text.is_some_and(|t| matches!(t.trim(), "1" | "on" | "true"))
+}
+
+/// Whether `VICTORY_XMA_CHAIN` is on (it is off unless the variable says `1`, `on` or `true`): the XMA contexts of a
 /// voice go on from each other's overlap. Read once; the audio module asks, and the start-up line of defaults
 /// (`room::start`) says it as read.
 pub fn xma_chain() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_unless_off(std::env::var("VICTORY_XMA_CHAIN").ok().as_deref()))
+    *ON.get_or_init(|| on_if_on(std::env::var("VICTORY_XMA_CHAIN").ok().as_deref()))
 }
 
 /// Settings that are defaults only for this run, because of what the start
@@ -220,7 +225,14 @@ mod tests {
     }
 
     #[test]
-    fn the_xma_chain_reads_on_unless_the_text_turns_it_off() {
+    fn the_xma_chain_reads_off_unless_the_text_turns_it_on() {
+        assert!(!on_if_on(None));
+        assert!(!on_if_on(Some("")));
+        assert!(!on_if_on(Some("0")));
+        assert!(!on_if_on(Some("off")));
+        assert!(on_if_on(Some("1")));
+        assert!(on_if_on(Some(" on ")));
+        assert!(on_if_on(Some("true")));
         assert!(on_unless_off(None));
         assert!(on_unless_off(Some("1")));
         assert!(on_unless_off(Some("")));

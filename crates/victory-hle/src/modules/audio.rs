@@ -377,14 +377,14 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //
 // The overlap buffer (word 8) is how one voice's consecutive contexts go on
 // from each other: the title copies it from one to the next. With
-// `VICTORY_XMA_CHAIN` (on) a context with one keeps what its decoder carries
+// `VICTORY_XMA_CHAIN=1` a context with one keeps what its decoder carries
 // there when its input runs out (`chain`, in a layout of ours: the title
 // copies it as bytes), instead of flushing it into the output, and a context
 // enabled with one so kept goes on from it, so the seam is not decoded from a
 // cold state. Only inside the heap block holding the buffer.
 // shortcut: a voice that ends on a context with an overlap buffer loses its
 // last half frame (5 ms at 48 kHz), which the next context would have added
-// to; `VICTORY_XMA_CHAIN=0` flushes it as before.
+// to; without `VICTORY_XMA_CHAIN=1` it is flushed as before.
 
 use victory_formats::xma;
 
@@ -908,7 +908,7 @@ fn save_carry(
                 neighbour = near,
                 "XMA overlap buffer: another enabled context's buffer starts {} bytes after this \
                  one, inside the {need} bytes a carry takes: the carry is not kept (the tail is \
-                 flushed as without VICTORY_XMA_CHAIN)",
+                 flushed as without VICTORY_XMA_CHAIN=1)",
                 near - address
             );
         }

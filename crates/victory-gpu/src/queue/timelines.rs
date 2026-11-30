@@ -332,6 +332,11 @@ fn lane_of(queue: usize) -> Lane {
     Lane::of(super::queue(queue as This).kind)
 }
 
+/// Whether `queue` (the address of one of the title's queues) is its compute queue.
+pub(super) fn is_compute(queue: usize) -> bool {
+    lane_of(queue) == Lane::Compute
+}
+
 /// The line serves a signal of `queue`.
 pub(super) fn signal(queue: usize, fence: usize, value: u64) {
     if on() {

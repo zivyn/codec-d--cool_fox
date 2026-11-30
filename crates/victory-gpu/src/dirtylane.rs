@@ -232,6 +232,11 @@ struct Rec {
     ranged: [AtomicUsize; 4],
     /// The flush a take of this copy was last counted in.
     took: AtomicU64,
+    /// DLANE1: which buckets of the copy's pages its ledger holds a page in (a bit each, see [`geometry`]). Exact: set by
+    /// `Ledger::mark` before `DIRTY`, and rewritten by `Ledger::settle`, both under the ledger's lock.
+    held: AtomicU64,
+    /// DLANE1: where the buckets lie, `first page << 8 | GEOM_SET | shift`; 0: the record has none (the copy is dirty as a whole).
+    geom: AtomicU64,
 }
 
 impl Rec {
@@ -241,9 +246,14 @@ impl Rec {
             seq: AtomicU32::new(0),
             ranged: [const { AtomicUsize::new(0) }; 4],
             took: AtomicU64::new(0),
+            held: AtomicU64::new(0),
+            geom: AtomicU64::new(0),
         }
     }
 }
+
+/// The geometry word has a geometry.
+const GEOM_SET: u64 = 0x80;
 
 static RECS: [Rec; CAP] = [const { Rec::new() }; CAP];
 
@@ -278,6 +288,8 @@ pub(crate) fn alloc() -> u32 {
     publish_ranged(slot, &[(0, 0, 0); 2]);
     let rec = &RECS[slot as usize];
     rec.took.store(0, Relaxed);
+    rec.held.store(0, SeqCst);
+    rec.geom.store(0, SeqCst);
     rec.flags.store(UNWATCHED, SeqCst);
     slot
 }
@@ -312,6 +324,109 @@ pub(crate) fn clear(slot: u32, bit: u32) {
 pub(crate) fn flags(slot: u32) -> u32 {
     RECS.get(slot as usize)
         .map_or(0, |rec| rec.flags.load(SeqCst))
+}
+
+/// DLANE1: the bucket of page `page` of a copy that covers `first..` with `shift`: 64 buckets at most, each `1 << shift` pages (a copy of
+/// up to 64 pages, 4 MiB, has one bucket for each page: exact).
+pub(crate) fn bucket_of(first: usize, shift: u32, page: usize) -> usize {
+    (page - first) >> shift
+}
+
+/// DLANE1: the shift that fits the pages `first..end` of a copy in 64 buckets.
+pub(crate) fn shift_for(first: usize, end: usize) -> u32 {
+    let last = end.saturating_sub(first).saturating_sub(1);
+    let mut shift = 0;
+    while last >> shift >= 64 {
+        shift += 1;
+    }
+    shift
+}
+
+/// DLANE1: the copy's record knows where the buckets of its ledger lie (`Plane::register`, before a note can reach the ledger).
+pub(crate) fn geometry(slot: u32, first: usize, shift: u32) {
+    if let Some(rec) = RECS.get(slot as usize) {
+        rec.held.store(0, SeqCst);
+        rec.geom
+            .store((first as u64) << 8 | GEOM_SET | u64::from(shift), SeqCst);
+    }
+}
+
+/// DLANE1: the ledger of `slot` holds a page in bucket `b` now (under the ledger's lock, before `DIRTY` is set).
+pub(crate) fn held_set(slot: u32, b: usize) {
+    if let Some(rec) = RECS.get(slot as usize) {
+        rec.held.fetch_or(1 << b, SeqCst);
+    }
+}
+
+/// DLANE1: the ledger of `slot` holds no page in bucket `b` any more (under the ledger's lock).
+pub(crate) fn held_clear(slot: u32, b: usize) {
+    if let Some(rec) = RECS.get(slot as usize) {
+        rec.held.fetch_and(!(1 << b), SeqCst);
+    }
+}
+
+/// The buckets of the record of `slot` that hold a page (tests).
+#[cfg(test)]
+pub(crate) fn held(slot: u32) -> u64 {
+    RECS.get(slot as usize)
+        .map_or(0, |rec| rec.held.load(SeqCst))
+}
+
+/// Whether the record says the ledger holds no page of `[from, to)`: the buckets the span touches (of the pages the refresh of it
+/// covers, `from / PAGE .. to.div_ceil(PAGE)`, as the ledger's own listing) are all empty. A bucket holds `1 << shift` pages, so a
+/// span can be called busy for a page next to it, never clean with a page in it. `false` for a record with no geometry.
+fn clean_in(rec: &Rec, from: usize, to: usize) -> bool {
+    let geom = rec.geom.load(SeqCst);
+    if geom & GEOM_SET == 0 {
+        return false;
+    }
+    let (first, shift) = ((geom >> 8) as usize, (geom & 0x3f) as u32);
+    let page = crate::watch::PAGE;
+    let (lo, hi) = (from / page, to.div_ceil(page));
+    if hi <= lo || hi <= first {
+        return true;
+    }
+    let lo = lo.max(first);
+    let (b0, b1) = (
+        bucket_of(first, shift, lo),
+        bucket_of(first, shift, hi - 1).min(63),
+    );
+    if b0 > 63 {
+        return true;
+    }
+    let bits = if b1 - b0 >= 63 {
+        u64::MAX
+    } else {
+        ((1u64 << (b1 - b0 + 1)) - 1) << b0
+    };
+    rec.held.load(SeqCst) & bits == 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own: whether the lane uses the held-pages mask on this thread.
+    static MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A test's mask for its thread only (`None`: off again).
+#[cfg(test)]
+pub(crate) fn force_mask(on: Option<bool>) {
+    MASK.with(|m| m.set(on.unwrap_or(false)));
+}
+
+/// Whether the lane reads the pages a dirty copy's ledger holds from its record (`VICTORY_DIRTY_MASK`, off by default, live in the A/B):
+/// a copy whose ledger holds pages is not dirty as a whole, but in the buckets of pages that it holds, and a span or a copy's
+/// refreshes in clean buckets are left out as of a clean copy. The record keeps the mask in both arms (it costs a count a note), so
+/// the switch may be flipped at any instant.
+pub(crate) fn mask_on() -> bool {
+    #[cfg(test)]
+    {
+        MASK.with(|m| m.get())
+    }
+    #[cfg(not(test))]
+    {
+        crate::ab::live_flag!("VICTORY_DIRTY_MASK")
+    }
 }
 
 /// The two ranges a copy last took whole, as `Shadow::ranged` holds them (`(from, to, asking)`; asking 0: none). The
@@ -392,25 +507,49 @@ pub(crate) fn decide_covered(slot: u32, from: usize, to: usize) -> Why {
 
 /// What the record of `slot` decides for `[from, to)`.
 pub(crate) fn decide(slot: u32, from: usize, to: usize) -> Why {
+    decide_masked(slot, from, to).0
+}
+
+/// How the mask of the held pages (DLANE1) took part in a decision.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Masked {
+    /// It did not: the copy is clean, or something else decided.
+    No,
+    /// The copy is dirty, the mask is on and says the span holds no page of its ledger: it is decided as a clean copy's.
+    Cleared,
+    /// The same with the mask off: the span is called dirty, and the mask says it would not be.
+    Would,
+}
+
+/// [`decide`], and whether the mask of the held pages took part.
+pub(crate) fn decide_masked(slot: u32, from: usize, to: usize) -> (Why, Masked) {
     let Some(rec) = RECS.get(slot as usize) else {
-        return Why::NoSlot;
+        return (Why::NoSlot, Masked::No);
     };
     let flags = rec.flags.load(SeqCst);
     if flags & UNWATCHED != 0 {
-        return Why::Unwatched;
+        return (Why::Unwatched, Masked::No);
     }
     if flags & FLIGHT != 0 {
-        return Why::Flight;
+        return (Why::Flight, Masked::No);
     }
+    let mut masked = Masked::No;
     if flags & DIRTY != 0 {
-        return Why::Dirty;
+        if clean_in(rec, from, to) {
+            if !mask_on() {
+                return (Why::Dirty, Masked::Would);
+            }
+            masked = Masked::Cleared;
+        } else {
+            return (Why::Dirty, Masked::No);
+        }
     }
     if !crate::watch::light() {
-        return Why::Uncovered;
+        return (Why::Uncovered, Masked::No);
     }
     match covers(rec, from, to) {
-        Some(true) => Why::Skip,
-        _ => Why::Uncovered,
+        Some(true) => (Why::Skip, masked),
+        _ => (Why::Uncovered, Masked::No),
     }
 }
 
@@ -464,7 +603,14 @@ const S3_STALE: usize = 60;
 /// Refreshes of copies left out whose pages were written after the copy took them by an asking made after the decision (the
 /// next submission's, not counted stale).
 const S3_NEWER: usize = 61;
-const N: usize = 62;
+// (DLANE1.)
+/// Spans left out of a dirty copy because the mask of its held pages says the span holds none, and those the mask would have left out
+/// with the switch off.
+const MASK_SPANS: usize = 62;
+const MASK_WOULD: usize = 63;
+/// Refreshes of a dirty copy that stage 3 held by the mask.
+const MASK_REFS: usize = 64;
+const N: usize = 65;
 
 static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -727,6 +873,11 @@ pub(crate) trait Lane3 {
     /// A refresh `[from, to)` (not empty) of a candidate: held by what the record says it took whole, not written by a title copy
     /// of the submission, covered. `false`: the copy is a candidate no more.
     fn holds(&mut self, slot: u32, from: usize, to: usize) -> bool;
+    /// DLANE1: before [`Lane3::leave_out`]: the hull of the candidate's refreshes `[from, to)` (the gaps between them are what is
+    /// ahead for the copy as well) holds nothing the copy lacks. `true` unless the copy is dirty and the mask says a page is held there.
+    fn hull_clean(&mut self, _slot: u32, _from: usize, _to: usize) -> bool {
+        true
+    }
     /// All `refs` refreshes of the candidate hold: is it left out? (`false` in an audited flush, which leaves nothing out.)
     fn leave_out(&mut self, slot: u32, refs: usize) -> bool;
     /// Whether the refreshes of the copies left out are wanted by the caller (`VICTORY_REFRESH_CHECK`).
@@ -792,6 +943,8 @@ pub(crate) struct Act {
     bound: u64,
     /// Copies decided, copies left out, their refs, the audit's would-be, the kept by [`Rej`].
     s3: [u64; 12],
+    /// DLANE1: spans of dirty copies the mask cleared (and those it would have with the switch off), refreshes stage 3 held by it.
+    masked: [u64; 3],
 }
 
 impl Act {
@@ -842,6 +995,7 @@ impl Act {
             checking: false,
             bound,
             s3: [0; 12],
+            masked: [0; 3],
         })
     }
 
@@ -870,7 +1024,8 @@ impl Act {
     /// audited flush nothing is left out (it is counted as the flush that would have).
     pub(crate) fn skips(&mut self, slot: u32, from: usize, to: usize) -> bool {
         self.spans += 1;
-        let mut why = decide(slot, from, to);
+        let (mut why, masked) = decide_masked(slot, from, to);
+        self.masked[1] += u64::from(masked == Masked::Would);
         if why == Why::Skip {
             if self.written.overlaps(from, to) {
                 self.kept_written += 1;
@@ -886,6 +1041,7 @@ impl Act {
             return false;
         }
         self.skipped += 1;
+        self.masked[0] += u64::from(masked == Masked::Cleared);
         !self.audit
     }
 
@@ -927,7 +1083,9 @@ impl Lane3 for Act {
         if flags & FLIGHT != 0 {
             return self.keep(Rej::Flight);
         }
-        if flags & DIRTY != 0 {
+        // (DLANE1: a dirty copy is a candidate when the mask is on and its record knows where the pages of the ledger lie: each
+        // of its refreshes, and the hull of them, is then looked at against them.)
+        if flags & DIRTY != 0 && !(mask_on() && rec.geom.load(SeqCst) & GEOM_SET != 0) {
             return self.keep(Rej::Dirty);
         }
         if !crate::watch::light() {
@@ -943,11 +1101,32 @@ impl Lane3 for Act {
         if covers(rec, from, to) != Some(true) {
             return self.keep(Rej::NotHeld);
         }
+        // DLANE1: the copy may have become dirty since `candidate`, and a dirty copy is held only where its ledger holds no page.
+        if mask_on() && rec.flags.load(SeqCst) & DIRTY != 0 {
+            if !clean_in(rec, from, to) {
+                return self.keep(Rej::Dirty);
+            }
+            self.masked[2] += 1;
+        }
         if self.written.overlaps(from, to) {
             return self.keep(Rej::Written);
         }
         if !self.cover.covers(from, to) {
             return self.keep(Rej::Open);
+        }
+        true
+    }
+
+    fn hull_clean(&mut self, slot: u32, from: usize, to: usize) -> bool {
+        if !mask_on() {
+            return true;
+        }
+        let Some(rec) = RECS.get(slot as usize) else {
+            return true;
+        };
+        if rec.flags.load(SeqCst) & DIRTY != 0 && !clean_in(rec, from, to) {
+            self.keep(Rej::Dirty);
+            return false;
         }
         true
     }
@@ -979,6 +1158,9 @@ impl Drop for Act {
                 count(S3_REJ + i, *n);
             }
         }
+        count(MASK_SPANS, self.masked[0]);
+        count(MASK_WOULD, self.masked[1]);
+        count(MASK_REFS, self.masked[2]);
         count(ACT_FLUSHES, 1);
         count(ACT_SPANS, self.spans);
         count(ACT_NS, self.ns);
@@ -1089,9 +1271,10 @@ fn act_line(frames: f64) {
     let why = [0, 1, 2, 3, 4, 5, 6].map(|i| per(take(ACT_WHY + i)));
     let (skipped, audits, audit_skips) = (take(ACT_SKIPPED), take(AUDITS), take(AUDIT_SKIPS));
     let (written, runs, ns) = (take(ACT_WRITTEN), take(ACT_RUNS), take(ACT_NS));
+    let (masked, would) = (take(MASK_SPANS), take(MASK_WOULD));
     let [stale, first, journal] = missed_total();
     tracing::info!(
-        "dirty lane, ACTING (VICTORY_DIRTY_LANE=2, or =1 with VICTORY_DIRTY_LANE_ACT), per frame: {:.1} flushes of {:.0} spans: left out {:.0} ({:.0} %); the others by what the record said: dirty {:.0}, flight {:.0}, unwatched {:.0}, uncovered {:.0}, open (a write waits in the guards, or no asking covers it) {:.0}, no record {:.0}, of them {:.0} that a title copy of the submission writes; the audit ran in {audits} of {flushes} flushes (left nothing out, {audit_skips} spans it would have); the asking runs read {:.0} a flush; the index's own work {:.3} ms; audit findings so far (all must be 0): {stale} stale, {first} first touch, {journal} by the journal; fell back to the shadow: {}",
+        "dirty lane, ACTING (VICTORY_DIRTY_LANE=2, or =1 with VICTORY_DIRTY_LANE_ACT), per frame: {:.1} flushes of {:.0} spans: left out {:.0} ({:.0} %); the others by what the record said: dirty {:.0}, flight {:.0}, unwatched {:.0}, uncovered {:.0}, open (a write waits in the guards, or no asking covers it) {:.0}, no record {:.0}, of them {:.0} that a title copy of the submission writes; the audit ran in {audits} of {flushes} flushes (left nothing out, {audit_skips} spans it would have); of those left out {:.0} are spans of dirty copies where the ledger holds no page, found by the record's held-pages mask (VICTORY_DIRTY_MASK {}; {:.0} more would be with it on); the asking runs read {:.0} a flush; the index's own work {:.3} ms; audit findings so far (all must be 0): {stale} stale, {first} first touch, {journal} by the journal; fell back to the shadow: {}",
         per(flushes),
         per(spans),
         per(skipped),
@@ -1107,6 +1290,9 @@ fn act_line(frames: f64) {
         why[5],
         why[6],
         per(written),
+        per(masked),
+        if mask_on() { "on" } else { "off" },
+        per(would),
         runs as f64 / flushes as f64,
         per(ns) / 1e6,
         if acting() { "no" } else { "YES" },
@@ -1124,8 +1310,9 @@ fn stage3_line(frames: f64) {
     let (left, refs, would) = (take(S3_LEFT), take(S3_REFS), take(S3_WOULD));
     let rej = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| per(take(S3_REJ + i)));
     let (checked, stale, newer) = (take(S3_CHECKED), take(S3_STALE), take(S3_NEWER));
+    let mask_refs = take(MASK_REFS);
     tracing::info!(
-        "dirty lane, stage 3 (VICTORY_DIRTY_LANE=3, by copy number before the spans are built), per frame: {:.0} copies decided: left out whole {:.0} ({:.0} %, their {:.0} refreshes never made spans); an audited flush would have left out {:.0}; kept: given to shaders {:.0}, no record {:.0}, unwatched {:.0}, flight {:.0}, dirty {:.0}, a refresh not held {:.0}, written by a title copy {:.0}, open (no asking or guard covers it) {:.0}; REFRESH_CHECK of the refreshes left out: {checked} looked at, {stale} stale (must be 0), {newer} written by an asking after the decision (for the next submission, not stale)",
+        "dirty lane, stage 3 (VICTORY_DIRTY_LANE=3, by copy number before the spans are built), per frame: {:.0} copies decided: left out whole {:.0} ({:.0} %, their {:.0} refreshes never made spans); an audited flush would have left out {:.0}; kept: given to shaders {:.0}, no record {:.0}, unwatched {:.0}, flight {:.0}, dirty {:.0}, a refresh not held {:.0}, written by a title copy {:.0}, open (no asking or guard covers it) {:.0}; {:.0} refreshes of dirty copies held by the held-pages mask; REFRESH_CHECK of the refreshes left out: {checked} looked at, {stale} stale (must be 0), {newer} written by an asking after the decision (for the next submission, not stale)",
         per(copies),
         per(left),
         if copies > 0 {
@@ -1143,6 +1330,7 @@ fn stage3_line(frames: f64) {
         rej[5],
         rej[6],
         rej[7],
+        per(mask_refs),
     );
 }
 
@@ -1518,5 +1706,149 @@ mod tests {
         for l in &ledgers {
             plane.retire(l);
         }
+    }
+
+    /// DLANE1: the mask a record keeps of the pages its ledger holds: with the mask on a span of a dirty copy that touches no bucket
+    /// with a page is decided as a clean copy's (`Skip`, `Masked::Cleared`), with it off it is dirty (`Masked::Would` says so);
+    /// a bucket of a copy of more than 64 pages holds several, so a page next to a held one is called dirty (never the reverse);
+    /// a bucket empties only with its last page; the span edges are the pages the refresh covers.
+    #[test]
+    fn a_dirty_copy_is_clean_where_the_ledger_holds_no_page() {
+        struct Mask;
+        impl Drop for Mask {
+            fn drop(&mut self) {
+                force_mask(None);
+            }
+        }
+        let _mask = Mask;
+        let page = crate::watch::PAGE;
+        let plane = Plane::new();
+        let none = |_p: usize| Vec::new();
+        let span = |a: usize, b: usize| (a * page, b * page);
+        // 200 pages: buckets of 4 pages.
+        let (first, end) = (1000usize, 1200usize);
+        assert_eq!(shift_for(first, end), 2);
+        assert_eq!(shift_for(0, 64), 0, "up to 64 pages: a bucket for each");
+        assert_eq!(shift_for(0, 65), 1);
+        assert_eq!(shift_for(7, 7), 0);
+        let ledger = Ledger::new(first, end, 9_100_001);
+        plane.register(&ledger);
+        let slot = ledger.slot();
+        assert_ne!(slot, NONE);
+        clear(slot, UNWATCHED);
+        let (from, to) = span(first, end);
+        publish_ranged(slot, &[(from, to, 5), (0, 0, 0)]);
+        force_mask(Some(true));
+        assert_eq!(
+            decide_masked(slot, from, to),
+            (Why::Skip, Masked::No),
+            "a clean copy"
+        );
+        plane.note(1050, 7, &none);
+        plane.drain(&none);
+        assert_ne!(flags(slot) & DIRTY, 0);
+        assert_eq!(
+            held(slot),
+            1 << 12,
+            "page 1050 is in bucket (1050 - 1000) >> 2"
+        );
+        let (a, b) = span(1000, 1048);
+        assert_eq!(decide_masked(slot, a, b), (Why::Skip, Masked::Cleared));
+        let (a, b) = span(1052, 1200);
+        assert_eq!(decide_masked(slot, a, b), (Why::Skip, Masked::Cleared));
+        for (x, y) in [
+            (1048, 1052),
+            (1050, 1051),
+            (1051, 1052),
+            (1049, 1050),
+            (1000, 1200),
+            (1040, 1060),
+        ] {
+            let (a, b) = span(x, y);
+            assert_eq!(
+                decide(slot, a, b),
+                Why::Dirty,
+                "pages {x}..{y} touch the bucket of page 1050"
+            );
+        }
+        // A span cut inside a page covers the whole page, as the ledger's own listing does.
+        assert_eq!(decide(slot, 1050 * page + 5, 1050 * page + 9), Why::Dirty);
+        assert_eq!(decide(slot, 1047 * page + 5, 1048 * page), Why::Skip);
+        assert_eq!(
+            decide(slot, 1047 * page + 5, 1048 * page + 1),
+            Why::Dirty,
+            "the page it ends in is page 1048, in the bucket"
+        );
+        // The mask off: the same span is dirty, and the record says the mask would have cleared it.
+        force_mask(Some(false));
+        let (a, b) = span(1000, 1048);
+        assert_eq!(decide_masked(slot, a, b), (Why::Dirty, Masked::Would));
+        let (a, b) = span(1048, 1052);
+        assert_eq!(decide_masked(slot, a, b), (Why::Dirty, Masked::No));
+        force_mask(Some(true));
+        // Two pages in one bucket: it empties with the last of them.
+        plane.note(1048, 8, &none);
+        plane.drain(&none);
+        assert_eq!(held(slot), 1 << 12);
+        ledger.settle(&[(1050, 9)]);
+        assert_eq!(held(slot), 1 << 12, "page 1048 is still held in the bucket");
+        assert!(ledger.flag_consistent());
+        ledger.settle(&[(1048, 7)]);
+        assert_eq!(
+            held(slot),
+            1 << 12,
+            "a note numbered 8 is newer than a take under 7: it stays"
+        );
+        ledger.settle(&[(1048, 8)]);
+        assert_eq!(held(slot), 0);
+        assert_eq!(flags(slot) & DIRTY, 0);
+        assert!(ledger.flag_consistent());
+        let (a, b) = span(1000, 1200);
+        assert_eq!(
+            decide_masked(slot, a, b),
+            (Why::Skip, Masked::No),
+            "clean again"
+        );
+        // A copy of 5,000 pages: buckets of 128 pages, 40 of them; the last page is in the last.
+        let big = Ledger::new(0, 5000, 9_100_002);
+        plane.register(&big);
+        let slot = big.slot();
+        assert_eq!(shift_for(0, 5000), 7);
+        clear(slot, UNWATCHED);
+        let (a, b) = span(0, 5000);
+        publish_ranged(slot, &[(a, b, 5), (0, 0, 0)]);
+        plane.note(4999, 10, &none);
+        plane.note(0, 10, &none);
+        plane.drain(&none);
+        assert_eq!(held(slot), 1 | 1 << 39);
+        let (a, b) = span(128, 4992);
+        assert_eq!(decide_masked(slot, a, b), (Why::Skip, Masked::Cleared));
+        let (a, b) = span(4992, 5000);
+        assert_eq!(decide(slot, a, b), Why::Dirty);
+        let (a, b) = span(0, 1);
+        assert_eq!(decide(slot, a, b), Why::Dirty);
+        // A span beyond the copy's pages holds none of them (the last bucket reaches past the end: that one is called busy).
+        let (a, b) = span(6000, 6100);
+        assert!(clean_in(&RECS[slot as usize], a, b));
+        let (a, b) = span(9000, 9100);
+        assert!(clean_in(&RECS[slot as usize], a, b));
+        let (a, b) = span(5000, 5100);
+        assert!(
+            !clean_in(&RECS[slot as usize], a, b),
+            "the bucket of page 4999 reaches page 5000: conservative"
+        );
+        let (a, b) = span(0, 100);
+        assert!(!clean_in(&RECS[slot as usize], a, b));
+        big.settle(&[(0, 10), (4999, 10)]);
+        assert_eq!(held(slot), 0);
+        // A record with no geometry (a dirty bit set by hand) is dirty as a whole, whatever the mask says.
+        let hand = alloc();
+        clear(hand, UNWATCHED);
+        publish_ranged(hand, &[(0, 1 << 30, 3), (0, 0, 0)]);
+        set(hand, DIRTY);
+        assert_eq!(decide_masked(hand, 100, 200), (Why::Dirty, Masked::No));
+        free(hand);
+        plane.retire(&ledger);
+        plane.retire(&big);
     }
 }

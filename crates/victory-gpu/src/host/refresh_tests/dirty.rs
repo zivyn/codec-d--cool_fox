@@ -23,7 +23,7 @@
 use super::super::Step;
 use super::super::onepass::Pass;
 use super::alias::many_views;
-use super::{Batch, Carded, ONE, PAGE, Random, front_by_pass, memory, title};
+use super::{Batch, Carded, MaskOn, ONE, PAGE, Random, front_by_pass, memory, title};
 use crate::dirtylane::{self, Act, Why};
 use crate::shadow::Shadow;
 use std::sync::Arc;
@@ -93,6 +93,30 @@ fn the_acting_lane_leaves_out_only_what_a_copy_holds_through_aliases_and_writers
 fn the_lane_deciding_by_copy_number_leaves_out_only_what_a_copy_holds_through_aliases_and_writers()
 {
     model(true, true);
+}
+
+/// DLANE1: the acting lane's model with the held-pages mask (`VICTORY_DIRTY_MASK`): a span of a dirty copy that holds no page of
+/// its ledger is left out, and the exact rounds check that every copy still holds title memory in all of its spans.
+#[test]
+fn the_acting_lane_with_the_held_pages_mask_leaves_out_only_what_a_copy_holds_through_aliases_and_writers()
+ {
+    let _mask = MaskOn::on();
+    model(true, false);
+}
+
+/// The same by copy number: a dirty copy is left out whole where its refreshes and their hull hold no page of its ledger.
+#[test]
+fn the_lane_deciding_by_copy_number_with_the_held_pages_mask_leaves_out_only_what_a_copy_holds_through_aliases_and_writers()
+ {
+    let _mask = MaskOn::on();
+    model(true, true);
+}
+
+/// The shadow's look with the mask: where the record says `Skip` for a span of a dirty copy, the copy holds title memory in it.
+#[test]
+fn the_index_with_the_held_pages_mask_skips_only_what_a_copy_holds_through_aliases_and_writers() {
+    let _mask = MaskOn::on();
+    model(false, false);
 }
 
 fn model(acting: bool, stage3: bool) {
@@ -740,4 +764,165 @@ fn the_shadow_reads_the_record_after_the_notes_of_the_refreshs_own_asking_in_eve
             "mode {mode}: the shadow read the record before the notes of the refresh's own asking were in the ledger"
         );
     }
+}
+
+/// DLANE1, stage 3: a copy whose ledger holds a page is no longer kept whole. With the mask on it is left out whole when every refresh
+/// of it and the hull of them hold no page of the ledger; with it off, or when a refresh or the hull holds the page, it is kept (and what
+/// the walk then does is the old walk's: the copy ends up holding the title's bytes).
+#[test]
+fn a_dirty_copy_is_left_out_whole_where_its_ledger_holds_no_page_and_only_with_the_mask() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _driven = Driven::acting3(0);
+    const LEN: usize = 8 * PAGE;
+    let region = title(LEN, false);
+    let c = settled(region, LEN);
+    let slot = c.shadow.dirty_slot();
+    // The title writes a dword of the fourth page: the asking finds it, the ledger holds that page.
+    // SAFETY: a dword of the test's own memory.
+    unsafe { ((region + 3 * PAGE + 8) as *mut u32).write_volatile(0x7172) };
+    crate::watch::ask_once(&[(region, region + LEN)]);
+    crate::pagedrive::drain();
+    assert_ne!(
+        dirtylane::flags(slot) & dirtylane::DIRTY,
+        0,
+        "the ledger holds the page"
+    );
+    let low = (region + PAGE, region + 2 * PAGE);
+    let high = (region + 5 * PAGE, region + 7 * PAGE);
+    {
+        let _mask = MaskOn::on();
+        let (left_before, _) = dirtylane::stage3_totals();
+        assert!(
+            left_out_whole(&c, &[low], None, None),
+            "a refresh of pages the ledger does not hold: the dirty copy is left out"
+        );
+        assert!(
+            left_out_whole(&c, &[high], None, None),
+            "the same, above the page"
+        );
+        assert!(dirtylane::stage3_totals().0 >= left_before + 2);
+        // A list gives it to shaders, or a title copy of the submission writes in a refresh: kept, whatever the mask says.
+        assert!(
+            !left_out_whole(&c, &[low], Some((region + PAGE, 100)), None),
+            "given to shaders: kept"
+        );
+        assert!(
+            !left_out_whole(&c, &[low], None, Some((region + PAGE + 8, 8))),
+            "a title copy writes in it: kept"
+        );
+    }
+    // The mask off: a dirty copy is kept whole, as before.
+    assert!(
+        !left_out_whole(&c, &[low], None, None),
+        "without the mask a dirty copy is kept"
+    );
+    assert!(!left_out_whole(&c, &[high], None, None));
+    assert_ne!(
+        dirtylane::flags(slot) & dirtylane::DIRTY,
+        0,
+        "the refreshes of other pages left the page held"
+    );
+    {
+        // The refreshes lie below and above the page and the hull holds it: kept (the gap between them is ahead for the copy as well).
+        // (The spans that follow may join the two and take the page.)
+        let _mask = MaskOn::on();
+        assert!(
+            !left_out_whole(&c, &[low, high], None, None),
+            "the hull holds the page: kept"
+        );
+    }
+    // The title writes again: a refresh of the held page is never left out, and the walk takes the page.
+    // SAFETY: a dword of the test's own memory.
+    unsafe { ((region + 3 * PAGE + 16) as *mut u32).write_volatile(0x7173) };
+    crate::watch::ask_once(&[(region, region + LEN)]);
+    crate::pagedrive::drain();
+    assert_ne!(dirtylane::flags(slot) & dirtylane::DIRTY, 0);
+    {
+        let _mask = MaskOn::on();
+        assert!(
+            !left_out_whole(
+                &c,
+                &[(region + 3 * PAGE + 8, region + 3 * PAGE + 32)],
+                None,
+                None
+            ),
+            "a refresh of the held page: kept"
+        );
+    }
+    crate::watch::ask_once_end();
+    assert_eq!(
+        dirtylane::flags(slot) & dirtylane::DIRTY,
+        0,
+        "the walk took the page and the ledger is empty"
+    );
+    assert!(
+        bytes(c.data + 3 * PAGE, PAGE) == bytes(region + 3 * PAGE, PAGE),
+        "the copy holds the title's write"
+    );
+    assert!(!dirtylane::missed_ids().contains(&c.shadow.ledger().id()));
+}
+
+/// DLANE1, stage 2: the spans of a front flush that lie where the ledger of a dirty copy holds no page are left out with the mask on and
+/// kept with it off; a span that holds the page is kept either way, and the copy holds the title's bytes after.
+#[test]
+fn the_spans_of_a_dirty_copy_that_hold_no_page_of_its_ledger_are_left_out_only_with_the_mask() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _driven = Driven::acting(0);
+    const LEN: usize = 8 * PAGE;
+    let region = title(LEN, false);
+    let c = settled(region, LEN);
+    let slot = c.shadow.dirty_slot();
+    // SAFETY: a dword of the test's own memory.
+    unsafe { ((region + 3 * PAGE + 8) as *mut u32).write_volatile(0x9191) };
+    crate::watch::ask_once(&[(region, region + LEN)]);
+    crate::pagedrive::drain();
+    assert_ne!(dirtylane::flags(slot) & dirtylane::DIRTY, 0);
+    let (below, above, with_page) = (
+        (region + PAGE, region + 2 * PAGE),
+        (region + 5 * PAGE, region + 7 * PAGE),
+        (region + 2 * PAGE, region + 4 * PAGE),
+    );
+    // What the lane says of each span of a flush that begins now (the asking stands over the copy).
+    let says = |span: (usize, usize)| {
+        let mut act = Act::begin(&[]).expect("the lane acts");
+        act.skips(slot, span.0, span.1)
+    };
+    assert!(
+        !says(below) && !says(above) && !says(with_page),
+        "without the mask a dirty copy's spans are kept"
+    );
+    {
+        let _mask = MaskOn::on();
+        assert!(
+            says(below) && says(above),
+            "with it the two spans that hold no page of the ledger are left out"
+        );
+        assert!(!says(with_page), "a span with the page is kept");
+        assert!(
+            !says((region + 3 * PAGE + 8, region + 3 * PAGE + 12)),
+            "a span of the page itself is kept"
+        );
+        // A flush with the mask on leaves the two out and takes the page in the third.
+        Batch::default().front_go(
+            vec![
+                (c.shadow.clone(), below.0, below.1),
+                (c.shadow.clone(), with_page.0, with_page.1),
+                (c.shadow.clone(), above.0, above.1),
+            ],
+            Vec::new(),
+            None,
+            false,
+        );
+    }
+    crate::watch::ask_once_end();
+    assert_eq!(
+        dirtylane::flags(slot) & dirtylane::DIRTY,
+        0,
+        "the span with the page took it"
+    );
+    assert!(
+        bytes(c.data + 3 * PAGE, PAGE) == bytes(region + 3 * PAGE, PAGE),
+        "the copy holds the title's write"
+    );
+    assert!(!dirtylane::missed_ids().contains(&c.shadow.ledger().id()));
 }

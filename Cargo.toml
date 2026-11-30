@@ -77,3 +77,13 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# The same build with the whole program optimised as one unit (`lto = "thin"`, one codegen unit) and the code
+# generated for x86-64-v3 (AVX2, BMI1/2, FMA: the CI step sets `RUSTFLAGS`), to be read against `diag` in a pair of
+# exes (branch perf/lane13: the lane's profile has no function above 4 %, so what is left is the code the compiler
+# makes of all of it). `cargo build --profile diag-lto -p victory --features diagnostics`, in its own folder.
+[profile.diag-lto]
+inherits = "diag"
+lto = "thin"
+codegen-units = 1
+incremental = false

@@ -17,6 +17,10 @@ on:
         description: Build victory-diag.exe (diagnostics)
         type: boolean
         default: true
+      build_diag_lto:
+        description: Build victory-diag-lto.exe (the diag build with thin LTO, one codegen unit and x86-64-v3; slow, cold ~40 min)
+        type: boolean
+        default: false
       test_shader:
         description: Tests of victory-shader
         type: boolean
@@ -178,6 +182,34 @@ jobs:
       - uses: actions/upload-artifact@v5
         with:
           name: victory-diag
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error
+
+  # The diag build as `diag-lto` (Cargo.toml): thin LTO, one codegen unit, code for x86-64-v3 (AVX2 needed to run it). A
+  # pair with `build-diag` of the same commit is what the pilot reads (perf/lane13).
+  build-diag-lto:
+    if: ${{ inputs.build_diag_lto }}
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
+      - run: cargo build --profile diag-lto --locked -p victory --features diagnostics
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp target/diag-lto/victory.exe dist/victory-diag-lto.exe
+          cp target/diag-lto/victory.pdb dist/victory-diag-lto.pdb
+          sha256sum dist/victory-diag-lto.exe | tee dist/victory-diag-lto.sha256
+      - uses: actions/upload-artifact@v5
+        with:
+          name: victory-diag-lto
           path: dist/
           retention-days: 14
           if-no-files-found: error

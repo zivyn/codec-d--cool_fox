@@ -41,6 +41,8 @@ pub(crate) fn adopt_this_thread() {
 /// Once a loop of the lane: follows `VICTORY_LANE_ALLOC` (live in the A/B: `VICTORY_AB=10,VICTORY_LANE_ALLOC`), lets the
 /// lane's lists go when it turns off, and says what the lists did every ten seconds while it is on.
 pub(crate) fn lane_sync() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("{}", build_line()));
     let on = crate::ab::live_flag!("VICTORY_LANE_ALLOC");
     if on != HEAP.is_on() {
         HEAP.set_on(on);
@@ -78,6 +80,36 @@ pub(crate) fn lane_sync() {
                 },
                 asked
             );
+        }
+    }
+}
+
+/// What the compiler was told for this build, said once: the instruction sets it may use everywhere, not only in the
+/// kernels that ask for them (`#[target_feature]`). A build made with `RUSTFLAGS=-C target-cpu=x86-64-v3` (branch
+/// perf/lane13, profile `diag-lto`) says `avx2=true`; the plain one `avx2=false`.
+pub(crate) fn build_line() -> String {
+    format!(
+        "this build's code generation (perf/lane13): avx2={} bmi2={} fma={} lzcnt={}, debug assertions {}",
+        cfg!(target_feature = "avx2"),
+        cfg!(target_feature = "bmi2"),
+        cfg!(target_feature = "fma"),
+        cfg!(target_feature = "lzcnt"),
+        cfg!(debug_assertions)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_build_line_says_what_the_compiler_was_told() {
+        let line = super::build_line();
+        for (name, on) in [
+            ("avx2", cfg!(target_feature = "avx2")),
+            ("bmi2", cfg!(target_feature = "bmi2")),
+            ("fma", cfg!(target_feature = "fma")),
+            ("lzcnt", cfg!(target_feature = "lzcnt")),
+        ] {
+            assert!(line.contains(&format!("{name}={on}")), "{line}");
         }
     }
 }

@@ -167,7 +167,7 @@ impl Host {
     /// it ran and was waited for after all.
     pub(super) fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, mut sent)) = self.submit(&[list], &[], true) else {
+        let Some((submitted, mut sent)) = self.submit_with(&[list], &[], true, !super::present_aside::skip_round()) else {
             return 0;
         };
         let number = sent.number;
@@ -413,6 +413,18 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     pub(super) fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        self.submit_with(runs, parts, late, true)
+    }
+
+    /// [`Host::submit`]; `heaps` false: no round of the heaps' records is waited for (the present's own copy list, which reads
+    /// none of what the title copied into placed heaps: `VICTORY_PRESENT_THREAD` bit 2).
+    pub(super) fn submit_with<'a>(
+        &'a self,
+        runs: &[&HostList],
+        parts: &[usize],
+        late: bool,
+        heaps: bool,
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -558,7 +570,9 @@ impl Host {
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
-        let heaps_synced = if early > 0 {
+        let heaps_synced = if !heaps {
+            crate::descriptor::SyncedHeaps::none()
+        } else if early > 0 {
             crate::descriptor::SyncedHeaps::asked(early)
         } else {
             crate::descriptor::begin_sync_heaps()

@@ -30,6 +30,16 @@ pub(super) enum Pre {
     Folded,
 }
 
+/// What a list's prelude comes to when the submission's preludes are placed by a [`Stab`].
+pub(super) enum Stabbed {
+    /// The list needs nothing right before it (its moves, if any, went to an earlier place).
+    Nothing,
+    /// A closed list of ours that goes right before it (made as ever).
+    List(ID3D12CommandList),
+    /// A list of moves goes right before it: not recorded yet.
+    Slot,
+}
+
 /// The folded preludes of the lists of one submission, as they are met in order.
 pub(super) struct Fold<B = D3D12_RESOURCE_BARRIER> {
     /// The textures (by their copy's address) a list of the submission has named already.
@@ -108,6 +118,86 @@ impl<B> Fold<B> {
 
     pub(super) fn ahead(&self) -> &[B] {
         &self.ahead
+    }
+}
+
+/// What [`Stab::place`] did with a list's moves.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Put {
+    /// The list moves nothing.
+    Nothing,
+    /// A list of moves goes right before this list (its moves are in [`Stab::boundaries`], with those hoisted into it
+    /// by the lists after).
+    Slot,
+    /// Every move went into the list of moves of an earlier place: this list has none of its own.
+    Hoisted,
+}
+
+/// The state preludes of one submission placed at as few places as the rule allows (`VICTORY_PRELUDE_STAB`).
+///
+/// A move of texture T for the list at `k` may be made at any place from just after the last list that named T (before
+/// the list at `lo + 1`) to right before `k`: the lists in between leave T as it is, so the move starts from the same
+/// state wherever it is made in that stretch, and the state the list at `k` finds is the same. Each move is therefore a
+/// stretch of places, and the lists of moves are the places that stab every stretch: the greedy rule (walk the lists in
+/// order, put a move into the latest list of moves already made if its stretch reaches it, else make the list of moves
+/// at `k`) makes the fewest. [`Fold`] is the case that puts every first-use move into one list at the start.
+pub(super) struct Stab<B = D3D12_RESOURCE_BARRIER> {
+    /// For each texture (by its copy's address), the place of the last list that named it.
+    named: std::collections::HashMap<usize, usize>,
+    /// The lists of moves, in order: the place of the list they go before, and the moves.
+    boundaries: Vec<(usize, Vec<B>)>,
+}
+
+impl<B> Default for Stab<B> {
+    fn default() -> Self {
+        Self {
+            named: std::collections::HashMap::new(),
+            boundaries: Vec::new(),
+        }
+    }
+}
+
+impl<B> Stab<B> {
+    /// The list at `at` names the texture `key` and leaves its own prelude alone (a list of the compute type, or with
+    /// depth textures that have a twin): no move of it goes to a place before this list.
+    pub(super) fn name(&mut self, at: usize, key: usize) {
+        self.named.insert(key, at);
+    }
+
+    /// The list at `at`, which names `named` (by key) and moves textures by `moves` (key and move, in the order of the
+    /// list's states). If every move reaches the latest list of moves they go into it; else the list at `at` has a list
+    /// of moves of its own, with all of its moves.
+    pub(super) fn place(
+        &mut self,
+        at: usize,
+        moves: Vec<(usize, B)>,
+        named: impl IntoIterator<Item = usize>,
+    ) -> Put {
+        let latest = self.boundaries.last().map(|(place, _)| *place);
+        let reaches = |key: usize, named: &std::collections::HashMap<usize, usize>| {
+            latest.is_some_and(|p| named.get(&key).is_none_or(|&last| last < p))
+        };
+        let put = if moves.is_empty() {
+            Put::Nothing
+        } else if moves.iter().all(|(key, _)| reaches(*key, &self.named)) {
+            if let Some((_, into)) = self.boundaries.last_mut() {
+                into.extend(moves.into_iter().map(|(_, b)| b));
+            }
+            Put::Hoisted
+        } else {
+            self.boundaries
+                .push((at, moves.into_iter().map(|(_, b)| b).collect()));
+            Put::Slot
+        };
+        for key in named {
+            self.named.insert(key, at);
+        }
+        put
+    }
+
+    /// The lists of moves: the place of the list each goes before, and its moves, in the order of the places.
+    pub(super) fn boundaries(&self) -> &[(usize, Vec<B>)] {
+        &self.boundaries
     }
 }
 
@@ -214,6 +304,66 @@ impl HostList {
         match list.cast::<ID3D12CommandList>() {
             Ok(list) => Pre::List(list),
             Err(_) => Pre::Nothing,
+        }
+    }
+
+    /// [`HostList::prelude`], for the list at place `at` of a submission whose preludes are placed by a [`Stab`]
+    /// (`VICTORY_PRELUDE_STAB`): a list that is not simple makes its own prelude as it always did; a simple one has its
+    /// moves put at the places [`Stab::place`] says, and a place that gets a list of moves is told as `Stabbed::Slot`
+    /// (the list is recorded after the walk, with `fold_record`, in this list's prelude pair).
+    pub(super) fn prelude_stabbing(
+        &self,
+        at: usize,
+        hand: &mut Vec<D3D12_RESOURCE_BARRIER>,
+        stab: &mut Stab,
+    ) -> Stabbed {
+        let simple = !self.compute
+            && self
+                .twins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+        if !simple {
+            {
+                let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+                for key in states.keys() {
+                    stab.name(at, *key);
+                }
+            }
+            {
+                let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+                for u in twins.values() {
+                    stab.name(at, std::sync::Arc::as_ptr(&u.depth) as usize);
+                    stab.name(at, std::sync::Arc::as_ptr(&u.twin.colour) as usize);
+                }
+            }
+            return match self.prelude(hand) {
+                Some(list) => Stabbed::List(list),
+                None => Stabbed::Nothing,
+            };
+        }
+        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        let put = {
+            let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            let mut moves = Vec::new();
+            for (key, (first, last, copy)) in states.iter() {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                if real != *first {
+                    moves.push((
+                        *key,
+                        transition(&copy.texture, host_state(real), host_state(*first)),
+                    ));
+                }
+            }
+            stab.place(at, moves, states.keys().copied())
+        };
+        match put {
+            Put::Nothing => Stabbed::Nothing,
+            Put::Hoisted => {
+                crate::drvcall::count(crate::drvcall::K::PreludeFolded, 1);
+                Stabbed::Nothing
+            }
+            Put::Slot => Stabbed::Slot,
         }
     }
 
@@ -462,5 +612,139 @@ mod tests {
         assert_eq!(kinds, [5, 1, 2, 2]);
         assert_eq!(labels, [0, 7, 8, 9]);
         assert_eq!(firsts, [1, 2]);
+    }
+
+    /// The stabbed way, with the decision of the production code ([`Stab::place`]): the list of moves of each place goes
+    /// right before the list there. And how many lists of moves.
+    fn stabbed_way(start: &HashMap<usize, u32>, lists: &[Uses]) -> (Vec<Step>, usize) {
+        let mut real = start.clone();
+        let mut stab: Stab<Move> = Stab::default();
+        for (at, uses) in lists.iter().enumerate() {
+            let mut moves = Vec::new();
+            for &(t, first, last) in uses {
+                let was = real.insert(t, last).unwrap();
+                if was != first {
+                    moves.push((t, (t, was, first)));
+                }
+            }
+            let put = stab.place(at, moves, uses.iter().map(|u| u.0));
+            // A list of moves is made at a place if and only if the rule says Slot.
+            assert_eq!(
+                put == Put::Slot,
+                stab.boundaries().last().is_some_and(|b| b.0 == at)
+            );
+        }
+        let mut out = Vec::new();
+        for (at, uses) in lists.iter().enumerate() {
+            if let Some((_, moves)) = stab.boundaries().iter().find(|b| b.0 == at) {
+                out.extend(moves.iter().map(|m| Step::Move(*m)));
+            }
+            out.push(Step::List(uses.clone()));
+        }
+        (out, stab.boundaries().len())
+    }
+
+    /// A random submission of up to 12 lists over up to 8 textures, the lists naming a third of them.
+    fn random_lists(seed: &mut Seed) -> (HashMap<usize, u32>, Vec<Uses>) {
+        let textures = 1 + seed.below(8) as usize;
+        let start: HashMap<usize, u32> = (0..textures).map(|t| (t, seed.below(4) as u32)).collect();
+        let lists: Vec<Uses> = (0..1 + seed.below(12))
+            .map(|_| {
+                let mut uses: Uses = Vec::new();
+                for t in 0..textures {
+                    if seed.below(3) == 0 {
+                        let first = seed.below(4) as u32;
+                        let last = if seed.below(2) == 0 {
+                            first
+                        } else {
+                            seed.below(4) as u32
+                        };
+                        uses.push((t, first, last));
+                    }
+                }
+                uses
+            })
+            .collect();
+        (start, lists)
+    }
+
+    #[test]
+    fn stabbed_preludes_leave_every_texture_in_the_same_states_at_the_same_places() {
+        let mut seed = Seed(0x1234_5678_9ABC_DEF1);
+        let (mut old_total, mut fold_total, mut stab_total) = (0, 0, 0);
+        for round in 0..5000 {
+            let (start, lists) = random_lists(&mut seed);
+            let (old, old_preludes) = old_way(&start, &lists);
+            let (fold, fold_preludes) = folded_way(&start, &lists);
+            let (stab, stab_preludes) = stabbed_way(&start, &lists);
+            // `run` asserts that every move starts from the state its texture is in and every list finds its textures in
+            // the states it first uses them in: the same final states as the old way.
+            assert_eq!(run(&start, &old), run(&start, &stab), "round {round}");
+            let moves =
+                |steps: &[Step]| steps.iter().filter(|s| matches!(s, Step::Move(_))).count();
+            assert_eq!(moves(&old), moves(&stab), "round {round}");
+            // Never more lists of moves than the old way or the fold made.
+            assert!(
+                stab_preludes <= old_preludes,
+                "round {round}: {stab_preludes} against {old_preludes}"
+            );
+            assert!(
+                stab_preludes <= fold_preludes,
+                "round {round}: {stab_preludes} against the fold's {fold_preludes}"
+            );
+            let _ = fold;
+            old_total += old_preludes;
+            fold_total += fold_preludes;
+            stab_total += stab_preludes;
+        }
+        // (The model must be able to save lists, and more than the fold does.)
+        assert!(
+            stab_total < fold_total && fold_total < old_total,
+            "{stab_total} {fold_total} {old_total}"
+        );
+    }
+
+    #[test]
+    fn a_move_reaches_back_to_the_latest_list_of_moves_if_no_list_in_between_names_its_texture() {
+        let mut stab: Stab<&str> = Stab::default();
+        // List 0 moves texture 1: a list of moves before it.
+        assert_eq!(stab.place(0, vec![(1, "a")], [1]), Put::Slot);
+        // List 1 names texture 2 and moves nothing.
+        assert_eq!(stab.place(1, Vec::new(), [2]), Put::Nothing);
+        // List 2 moves texture 2 (named by list 1, after the place 0: it cannot reach back) and texture 3: a list of its own.
+        assert_eq!(stab.place(2, vec![(2, "b"), (3, "c")], [2, 3]), Put::Slot);
+        // List 3 moves texture 4 (never named) and texture 3 (named by list 2, at the latest place: no).
+        assert_eq!(stab.place(3, vec![(4, "d"), (3, "e")], [4, 3]), Put::Slot);
+        // List 4 moves texture 5 and list 5 texture 6 (never named): both reach the latest place, list 3's.
+        assert_eq!(stab.place(4, vec![(5, "f")], [5]), Put::Hoisted);
+        assert_eq!(stab.place(5, vec![(6, "g")], [6]), Put::Hoisted);
+        // Texture 1 again, after list 0 named it, the latest place being list 3's: it reaches.
+        assert_eq!(stab.place(6, vec![(1, "h")], [1]), Put::Hoisted);
+        let places: Vec<_> = stab
+            .boundaries()
+            .iter()
+            .map(|(p, m)| (*p, m.clone()))
+            .collect();
+        assert_eq!(
+            places,
+            vec![
+                (0, vec!["a"]),
+                (2, vec!["b", "c"]),
+                (3, vec!["d", "e", "f", "g", "h"])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_list_that_names_a_texture_without_a_prelude_of_its_own_stops_moves_of_it_reaching_back() {
+        let mut stab: Stab<&str> = Stab::default();
+        assert_eq!(stab.place(0, vec![(1, "a")], [1]), Put::Slot);
+        // A list of the old way (compute or with twins) at place 1 names texture 2.
+        stab.name(1, 2);
+        // Texture 2 may not be moved to the place 0 for list 2: list 1 named it after.
+        assert_eq!(stab.place(2, vec![(2, "b")], [2]), Put::Slot);
+        // Texture 7 was never named: it reaches back to the latest place, 2.
+        assert_eq!(stab.place(3, vec![(7, "c")], [7]), Put::Hoisted);
+        assert_eq!(stab.boundaries()[1].1, vec!["b", "c"]);
     }
 }

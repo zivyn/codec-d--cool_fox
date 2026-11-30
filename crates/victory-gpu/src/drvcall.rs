@@ -37,9 +37,12 @@ pub(crate) enum K {
     Prelude,
     /// The preludes that were not recorded because their moves went into the one list ahead (`VICTORY_PRELUDE_FOLD`).
     PreludeFolded,
+    /// The calls of `ExecuteCommandLists` that were not made because the parts of a joined submission went in one call and
+    /// the sync list went with the submission's lists (`VICTORY_ONE_CALL`, `VICTORY_SYNC_FOLD`, `VICTORY_ECL_BATCH`).
+    ExecuteSaved,
 }
 
-const KINDS: usize = 11;
+const KINDS: usize = 12;
 
 /// The names of the kinds, in order, and whether the kind is timed.
 const NAMES: [(&str, bool); KINDS] = [
@@ -54,6 +57,7 @@ const NAMES: [(&str, bool); KINDS] = [
     ("barriers given to it", false),
     ("preludes recorded", false),
     ("preludes folded away", false),
+    ("ExecuteCommandLists calls saved by the batch", false),
 ];
 
 /// Calls and ticks by kind: index 0 the lane, 1 the other threads.
@@ -185,7 +189,7 @@ mod tests {
     #[test]
     fn the_names_agree_with_the_kinds() {
         assert_eq!(NAMES.len(), KINDS);
-        assert_eq!(K::PreludeFolded as usize, KINDS - 1);
+        assert_eq!(K::ExecuteSaved as usize, KINDS - 1);
         assert!(
             NAMES[K::Execute as usize].1
                 && NAMES[K::Signal as usize].1

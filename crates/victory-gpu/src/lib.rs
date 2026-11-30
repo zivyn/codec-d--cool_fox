@@ -214,6 +214,10 @@ mod crit;
 #[cfg(windows)]
 mod drvcall;
 #[cfg(windows)]
+mod nullhost;
+#[cfg(windows)]
+mod readcensus;
+#[cfg(windows)]
 mod readprobe;
 #[cfg(windows)]
 mod watch;

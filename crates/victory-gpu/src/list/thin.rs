@@ -660,7 +660,10 @@ plain! {
 /// dispatch needs before it reads the next call, so the programs a list binds were
 /// made one after another.
 extern "system" fn set_pipeline(this: This, pipeline: This) {
-    crate::pipeline::ahead(pipeline);
+    // (`VICTORY_NULL_HOST`: nothing of the title's lists is drawn, so no program is made for it.)
+    if !crate::nullhost::lists() {
+        crate::pipeline::ahead(pipeline);
+    }
     set_pipeline_put(this, pipeline);
 }
 
@@ -1289,13 +1292,22 @@ fn dead_ops(stream: &[u64], start: u64, dropped: &dyn Fn(u64) -> bool) -> Vec<bo
     dead
 }
 
+/// Whether the call `op` is left out at null-host `level` (`VICTORY_NULL_HOST`, timing only): all but a
+/// list's end and reset, and at level 1 its two bottom-of-pipe writes (the fences the title polls).
+fn null_skips(level: u8, op: u64) -> bool {
+    let writes = [CLOSE, RESET, Plain::WRITE32 as u64, Plain::WRITE64 as u64];
+    let keep: &[u64] = if level == 1 { &writes } else { &writes[..2] };
+    crate::nullhost::skips(level, op, keep)
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let null = crate::nullhost::level();
     // The calls that need not be made (`VICTORY_DROP_EARLY`), by their order.
-    let dead = if drop_early_on() && !skip {
+    let dead = if drop_early_on() && !skip && null == 0 {
         // SAFETY: a list of ours that no thread but this one records into.
         let start = held(unsafe { &(*list.cast::<List>()).state }).pipeline_handle();
         DROPS[2].fetch_add(1, Relaxed);
@@ -1306,7 +1318,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     let mut ordinal = 0usize;
     // The title's waits for shader writes held for what a command needs (a wait is made
     // where the title put it with the switch off, and in lists that are not written down).
-    let lazy_on = !skip && super::lazy::on();
+    let lazy_on = !skip && null == 0 && super::lazy::on();
     super::lazy::begin(list, lazy_on);
     // The execution before: its signature, arguments and where its next
     // record would be; what came since (op codes, the first few, and how many).
@@ -1350,12 +1362,12 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             // SAFETY: made by `put_external`, named once.
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
             // (A recording let go of drops it unrun.)
-            if !skip {
+            if !skip && null == 0 {
                 super::run_external(list, work);
             }
             continue;
         }
-        if skip && op != CLOSE && op != RESET {
+        if (skip && op != CLOSE && op != RESET) || null_skips(null, op) {
             continue;
         }
         if dead.get(this_op).copied().unwrap_or(false) {
@@ -1648,6 +1660,23 @@ const MINE: [(usize, *const ()); 54] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the null host (timing only) a list is closed and reset as before, and the calls between are
+    /// left out; level 1 keeps the writes the title's fences are made of, level 2 not; off, nothing.
+    #[test]
+    fn the_null_host_leaves_out_every_call_but_the_ends_of_a_list_and_at_one_its_writes() {
+        let calls = [Plain::DRAW as u64, Plain::DISPATCH as u64, Plain::SET_PIPELINE as u64, BARRIER, UPLOAD, TARGETS];
+        for op in calls {
+            assert!(!null_skips(0, op), "off: {op}");
+            assert!(null_skips(1, op) && null_skips(2, op), "left out: {op}");
+        }
+        for level in [0, 1, 2] {
+            assert!(!null_skips(level, CLOSE) && !null_skips(level, RESET), "level {level}");
+        }
+        for op in [Plain::WRITE32 as u64, Plain::WRITE64 as u64] {
+            assert!(!null_skips(0, op) && !null_skips(1, op) && null_skips(2, op), "write {op}");
+        }
+    }
 
     /// The recordings the lane stands at that wait in the queue go to its front in their own order, those done or not
     /// in the queue are left, and the others keep their order.

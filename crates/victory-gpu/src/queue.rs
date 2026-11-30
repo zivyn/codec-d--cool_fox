@@ -685,6 +685,12 @@ extern "system" fn release(this: This) -> u32 {
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Queue);
+    // (`VICTORY_NULL_HOST=2`, timing only: the submission goes nowhere.)
+    #[cfg(windows)]
+    if crate::nullhost::queue() {
+        crate::nullhost::count(crate::nullhost::EXECUTES);
+        return;
+    }
     if lists.is_null() {
         return;
     }
@@ -839,6 +845,12 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if !this.is_null() {
         crate::fence::note_signaller(fence, queue(this).kind, value);
     }
+    // (`VICTORY_NULL_HOST=2`, timing only: nothing is behind the signal.)
+    #[cfg(windows)]
+    if crate::nullhost::queue() {
+        crate::nullhost::count(crate::nullhost::SIGNALS);
+        return crate::fence::signal(fence, value);
+    }
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);
@@ -871,6 +883,12 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Wait");
+    // (`VICTORY_NULL_HOST=2`, timing only: every fence is set at once.)
+    #[cfg(windows)]
+    if crate::nullhost::queue() {
+        crate::nullhost::count(crate::nullhost::WAITS);
+        return S_OK;
+    }
     #[cfg(windows)]
     if !this.is_null() {
         let now = crate::fence::completed(fence);
@@ -1041,6 +1059,17 @@ extern "system" fn present(
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
+    // (`VICTORY_NULL_HOST`, timing only: at 2 the present shows nothing and is a count.)
+    #[cfg(windows)]
+    {
+        crate::nullhost::announce();
+        if crate::nullhost::queue() {
+            let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::nullhost::present(frame);
+            called.end();
+            return S_OK;
+        }
+    }
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]

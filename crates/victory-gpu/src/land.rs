@@ -394,6 +394,7 @@ pub(crate) fn log(frames: f64) {
         );
     }
     crate::readprobe::log();
+    crate::readcensus::log(frames);
     if quiet::on() || s[stat::QUIET_PIECES] > 0.0 {
         tracing::info!(
             "left out of landing per frame (VICTORY_LAND_QUIET={}: copies of {} KiB or more in heaps the title's CPU cannot reach, nothing told written there): {:.0} pieces {:.1} MB, not fetched and not merged",
@@ -995,8 +996,19 @@ pub(crate) unsafe fn piece(
 ) -> u64 {
     // SAFETY: the caller's; the copy, if there is one, is held by the job.
     let unwatch = unwatch_on() && !copy.is_null() && unsafe { (*copy).unwatched_landing() };
+    // (`VICTORY_READ_CENSUS`: what it watches of these pages ends, and a few of the pages put are watched.)
+    let census = crate::readcensus::on();
+    if census {
+        crate::readcensus::before(title, parts);
+    }
     // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), unwatch, copy) }
+    let put = unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), unwatch, copy) };
+    if census {
+        // SAFETY: the caller's: the copy, if there is one, is held by the job.
+        let class = if copy.is_null() { crate::readcensus::LEGACY } else { unsafe { (*copy).census_class() } };
+        crate::readcensus::landed(class, title, parts, put);
+    }
+    put
 }
 
 /// [`piece`], and whether a view of ours is looked for.

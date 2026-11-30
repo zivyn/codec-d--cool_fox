@@ -864,6 +864,8 @@ translation of shaders.
 | `VICTORY_MESH_TEST` | off | text |  |  |  | Experiment on mesh draws: skip, scissor (one pixel) or keep:<hex> to issue only matching ones. |
 | `VICTORY_NAN_SAFE` | off (0 = no bits) | number | yes |  |  | Set of bits (decimal or 0x hex) choosing where min/max and compares keep NaN-safe behaviour. |
 | `VICTORY_NONFINITE_LIMIT` | 60000 | number |  |  | diag | Magnitude from which a channel counts as extreme when scanning captured pictures for non-finite values. |
+| `VICTORY_NULL_HOST` | off | number |  |  | diag | TIMING ONLY, the picture is wrong and the title may stop (perf/meas1, ARCH3 M3, the floor of the title with the host free). `1`: the title's lists translate to nothing but their ends and bottom-of-pipe writes (no program is made); `2`: also its submissions are dropped, signals set at once, waits skipped, the present a count, no lane work, and a line every 5 s with the time between presents and the process CPU a frame. |
+| `VICTORY_NULL_HOST_PACED` | off | flag |  |  | diag | With `VICTORY_NULL_HOST=2`: the frame clock still holds the title to its interval (otherwise it runs free). |
 | `VICTORY_NOTES` | on, 2 | number |  |  |  | How many notes a copy keeps; clamped 1..64. |
 | `VICTORY_NOTES_VOID` | off | text |  |  |  | With range, void only the notes in the written range instead of all of the copy. |
 | `VICTORY_ONE_PAD` | on (=0 turns off) | flag |  |  |  | Present all host pads as one player instead of each as its own. |
@@ -996,6 +998,10 @@ translation of shaders.
 | `VICTORY_RDNA_FLOAT` | on, all bits | number | yes |  |  | Set of bits (decimal or 0x hex) of RDNA float behaviour used when the host is an RDNA card. |
 | `VICTORY_READY_ONCE` | on (=0 turns off) | flag |  | live |  | Skip entries already found ready instead of going through all of them at every draw. |
 | `VICTORY_READ_BACK` | on (=0 turns off) | flag |  |  |  | Make the read-back footprint copies of buffers nobody wrote. |
+| `VICTORY_READ_CENSUS` | off | flag |  |  | diag | Read-trap census of the landing (perf/meas1, ARCH3 M2): a few landed pages are guarded (`PAGE_GUARD`, results unchanged) and the first access of a thread, a read or a write, or the next landing, or the end of the window, ends the sample; a line every 5 s says what share of the bytes landings put the title never read, by class of copy. Option C goes at 90 % and stops under 60 %. |
+| `VICTORY_READ_CENSUS_EVERY` | 4 | number |  |  | diag | One landed piece in this many of each class is sampled. |
+| `VICTORY_READ_CENSUS_FRAMES` | 8 | number |  |  | diag | Frames a sampled page stays guarded before it counts as untouched. |
+| `VICTORY_READ_CENSUS_PAGES` | 2 | number |  |  | diag | Pages guarded of a sampled piece (at most 16). |
 | `VICTORY_READ_PROBE` | off | flag |  |  |  | Probe pages of buffers only shaders touch to see if the title CPU reads them. |
 | `VICTORY_READ_WATCH` | n/a | flag |  |  |  | Names a past run option in a comment. |
 | `VICTORY_REAL_OCCLUSION` | off | flag |  |  |  | Run occlusion queries on the host instead of faking them. |

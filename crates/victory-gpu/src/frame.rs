@@ -133,6 +133,11 @@ pub(crate) extern "system" fn wait(
 ) -> HRESULT {
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
+    // (`VICTORY_NULL_HOST=2`, timing only: the title is not held back by the clock.)
+    #[cfg(windows)]
+    if crate::nullhost::unpaced() {
+        wait = Duration::ZERO;
+    }
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
     // for it ended (a frame took longer than a tick) ends at once, on the

@@ -2954,6 +2954,8 @@ pub(crate) fn kernel_reset(at: usize, len: usize) {
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
     let _kind = holds::Tag::new(holds::Kind::Landing);
+    // (`VICTORY_READ_CENSUS`: the pages it watches in this range are written again: that sample ends.)
+    crate::readcensus::before_range(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -4672,6 +4674,7 @@ pub(crate) fn install() {
             // (Last: a page of a unit that landed since the touch.)
             let ours = crate::land::owed::fault(r.ExceptionInformation[1])
                 || crate::readprobe::fault(r.ExceptionInformation[1], r.ExceptionAddress as usize, write)
+                || crate::readcensus::fault(r.ExceptionInformation[1], r.ExceptionAddress as usize, write)
                 || crate::land::owed::finished_lately(r.ExceptionInformation[1]);
             probe.is(if ours { Kind::Owed } else { Kind::Passed });
             probe.code(r.ExceptionCode as u32);

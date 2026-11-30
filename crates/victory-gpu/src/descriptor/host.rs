@@ -295,6 +295,9 @@ pub(crate) struct HostHeap {
     /// The block of the dynamic slots that persistent runs are given out of (`VICTORY_BINDLESS_RUNS`, `super::runs`):
     /// taken from the end of them on first use (`None`: the heap has none to spare, or is no view heap's).
     arena: std::sync::OnceLock<Option<std::sync::Arc<super::runs::Arena>>>,
+    /// The title slots written by a call of the API whose mirroring was left to a round or a pass
+    /// (`VICTORY_BINDLESS_LAZY`, [`super::lazy`]); empty for a sampler heap.
+    lazy: super::lazy::Dirty,
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -1916,6 +1919,7 @@ impl HostHeap {
                 spans
             },
             arena: std::sync::OnceLock::new(),
+            lazy: super::lazy::Dirty::new(if sampler { 0 } else { count as usize }),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -4146,6 +4150,9 @@ impl HostHeap {
             return None;
         };
         if shown != key {
+            if for_draw && self.lazy.test(index) {
+                super::lazy::count(super::lazy::DRAW, 1);
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -4297,6 +4304,35 @@ impl HostHeap {
             && key != 0
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key))
         .then_some(key)
+    }
+
+    /// A title thread wrote the record at `handle` into title slot `index` by a call of the API with
+    /// `VICTORY_BINDLESS_LAZY` on: the slot is left to the next round or pass ([`super::lazy`]) and the thread goes on,
+    /// which is whether this takes it. A slot already made from this very record has nothing to make; a sampler's, and
+    /// one past the title slots the host mirrors (pinned in a dynamic slot), are the caller's to mirror at once.
+    pub(crate) fn lazily(&self, index: u32, handle: u64) -> bool {
+        if self.sampler || index >= self.count {
+            return false;
+        }
+        if self.mirror_known(index, handle).is_some() {
+            super::lazy::count(super::lazy::KNOWN, 1);
+            return true;
+        }
+        super::lazy::count(super::lazy::MARKED, 1);
+        if !self.lazy.mark(index) {
+            super::lazy::count(super::lazy::SAME, 1);
+        }
+        true
+    }
+
+    /// The slots left to the rounds since they were last taken ([`HostHeap::lazily`]): made by the caller with
+    /// [`HostHeap::mirror`], or given back with [`HostHeap::lazy_put_back`].
+    pub(crate) fn lazy_take(&self) -> Vec<u32> {
+        self.lazy.take()
+    }
+
+    pub(crate) fn lazy_put_back(&self, slots: &[u32]) {
+        self.lazy.put_back(slots);
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]

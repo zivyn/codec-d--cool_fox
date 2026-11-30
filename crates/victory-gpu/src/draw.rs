@@ -1483,6 +1483,9 @@ fn throttled(
 /// they show are to be refreshed.
 fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
     let started = std::time::Instant::now();
+    // What the title wrote and a round has not made yet (`VICTORY_BINDLESS_LAZY`) is noted first: the pass looks at
+    // the slots written since the last one.
+    heap.flush_lazy();
     // Per host heap: the host copy and range each slot's buffer view
     // reads, kept from pass to pass. Only the slots written since the
     // last pass are looked at again (83,000 slots a pass otherwise, 0.1 s
@@ -2052,7 +2055,12 @@ impl State {
     ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
-            h => crate::descriptor::heap(h as This).host(),
+            h => {
+                let title = crate::descriptor::heap(h as This);
+                // (The structures' views the title wrote and a round has not made yet: `VICTORY_BINDLESS_LAZY`.)
+                title.flush_lazy();
+                title.host()
+            }
         }?;
         let (mut addresses, mut constants) = (Vec::new(), Vec::new());
         // (What it may write: its root views of unordered access.)
@@ -3525,6 +3533,8 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
         }
+        // The slots the title wrote and a round has not made yet (`VICTORY_BINDLESS_LAZY`) are queued first.
+        heap.flush_lazy();
         // RED1: the pass ahead of a decoration bake (the bake keeps what it draws, so a texture it reads
         // must be made now, with levels) has the line of the texture room `VICTORY_BAKE_ROOM_PERCENT`
         // says, not the one the other passes have.

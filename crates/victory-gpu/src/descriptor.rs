@@ -18,6 +18,8 @@ pub(crate) mod cost;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
+pub(crate) mod lazy;
+#[cfg(windows)]
 pub(crate) mod lifetimes;
 #[cfg(windows)]
 pub(crate) mod persist;
@@ -127,6 +129,22 @@ impl Heap {
         (index < self.desc.count).then(|| self.start + u64::from(index) * step)
     }
 
+    /// Makes the host slots of the title's writes left to a round (`VICTORY_BINDLESS_LAZY`) now, on this thread: a pass
+    /// that reads what a write notes (the buffers' and textures' sets, the strides, the structures' addresses) calls it
+    /// first, so that it sees what the title wrote before it began. Returns how many.
+    #[cfg(windows)]
+    pub(crate) fn flush_lazy(&self) -> usize {
+        let (Some(Some(host)), Some(step)) = (self.host.get(), increment(self.desc.kind)) else {
+            return 0;
+        };
+        let slots = host.lazy_take();
+        for &index in &slots {
+            host.mirror(index, self.start + u64::from(index) * u64::from(step), false);
+        }
+        lazy::count(lazy::PASS, slots.len() as u64);
+        slots.len()
+    }
+
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
         let step = u64::from(increment(self.desc.kind)?);
@@ -201,6 +219,10 @@ fn mirror_in(heap: &Heap, handle: u64, fast: bool) {
         if !heap.samplers() && unsafe { (handle as *const u32).read_unaligned() } == VIEW_TAG {
             host.usage().written(index, host.count());
         }
+        // The record is written; the slot is made by a round or a pass (`VICTORY_BINDLESS_LAZY`).
+        if lazy_on() && host.lazily(index, handle) {
+            return;
+        }
         host.mirror(index, handle, false);
     }
 }
@@ -268,6 +290,13 @@ pub(crate) fn lean() -> bool {
 /// The tests that set the switch (what lean does must not show in what the heap holds).
 #[cfg(all(windows, test))]
 pub(crate) static TEST_LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a title thread's descriptor write leaves the making of the host slot to a round of the heap sync or to the
+/// pass that reads it (`VICTORY_BINDLESS_LAZY=1`; live in an A/B; BIND3). Needs the rounds (`VICTORY_HEAP_SYNC`).
+#[cfg(windows)]
+fn lazy_on() -> bool {
+    lazy::mode() && sync_on()
+}
 
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
 #[cfg(windows)]
@@ -709,6 +738,29 @@ fn sync_round(early: bool) -> bool {
         let log_past_on = past_log();
         let mut past_slots: Vec<u32> = Vec::new();
         found |= !before.is_empty();
+        // The writes the title's threads left to a round (`VICTORY_BINDLESS_LAZY`): made here, beside the rest.
+        let lazies = host.lazy_take();
+        if !lazies.is_empty() {
+            found = true;
+            let began = std::time::Instant::now();
+            let undone = std::sync::Mutex::new(Vec::new());
+            let made = std::sync::atomic::AtomicU64::new(0);
+            crate::land::each_view(true, lazies.len().div_ceil(SYNC_AT_A_TIME), &|n| {
+                let chunk = lazies.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default();
+                // (An early round leaves what it has not done to the submission's, as for the records that fell due.)
+                if early && SYNC_ASKED.load(std::sync::atomic::Ordering::Acquire) {
+                    undone.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(chunk);
+                    return;
+                }
+                for &index in chunk {
+                    host.mirror(index, start + u64::from(index) * step, false);
+                }
+                made.fetch_add(chunk.len() as u64, Relaxed);
+            });
+            host.lazy_put_back(&undone.into_inner().unwrap_or_else(|e| e.into_inner()));
+            lazy::count(lazy::ROUND, made.into_inner());
+            lazy::count(lazy::ROUND_NS, since(began));
+        }
         let began = std::time::Instant::now();
         let (of_tables, made, left) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::Mutex::new(Vec::new()));
         crate::land::each_view(true, before.len().div_ceil(SYNC_AT_A_TIME), &|n| {
@@ -955,6 +1007,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomi
 pub(crate) fn sync_line(frames: f64) {
     usage_line();
     fence_line(frames);
+    lazy::line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -2545,6 +2598,74 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// With `VICTORY_BINDLESS_LAZY` a title thread's write leaves the host slot alone (the descriptor a list already
+    /// recorded read stays in it) and a round, a pass or a draw makes it from the record: the same state at the end as
+    /// the write that mirrors at once leaves, for a view, a view over a view, a null (zeros copied over a view) and the
+    /// same record again.
+    #[cfg(windows)]
+    #[test]
+    fn a_lazy_write_leaves_the_slot_to_a_round_and_ends_as_the_eager_write_does() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        type States = (Vec<bool>, Vec<bool>);
+        // Slot states (made or not) before and after the heap's flush, for the same writes made lazily or not.
+        let run = |deferred: bool| -> Option<States> {
+            let memory = unsafe {
+                VirtualAlloc(std::ptr::null(), crate::watch::PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            };
+            assert!(!memory.is_null());
+            let desc = HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 1 };
+            let mut h: This = std::ptr::null();
+            assert_eq!(create(desc, Placement { address: memory as u64, size: 32 * 32 }, &mut h), S_OK);
+            let at = |i: u64| memory as u64 + i * 32;
+            let made = || -> Option<Vec<bool>> { heap(h).host().map(|host| (0..32).map(|i| host.made(i)).collect()) };
+            let result = (|| {
+                let host = heap(h).host()?;
+                let null = std::ptr::null();
+                // The first writes, made at once in both: a view in slots 5, 6 and 8.
+                for i in [5, 6, 8] {
+                    create_srv(null, null, std::ptr::null(), at(i));
+                }
+                heap(h).flush_lazy();
+                assert_eq!(&made()?[5..9], [true, true, false, true]);
+                lazy::TEST_LAZY.with(|c| c.set(Some(deferred)));
+                // A constant buffer view over 5 (it is read by draws: no host view of its own), zeros over 6 (a null), the
+                // record 8 holds again, a view in 7 and in 9.
+                create_cbv(null, &[0x1000, 1, 256, 0], at(5));
+                let mut zeros = [0u64; 4];
+                copy_simple(null, 1, at(6), zeros.as_mut_ptr() as u64, 0);
+                create_srv(null, null, std::ptr::null(), at(8));
+                create_srv(null, null, std::ptr::null(), at(7));
+                create_srv(null, null, std::ptr::null(), at(9));
+                // A draw that reads slot 9 through a table makes it from the record, with no round before it.
+                assert_eq!(host.mirror(9, at(9), true), Some(View::Shader(0, None)));
+                lazy::TEST_LAZY.with(|c| c.set(None));
+                let before = made()?;
+                heap(h).flush_lazy();
+                assert!(host.lazy_take().is_empty(), "nothing is left dirty");
+                Some((before, made()?))
+            })();
+            lazy::TEST_LAZY.with(|c| c.set(None));
+            slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+            // SAFETY: this allocation belongs to the test.
+            unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+            result
+        };
+        let (Some(eager), Some(late)) = (run(false), run(true)) else {
+            return; // no host GPU
+        };
+        let slots = 5..10;
+        // Made at once: 5 and 6 no longer show a view, 7 and 9 do, 8 does.
+        assert_eq!(eager.0[slots.clone()], [false, false, true, true, true], "eager");
+        // Left alone by the writes: 5 and 6 still show what they showed, 7 is not made, 9 was made by the draw.
+        assert_eq!(late.0[slots.clone()], [true, true, false, true, true], "lazy, before the flush");
+        // And the same after it.
+        assert_eq!(eager.1, late.1);
+        assert_eq!(late.1[slots], [false, false, true, true, true], "lazy, after the flush");
     }
 
     /// A shape a thread kept is the number the table gave it, for this thread and for another, and a new shape

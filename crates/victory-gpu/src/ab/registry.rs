@@ -57,6 +57,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_BATCH_STORES", Kind::Flag),
     ("VICTORY_BINDLESS", Kind::Modes(&["1", "2"])),
     ("VICTORY_BINDLESS_HOST", Kind::Modes(&["1", "2"])),
+    ("VICTORY_BINDLESS_LAZY", Kind::Flag),
     ("VICTORY_BINDLESS_RUNS", Kind::Modes(&["1", "2", "3", "4"])),
     ("VICTORY_BUFFER_SNAP", Kind::OnByDefault),
     ("VICTORY_BVH_LAZY", Kind::Flag),

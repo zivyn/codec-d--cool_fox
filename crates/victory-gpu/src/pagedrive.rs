@@ -192,15 +192,23 @@ impl Ledger {
             return false;
         }
         let mut dirty = self.dirty();
-        let old = dirty.insert(page, now);
-        let was = old.filter(|&w| w > now);
-        if let Some(w) = was {
-            // (Numbers only grow; an older note after a newer one keeps the newer.)
-            dirty.insert(page, w);
-        }
+        // (One search of the table, not an insert and, for a note older than the one held, a second insert to put the held one
+        // back: numbers only grow, an older note after a newer one keeps the newer.)
+        let new_page = match dirty.entry(page) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(now);
+                true
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                if *o.get() < now {
+                    *o.get_mut() = now;
+                }
+                false
+            }
+        };
         self.count.store(dirty.len(), Release);
         let slot = self.slot();
-        if old.is_none() && slot != crate::dirtylane::NONE {
+        if new_page && slot != crate::dirtylane::NONE {
             // (DLANE1: the bucket's bit is set before the copy's `DIRTY`, so a reader that sees the bit sees the mask.)
             let b = crate::dirtylane::bucket_of(self.first, self.shift, page);
             if self.buckets[b].fetch_add(1, Relaxed) == 0 {
@@ -1106,6 +1114,21 @@ mod tests {
         }
         plane.drain(&|_| Vec::new());
         assert_eq!(plane.gauge().0, 1);
+    }
+
+    /// A mark keeps the highest asking that noted the page, whatever the order the notes come in, and says whether the copy covers it.
+    #[test]
+    fn a_mark_keeps_the_newest_note_of_a_page() {
+        let ledger = Ledger::new(10, 20, 1);
+        assert!(!ledger.mark(9, 5) && !ledger.mark(20, 5), "outside the copy");
+        assert_eq!(ledger.len(), 0);
+        for (now, held) in [(10u64, 10u64), (7, 10), (10, 10), (12, 12), (3, 12), (u64::MAX, u64::MAX), (1, u64::MAX)] {
+            assert!(ledger.mark(15, now));
+            assert_eq!(ledger.noted(15), Some(held), "after a note of {now}");
+            assert_eq!(ledger.len(), 1);
+        }
+        assert!(ledger.mark(11, 4));
+        assert_eq!((ledger.len(), ledger.noted(11)), (2, Some(4)));
     }
 
     /// `VICTORY_LANE_LEAN`: the drain that reads the views once and keeps its buffer puts into every ledger what the old drain

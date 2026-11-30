@@ -157,6 +157,9 @@ fn wanted() -> bool {
 pub(crate) const FENCE_SPIN_US: u64 = 40;
 /// A `Sleep(0)` that comes later than this after the end of the wait's last one is not part of the wait.
 const FENCE_GAP_US: u64 = 400;
+/// The longest gap (µs) after which a pass is still the next one of its wait when the passes are only counted: the
+/// thread was not running for a while (a quantum or two on a busy machine), not done waiting.
+const FENCE_HELD_US: u64 = 30_000;
 /// A wait that has lasted this long (µs) is dropped: the thread went on to something else that yields, and a thread that
 /// asked a fence for its address for another reason is not made to wait on it.
 const FENCE_MAX_US: u64 = 200_000;
@@ -292,8 +295,13 @@ fn fence_yield_with(spin: u64) -> bool {
     let mut m = MARK.with(Cell::get);
     let Some(cell) = m.cell else { return false };
     let now = micros();
-    if now.saturating_sub(m.last_us) > FENCE_GAP_US || now.saturating_sub(m.began_us) > FENCE_MAX_US
-    {
+    // A pass that comes later than the gap after the last one still belongs to the wait when the title only counts them
+    // (`spin` 0): a thread that is ready for a processor on a busy machine loses its place for a quantum in the middle of a
+    // wait, and the waits were ended there (DX-1: 114 passes of 39,000 a frame were booked to waits, and the waits it
+    // booked took 1.7 ms of the 36 ms a frame the thread spent in `Sleep(0)`).
+    let gap = now.saturating_sub(m.last_us);
+    let held = spin == 0 && gap <= FENCE_HELD_US;
+    if (gap > FENCE_GAP_US && !held) || now.saturating_sub(m.began_us) > FENCE_MAX_US {
         // Not the next pass of that wait (or a wait that goes on for ever): it is over, and this yield is something else.
         book(m);
         MARK.with(|x| x.set(Mark::NONE));
@@ -1272,6 +1280,24 @@ mod tests {
         std::thread::spawn(|| assert!(!fence_yield_with(40)))
             .join()
             .unwrap();
+    }
+
+    /// A pass that comes after more than the gap is still a pass of its wait when the passes are only counted (a thread
+    /// that is ready for a processor loses its place for a quantum in the middle of a wait), not when the wait is eased.
+    #[test]
+    fn a_pass_after_a_longer_gap_is_still_the_wait_when_the_passes_are_only_counted() {
+        BOUND.store(true, Relaxed);
+        let cell = a_cell(0);
+        fence_wait_begins(cell);
+        assert!(!fence_yield_with(0));
+        std::thread::sleep(std::time::Duration::from_micros(FENCE_GAP_US + 3_000));
+        assert!(
+            !fence_yield_with(0),
+            "counted, and the yield is the title's"
+        );
+        let mark = MARK.with(Cell::get);
+        assert!(mark.cell.is_some(), "the wait goes on");
+        assert_eq!(mark.passes, 2);
     }
 
     /// A wait that has gone on for [`FENCE_MAX_US`] is not one: the thread's yields are its own again.

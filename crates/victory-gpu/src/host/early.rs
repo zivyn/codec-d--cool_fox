@@ -47,9 +47,9 @@ pub(super) fn stamp(fence: usize, value: u64) -> Told {
     }
 }
 
-/// What `VICTORY_FENCE_EARLY` is when nothing sets it: 1 since integ51 (the cutscene bundle), as before (0) in this crate's
-/// own tests.
-const UNSET: u8 = if cfg!(test) { 0 } else { 1 };
+/// What `VICTORY_FENCE_EARLY` is when nothing sets it: 0 (off; 1 was the default from integ51 to integ52, the cutscene
+/// bundle, and is off again in integ52f0 until the pilot's screens decide between 0 and 3), and 0 in this crate's own tests.
+const UNSET: u8 = 0;
 
 /// [`mode`] of the variable's text (`None`: not set): `0` is off, `1`, `2` and `3` the modes; any other text reads as not set.
 fn of(text: Option<&str>) -> u8 {
@@ -63,7 +63,7 @@ fn of(text: Option<&str>) -> u8 {
 }
 
 /// The switch: 0 off, 1 the thread that lands takes only up to the first signal when flights with work stand behind it
-/// (the default since integ51; `=0` turns it off), 2 up to the first signal always, 3 as 1 but only when the signal has
+/// (the default of integ51 to integ52; off again in integ52f0, where `=1` turns it on), 2 up to the first signal always, 3 as 1 but only when the signal has
 /// waited long enough or enough flights stand behind it, with the signals that are near each other in one landing
 /// ([`adaptive`]). Live in the A/B (the A phase is the variable not set, the B phase `=0`, `=2` or `=3`).
 pub(crate) fn mode() -> u8 {

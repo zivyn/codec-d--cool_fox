@@ -4348,7 +4348,50 @@ pub fn title_memory_reading_of(at: usize, len: usize) -> Reading {
     reading(Some((at, len)), std::panic::Location::caller())
 }
 
+/// What the runtime does about the host's unmapping of views the title took away that a worker has not done yet
+/// (`VICTORY_UNMAP_LATER`): finish those in the bytes `[at, at + len)`, and say whether there are any in them. See
+/// [`set_unmap_finisher`].
+struct Unmaps {
+    finish: fn(usize, usize),
+    pending_in: fn(usize, usize) -> bool,
+}
+
+static UNMAPS: std::sync::OnceLock<Unmaps> = std::sync::OnceLock::new();
+
+/// The runtime tells how to finish the unmappings it handed to a worker (`xmem/later.rs`), and how to ask whether any lies in
+/// some bytes. A change of mapping the title makes is done under the readers' lock, but the host's unmapping of a view taken
+/// away may come after it, from a worker: until then the view is still there for the host, and a read in place that asked
+/// whether a page was mapped (and was told yes) and holds the lock takes an access violation when the worker unmaps the
+/// view under it (G52-1: the hash of a streamed texture in `Staging::refresh`, "reserved, never committed"). A reader
+/// finishes those of its bytes before it looks (`reading`), or is refused (`reading_now_of`: it does not wait).
+pub fn set_unmap_finisher(finish: fn(usize, usize), pending_in: fn(usize, usize) -> bool) {
+    let _ = UNMAPS.set(Unmaps { finish, pending_in });
+}
+
+/// The unmappings handed to a worker that lie in the bytes of `range` are done. Called before the lock is taken (most of
+/// the views are unmapped with nothing held) and after (no change of mapping can hand one more while the lock is held,
+/// so what the second call leaves is nothing). A reader of no bytes in particular is not made to wait for all of them: the
+/// one in the code, `put_beside`, writes through our own view of a page, which the unmapping of the title's view does not
+/// take away.
+fn finish_unmaps(range: Option<(usize, usize)>) {
+    if let (Some(unmaps), Some((at, len))) = (UNMAPS.get(), range)
+        && len != 0
+    {
+        (unmaps.finish)(at, len);
+    }
+}
+
+/// Whether an unmapping handed to a worker lies in the bytes of `range`.
+fn unmaps_pending(range: Option<(usize, usize)>) -> bool {
+    match (UNMAPS.get(), range) {
+        (Some(unmaps), Some((at, len))) if len != 0 => (unmaps.pending_in)(at, len),
+        _ => false,
+    }
+}
+
 fn reading(range: Option<(usize, usize)>, site: &'static std::panic::Location<'static>) -> Reading {
+    // (Before the lock: the title's calls that want these bytes are not held off while the views are unmapped.)
+    finish_unmaps(range);
     let asked = std::time::Instant::now();
     let striped = reads_striped();
     let held = if striped {
@@ -4364,6 +4407,7 @@ fn reading(range: Option<(usize, usize)>, site: &'static std::panic::Location<'s
     let waited = asked.elapsed();
     mapping_stats::read_waited(waited);
     crate::lockstat::note(crate::lockstat::id::MAPPING_READ, (waited.as_micros() > 20).then_some(waited));
+    finish_unmaps(range);
     holding_begins(striped);
     Reading { held, since: std::time::Instant::now(), site }
 }
@@ -4373,18 +4417,37 @@ fn reading(range: Option<(usize, usize)>, site: &'static std::panic::Location<'s
 /// way to read and would rather not wait.
 #[track_caller]
 pub fn title_memory_reading_now() -> Option<Reading> {
-    reading_now(None, std::panic::Location::caller())
+    reading_now(None, std::panic::Location::caller(), false)
 }
 
 /// [`title_memory_reading_now`] of the bytes `[at, at + len)` alone ([`title_memory_reading_of`]).
 #[track_caller]
 pub fn title_memory_reading_now_of(at: usize, len: usize) -> Option<Reading> {
-    reading_now(Some((at, len)), std::panic::Location::caller())
+    reading_now(Some((at, len)), std::panic::Location::caller(), true)
 }
 
-fn reading_now(range: Option<(usize, usize)>, site: &'static std::panic::Location<'static>) -> Option<Reading> {
+/// [`title_memory_reading_now_of`] for a reader that keeps the record of the views still while it works and reads no byte
+/// of the title's memory in place (it writes through our own whole view of the pages, as `put_beside` does, or reads
+/// through the kernel): it is not refused for a view that the runtime handed to its worker to unmap. Not for a reader
+/// that dereferences the title's address.
+#[track_caller]
+pub fn title_memory_reading_beside_now_of(at: usize, len: usize) -> Option<Reading> {
+    reading_now(Some((at, len)), std::panic::Location::caller(), false)
+}
+
+fn reading_now(
+    range: Option<(usize, usize)>,
+    site: &'static std::panic::Location<'static>,
+    in_place: bool,
+) -> Option<Reading> {
     let striped = reads_striped();
     let held = |held| {
+        // A read in place that does not wait is refused while a view of its bytes is handed to the worker (it has the
+        // kernel's read to fall back on); the lock goes with `held`. No view can be handed while it is held.
+        if in_place && unmaps_pending(range) {
+            mapping_stats::refused();
+            return None;
+        }
         holding_begins(striped);
         Some(Reading { held, since: std::time::Instant::now(), site })
     };

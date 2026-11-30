@@ -95,8 +95,22 @@ pub(crate) fn on() -> bool {
 #[cold]
 fn init() -> bool {
     let on = super::on() && std::env::var_os("VICTORY_TITLE_OWN").is_some_and(|v| v == "1");
-    STATE.store(if on { 2 } else { 1 }, Relaxed);
-    on
+    // Only the first to look decides: a state set meanwhile (the tests force it on) is not written over.
+    match STATE.compare_exchange(0, if on { 2 } else { 1 }, Relaxed, Relaxed) {
+        Ok(_) => on,
+        Err(now) => now == 2,
+    }
+}
+
+/// The performance counter; in tests a thread can put its own clock in its place (`FAKE`), so that the booking can be checked
+/// to the tick, with no wait that a loaded machine could stretch.
+#[inline]
+fn now_ticks() -> u64 {
+    #[cfg(test)]
+    if let Some(t) = FAKE.with(Cell::get) {
+        return t;
+    }
+    super::ticks()
 }
 
 thread_local! {
@@ -104,6 +118,9 @@ thread_local! {
     static CUR: Cell<(u8, u64)> = const { Cell::new((NONE, 0)) };
     /// Ticks booked by this thread to each category, and the waits (last).
     static ACC: Cell<[u64; CATS + 1]> = const { Cell::new([0; CATS + 1]) };
+    /// Tests only: this thread's own clock, in ticks, while one is set.
+    #[cfg(test)]
+    static FAKE: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Ticks booked, and entries, by all numbered title threads.
@@ -137,7 +154,7 @@ pub(crate) fn scope(cat: Cat) -> Scope {
 
 #[inline(never)]
 fn enter(cat: Cat) -> Scope {
-    let now = super::ticks();
+    let now = now_ticks();
     let (prev, since) = CUR.with(Cell::get);
     if prev != NONE {
         add(usize::from(prev), now.saturating_sub(since));
@@ -154,7 +171,7 @@ impl Drop for Scope {
         if !self.live {
             return;
         }
-        let now = super::ticks();
+        let now = now_ticks();
         let (cur, since) = CUR.with(Cell::get);
         if cur != NONE {
             add(usize::from(cur), now.saturating_sub(since));
@@ -180,7 +197,7 @@ pub(crate) fn lock_wait(ns: u64) {
     if !on() {
         return;
     }
-    let now = super::ticks();
+    let now = now_ticks();
     let waited = ns_to_ticks(ns);
     let (cur, since) = CUR.with(Cell::get);
     let began = now.saturating_sub(waited);
@@ -277,11 +294,93 @@ mod tests {
         }
     }
 
+    /// This thread's own clock for the books (`FAKE`): time moves only when the test says so, so what is booked is exact and
+    /// no preemption, slow sleep or loaded runner can change it. Put away when dropped (also on a failed assertion).
+    struct FakeClock;
+
+    impl FakeClock {
+        fn start(at: u64) -> FakeClock {
+            FAKE.with(|f| f.set(Some(at)));
+            FakeClock
+        }
+
+        fn advance(&self, ticks: u64) {
+            FAKE.with(|f| f.set(Some(f.get().expect("the clock is set") + ticks)));
+        }
+    }
+
+    impl Drop for FakeClock {
+        fn drop(&mut self) {
+            FAKE.with(|f| f.set(None));
+        }
+    }
+
+    /// What each category was booked since `before`, in ticks.
+    fn booked(before: [u64; CATS + 1]) -> [u64; CATS + 1] {
+        let after = ACC.with(Cell::get);
+        std::array::from_fn(|i| after[i] - before[i])
+    }
+
     #[test]
     fn a_scope_books_its_own_time_and_gives_back_what_it_interrupted() {
         force_on();
+        let clock = FakeClock::start(1_000);
         let before = ACC.with(Cell::get);
-        let began = std::time::Instant::now();
+        {
+            let _outer = scope(Cat::Descriptor);
+            clock.advance(100);
+            {
+                let _inner = scope(Cat::Fault);
+                clock.advance(50);
+            }
+            clock.advance(30);
+        }
+        // The inner 50 ticks are the fault's alone; the outer got its 100 and 30, not the whole 180.
+        let got = booked(before);
+        assert_eq!(got[Cat::Fault as usize], 50, "fault {got:?}");
+        assert_eq!(got[Cat::Descriptor as usize], 130, "descriptor {got:?}");
+        assert_eq!(got.iter().sum::<u64>(), 180, "nothing else is booked {got:?}");
+        // Nothing is open after both are dropped, and time outside every scope is nobody's.
+        assert_eq!(CUR.with(Cell::get).0, NONE);
+        clock.advance(10_000);
+        assert_eq!(booked(before), got);
+        // Three deep, with a sibling: each category gets what ran while it was the innermost, in total the time that passed.
+        let before = ACC.with(Cell::get);
+        {
+            let _a = scope(Cat::Queue);
+            clock.advance(10);
+            {
+                let _b = scope(Cat::Mem);
+                clock.advance(20);
+                {
+                    let _c = scope(Cat::Fault);
+                    clock.advance(5);
+                }
+                clock.advance(7);
+            }
+            {
+                let _d = scope(Cat::Fence);
+                clock.advance(3);
+            }
+            clock.advance(4);
+        }
+        let got = booked(before);
+        assert_eq!(
+            [Cat::Queue, Cat::Mem, Cat::Fault, Cat::Fence].map(|c| got[c as usize]),
+            [14, 27, 5, 3],
+            "{got:?}"
+        );
+        assert_eq!(got.iter().sum::<u64>(), 49, "{got:?}");
+        assert_eq!(CUR.with(Cell::get).0, NONE);
+    }
+
+    /// The same books on the real clock, with only the bounds no stall can break: a thread that is kept off its processor
+    /// makes a scope longer (never shorter than the spin inside it) and cannot make the books hold more than passed.
+    #[test]
+    fn on_the_real_clock_the_books_hold_at_least_the_spin_and_never_more_than_passed() {
+        force_on();
+        let before = ACC.with(Cell::get);
+        let began = super::super::ticks();
         {
             let _outer = scope(Cat::Descriptor);
             spin(5);
@@ -291,33 +390,47 @@ mod tests {
             }
             spin(5);
         }
-        let after = ACC.with(Cell::get);
-        let us = |i: usize| super::super::ticks_to_us(after[i] - before[i]);
-        // The inner 5 ms are the fault's alone; the outer got its two 5 ms, not the whole 15.
-        assert!((4_000..30_000).contains(&us(Cat::Fault as usize)), "fault {}", us(Cat::Fault as usize));
-        assert!((9_000..60_000).contains(&us(Cat::Descriptor as usize)), "descriptor {}", us(Cat::Descriptor as usize));
-        // Exclusive: together they are the time that passed, not more (the inner time is not in the outer as well).
-        let elapsed = began.elapsed().as_micros() as u64;
-        let together = us(Cat::Fault as usize) + us(Cat::Descriptor as usize);
-        assert!(together <= elapsed + 200 && together + 5_000 >= elapsed, "{together} of {elapsed}");
-        // Nothing is open after both are dropped.
+        let ended = super::super::ticks();
+        let got = booked(before);
+        let us = |i: usize| super::super::ticks_to_us(got[i]);
+        // At least the spins (a margin for the two clocks' rounding); no upper bound: a stall adds to the scope it falls in.
+        assert!(us(Cat::Fault as usize) >= 4_000, "fault {}", us(Cat::Fault as usize));
+        assert!(us(Cat::Descriptor as usize) >= 9_000, "descriptor {}", us(Cat::Descriptor as usize));
+        // Exclusive: the two together are inside the time that passed, not more (the inner time is not in the outer as well).
+        let together = got[Cat::Fault as usize] + got[Cat::Descriptor as usize];
+        assert!(together <= ended - began, "{together} of {}", ended - began);
         assert_eq!(CUR.with(Cell::get).0, NONE);
     }
 
     #[test]
     fn a_lock_wait_is_taken_out_of_the_scope_it_happened_in() {
         force_on();
+        let waited = ns_to_ticks(6_000_000);
+        assert!(waited > 2, "a clock that ticks");
+        let clock = FakeClock::start(5_000);
         let before = ACC.with(Cell::get);
         {
             let _s = scope(Cat::Mem);
-            spin(10);
+            // The stretch includes the wait: the memory call keeps what came before it, and what comes after.
+            clock.advance(waited + 4_000);
             lock_wait(6_000_000);
+            clock.advance(300);
         }
-        let after = ACC.with(Cell::get);
-        let us = |i: usize| super::super::ticks_to_us(after[i] - before[i]);
-        assert!((5_900..6_100).contains(&us(Cat::Lock as usize)), "lock {}", us(Cat::Lock as usize));
-        // The 10 ms slept include the 6 ms said to be a wait: the memory call keeps 4.
-        assert!((3_000..30_000).contains(&us(Cat::Mem as usize)), "mem {}", us(Cat::Mem as usize));
+        let got = booked(before);
+        assert_eq!(got[Cat::Lock as usize], waited, "lock {got:?}");
+        assert_eq!(got[Cat::Mem as usize], 4_300, "mem {got:?}");
+        // A wait longer than the scope has run (it began before the scope did): the scope keeps nothing of it.
+        let before = ACC.with(Cell::get);
+        {
+            let _s = scope(Cat::Fence);
+            clock.advance(waited / 2);
+            lock_wait(6_000_000);
+            clock.advance(11);
+        }
+        let got = booked(before);
+        assert_eq!(got[Cat::Lock as usize], waited, "lock {got:?}");
+        assert_eq!(got[Cat::Fence as usize], 11, "fence {got:?}");
+        assert_eq!(CUR.with(Cell::get).0, NONE);
     }
 
     #[test]

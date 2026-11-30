@@ -128,6 +128,9 @@ pub(super) fn hand(at: usize, size: usize) -> bool {
     let mut q = queue();
     if !q.started {
         q.started = true;
+        // The readers of title memory in place finish the views of their bytes that are handed over before they look
+        // at them: a view the host still has is a page they are told is there, and the worker may take it from under them.
+        victory_gpu::set_unmap_finisher(await_range, pending_in);
         match std::thread::Builder::new()
             .name("title-unmap".into())
             .spawn(work)
@@ -319,6 +322,25 @@ struct Stall {
 #[cfg(test)]
 static STALL: Mutex<Option<Stall>> = Mutex::new(None);
 
+/// Tests that stall the worker take turns: the worker has one place to stand in.
+#[cfg(test)]
+static STALLING: Mutex<()> = Mutex::new(());
+
+/// Tests: the bytes a test that stalls the worker needs left as they are: the calls that wait for everything handed over
+/// (`XMemVirtualQuery` of the other tests, `await_all`) leave the views in them alone, as they would wait for the stalled
+/// worker and unmap the ones it has not reached.
+#[cfg(test)]
+static FENCE: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+#[cfg(test)]
+fn unfenced(hits: Vec<(usize, State)>, all: bool) -> Vec<(usize, State)> {
+    let fence = *FENCE.lock().unwrap_or_else(|e| e.into_inner());
+    match fence {
+        Some((from, to)) if all => hits.into_iter().filter(|h| h.0 < from || h.0 >= to).collect(),
+        _ => hits,
+    }
+}
+
 #[cfg(test)]
 fn stall(at: usize) {
     let mut held = STALL.lock().unwrap_or_else(|e| e.into_inner());
@@ -349,6 +371,8 @@ pub(super) fn await_range(at: usize, len: usize) {
     loop {
         let mut q = queue();
         let hits = overlapping(&q.entries, at, end);
+        #[cfg(test)]
+        let hits = unfenced(hits, len == 0);
         if hits.is_empty() {
             break;
         }
@@ -403,6 +427,14 @@ pub(super) fn await_range(at: usize, len: usize) {
     if blocked {
         calls::later_asked(began.elapsed().as_nanos() as u64);
     }
+}
+
+/// Whether a view whose host unmapping was handed over lies on a byte of `[at, at + len)` (`len` not 0).
+pub(super) fn pending_in(at: usize, len: usize) -> bool {
+    if pending() == 0 {
+        return false;
+    }
+    !overlapping(&queue().entries, at, at.saturating_add(len)).is_empty()
 }
 
 /// Returns when nothing is handed over any more.
@@ -466,6 +498,7 @@ mod tests {
     /// not taken for free, and an unmapping that ends late cannot meet a view mapped there meanwhile.
     #[test]
     fn a_stalled_worker_is_waited_for_and_its_entry_is_never_dropped() {
+        let _turn = STALLING.lock().unwrap_or_else(|e| e.into_inner());
         let (heap, pages) = views(2);
         let at = heap + PAGE;
         let (entered, entered_rx) = std::sync::mpsc::channel();
@@ -622,6 +655,8 @@ mod tests {
     /// ends as the last call left it, nothing is left in the queue.
     #[test]
     fn threads_that_hand_over_and_threads_that_wait_meet_without_loss() {
+        // (Not while a test has views fenced off from `await_all`: the queue is to be empty at the end.)
+        let _turn = STALLING.lock().unwrap_or_else(|e| e.into_inner());
         force(2);
         std::thread::scope(|scope| {
             for t in 0..4usize {
@@ -667,6 +702,98 @@ mod tests {
         force(0);
         await_all();
         assert_eq!(pending(), 0);
+    }
+
+    /// The host's state of the page at `at`, asked of the host alone (`state` waits for every view handed over).
+    fn host_state(at: usize) -> u32 {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        assert_ne!(unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) }, 0);
+        info.State
+    }
+
+    /// A read of title memory in place (the hash of a streamed texture, G52-1) that holds the readers' lock finds the
+    /// views of its bytes that were handed to the worker already unmapped: a view the host still has is a page that is
+    /// told to be there, and the worker takes it from under the read ("reserved, never committed"). The worker stands
+    /// inside its call for a first view, so that the one behind it in the queue is still mapped for the host when the
+    /// read begins. A read of other bytes leaves it be; a read that does not wait is refused for views of its bytes
+    /// and not for others; a read of the bytes the worker is in waits for its call to end.
+    #[test]
+    fn a_read_in_place_finds_the_views_handed_over_in_its_bytes_unmapped() {
+        let _turn = STALLING.lock().unwrap_or_else(|e| e.into_inner());
+        let (heap, pages) = views(5);
+        let (first, second, clear, third, fourth) = (heap, heap + PAGE, heap + 2 * PAGE, heap + 3 * PAGE, heap + 4 * PAGE);
+        *FENCE.lock().unwrap() = Some((heap, heap + 5 * PAGE));
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *STALL.lock().unwrap() = Some(Stall {
+            at: first,
+            entered,
+            release,
+        });
+        force(2);
+        // Views handed over: the worker takes the first and stands in its host call.
+        assert_eq!(XMemMapPhysicalPages(heap as *mut c_void, 2, std::ptr::null()), heap as *mut c_void);
+        assert_eq!(XMemMapPhysicalPages(third as *mut c_void, 2, std::ptr::null()), third as *mut c_void);
+        force(0);
+        let waited = entered_rx.recv_timeout(std::time::Duration::from_secs(20));
+        let mut seen = None;
+        if waited.is_ok() {
+            let still = (host_state(second), host_state(third));
+            // Reading other bytes finishes nothing.
+            drop(victory_gpu::title_memory_reading_of(clear, PAGE));
+            let kept = (host_state(second), host_state(third));
+            // A read that does not wait is refused for the views handed over in its bytes, and not for other bytes.
+            let refused = victory_gpu::title_memory_reading_now_of(fourth, PAGE).is_none();
+            // (A change of mapping of another test in the same stripe refuses it too: it is asked again.)
+            let free = (0..2000).any(|_| {
+                victory_gpu::title_memory_reading_now_of(clear, PAGE).is_some() || {
+                    std::thread::yield_now();
+                    false
+                }
+            });
+            // A read that is only beside the title's memory is not.
+            let beside = victory_gpu::title_memory_reading_beside_now_of(fourth, PAGE).is_some();
+            let reading = victory_gpu::title_memory_reading_of(second, PAGE);
+            let gone = host_state(second);
+            drop(reading);
+            seen = Some((still, kept, refused, free, beside, gone));
+        }
+        // The bytes the worker is in: a read waits for the call to end.
+        let returned = std::sync::atomic::AtomicBool::new(false);
+        let mut blocked = false;
+        std::thread::scope(|scope| {
+            let reader = waited.is_ok().then(|| {
+                scope.spawn(|| {
+                    drop(victory_gpu::title_memory_reading_of(first, PAGE));
+                    returned.store(true, Ordering::SeqCst);
+                })
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            blocked = !returned.load(Ordering::SeqCst);
+            // Released before any assert, so that a failure does not leave the worker standing.
+            release_tx.send(()).unwrap();
+            if let Some(reader) = reader {
+                reader.join().unwrap();
+            }
+        });
+        *FENCE.lock().unwrap() = None;
+        waited.expect("the worker took the first view");
+        let (still, kept, refused, free, beside, gone) = seen.unwrap();
+        assert_eq!(still, (MEM_COMMIT, MEM_COMMIT), "the host still has the views that were handed over");
+        assert_eq!(kept, (MEM_COMMIT, MEM_COMMIT), "a read of other bytes does not unmap them");
+        assert!(refused, "a read that does not wait was given bytes with a view handed over");
+        assert!(free, "a read that does not wait was refused bytes with no view handed over");
+        assert!(beside, "a read beside the title's memory was refused");
+        assert_eq!(gone, MEM_RESERVE, "a read of its bytes found the view still there");
+        assert!(blocked, "a read of the bytes the worker is in did not wait for its call");
+        assert!(returned.load(Ordering::SeqCst));
+        assert_eq!(host_state(first), MEM_RESERVE, "the read came back with the view still there");
+        await_range(heap, 5 * PAGE);
+        assert_eq!(host_state(fourth), MEM_RESERVE);
+        end(heap, &pages);
     }
 
     #[test]

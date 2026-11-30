@@ -1187,11 +1187,37 @@ mod tests {
         assert_eq!(spin_of(Some(" 120 ")), 120);
     }
 
-    /// A thread that asked a fence for its address and then yields looks at the value awake for the spin and then
-    /// blocks on it: a wait of 60 ms is a few passes and not tens of thousands, the set ends it, and what the title
-    /// reads in its last error is left alone.
-    #[test]
-    fn a_fence_wait_looks_awake_then_blocks_and_the_set_ends_it() {
+    /// What one round of the fence-wait test saw: after which call the thread's last error was not the title's.
+    struct Round {
+        took: std::time::Duration,
+        passes: u32,
+        begun_again: u32,
+        yields: u64,
+        blocked: u64,
+        /// (the call it came after, the value got), the first few; the error is put back to 1234 after each.
+        lost: Vec<(&'static str, u32)>,
+    }
+
+    /// The thread's last error is not `1234` (the title's): notes where, and puts it back so the next call is looked at.
+    fn keeps_1234(lost: &mut Vec<(&'static str, u32)>, after: &'static str) {
+        let got = crate::titlestat::last_error();
+        if got != 1234 {
+            if lost.len() < 16 {
+                lost.push((after, got));
+            }
+            crate::titlestat::set_last_error(1234);
+        }
+    }
+
+    fn blocks_so_far() -> u64 {
+        COUNTS[C::FenceWoken as usize].0.load(Relaxed)
+            + COUNTS[C::FenceTimeout as usize].0.load(Relaxed)
+    }
+
+    /// One wait of the fence test: a thread that begins a wait and yields (40 us of look, then it blocks) until a set
+    /// `set_ms` later ends it. The thread's last error (the title's, 1234) is looked at after EACH call, so that what
+    /// changes it is told by name.
+    fn a_fence_wait_round(set_ms: u64) -> Round {
         use windows_sys::Win32::System::Threading::WakeByAddressAll;
         BOUND.store(true, Relaxed);
         let cell = a_cell(0);
@@ -1199,41 +1225,89 @@ mod tests {
         fence_wait_begins(cell);
         let at = (&raw const cell.value) as usize;
         let setter = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(60));
+            std::thread::sleep(std::time::Duration::from_millis(set_ms));
             cell.stamp(micros().max(1));
             cell.value.store(5, std::sync::atomic::Ordering::Release);
             // SAFETY: the cell is never freed.
             unsafe { WakeByAddressAll(at as *const c_void) };
         });
+        let mut lost = Vec::new();
         // SAFETY: a plain store in this thread.
         unsafe { windows_sys::Win32::Foundation::SetLastError(1234) };
         let began = std::time::Instant::now();
         let (mut passes, mut begun_again) = (0u32, 0u32);
         while cell.value.load(Acquire) < 5 && began.elapsed() < std::time::Duration::from_secs(20) {
-            if fence_yield_with(40) {
+            let (spun, blocked) = (
+                COUNTS[C::FenceSpun as usize].0.load(Relaxed),
+                blocks_so_far(),
+            );
+            let answered = fence_yield_with(40);
+            let got = crate::titlestat::last_error();
+            if got != 1234 {
+                // The kind of pass, from the counters (nothing else of this thread's has run since the call).
+                let kind = if !answered {
+                    "a pass too slow (not ours)"
+                } else if blocks_so_far() > blocked {
+                    "a pass that blocked"
+                } else if COUNTS[C::FenceSpun as usize].0.load(Relaxed) > spun {
+                    "a pass that spun"
+                } else {
+                    "a pass that saw the value move"
+                };
+                if lost.len() < 16 {
+                    lost.push((kind, got));
+                }
+                crate::titlestat::set_last_error(1234);
+            }
+            if answered {
                 passes += 1;
             } else {
                 // A pass this thread was too slow to make (a busy runner) ends the wait: it is the title's own yield, and
                 // the wait begins again.
                 begun_again += 1;
                 fence_wait_begins(cell);
+                keeps_1234(&mut lost, "fence_wait_begins");
                 std::thread::sleep(std::time::Duration::from_millis(1));
+                // `std`'s sleep is the test's own call and not the shim's, and it leaves the last error at 0 (a CI probe
+                // of 2026-11-30: lost after each of ~2,800 such sleeps on loaded runners, after none of the ~140,000
+                // fence passes), so the title's error is put back for what is looked at next.
+                crate::titlestat::set_last_error(1234);
             }
         }
         let took = began.elapsed();
         setter.join().unwrap();
-        assert!(took >= std::time::Duration::from_millis(60), "{took:?}");
-        // Unblocked, 60 ms is tens of thousands of passes (a pass of the title's loop is a few us).
-        assert!(passes < 5_000, "{passes} passes");
-        assert!(grew(&before, C::FenceYield) >= 1 || begun_again > 0);
+        Round {
+            took,
+            passes,
+            begun_again,
+            yields: grew(&before, C::FenceYield),
+            blocked: grew(&before, C::FenceWoken) + grew(&before, C::FenceTimeout),
+            lost,
+        }
+    }
+
+    /// A thread that asked a fence for its address and then yields looks at the value awake for the spin and then
+    /// blocks on it: a wait of 60 ms is a few passes and not tens of thousands, the set ends it, and what the title
+    /// reads in its last error is left alone.
+    #[test]
+    fn a_fence_wait_looks_awake_then_blocks_and_the_set_ends_it() {
+        let r = a_fence_wait_round(60);
         assert!(
-            grew(&before, C::FenceWoken) + grew(&before, C::FenceTimeout) >= 1 || begun_again > 0,
+            r.took >= std::time::Duration::from_millis(60),
+            "{:?}",
+            r.took
+        );
+        // Unblocked, 60 ms is tens of thousands of passes (a pass of the title's loop is a few us).
+        assert!(r.passes < 5_000, "{} passes", r.passes);
+        assert!(r.yields >= 1 || r.begun_again > 0);
+        assert!(
+            r.blocked >= 1 || r.begun_again > 0,
             "it blocked at least once"
         );
-        assert_eq!(
-            crate::titlestat::last_error(),
-            1234,
-            "the title's last error is its own"
+        assert!(
+            r.lost.is_empty(),
+            "the title's last error is its own, lost after: {:?}",
+            r.lost
         );
     }
 

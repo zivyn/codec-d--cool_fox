@@ -301,6 +301,22 @@ impl Watch {
 /// The loop of the watch: a look every `tick`, until `stop` says so. The dump and the rescue are given, so that a test can stand in for them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
+    watch: Watch,
+    calls: &Calls,
+    tick: Duration,
+    stop: &std::sync::atomic::AtomicBool,
+    frame: impl Fn() -> u64,
+    troubles: impl Fn() -> u64,
+    dump: impl FnMut(&str),
+    rescue: impl FnMut(u64),
+) {
+    run_with(watch, calls, tick, stop, frame, troubles, dump, rescue, |_, _| {});
+}
+
+/// [`run`] with `each`, which is called at every look with the clock and the way to dump (TILE1: the hold on the title's watchdog while a
+/// call of `UpdateTileMappings` does not return, `crate::tilecap`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with(
     mut watch: Watch,
     calls: &Calls,
     tick: Duration,
@@ -309,6 +325,7 @@ pub(crate) fn run(
     troubles: impl Fn() -> u64,
     mut dump: impl FnMut(&str),
     mut rescue: impl FnMut(u64),
+    mut each: impl FnMut(u64, &mut dyn FnMut(&str)),
 ) {
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(tick);
@@ -319,6 +336,7 @@ pub(crate) fn run(
                 Action::Rescue(ms) => rescue(ms),
             }
         }
+        each(now, &mut dump);
     }
 }
 
@@ -332,8 +350,10 @@ pub(crate) fn start() {
             let now = clock_ms();
             let watch = Watch::new(cfg, now, crate::frame::current(), crate::streamline::pacer_troubles());
             // (A dump or a rescue that panics ends the look, not the process.)
+            // (TILE1: while a call of `UpdateTileMappings` does not return, the title's watchdog is held, up to a bound.)
+            let mut tiles = crate::tilecap::hold_on().then(|| crate::tilecap::Watcher::new(crate::tilecap::HoldRule::from_env()));
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(
+                run_with(
                     watch,
                     &PRESENT,
                     Duration::from_millis(250),
@@ -342,6 +362,11 @@ pub(crate) fn start() {
                     crate::streamline::pacer_troubles,
                     dump,
                     crate::streamline::rescue_present,
+                    |now, dump| {
+                        if let Some(tiles) = tiles.as_mut() {
+                            tiles.look(now, dump);
+                        }
+                    },
                 )
             }));
             if ended.is_err() {
@@ -395,6 +420,8 @@ fn dump_of(why: &str, keep: impl Fn(u32) -> bool) {
         *last = Some(Instant::now());
     }
     let number = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    // TILE1: the call of `UpdateTileMappings` in progress, the card and what waits (atomics and try-locks: before any thread is suspended).
+    tracing::warn!("STUCK {number} ({why}): {}", crate::tilecap::report());
     dump_numbered(number, why, keep);
 }
 

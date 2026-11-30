@@ -611,6 +611,11 @@ pub(crate) fn levels_waiting(start: u64, cap: u64, texture: std::sync::Weak<crat
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).insert(start, (crate::host::moment(), cap, texture));
 }
 
+/// How many placed textures wait for levels (`None`: the list is busy: a dump of a stuck title must not wait for a lock).
+pub(crate) fn levels_waiting_now() -> Option<usize> {
+    WAITING.try_lock().ok().map(|w| w.len())
+}
+
 /// Placed textures (by the start of their memory) filled while the runtime
 /// was remapping with less than was mapped of them
 /// (`crate::texture::fill_unlocked`), whose slots the next texture pass

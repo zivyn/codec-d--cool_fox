@@ -66,6 +66,22 @@ pub(crate) fn on() -> bool {
 
 /// The card is pressed when its use is within this of the system's budget (or the layer's budget is lowered).
 const PRESS_MARGIN: u64 = 128 * MB;
+
+/// TILE1 (`VICTORY_RELIEF_EARLY_PCT`, 0: off, the default): the card is pressed from this many percent of the system's budget below it
+/// (at most 20), where that is more than [`PRESS_MARGIN`]: 5 presses the relief at 95 % of the budget, before the mappings of tiles
+/// meet a video memory manager that pages (CRASH53). Off until a pilot says it a win: it moves the pool's spares, the compaction and the
+/// evacuation of heaps earlier, for every row.
+fn early_pct() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_RELIEF_EARLY_PCT").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |n| n.min(20))
+    })
+}
+
+/// How far below the system's budget (`os_budget`) the card is pressed, given `early_pct` ([`early_pct`]).
+pub(crate) fn press_margin(os_budget: u64, early_pct: u64) -> u64 {
+    PRESS_MARGIN.max(os_budget / 100 * early_pct)
+}
 /// The empty blocks of textures kept while the card is pressed: one (the ripeness of new blocks needs one to stand).
 pub(crate) const PRESSED_SPARES: usize = 1;
 /// The compaction makes this many times the bytes again each second while the card is pressed.
@@ -103,7 +119,7 @@ pub(crate) static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// Whether the card is pressed: the layer's budget is lowered, or its use is within [`PRESS_MARGIN`] of the system's budget
 /// (`os_budget`, 0: unknown) or past it.
 pub(crate) fn pressed_for(distressed: bool, used: u64, os_budget: u64) -> bool {
-    distressed || (os_budget != 0 && used.saturating_add(PRESS_MARGIN) >= os_budget)
+    distressed || (os_budget != 0 && used.saturating_add(press_margin(os_budget, early_pct())) >= os_budget)
 }
 
 /// [`pressed_for`] for the card as last read.
@@ -420,6 +436,19 @@ mod tests {
         assert!(!on_for(None, true));
         assert!(on_for(Some(OsStr::new("1")), true));
         assert!(!on_for(Some(OsStr::new("0")), true));
+    }
+
+    #[test]
+    fn the_early_press_widens_the_margin_and_never_narrows_it() {
+        // Off (0): the margin it was. 5 % of 7,189 MB is 359 MB; 1 % is less than the margin and does not narrow it.
+        assert_eq!(press_margin(OS, 0), PRESS_MARGIN);
+        assert_eq!(press_margin(OS, 1), PRESS_MARGIN.max(OS / 100));
+        assert_eq!(press_margin(OS, 5), OS / 100 * 5);
+        assert!(press_margin(OS, 5) > PRESS_MARGIN);
+        // The use at 95.5 % presses at 5 and not at 0.
+        let used = OS / 1000 * 955;
+        assert!(used + press_margin(OS, 5) >= OS);
+        assert!(used + press_margin(OS, 0) < OS);
     }
 
     #[test]

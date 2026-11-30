@@ -665,6 +665,9 @@ pub(crate) struct State {
     /// The run of dynamic slots the list hands its tables out of (`VICTORY_DYNAMIC_CHUNK`); the run itself is in
     /// `dynamic`.
     chunk: chunk::Chunk,
+    /// The persistent runs this list reads, held until it has run: their slots are given back to the heap's arena with the last
+    /// list that holds them (`VICTORY_BINDLESS_RUNS`, `draw/runs.rs`).
+    runs: Vec<std::sync::Arc<crate::descriptor::host::PersistRun>>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -875,7 +878,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        if self.tables_gone && self.dynamic.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.runs.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -889,6 +892,8 @@ impl State {
         self.fresh_tables.clear();
         self.ready.clear();
         self.overlays.clear();
+        // (After the submission has run: nothing reads the slots of a run no list holds.)
+        self.runs.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1425,6 +1430,7 @@ pub(crate) mod fuse;
 pub(crate) mod known;
 pub(crate) mod ready;
 pub(crate) mod overlay;
+mod runs;
 pub(crate) mod sparse;
 mod chunk;
 
@@ -5075,10 +5081,13 @@ impl State {
             // The descriptors whose views this program leaves unmade (it reads them through windows): a table
             // made so is not the one a program that reads their views is given.
             let skip: &[u32] = if crate::descriptor::window::level() >= 2 { &group.skip } else { &[] };
+            // A table a persistent run serves (`VICTORY_BINDLESS_RUNS`, `draw/runs.rs`).
+            let eligible = runs::eligible(group, host, n, &selected, skip, heap.index(table).filter(|first| first + n <= host.count()));
             // A group of a program that reads its table as an overlay: a call that differs from the list's base
             // table of the group in a few entries makes only those (`draw/overlay.rs`).
             let overlaid = group.overlay
                 && overlay::on()
+                && eligible.is_none()
                 && selected.is_empty()
                 && group.indexed.is_empty()
                 && group.by_descriptor.last().is_some_and(|d| d.0 < 32);
@@ -5134,6 +5143,19 @@ impl State {
             }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            // A run made for this table by an earlier list: this list takes it as the table it made (its entries are
+            // brought up to date below as those of a table found made before are).
+            let mut pkey = None;
+            if let Some(e) = &eligible
+                && !self.fresh_tables.contains_key(&key)
+            {
+                let k = runs::key_of(host, table, n, e, key.2, lanes);
+                if let Some(first) = self.run_found(e, &k, table) {
+                    let stamp = crate::host::gens::TableStamp::NEVER;
+                    self.fresh_tables.insert(key, FreshTable { first, based: !e.cbvs.is_empty(), delta: None, stamp, ready: Vec::new() });
+                }
+                pkey = Some(k);
+            }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
@@ -5148,7 +5170,7 @@ impl State {
                             TESTED_DEPTH.set((reader.3, true));
                         }
                         self.ready.count(7, 1);
-                        made.push((slot, first * 32));
+                        made.push((slot, self.run_word(list, host, heap, group, table, &key, first, dense)));
                         if let Some(r) = remade.as_mut() {
                             r.mark(Stage::Hit);
                         }
@@ -5214,22 +5236,33 @@ impl State {
                         known.ready.push((reader, depth));
                     }
                 }
-                made.push((slot, first * 32));
+                made.push((slot, self.run_word(list, host, heap, group, table, &key, first, dense)));
                 if let Some(r) = remade.as_mut() {
                     r.mark(Stage::Hit);
                 }
                 continue;
             }
             let heap_id = std::ptr::from_ref(heap) as usize;
+            // The slots of a run kept for the lists to come, if the table is one (else a run of the list's chunk as before).
+            let owned = eligible.as_ref().and_then(|e| crate::descriptor::host::runs().alloc(e.arena, n));
+            // The entries the call's delta table makes: left null in the run.
+            let delta_ks: &[u32] = match &eligible {
+                Some(e) if owned.is_some() => &e.cbvs,
+                _ => &[],
+            };
             // A run for several tables while the heap has room to spare (`VICTORY_DYNAMIC_CHUNK`).
             let run = if host.dynamic_roomy() { chunk::size() } else { 0 };
-            let Some((first, run_taken)) = self.chunk.take(heap_id, n, run, |k, settle| {
-                if !settle {
-                    return host.dynamic_run(k);
-                }
-                host.dynamic(k).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(k)
+            let Some((first, run_taken)) = (if let Some(at) = owned {
+                Some((at, None))
+            } else {
+                self.chunk.take(heap_id, n, run, |k, settle| {
+                    if !settle {
+                        return host.dynamic_run(k);
+                    }
+                    host.dynamic(k).or_else(|| {
+                        crate::host::settle_for_fence();
+                        host.dynamic(k)
+                    })
                 })
             }) else {
                 // No room: the draw must not run with the title's own
@@ -5245,7 +5278,10 @@ impl State {
             }
             self.ready.count(4, 1);
             self.ready.count(5, u64::from(n));
-            self.fresh_tables.insert(key, FreshTable { first, stamp: crate::host::gens::TableStamp::NEVER, ready: Vec::new() });
+            self.fresh_tables.insert(
+                key,
+                FreshTable { first, based: !delta_ks.is_empty(), delta: None, stamp: crate::host::gens::TableStamp::NEVER, ready: Vec::new() },
+            );
             if let Some((run_first, slots)) = run_taken {
                 self.dynamic.push((heap_id, run_first, slots));
             }
@@ -5304,6 +5340,11 @@ impl State {
                     if remake_only && group.entry_by(k, dense).is_none() {
                         continue;
                     }
+                    if delta_ks.binary_search(&k).is_ok() {
+                        // (The call's delta table holds it.)
+                        host.make_null(first + k);
+                        continue;
+                    }
                     overlay::fill_entry(&fill, k, first + k);
                 }
             }
@@ -5312,10 +5353,13 @@ impl State {
             if overlaid {
                 self.overlay_register(group, heap, table, first, n, skip.len());
             }
+            if let (Some(e), Some(at)) = (&eligible, owned) {
+                self.run_made(e, pkey, at, n, table, recording, delta_ks);
+            }
             if let Some(r) = remade.as_mut() {
                 r.mark(Stage::Fill);
             }
-            made.push((slot, first * 32));
+            made.push((slot, self.run_word(list, host, heap, group, table, &key, first, dense)));
         }
         made
     }
@@ -6371,6 +6415,10 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
+    /// `first` is the slot of a persistent run whose constant buffers are left to a delta table, and that table (its first
+    /// slot and the mask of its entries) once this list made it (`draw/runs.rs`).
+    based: bool,
+    delta: Option<(u32, u32)>,
     /// The list's clocks ([`crate::host::gens`]) when all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, with the textures they depend on.

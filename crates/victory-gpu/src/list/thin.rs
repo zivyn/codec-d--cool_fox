@@ -554,6 +554,8 @@ pub(crate) fn line(frames: f64) {
     );
     crate::descriptor::host::view_cache_line(frames);
     crate::descriptor::persist::line(frames);
+    let (held, size) = crate::descriptor::with_view_heap(|host| host.run_arena_stats()).flatten().unwrap_or((0, 0));
+    crate::descriptor::runs::line(frames, held, size);
     crate::descriptor::window::line(frames);
     super::replay::line(frames);
     crate::draw::state_filter_line(frames);

@@ -292,6 +292,9 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
+    /// The block of the dynamic slots that persistent runs are given out of (`VICTORY_BINDLESS_RUNS`, `super::runs`):
+    /// taken from the end of them on first use (`None`: the heap has none to spare, or is no view heap's).
+    arena: std::sync::OnceLock<Option<std::sync::Arc<super::runs::Arena>>>,
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -1912,6 +1915,7 @@ impl HostHeap {
                 }
                 spans
             },
+            arena: std::sync::OnceLock::new(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2081,6 +2085,41 @@ impl HostHeap {
     /// the room from lists that need exact slots.
     pub(crate) fn dynamic_roomy(&self) -> bool {
         self.free.load(std::sync::atomic::Ordering::Relaxed) > self.dynamic / 8
+    }
+
+    /// The arena of persistent runs of this heap, made on first asking: the last eighth of the dynamic slots (at most
+    /// [`super::runs::ARENA_MOST`]), taken from the tables made as before for as long as the heap lives. `None` for a
+    /// sampler heap, or one whose last dynamic slots are taken (a title slot pinned there).
+    pub(crate) fn run_arena(&self) -> Option<&std::sync::Arc<super::runs::Arena>> {
+        self.arena
+            .get_or_init(|| {
+                let size = (self.dynamic / 8).min(super::runs::ARENA_MOST);
+                let first = self.reserve_end(size)?;
+                tracing::info!(first, size, of = self.dynamic, "slots of the host view heap set aside for persistent runs (VICTORY_BINDLESS_RUNS)");
+                Some(std::sync::Arc::new(super::runs::Arena::new(first, size)))
+            })
+            .as_ref()
+    }
+
+    /// The slots of the arena that runs hold, and its size (`None`: no arena was made; this does not make it).
+    pub(crate) fn run_arena_stats(&self) -> Option<(u32, u32)> {
+        self.arena.get()?.as_ref().map(|a| (a.held(), a.size()))
+    }
+
+    /// Takes the last `size` dynamic slots for good if they are all free: the first's index.
+    fn reserve_end(&self, size: u32) -> Option<u32> {
+        if self.sampler || size < 1024 || size > self.dynamic {
+            return None;
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let from = (self.dynamic - size) as usize;
+        let taken = &mut guard.1;
+        if taken.get(from..)?.iter().any(|t| *t) {
+            return None;
+        }
+        taken[from..].fill(true);
+        self.free.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
+        Some(self.count + from as u32)
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -7424,11 +7463,132 @@ fn shared_made() -> Option<&'static Shared> {
 /// The title freed the views of entries `(entry, generation)` (a resource it released): the descriptors made for them
 /// are dropped. A recording that holds one keeps its slot until it lets go.
 pub(crate) fn forget_shared(dead: &[(u32, u32)]) {
+    // (The runs that hold such an entry look again before they are read: `super::runs::died`.)
+    if !dead.is_empty() {
+        super::runs::died();
+    }
     let Some(store) = shared_made() else { return };
     for &(entry, generation) in dead {
         if store.table.forget(super::persist::key([0, entry, generation])) {
             super::persist::count(super::persist::DIED);
         }
+    }
+}
+
+/// What one slot of a persistent run stands for (`VICTORY_BINDLESS_RUNS`).
+enum RunPart {
+    /// The table's record there is no view's: the slot is a null view.
+    Null,
+    /// A constant buffer the call's delta table supplies: the slot of the run is a null view and is never read.
+    Delta,
+    /// A view of the shared store: the record, the view it names, what its descriptor was made for and, to compare a run found
+    /// with views made again (`VICTORY_BINDLESS_RUNS=2|4`), the entry itself (which holds its slot of the store).
+    View { words: [u32; 3], view: View, valid: Valid, held: Option<std::sync::Arc<ListMade>> },
+}
+
+/// What a persistent run stands for, by slot.
+pub(crate) struct RunParts(Vec<RunPart>);
+
+// SAFETY: records and views are plain words, `Valid` is numbers, and the entries a run compares with are `Arc<ListMade>`s,
+// which are shared by all threads for the same reason.
+unsafe impl Send for RunParts {}
+// SAFETY: as above; nothing in it changes after the run is made.
+unsafe impl Sync for RunParts {}
+
+/// A persistent run of this heap.
+pub(crate) type PersistRun = super::runs::Run<RunParts>;
+
+/// The runs that can be found again.
+pub(crate) fn runs() -> &'static super::runs::Table<RunParts> {
+    static RUNS: std::sync::OnceLock<super::runs::Table<RunParts>> = std::sync::OnceLock::new();
+    RUNS.get_or_init(super::runs::Table::new)
+}
+
+/// What the recording `recording` of this thread made for the `n` slots of the table at `table`, if every one of them is a
+/// view of the shared store or no view at all (the entries at `delta` are left to the call's own delta table): the parts a
+/// run is made of. `None`: a slot was made some other way (a constant buffer, a texture's unordered access, a placed texture,
+/// a window, a view of the thread's own), and no run can stand for the table. With `compare` the entries are kept to be
+/// compared with views made again.
+pub(crate) fn run_parts(recording: u64, table: u64, n: u32, delta: &[u32], compare: bool) -> Option<RunParts> {
+    LIST_VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref().filter(|v| v.recording == recording && v.shared != 0)?;
+        let mut parts = Vec::with_capacity(n as usize);
+        for k in 0..n {
+            if delta.binary_search(&k).is_ok() {
+                parts.push(RunPart::Delta);
+                continue;
+            }
+            parts.push(match super::record_at(table + u64::from(k) * 32) {
+                None => RunPart::Null,
+                Some(words) => {
+                    let made = &views.made.get(&words)?.made;
+                    if matches!(made.valid, Valid::Local) || made.at == u32::MAX || made.window.is_some() {
+                        return None;
+                    }
+                    RunPart::View {
+                        words,
+                        view: made.view.clone(),
+                        valid: made.valid,
+                        held: compare.then(|| made.clone()),
+                    }
+                }
+            });
+        }
+        Some(RunParts(parts))
+    })
+}
+
+impl RunParts {
+    /// Whether `run`, made of these parts, still stands for the table at `table`: every record of it is the one the run was
+    /// made from, no view of it was freed by the title (looked at when something was freed since the run was last found
+    /// alive), and every descriptor holds for what it was made for.
+    pub(crate) fn holds(&self, table: u64, run: &PersistRun) -> bool {
+        let epoch = super::runs::deaths();
+        let look = run.seen() != epoch;
+        let mut walked = 0;
+        for (k, part) in self.0.iter().enumerate() {
+            match part {
+                RunPart::Delta => {}
+                RunPart::Null => {
+                    if super::record_at(table + k as u64 * 32).is_some() {
+                        return false;
+                    }
+                }
+                RunPart::View { words, view, valid, .. } => {
+                    if super::record_at(table + k as u64 * 32) != Some(*words) {
+                        return false;
+                    }
+                    if look {
+                        walked += 1;
+                        if !super::entry_is_current(words[1], words[2]) {
+                            return false;
+                        }
+                    }
+                    if !valid.holds(view) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if look {
+            run.saw(epoch);
+            super::runs::count(super::runs::WALKED, walked);
+        }
+        true
+    }
+
+    /// Whether every view of the run, made again now, is the descriptor the run was made from and shows what it showed (the
+    /// check of `VICTORY_BINDLESS_RUNS=2|4`; true when the parts were not kept to be compared).
+    pub(crate) fn same_as_new(&self) -> bool {
+        LIST_VIEWS.with(|views| {
+            let mut views = views.borrow_mut();
+            let Some(views) = views.as_mut() else { return true };
+            self.0.iter().all(|part| match part {
+                RunPart::View { held: Some(made), .. } => views.same_as_new(made),
+                _ => true,
+            })
+        })
     }
 }
 
@@ -8142,6 +8302,94 @@ mod bindless_tests {
         // Made for one recording only: never found again. A texture's is of a view of a texture.
         assert!(!Valid::Local.holds(&view));
         assert!(!Valid::Texture { serial: 1, first: u32::MAX }.holds(&view));
+    }
+
+    /// On the host GPU: the arena of runs is the end of the dynamic slots, and no table made as before is given a slot of it.
+    #[test]
+    fn the_arena_of_runs_is_apart_from_the_slots_tables_are_made_in() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let Some(arena) = heap.run_arena() else {
+            return; // too few dynamic slots to spare
+        };
+        let (first, size) = (arena.first(), arena.size());
+        assert!(first >= heap.count() && first + size == heap.count() + heap.dynamic);
+        assert!(std::sync::Arc::ptr_eq(arena, heap.run_arena().unwrap()), "made once");
+        let run = arena.alloc(6).unwrap();
+        assert!((first..first + size).contains(&run));
+        // Everything the heap gives is below the arena, in as many pieces as it has room for.
+        let mut taken = 0;
+        while let Some(at) = heap.dynamic(4096) {
+            assert!(at + 4096 <= first, "slot {at} is in the arena that starts at {first}");
+            taken += 4096;
+        }
+        assert!(taken + 4096 + size >= heap.dynamic, "{taken} of {}", heap.dynamic);
+        assert_eq!(heap.run_arena_stats(), Some((6, size)));
+    }
+
+    /// A run holds while the records of its table are the ones it was made from, the copies its descriptors were found on are
+    /// the same and no entry of it was freed; the slots of its delta are never looked at.
+    #[test]
+    fn a_run_holds_while_its_records_and_what_they_were_made_for_do() {
+        let (words, view) = placed_buffer(0x7100_0000);
+        crate::shadow::pin_world_for_test(Some(100));
+        let arena = std::sync::Arc::new(super::super::runs::Arena::new(1000, 64));
+        let at = arena.alloc(3).unwrap();
+        let parts = RunParts(vec![
+            RunPart::View { words, view, valid: Valid::Buffer { stamp: 100, lo: 0, hi: u64::MAX }, held: None },
+            RunPart::Null,
+            RunPart::Delta,
+        ]);
+        let run = PersistRun::new(arena, at, 3, Some(parts));
+        let parts = run.parts.as_ref().unwrap();
+        let mut table = [0u32; 3 * 8];
+        table[..3].copy_from_slice(&words);
+        let at = |t: &[u32; 24]| t.as_ptr() as u64;
+        assert!(parts.holds(at(&table), &run));
+        // The delta's slot is the call's own.
+        table[2 * 8..2 * 8 + 3].copy_from_slice(&[7, 8, 9]);
+        assert!(parts.holds(at(&table), &run));
+        // A record where there was none, another record where the view was, a copy changed.
+        let mut other = table;
+        other[8..11].copy_from_slice(&words);
+        assert!(!parts.holds(at(&other), &run));
+        let mut other = table;
+        other[1] += 1;
+        assert!(!parts.holds(at(&other), &run));
+        crate::shadow::pin_world_for_test(Some(101));
+        assert!(!parts.holds(at(&table), &run));
+        crate::shadow::pin_world_for_test(None);
+    }
+
+    /// A run looks at its entries again after the title freed one, and not before.
+    #[test]
+    fn a_run_is_looked_at_again_when_the_title_freed_a_view_of_it() {
+        // A view of a resource that is a table entry (not a view the record holds whole).
+        let mut slot = [0u32; 8];
+        let resource = 0x00de_ad00usize + 1;
+        crate::descriptor::record(slot.as_mut_ptr() as u64, View::Shader(resource, None));
+        let words = [slot[0], slot[1], slot[2]];
+        assert!(crate::descriptor::entry_is_current(words[1], words[2]));
+        crate::shadow::pin_world_for_test(Some(100));
+        let arena = std::sync::Arc::new(super::super::runs::Arena::new(1000, 64));
+        let at = arena.alloc(1).unwrap();
+        let parts = RunParts(vec![RunPart::View {
+            words,
+            view: View::Shader(resource, None),
+            valid: Valid::Buffer { stamp: 100, lo: 0, hi: u64::MAX },
+            held: None,
+        }]);
+        let run = PersistRun::new(arena, at, 1, Some(parts));
+        let parts = run.parts.as_ref().unwrap();
+        let table = slot.as_ptr() as u64;
+        assert!(parts.holds(table, &run));
+        // Freed: another epoch, so the next find looks, sees the generation moved on, and the run is stale.
+        crate::descriptor::forget(resource);
+        assert!(!crate::descriptor::entry_is_current(words[1], words[2]));
+        assert!(run.seen() < super::super::runs::deaths());
+        assert!(!parts.holds(table, &run));
+        crate::shadow::pin_world_for_test(None);
     }
 
     /// On the host GPU: a view is made once for every thread and recording; it is made again when the copies it was found

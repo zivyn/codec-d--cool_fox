@@ -52,10 +52,35 @@ pub(crate) fn mode() -> u8 {
     crate::ab::live_value!("VICTORY_BINDLESS", u8, parse)
 }
 
+/// `VICTORY_BINDLESS_RUNS` (BIND2; needs `VICTORY_BINDLESS=1`, the store is where the runs' entries come from): 0 off (the
+/// default); 1 tables with no constant buffer that the host made afresh each list are made once into a persistent run of
+/// the shader-visible heap (`descriptor/runs.rs`) and found again by their records; 2 the same, and each run found is
+/// compared with views made again; 3 as 1, and tables with constant buffers too, for programs translated with
+/// `VICTORY_TABLE_OVERLAY=1` (a translation switch: it is in the shader cache's key): the run holds the other entries and
+/// the constant buffers are a small delta table of the call; 4 as 3 with the comparison.
+pub(crate) fn runs_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(forced) = TEST_RUNS.with(std::cell::Cell::get) {
+        return forced;
+    }
+    fn parse(text: Option<&str>) -> u8 {
+        match text {
+            Some("1") => 1,
+            Some("2") => 2,
+            Some("3") => 3,
+            Some("4") => 4,
+            _ => 0,
+        }
+    }
+    crate::ab::live_value!("VICTORY_BINDLESS_RUNS", u8, parse)
+}
+
 #[cfg(test)]
 thread_local! {
     /// What [`mode`] says on this thread (a test's own: tests on other threads run with the real one).
     pub(crate) static TEST_MODE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// The same for [`runs_mode`].
+    pub(crate) static TEST_RUNS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
 /// Shards of the table (a power of two): a lock each, and slots of their own.

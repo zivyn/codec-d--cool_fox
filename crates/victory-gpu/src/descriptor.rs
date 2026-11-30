@@ -22,6 +22,8 @@ pub(crate) mod lifetimes;
 #[cfg(windows)]
 pub(crate) mod persist;
 #[cfg(windows)]
+pub(crate) mod runs;
+#[cfg(windows)]
 pub(crate) mod sparse;
 #[cfg(windows)]
 pub(crate) mod usage;
@@ -1926,6 +1928,16 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         CONSTANT => Some(constant_of(i, generation)),
         PLACED => views_read().placed_of(i, generation),
         _ => None,
+    }
+}
+
+/// Whether the record words `i` and `generation` still name the view they named: an entry of the table of views keeps its
+/// generation until it is freed, and a view the words hold whole (a constant buffer, placed memory) cannot be freed.
+#[cfg(windows)]
+pub(crate) fn entry_is_current(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => views_read().list.get(i as usize).is_some_and(|(_, current)| *current == generation),
+        _ => true,
     }
 }
 

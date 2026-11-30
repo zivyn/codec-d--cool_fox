@@ -4400,8 +4400,11 @@ impl State {
             }
             return;
         }
+        // (A member of a run is not a command of the card: the run is noted when it is made, `fuse`.)
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z} g {}x{}x{}", groups[0], groups[1], groups[2]), true));
+        if !shaped {
+            list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z} g {}x{}x{}", groups[0], groups[1], groups[2]), true));
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_builder(self.pipeline as This) {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));

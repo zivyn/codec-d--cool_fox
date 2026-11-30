@@ -989,16 +989,27 @@ const FOLD_MOST: u32 = 64;
 /// Whether the dispatches of programs translated for runs (`VICTORY_FUSE_DISPATCH` at translation) that follow one
 /// another are made one dispatch (`VICTORY_FUSE_RUNS=1`; off by default; `crate::draw::fuse`). Read once per stream, as
 /// [`fold_on`]: a stream plans and makes its runs alone.
-fn fuse_runs_on() -> bool {
+pub(crate) fn fuse_runs_on() -> bool {
     crate::ab::live_flag!("VICTORY_FUSE_RUNS")
 }
 
+/// What ended the scan for the dispatches of a run (`crate::draw::fuse` counts them): a wait of the title that the host
+/// does not hold (`VICTORY_PRECISE_BARRIERS` off, or a legacy barrier), another call that records work, or the end of
+/// the stream. The discriminants index the counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FuseStop {
+    Wait = 0,
+    Other = 1,
+    End = 2,
+}
+
 /// The dispatches that may be one run, from the one just taken (`at` is the next op): how many there are (that one
-/// included), and where the stream goes on after the last. What may lie between them is what sets the roots the title
-/// sets for each dispatch (tables, constants, views), uploads and the pipeline, and, where the title's waits are held
-/// for what a command needs (`lazy_on`), those waits: nothing that records work.
-fn fuse_run(stream: &[u64], mut at: usize, lazy_on: bool) -> (u32, usize) {
+/// included), where the stream goes on after the last, and what stopped the scan. What may lie between them is what
+/// sets the roots the title sets for each dispatch (tables, constants, views), uploads and the pipeline, and, where the
+/// title's waits are held for what a command needs (`lazy_on`), those waits: nothing that records work.
+fn fuse_run(stream: &[u64], mut at: usize, lazy_on: bool) -> (u32, usize, FuseStop) {
     let (mut n, mut end) = (1u32, at);
+    let mut stop = FuseStop::End;
     while at < stream.len() {
         let (op, len) = (stream[at] & 0xffff, (stream[at] >> 16) as usize);
         if stream.get(at + 1..at + 1 + len).is_none() {
@@ -1018,10 +1029,15 @@ fn fuse_run(stream: &[u64], mut at: usize, lazy_on: bool) -> (u32, usize) {
             || op == Plain::SET_PIPELINE as u64
             || (lazy_on && (op == Plain::SYNC as u64 || op == BARRIER_GROUPS));
         if !between {
+            stop = if op == Plain::SYNC as u64 || op == BARRIER_GROUPS || op == BARRIER {
+                FuseStop::Wait
+            } else {
+                FuseStop::Other
+            };
             break;
         }
     }
-    (n, end)
+    (n, end, stop)
 }
 
 /// The executions that may be one run, from the one with `signature` that was
@@ -1442,7 +1458,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             && (op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64)
             && fuse_runs_on()
         {
-            let (n, end) = fuse_run(stream, i, lazy_on);
+            let (n, end, stop) = fuse_run(stream, i, lazy_on);
+            super::fuse_scanned(n, stop as usize);
             if n >= 2 {
                 super::fuse_begin(list);
                 fuse_until = end;
@@ -1839,6 +1856,45 @@ mod tests {
         // Nothing after it, and an op cut short.
         assert_eq!(run_of(&[], 0, (7, 9, 0x100), 16, |_| ()), (1, 0));
         assert_eq!(run_of(&[EXECUTE | 6 << 16, 7], 0, (7, 9, 0x100), 16, |_| ()), (1, 0));
+    }
+
+    /// The dispatches of a run are those with only what the title sets for each between them; the scan says what stopped
+    /// it: a wait the host does not hold, another call that records work, or the end of the stream.
+    #[test]
+    fn a_run_of_dispatches_says_what_stopped_it() {
+        let dispatch = Plain::DISPATCH as u64;
+        let mut stream = Vec::new();
+        put(&mut stream, Plain::COMPUTE_CONSTANT as u64, &[1, 2, 0]);
+        put(&mut stream, dispatch, &[1, 1, 1, 0]);
+        put(&mut stream, UPLOAD, &[1]);
+        put(&mut stream, Plain::COMPUTE_TABLE as u64, &[1, 0x100]);
+        put(&mut stream, dispatch, &[2, 1, 1, 0]);
+        let upto = stream.len();
+        put(&mut stream, Plain::SET_PIPELINE as u64, &[5]);
+        // (The dispatch that began the scan is not in the stream: two follow, three in all.) The stream ends: that is
+        // the stop, and the run ends at its last dispatch.
+        assert_eq!(fuse_run(&stream, 0, false), (3, upto, FuseStop::End));
+        // The title's waits: held, they lie between; else they stop the scan, as a legacy barrier always does.
+        for (what, op, words) in [("a sync", Plain::SYNC as u64, vec![0]), ("barrier groups", BARRIER_GROUPS, vec![1])] {
+            let mut waits = stream[..upto].to_vec();
+            put(&mut waits, op, &words);
+            put(&mut waits, dispatch, &[3, 1, 1, 0]);
+            assert_eq!(fuse_run(&waits, 0, false), (3, upto, FuseStop::Wait), "{what}");
+            let (n, _, stop) = fuse_run(&waits, 0, true);
+            assert_eq!((n, stop), (4, FuseStop::End), "{what} held");
+        }
+        let mut barrier = stream[..upto].to_vec();
+        put(&mut barrier, BARRIER, &[1, 0]);
+        assert_eq!(fuse_run(&barrier, 0, true), (3, upto, FuseStop::Wait));
+        // Another call that records work stops it, and a dispatch alone is a run of one.
+        for (what, op, words) in [("a draw", Plain::DRAW as u64, vec![3, 1, 0, 0]), ("targets", TARGETS, vec![1, 1, 0, 0])] {
+            let mut other = stream[..upto].to_vec();
+            put(&mut other, op, &words);
+            assert_eq!(fuse_run(&other, 0, true), (3, upto, FuseStop::Other), "{what}");
+        }
+        assert_eq!(fuse_run(&[], 0, false), (1, 0, FuseStop::End));
+        // (An op cut short ends the scan at what it took: the stream is never read past its end.)
+        assert_eq!(fuse_run(&[dispatch | 6 << 16, 7], 0, false), (1, 0, FuseStop::End));
     }
 
     /// A fold is the executions of one signature with only what the title sets for each object between them (roots, uploads, the

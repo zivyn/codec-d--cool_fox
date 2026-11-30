@@ -2302,6 +2302,15 @@ fn fuse_end(this: This) {
     with_state(this, |list, s| s.fuse_end(list));
 }
 
+/// The stream scanned for dispatches that may be one run (`crate::draw::fuse::scanned`).
+#[cfg(windows)]
+fn fuse_scanned(n: u32, stop: usize) {
+    crate::draw::fuse::scanned(n, stop);
+}
+
+#[cfg(not(windows))]
+fn fuse_scanned(_: u32, _: usize) {}
+
 #[cfg(not(windows))]
 fn fuse_begin(_: This) {}
 

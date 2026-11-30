@@ -1792,17 +1792,21 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             with_state(this, |_, state| state.copied());
             return;
         }
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        list.defer(move || deferred_copy(dst as usize, src as usize, len));
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
+}
+
+/// The copy of `CopyMemoryToMemoryX` at submission: nothing if a page of either range is not there. The title
+/// unmaps its views at any moment, so what the check found committed may be gone by the copy, which is then the
+/// guarded one of `crate::rawread` (it fails instead of faulting).
+#[cfg(windows)]
+fn deferred_copy(dst: usize, src: usize, len: usize) {
+    use crate::rawread::{self, Site};
+    if rawread::committed(Site::ListCopy, src, len) && rawread::committed(Site::ListCopy, dst, len) {
+        rawread::copy(Site::ListCopy, dst, src, len);
+    }
 }
 
 /// `DriverHintX(feature, value)`: no hints for the host.
@@ -2993,5 +2997,42 @@ mod idle_tests {
         // None open is left: the last there is, closed.
         assert_eq!(pick_idle(&mut idle, |i| i.1, false), Some((1, true)));
         assert_eq!(pick_idle(&mut idle, |i| i.1, true), None);
+    }
+}
+
+/// The deferred copy of `CopyMemoryToMemoryX` against title memory that went (a placeholder: reserved, never
+/// committed) between the recording and the submission, or between the check and the copy.
+#[cfg(all(test, windows))]
+mod rawread_tests {
+    use super::deferred_copy;
+    use crate::rawread::placeholder::{PAGE, Region};
+    use crate::rawread::{Site, counts, read_array, write};
+
+    #[test]
+    fn a_deferred_copy_of_a_placeholder_does_nothing_and_does_not_fault() {
+        let placeholder = Region::reserved(4);
+        let memory = Region::committed(2, 9);
+        let before = counts(Site::ListCopy);
+        // Source gone; destination gone; both.
+        deferred_copy(memory.0, placeholder.0, 64);
+        deferred_copy(placeholder.0 + PAGE, memory.0, 64);
+        deferred_copy(placeholder.0 + 2 * PAGE, placeholder.0, 64);
+        assert_eq!(read_array::<u8>(Site::ListCopy, memory.0, 64).unwrap(), [9u8; 64]);
+        assert!(counts(Site::ListCopy)[1] >= before[1] + 3, "the checks that turned a copy down are counted");
+    }
+
+    #[test]
+    fn a_deferred_copy_of_what_is_there_is_made_as_memmove_does() {
+        let memory = Region::committed(3, 0);
+        let pattern: Vec<u8> = (0..300).map(|i| (i * 5 + 1) as u8).collect();
+        assert!(write(Site::ListCopy, memory.0, &pattern));
+        deferred_copy(memory.0 + PAGE, memory.0, 300);
+        assert_eq!(read_array::<u8>(Site::ListCopy, memory.0 + PAGE, 300).unwrap(), pattern);
+        // Overlapping.
+        deferred_copy(memory.0 + 10, memory.0, 200);
+        assert_eq!(read_array::<u8>(Site::ListCopy, memory.0 + 10, 200).unwrap(), pattern[..200]);
+        // The second page goes between the check and the copy: the part before it may be copied, nothing faults.
+        memory.decommit(1);
+        deferred_copy(memory.0 + PAGE - 100, memory.0, 300);
     }
 }

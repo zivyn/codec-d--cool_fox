@@ -419,11 +419,13 @@ fn note(f: impl FnOnce(&mut State)) {
 
 /// `len` bytes of committed title memory at `at`, if they can be read.
 fn title_bytes(at: u64, len: usize) -> Option<Vec<u8>> {
-    if at == 0 || len == 0 || !crate::texture::committed(at as *const u8, len) {
+    use crate::rawread::{self, Site};
+    if at == 0 || len == 0 || !rawread::committed(Site::Bvh, at as usize, len) {
         return None;
     }
-    // SAFETY: committed memory, read while the title's calling thread is in one of the wrappers below.
-    Some(unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec())
+    // Read while the title's calling thread is in one of the wrappers below, which keeps nothing mapped: the
+    // guarded read fails if a page went since the check.
+    rawread::read_array::<u8>(Site::Bvh, at as usize, len)
 }
 
 /// The library's own methods, where the title's imports pointed, by [`BATCHED`], [`REHYDRATE`] and [`PREBUILD`].
@@ -869,5 +871,24 @@ mod tests {
         assert!(!binds(false, from_parts(false, Some("1")), REHYDRATE));
         assert!(binds(false, from_parts(true, None), BATCHED));
         assert!(!binds(false, from_parts(true, Some("0")), BATCHED));
+    }
+
+    /// The geometry reads of the title's calling thread against title memory that is not there (a placeholder), or went
+    /// since the check: no bytes, no fault.
+    #[test]
+    fn title_bytes_of_a_placeholder_are_none_and_do_not_fault() {
+        use crate::rawread::placeholder::{PAGE, Region};
+        assert_eq!(title_bytes(0, 8), None);
+        let placeholder = Region::reserved(2);
+        assert_eq!(title_bytes(placeholder.0 as u64, 64), None);
+        let memory = Region::committed(2, 3);
+        assert_eq!(title_bytes(memory.0 as u64 + 8, 16), Some(vec![3u8; 16]));
+        // The read spans a page that is gone: the check says no.
+        memory.decommit(1);
+        assert_eq!(title_bytes((memory.0 + PAGE - 8) as u64, 16), None);
+        assert_eq!(
+            title_bytes((memory.0 + PAGE - 8) as u64, 8),
+            Some(vec![3u8; 8])
+        );
     }
 }

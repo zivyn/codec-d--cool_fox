@@ -565,8 +565,15 @@ fn dump_uavs(frame: u64, folder: &std::path::Path) {
         let mapped = crate::texture::mapped_bytes(p, n);
         let mut line = format!("{at:#x}	{len}	{mapped}");
         if mapped == len && n.is_multiple_of(4) {
-            // SAFETY: `n` committed bytes of title memory.
-            let words = unsafe { std::slice::from_raw_parts(at as *const u32, n / 4) };
+            // (Gone since the question: the line has no words.)
+            let Some(words) = crate::rawread::read_array::<u32>(
+                crate::rawread::Site::DiagDump,
+                at as usize,
+                n / 4,
+            ) else {
+                text += &format!("{line}\tgone while read\n");
+                continue;
+            };
             let per_block: Vec<usize> =
                 words.chunks(16 << 10).map(|c| c.iter().filter(|&&w| w != 0).count()).collect();
             let first: Vec<String> = words

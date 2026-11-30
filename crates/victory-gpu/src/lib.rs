@@ -123,6 +123,8 @@ mod residency;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+mod rawread;
+#[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
 mod sampler;

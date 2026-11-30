@@ -4236,6 +4236,7 @@ pub(crate) mod precise;
 mod prefetch;
 mod front;
 mod front2;
+mod pipe;
 mod sendq;
 mod whole;
 mod ecl;

@@ -191,11 +191,35 @@ impl Held {
         !touches(&self.written, a, b)
     }
 
+    /// Why [`Held::leaves`] says no for `[from, to)` of the copy at `copy` (`WHY_*`), if it does: what the census of
+    /// `VICTORY_PIPE=census` (`host/pipe.rs`) counts by kind. The same rules in the same order.
+    pub(super) fn why(&self, copy: usize, from: usize, to: usize) -> Option<usize> {
+        if self.unknown {
+            return Some(WHY_UNKNOWN);
+        }
+        if self.whole.binary_search(&copy).is_ok() {
+            return Some(WHY_WHOLE);
+        }
+        let (a, b) = widen(from, to);
+        let i = self.refreshed.partition_point(|r| (r.0, r.2) <= (copy, a));
+        if self.refreshed.get(i).is_some_and(|r| r.0 == copy && r.1 < b) {
+            return Some(WHY_REFRESHED);
+        }
+        touches(&self.written, a, b).then_some(WHY_WROTE)
+    }
+
     /// Whether a step names the copy at all (a refresh, a declaration, a place).
     pub(super) fn names(&self, copy: usize) -> bool {
         self.whole.binary_search(&copy).is_ok() || self.refreshed.get(self.refreshed.partition_point(|r| r.0 < copy)).is_some_and(|r| r.0 == copy)
     }
 }
+
+/// What [`Held::why`] says: a step may write title memory anywhere, a step declares the copy written or places on it, a step
+/// refreshes a grain of the range, a step writes title memory in a grain of it.
+pub(super) const WHY_UNKNOWN: usize = 1;
+pub(super) const WHY_WHOLE: usize = 2;
+pub(super) const WHY_REFRESHED: usize = 3;
+pub(super) const WHY_WROTE: usize = 4;
 
 /// Whether anything in the air may write `[from, to)` of the copy: a flight (or a submission registered and not yet one)
 /// whose declared ranges are `air`, or a declaration of the copy's own.
@@ -600,6 +624,37 @@ mod tests {
         // A step that may write anywhere leaves nothing.
         let any = Held { unknown: true, ..Held::default() };
         assert!(!any.leaves(kc, 0, 1));
+    }
+
+    /// `why` says no for exactly what `leaves` says no for, and names the rule that does, in the order the rules are looked at.
+    #[test]
+    fn held_says_why_it_does_not_leave_a_range() {
+        let (a, b, c, d) = (shadow(), shadow(), shadow(), shadow());
+        let g = GRAIN;
+        let held = held(vec![
+            Step::Refresh(a.clone(), 10 * g, g),
+            Step::GpuWrite(b.clone(), 20 * g, 8),
+            Step::Copy(30 * g, 0, 10),
+            Step::Refresh(d.clone(), 40 * g, g),
+            Step::Copy(40 * g, 0, 10),
+        ]);
+        let (ka, kb, kc, kd) = (key(&a), key(&b), key(&c), key(&d));
+        assert_eq!(held.why(ka, 10 * g, 11 * g), Some(WHY_REFRESHED));
+        assert_eq!(held.why(kb, 0, 1), Some(WHY_WHOLE));
+        assert_eq!(held.why(kc, 30 * g, 30 * g + 1), Some(WHY_WROTE));
+        // Refreshed and written: the refresh is named first.
+        assert_eq!(held.why(kd, 40 * g, 41 * g), Some(WHY_REFRESHED));
+        assert_eq!(held.why(kc, 0, g), None);
+        assert_eq!(held.why(ka, 11 * g, 12 * g), None);
+        let any = Held { unknown: true, ..Held::default() };
+        assert_eq!(any.why(kc, 0, 1), Some(WHY_UNKNOWN));
+        for copy in [ka, kb, kc, kd] {
+            for from in (0..45).map(|n| n * g) {
+                for len in [1, g, 3 * g] {
+                    assert_eq!(held.why(copy, from, from + len).is_none(), held.leaves(copy, from, from + len));
+                }
+            }
+        }
     }
 
     /// Two helds together hold what each holds; a held is the same finished twice.

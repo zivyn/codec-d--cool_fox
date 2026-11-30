@@ -60,11 +60,23 @@ pub(crate) fn next_yield(before: Streak, now_us: u64) -> (Streak, bool) {
 }
 
 pub(crate) fn micros() -> u64 {
+    // (A test may put a clock of its own in place of the real one, for this thread only: what a test asserts about gaps
+    // between passes then does not depend on what a busy runner does with its sleeps.)
+    #[cfg(test)]
+    if let Some(t) = FAKE_US.with(Cell::get) {
+        return t;
+    }
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_micros() as u64
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The clock of a test thread, in place of [`micros`]'s own: `None` is the real one.
+    static FAKE_US: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 thread_local! {
@@ -1358,13 +1370,16 @@ mod tests {
 
     /// A pass that comes after more than the gap is still a pass of its wait when the passes are only counted (a thread
     /// that is ready for a processor loses its place for a quantum in the middle of a wait), not when the wait is eased.
+    /// On a clock of the test's own: the gap is exact, whatever a busy runner does with a sleep (it took more than the 30
+    /// ms the pass is held for, which ended the wait, in a run beside 16 busy processes).
     #[test]
     fn a_pass_after_a_longer_gap_is_still_the_wait_when_the_passes_are_only_counted() {
         BOUND.store(true, Relaxed);
         let cell = a_cell(0);
+        FAKE_US.with(|c| c.set(Some(1_000_000)));
         fence_wait_begins(cell);
         assert!(!fence_yield_with(0));
-        std::thread::sleep(std::time::Duration::from_micros(FENCE_GAP_US + 3_000));
+        FAKE_US.with(|c| c.set(Some(1_000_000 + FENCE_GAP_US + 3_000)));
         assert!(
             !fence_yield_with(0),
             "counted, and the yield is the title's"
@@ -1372,6 +1387,19 @@ mod tests {
         let mark = MARK.with(Cell::get);
         assert!(mark.cell.is_some(), "the wait goes on");
         assert_eq!(mark.passes, 2);
+        // The same gap with the wait eased is not a pass of it; a gap past the hold is not one either when only counted.
+        FAKE_US.with(|c| c.set(Some(1_000_000 + 2 * (FENCE_GAP_US + 3_000))));
+        assert!(!fence_yield_with(40));
+        assert!(MARK.with(|m| m.get().cell.is_none()), "eased: over");
+        fence_wait_begins(cell);
+        assert!(!fence_yield_with(0));
+        FAKE_US.with(|c| c.set(Some(1_000_000 + 2 * (FENCE_GAP_US + 3_000) + FENCE_HELD_US + 1)));
+        assert!(!fence_yield_with(0));
+        assert!(
+            MARK.with(|m| m.get().cell.is_none()),
+            "a gap past the hold: over"
+        );
+        FAKE_US.with(|c| c.set(None));
     }
 
     /// A wait that has gone on for [`FENCE_MAX_US`] is not one: the thread's yields are its own again.

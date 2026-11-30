@@ -86,6 +86,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_GPU_RO_SKIP", Kind::Flag),
     ("VICTORY_GUARD_HANDOFF", Kind::Count),
     ("VICTORY_GUARD_HOT", Kind::Count),
+    ("VICTORY_GUARD_PARK", Kind::Count),
     ("VICTORY_GUARD_PIN", Kind::Count),
     ("VICTORY_GUARD_REST", Kind::Flag),
     ("VICTORY_GUARD_SHARDS", Kind::Count),

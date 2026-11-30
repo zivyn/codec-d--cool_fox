@@ -1088,6 +1088,16 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
     crate::inplace::shown_elsewhere(at / BLOCK * BLOCK, at.saturating_add(len))
 }
 
+/// The pages that other views show of the title memory `[at, at + len)`, each as the range `(from, to)` of the page at its
+/// own address (what [`wrote`] notes for them): a write into `[at, at + len)` is a write there too.
+pub(crate) fn shown_elsewhere_pages(at: usize, len: usize) -> Vec<(usize, usize)> {
+    elsewhere(at, len)
+        .into_iter()
+        .flat_map(|(_, others)| others)
+        .map(|other| (other / PAGE * PAGE, other / PAGE * PAGE + PAGE))
+        .collect()
+}
+
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`]. Adds what was
@@ -1132,6 +1142,51 @@ pub(crate) fn asked_with(start: usize, end: usize, list: bool) -> Option<(u64, V
 pub(crate) fn covered(start: usize, end: usize) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     published(start, end) || journal().covers(first, last)
+}
+
+/// The asking runs that stand (the one a submission's `ask_once` left, and the ones that stand beside it), read once and kept
+/// as a table: [`Coverage::covers`] says what [`covered`] says for a range, with a bisection and no look at the journal (the
+/// lane that acts asks it of ~5,000 spans a flush: `crate::dirtylane`). It is a picture of the moment [`Coverage::take`] was
+/// called: a run that ends later (`ask_once_end`) is still in it, as it is for a span the walk looked at a moment before.
+#[derive(Default)]
+pub(crate) struct Coverage {
+    /// The page runs `(first, last)`, by first.
+    runs: Vec<(usize, usize)>,
+    /// The highest `last` of the runs up to this one.
+    reach: Vec<usize>,
+}
+
+impl Coverage {
+    /// Reads the runs that stand now.
+    pub(crate) fn take(&mut self) {
+        self.runs.clear();
+        {
+            let j = journal();
+            self.runs.extend_from_slice(&j.ahead);
+            for s in &j.standing {
+                self.runs.extend_from_slice(&s.ranges);
+            }
+        }
+        self.runs.sort_unstable();
+        self.reach.clear();
+        let mut highest = 0;
+        for run in &self.runs {
+            highest = highest.max(run.1);
+            self.reach.push(highest);
+        }
+    }
+
+    /// How many runs it holds.
+    pub(crate) fn len(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// As [`covered`]: a run holds all of the pages of `[start, end)`, or its blocks are known by their bits.
+    pub(crate) fn covers(&self, start: usize, end: usize) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let at = self.runs.partition_point(|r| r.0 <= first);
+        (at > 0 && self.reach[at - 1] >= last) || published(start, end)
+    }
 }
 
 /// Whether the journal says a page of `[start, end)` was written after the copy with the notes `copied` (from page

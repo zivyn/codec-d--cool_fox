@@ -4933,6 +4933,42 @@ impl Shadow {
         &self.ledger
     }
 
+    /// The copy's record in the dense index of the lane driven by the pages written (`crate::dirtylane`).
+    pub(crate) fn dirty_slot(&self) -> u32 {
+        self.ledger.slot()
+    }
+
+    /// The copy's record says ranges are declared to shaders (`pending` is not empty). Called with `pending`'s lock held
+    /// at each place that changes it, so the bit is `pending`'s state whenever the lock is free.
+    fn dirty_flight(&self, flying: bool) {
+        let slot = self.ledger.slot();
+        if flying {
+            crate::dirtylane::set(slot, crate::dirtylane::FLIGHT);
+        } else {
+            crate::dirtylane::clear(slot, crate::dirtylane::FLIGHT);
+        }
+    }
+
+    /// The copy's record says whether the copy is known write-watched, from `watched` as it is now (read again after the
+    /// bit is changed, so that two threads that store at once leave the bit of the last store).
+    fn dirty_watched(&self) {
+        let slot = self.ledger.slot();
+        if slot == crate::dirtylane::NONE {
+            return;
+        }
+        loop {
+            let seen = self.watched.load(Ordering::SeqCst);
+            if matches!(seen, 1 | GUARDED) {
+                crate::dirtylane::clear(slot, crate::dirtylane::UNWATCHED);
+            } else {
+                crate::dirtylane::set(slot, crate::dirtylane::UNWATCHED);
+            }
+            if self.watched.load(Ordering::SeqCst) == seen {
+                break;
+            }
+        }
+    }
+
     /// Shaders were declared to write a title buffer that is in place: they write the title's own bytes, which no
     /// flight's rules know of (`VICTORY_ZEROCOPY`: only for a buffer the log shows nothing was ever fetched from).
     /// Counted, and told for the first few.
@@ -5194,6 +5230,7 @@ impl Shadow {
         if self.card.is_some() {
             pending.push(range);
             self.pending_n.store(pending.len(), Ordering::Release);
+            self.dirty_flight(true);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -5219,6 +5256,7 @@ impl Shadow {
         }
         pending.push(range);
         self.pending_n.store(pending.len(), Ordering::Release);
+        self.dirty_flight(true);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = before.get_or_insert_with(|| pooled(total));
@@ -5518,6 +5556,7 @@ impl Shadow {
             pending.retain(|r| !ranges.contains(r));
         }
         self.pending_n.store(pending.len(), Ordering::Release);
+        self.dirty_flight(!pending.is_empty());
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -6310,16 +6349,20 @@ impl Shadow {
     /// The write watch answers again for a copy that was marked not watched: what it took before is forgotten, every
     /// range is taken whole once more at its next refresh, and the mark comes off ([`rearm`]).
     fn rearm_now(&self) {
+        // (The record first: no span is skipped by what is forgotten below.)
+        crate::dirtylane::set(self.ledger.slot(), crate::dirtylane::UNWATCHED);
         {
             // (Under `copied`'s lock, which `ranged` is locked inside of: a refresh that holds it finishes first.)
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             rearm::forget_taken(&mut copied);
             *self.ranged.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+            crate::dirtylane::publish_ranged(self.ledger.slot(), &Default::default());
             self.whole.store(0, Ordering::Release);
         }
         self.settled.void();
         *self.quiet.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.watched.store(0, Ordering::Relaxed);
+        self.dirty_watched();
         let now = crate::host::coarse_ms();
         self.rearm.rearmed(now);
         if self.len >= (1 << 20) {
@@ -6357,6 +6400,7 @@ impl Shadow {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                self.dirty_watched();
                 let copied = self.copy_stale(from, to, now, &written, mode);
                 self.refresh_check(from, to, now);
                 #[cfg(feature = "diagnostics")]
@@ -6368,6 +6412,7 @@ impl Shadow {
                 return copied;
             }
             let before = self.watched.swap(NOT_WATCHED, Ordering::Relaxed);
+            self.dirty_watched();
             if self.place.is_none() {
                 let wait = self.rearm.mark(crate::host::coarse_ms());
                 if before != NOT_WATCHED && self.len >= (1 << 20) {
@@ -6850,6 +6895,13 @@ impl Shadow {
         let since = self.ledger.since();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let last = (to - 1) / PAGE;
+        // What the dense index (`VICTORY_DIRTY_LANE`, shadow) says of this refresh, and, when it says nothing is to be
+        // taken, what the journal says of it: the two must agree with what the walk finds (`crate::dirtylane`).
+        let index = crate::dirtylane::entry(self.ledger.slot(), from, to);
+        // (Only a write numbered at or below this refresh's asking counts: a note made since is queued for the ledgers and is
+        // for the next submission, as the walk takes it.)
+        let journal_says = index == Some(crate::dirtylane::Why::Skip)
+            && crate::watch::journal_stale_pages(from, to, base, &copied, ranged, since, 64).iter().any(|&(_, written, _)| written <= now);
         // Pages taken, by cause ([`CAUSES`]).
         let mut cause = [0u64; 4];
         for page in from / PAGE..=last {
@@ -6932,6 +6984,7 @@ impl Shadow {
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
+        crate::dirtylane::took(self.ledger.id(), self.ledger.slot(), (from, to), index, &cause, journal_says);
         // (A piece of a span cut for the threads, `VICTORY_REFRESH_PIECES`, leaves it to the note of its span: `cut`.)
         if crate::watch::light() && !cut::noted(from, to, now) {
             // All of the range is in the copy as of this asking.
@@ -6940,6 +6993,7 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            crate::dirtylane::publish_ranged(self.ledger.slot(), &ranged);
             if from <= start && to >= end {
                 self.whole.fetch_max(now, Ordering::Release);
             }

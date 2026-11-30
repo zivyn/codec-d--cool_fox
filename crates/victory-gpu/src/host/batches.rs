@@ -174,6 +174,12 @@ pub(super) struct Batch {
     pub(super) pass_used: bool,
     /// What the flush that is under way is for (the lane's kept waits are told apart by it: [`waits::Site`]).
     pub(super) why: Why,
+    /// The title memory the submission's steps write (`Step::Copy`, a copy at its place), as `(from, to)`: the lane driven by
+    /// the pages written never leaves out a span that shares a page with it ([`crate::dirtylane::Written`]).
+    pub(super) front_written: Vec<(usize, usize)>,
+    /// The flush of the front refreshes the lane acts for ([`crate::dirtylane::Act`]), when `refresh_front_pass` made it before
+    /// the copies were held and has left the spans out already.
+    pub(super) act: Option<crate::dirtylane::Act>,
 }
 
 /// What a flush of a batch's pending refreshes is for.
@@ -951,6 +957,7 @@ impl Batch {
         }
         let mut copies = scratch::Lean::of(&COPIES, self.lean);
         let mut due = Vec::new();
+        let mut written = Vec::new();
         let mut touches = scratch::Lean::of(&TOUCHES, self.lean);
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
@@ -975,10 +982,17 @@ impl Batch {
                             due.push(staging.clone());
                         }
                     }
+                    // (What the lane driven by the pages written leaves alone: `crate::dirtylane::Written`.)
+                    &Step::Copy(dst, _, len) => written.push((dst, dst + len)),
+                    Step::Placed(p) => {
+                        written.push((p.dst, p.dst + p.len));
+                        written.push((p.src, p.src + p.len));
+                    }
                     _ => {}
                 }
             }
         }
+        self.front_written = written;
         if refresh_sizing() {
             let (bytes, count) = referenced_bytes(&touches);
             REFRESH_SIZE[5].fetch_add(bytes, Ordering::Relaxed);
@@ -1035,16 +1049,34 @@ impl Batch {
         // Those a copy noted as holding nothing new are left out before the copies are held (a hold and a let go of each of
         // the 9,000 spans a frame, on the submitting thread): the same ones `front_go` would leave out, in the same order.
         const FEW: usize = 256;
-        let pruned = pass.spans.len() > FEW;
+        // The lane driven by the pages written (`VICTORY_DIRTY_LANE=2`): the spans a copy's dense record says hold nothing new
+        // are left out here too, before the copies are held (they stay among what is ahead, below, as the prune's do).
+        self.front_written = std::mem::take(&mut pass.written);
+        let mut act = crate::dirtylane::Act::begin(&self.front_written);
+        let acted: Vec<(u32, usize, usize)>;
+        let live: &[(u32, usize, usize)] = match act.as_mut() {
+            Some(act) => {
+                let began = std::time::Instant::now();
+                acted = pass.spans.iter().copied().filter(|&(number, from, to)| !act.skips(pass.copies[number as usize].dirty_slot(), from, to)).collect();
+                act.filtered = true;
+                act.timed(began);
+                &acted
+            }
+            None => &pass.spans,
+        };
+        let pruned = live.len() > FEW;
         let spans: Vec<_> = if pruned {
-            let all = pass.spans.len();
-            let kept = unnoted_spans(&pass.copies, &pass.spans, self.lean);
+            let all = live.len();
+            let kept = unnoted_spans(&pass.copies, live, self.lean);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - kept.len()) as u64, Ordering::Relaxed);
-            kept.into_iter().map(|i| (pass.copies[pass.spans[i].0 as usize].clone(), pass.spans[i].1, pass.spans[i].2)).collect()
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = all;
+            kept.into_iter().map(|i| (pass.copies[live[i].0 as usize].clone(), live[i].1, live[i].2)).collect()
         } else {
-            pass.spans.iter().map(|&(number, from, to)| (pass.copies[number as usize].clone(), from, to)).collect()
+            live.iter().map(|&(number, from, to)| (pass.copies[number as usize].clone(), from, to)).collect()
         };
+        self.act = act;
         self.front = true;
         if !self.pass_used {
             self.pass_used = true;
@@ -1072,6 +1104,14 @@ impl Batch {
             FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         }
         let _flush = crate::timeline::span("refreshes of copies");
+        // The lane driven by the pages written (`VICTORY_DIRTY_LANE`, `crate::dirtylane`): with `=2` the spans a copy's dense
+        // record says hold nothing new, and nothing writes, and an asking covers, are left out below (a flush of
+        // `refresh_front_pass` has done it already); with `=1` (and in the audited flushes) the record's say is only counted.
+        let mut act = self.act.take().or_else(|| crate::dirtylane::Act::begin(&self.front_written));
+        self.front_written.clear();
+        if act.is_none() {
+            crate::dirtylane::flush_begin(&spans);
+        }
         REFRESH_SIZE[0].fetch_add(spans.len() as u64, Ordering::Relaxed);
         REFRESH_SIZE[1].fetch_add(spans.iter().map(|s| (s.2 - s.1) as u64).sum(), Ordering::Relaxed);
         let started = std::time::Instant::now();
@@ -1081,6 +1121,9 @@ impl Batch {
         const FEW: usize = 256;
         let mut spans = spans;
         let spans_in = spans.len();
+        if let Some(act) = act.as_mut().filter(|act| !act.filtered) {
+            act.retain(&mut spans);
+        }
         #[cfg(feature = "diagnostics")]
         let mut lap = std::time::Instant::now();
         if spans.len() > FEW && !pruned {
@@ -1104,6 +1147,9 @@ impl Batch {
         Self::lap(&mut lap, crate::copystat::C::FlushPruneNs);
         let prune_ns = started.elapsed().as_nanos() as u64;
         let spans_left = spans.len();
+        if act.is_none() {
+            crate::dirtylane::flush_left(&spans);
+        }
         REFRESH_SIZE[2].fetch_add(spans.len() as u64, Ordering::Relaxed);
         if refresh_lpt() {
             longest_first(&mut spans);

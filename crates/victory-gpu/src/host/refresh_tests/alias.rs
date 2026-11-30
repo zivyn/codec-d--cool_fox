@@ -17,6 +17,11 @@
 //!
 //! `VICTORY_ALIAS_SEEDS` (default 6) and `VICTORY_ALIAS_STEPS` (default 2500) size the first, `VICTORY_TEST_ROUNDS`
 //! (default 150) the second; `VICTORY_ALIAS_BASE` moves the seeds of both (the CI loop gives each run its own).
+//!
+//! Each runs a second time with the lane ACTING (LANE9 stage 2, `VICTORY_DIRTY_LANE=2` forced on the thread that refreshes, the
+//! driven page mode): the submission then begins with the front flush of the lane (the spans a copy's record says clean and
+//! covered are left out of it and are NOT refreshed by the steps, which find them among what is ahead), and the checks after
+//! the refresh are the same: a copy that skipped what the title wrote through any view fails them.
 
 use super::{Carded, Random, memory};
 use crate::shadow::Shadow;
@@ -111,7 +116,7 @@ fn env_number(name: &str, default: u64) -> u64 {
 
 /// A section of `len` bytes shown at two addresses (the first the copies' title address, the second the alias the title
 /// writes through), told to the records as the runtime tells of its views.
-fn many_views(len: usize, aliases: usize) -> Vec<usize> {
+pub(super) fn many_views(len: usize, aliases: usize) -> Vec<usize> {
     // SAFETY: plain mappings of our own, never given back.
     unsafe {
         let section = CreateFileMappingW(
@@ -149,6 +154,23 @@ fn submission_with(
         .collect();
     crate::watch::ask_once(&asked);
     let mut batch = super::Batch::default();
+    if crate::dirtylane::acting() {
+        // The front flush of the submission, as `refresh_front_skipping` makes it: everything the steps refresh is put among
+        // what is ahead, the lane leaves out the spans its records say hold nothing new, and the title copy of the steps
+        // is among what the submission writes.
+        let spans: Vec<_> = ranges
+            .iter()
+            .map(|(shadow, at, len)| (shadow.clone(), *at, *at + *len))
+            .collect();
+        for (shadow, from, to) in &spans {
+            batch.put_ahead(Arc::as_ptr(shadow) as usize, *from, *to);
+        }
+        batch.front = true;
+        batch.front_written = copy
+            .map(|(dst, bytes)| vec![(dst, dst + bytes.len())])
+            .unwrap_or_default();
+        batch.front_go(spans, Vec::new(), None, false);
+    }
     if let Some((dst, bytes)) = copy {
         batch.title_written_at(dst, bytes.len());
         crate::host::copy_mapped(dst as *mut u8, bytes.as_ptr(), bytes.len(), true);
@@ -472,8 +494,48 @@ fn schedules_of_the_steps_of_a_flight_hold_title_memory() {
     );
 }
 
+/// The same with the lane driven by the pages written acting on the front flush of each submission.
+#[test]
+fn schedules_of_the_steps_of_a_flight_hold_title_memory_when_the_lane_acts() {
+    alone(
+        "schedules_of_the_steps_of_a_flight_hold_title_memory_when_the_lane_acts",
+        schedules_acting_body,
+    );
+}
+
 fn schedules_body() {
+    schedules_with(false);
+}
+
+fn schedules_acting_body() {
+    schedules_with(true);
+}
+
+/// The lane acts on this thread (no audit: the audit is tested on its own), in the driven page mode and with the refreshes
+/// done on this thread; undone by [`Acting`]'s drop.
+struct Acting;
+
+impl Acting {
+    fn on() -> Acting {
+        crate::dirtylane::force_acting(Some(0));
+        crate::pagedrive::force_mode(Some(2));
+        crate::refresh1::force_inline(Some(u64::MAX));
+        Acting
+    }
+}
+
+impl Drop for Acting {
+    fn drop(&mut self) {
+        crate::dirtylane::force_acting(None);
+        crate::pagedrive::force_mode(None);
+        crate::refresh1::force_inline(None);
+    }
+}
+
+fn schedules_with(acting: bool) {
     assert!(crate::safecopy::on());
+    let _acting = acting.then(Acting::on);
+    let left_out_before = crate::dirtylane::acted_totals().0;
     let (seeds, steps, base) = (
         env_number("VICTORY_ALIAS_SEEDS", 6),
         env_number("VICTORY_ALIAS_STEPS", 2500) as usize,
@@ -576,6 +638,21 @@ fn schedules_body() {
                 log.iter().cloned().collect::<Vec<_>>().join("\n  ")
             );
         }
+        if acting {
+            // Nothing is written and no flight is in the air: a second submission finds the copies clean and the lane leaves out
+            // what it holds, and the copies must hold title memory still.
+            if let Some(found) = world.refresh(&mut random, false, |w, ranges, held| {
+                w.find(ranges, held, |_, copy, title| copy != title)
+            }) {
+                panic!("seed {seed}, a second submission with nothing written: {found}");
+            }
+        }
+    }
+    if acting {
+        assert!(
+            crate::dirtylane::acted_totals().0 > left_out_before,
+            "the lane never left a span out: the test proves nothing"
+        );
     }
 }
 
@@ -590,8 +667,26 @@ fn alias_writers_landings_and_refreshes_never_lose_a_write() {
     );
 }
 
+/// The same with the lane driven by the pages written acting on the front flush of each submission.
+#[test]
+fn alias_writers_landings_and_refreshes_never_lose_a_write_when_the_lane_acts() {
+    alone(
+        "alias_writers_landings_and_refreshes_never_lose_a_write_when_the_lane_acts",
+        writers_acting_body,
+    );
+}
+
 fn writers_body() {
+    writers_with(false);
+}
+
+fn writers_acting_body() {
+    writers_with(true);
+}
+
+fn writers_with(acting: bool) {
     assert!(crate::safecopy::on());
+    let _acting = acting.then(Acting::on);
     let (rounds, base) = (
         env_number("VICTORY_TEST_ROUNDS", 150) as usize,
         env_number("VICTORY_ALIAS_BASE", 0),
@@ -691,4 +786,6 @@ fn writers_body() {
     if let Some(lost) = lost {
         panic!("{lost}");
     }
+    // (The writers never stop here, so every block is unpublished at every submission and the lane leaves out next to nothing:
+    // that the lane leaves out what it should is the other tests'; here it must never leave out what a write was done in.)
 }

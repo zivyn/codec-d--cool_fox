@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -28,12 +28,112 @@ pub(crate) const FENCE_IIDS: [Iid; 5] = [
     PAGEABLE_IIDS[2],
 ];
 
+/// What a fence keeps where the title reads it: the value, at the fence's GPU address, and the little the title's wait
+/// loops are told of ([`crate::syncshim`]'s fence waits). It lives on cache lines of its own and is never freed (128
+/// bytes a fence, which a title makes few of): a thread that is still looking at the value of a fence the title has
+/// just released looks at memory that is there, as the title itself may.
+#[repr(C, align(64))]
+pub(crate) struct Cell {
+    /// Titles read it straight from memory, at the fence's GPU address.
+    pub(crate) value: AtomicU64,
+    /// The last four sets by [`set`] and the last four signals handed to us (the title's `Signal`, on a queue or on the fence),
+    /// round and round: the number of the event in the high 24 bits, the time (µs, `syncshim::micros`) in the low 40, 0 for
+    /// none yet. The first set answers the first signal, and so on.
+    sets: [AtomicU64; 4],
+    calls: [AtomicU64; 4],
+    /// The value of each of the last four signals handed to us, in the places of `calls` (the signal that goes behind
+    /// flights finds its own time by its value: a fence's values only go up).
+    call_values: [AtomicU64; 4],
+    nsets: AtomicU32,
+    ncalls: AtomicU32,
+    /// The type of the queue that last signalled it, plus one (0: none yet).
+    pub(crate) signaller: AtomicU32,
+}
+
+const TIME_BITS: u32 = 40;
+const TIME_MASK: u64 = (1 << TIME_BITS) - 1;
+
+fn pack(n: u32, us: u64) -> u64 {
+    (u64::from(n & 0xff_ffff) << TIME_BITS) | (us & TIME_MASK)
+}
+
+impl Cell {
+    pub(crate) const fn new(value: u64, signaller: u32) -> Cell {
+        Cell {
+            value: AtomicU64::new(value),
+            sets: [const { AtomicU64::new(0) }; 4],
+            calls: [const { AtomicU64::new(0) }; 4],
+            call_values: [const { AtomicU64::new(0) }; 4],
+            nsets: AtomicU32::new(0),
+            ncalls: AtomicU32::new(0),
+            signaller: AtomicU32::new(signaller),
+        }
+    }
+
+    /// The title hands us a signal of `value` at `us` (`us` is not 0).
+    pub(crate) fn call(&self, us: u64, value: u64) {
+        let n = self.ncalls.fetch_add(1, Ordering::Relaxed);
+        self.call_values[n as usize % 4].store(value, Ordering::Relaxed);
+        self.calls[n as usize % 4].store(pack(n, us), Ordering::Relaxed);
+    }
+
+    /// When the title handed us the signal of `value`, if it is one of the last four (the newest, if a value came twice).
+    pub(crate) fn call_time_of(&self, value: u64) -> Option<u64> {
+        (0..4)
+            .filter_map(|i| {
+                let c = self.calls[i].load(Ordering::Relaxed);
+                (c != 0 && self.call_values[i].load(Ordering::Relaxed) == value).then_some(c)
+            })
+            .max_by_key(|c| c >> TIME_BITS)
+            .map(|c| c & TIME_MASK)
+    }
+
+    /// Notes a set at `us` (not 0), before the value is stored, so that a thread that sees the value finds the time of the
+    /// set that made it; the sets come one at a time (the caller holds the fence's lock). The time from the signal that it
+    /// answers to now, if that is known.
+    pub(crate) fn stamp(&self, us: u64) -> Option<u64> {
+        let n = self.nsets.fetch_add(1, Ordering::Relaxed);
+        self.sets[n as usize % 4].store(pack(n, us), Ordering::Relaxed);
+        self.call_of(n).map(|at| us.saturating_sub(at))
+    }
+
+    /// When the signal that set number `n` answers was handed to us, if it is still there and is the right one.
+    fn call_of(&self, n: u32) -> Option<u64> {
+        let c = self.calls[n as usize % 4].load(Ordering::Relaxed);
+        (c != 0 && c >> TIME_BITS == u64::from(n & 0xff_ffff)).then_some(c & TIME_MASK)
+    }
+
+    /// The first of the last four sets that was made at or after `from` (µs): when, and when the signal it answers was
+    /// handed to us, if that is known.
+    pub(crate) fn first_set_from(&self, from: u64) -> Option<(u64, Option<u64>)> {
+        let (n, at) = self
+            .sets
+            .iter()
+            .map(|s| s.load(Ordering::Relaxed))
+            .filter(|&e| e != 0 && e & TIME_MASK >= from)
+            .map(|e| ((e >> TIME_BITS) as u32, e & TIME_MASK))
+            .min_by_key(|&(_, at)| at)?;
+        Some((at, self.call_of(n)))
+    }
+}
+
+/// The signals answered since the last look, the time from each (a signal handed to us) to its set, and the longest.
+static LATENCY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The sets since the last call, the sum of their latencies (µs: the title's signal to our set) and the longest.
+pub(crate) fn latency_take() -> (u64, u64, u64) {
+    let n = LATENCY[0].swap(0, Ordering::Relaxed);
+    (
+        n,
+        LATENCY[1].swap(0, Ordering::Relaxed),
+        LATENCY[2].swap(0, Ordering::Relaxed),
+    )
+}
+
 #[repr(C)]
 struct Fence {
     object: Object,
-    /// Titles also read it straight from memory, at the fence's GPU
-    /// address.
-    value: AtomicU64,
+    cell: &'static Cell,
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
@@ -54,7 +154,7 @@ pub(crate) extern "system" fn create(
     tracing::debug!(initial, flags, "fence");
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
-        value: AtomicU64::new(initial),
+        cell: Box::leak(Box::new(Cell::new(initial, 0))),
         flags,
         waiters: Mutex::new(Vec::new()),
     });
@@ -83,7 +183,7 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
 pub(crate) extern "system" fn completed(this: This) -> u64 {
-    fence(this).value.load(Ordering::Acquire)
+    fence(this).cell.value.load(Ordering::Acquire)
 }
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
@@ -95,7 +195,7 @@ extern "system" fn completed_called(this: This) -> u64 {
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    if fence.value.load(Ordering::Acquire) >= value {
+    if fence.cell.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
             #[cfg(windows)]
             crate::crit::fence_set(event as usize, this as usize, value);
@@ -114,12 +214,12 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             drop(waiters);
             crate::queue::before_sync();
             crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
+            if fence.cell.value.load(Ordering::Acquire) >= value {
                 return S_OK;
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
             loop {
-                let current = fence.value.load(Ordering::Acquire);
+                let current = fence.cell.value.load(Ordering::Acquire);
                 if current >= value {
                     return S_OK;
                 }
@@ -131,7 +231,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                 // SAFETY: wait on the atomic u64 until woken by WakeByAddressAll or timeout.
                 unsafe {
                     windows_sys::Win32::System::Threading::WaitOnAddress(
-                        (&raw const fence.value).cast(),
+                        (&raw const fence.cell.value).cast(),
                         (&raw const current).cast(),
                         size_of::<u64>(),
                         ms.max(1),
@@ -139,7 +239,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                 }
                 crate::queue::release_held(false);
             }
-            if fence.value.load(Ordering::Acquire) >= value {
+            if fence.cell.value.load(Ordering::Acquire) >= value {
                 return S_OK;
             }
             tracing::warn!(value, "blocking fence wait timed out");
@@ -161,7 +261,13 @@ pub(crate) fn set(this: This, value: u64) {
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
+    // (When, before the value: a thread that sees the value reads the time of the set that made it.)
+    if let Some(us) = fence.cell.stamp(now_us()) {
+        LATENCY[0].fetch_add(1, Ordering::Relaxed);
+        LATENCY[1].fetch_add(us, Ordering::Relaxed);
+        LATENCY[2].fetch_max(us, Ordering::Relaxed);
+    }
+    fence.cell.value.store(value, Ordering::Release);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
@@ -175,8 +281,15 @@ pub(crate) fn set(this: This, value: u64) {
     #[cfg(windows)]
     // SAFETY: wake any guest thread polling/blocking via WaitOnAddress on the fence's GPU VA.
     unsafe {
-        windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
+        windows_sys::Win32::System::Threading::WakeByAddressAll(
+            (&raw const fence.cell.value).cast(),
+        );
     }
+}
+/// The title's `Signal` on the fence itself: a signal handed to us, answered at once.
+extern "system" fn signal_called(this: This, value: u64) -> HRESULT {
+    fence(this).cell.call(now_us(), value);
+    signal(this, value)
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -190,9 +303,68 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
 extern "system" fn creation_flags(this: This) -> u32 {
     fence(this).flags
 }
-/// Where the value lives (GPU addresses are CPU addresses).
+/// Where the value lives (GPU addresses are CPU addresses). The title's fence wait asks for it each time it starts
+/// (`GetGpuAddress`, then it reads the value there with `monitorx`/`mwaitx` and `Sleep(0)`): that is where a wait
+/// begins as far as this side can tell ([`crate::syncshim`] notes it for the `Sleep(0)` that follows).
 extern "system" fn gpu_address(this: This) -> u64 {
-    (&raw const fence(this).value) as u64
+    let cell = fence(this).cell;
+    #[cfg(windows)]
+    crate::syncshim::fence_wait_begins(cell);
+    (&raw const cell.value) as u64
+}
+
+/// Microseconds on the clock the shim's waits use (0 where there is none).
+fn now_us() -> u64 {
+    #[cfg(windows)]
+    {
+        crate::syncshim::micros().max(1)
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// The type of the queue that signals `fence` (a list's own type: 0 direct, 2 compute, 3 copy), for the waits' census.
+pub(crate) fn note_signaller(fence: This, queue_type: u32, value: u64) {
+    if !fence.is_null() {
+        let cell = self::fence(fence).cell;
+        cell.signaller
+            .store(queue_type.saturating_add(1), Ordering::Relaxed);
+        // (The queue's `Signal` is a signal handed to us: its set comes when the flights before it have landed.)
+        cell.call(now_us(), value);
+    }
+}
+
+/// When the title handed us the signal of `value` on `fence`, and the type of the queue that signals it (a list's own
+/// type: 0 direct, 2 compute, 3 copy; 4 if none was noted), for the census of the signals that go behind flights.
+pub(crate) fn call_of(fence: This, value: u64) -> (Option<u64>, u32) {
+    if fence.is_null() {
+        return (None, 4);
+    }
+    let cell = self::fence(fence).cell;
+    let kind = cell.signaller.load(Ordering::Relaxed);
+    (
+        cell.call_time_of(value),
+        if kind == 0 { 4 } else { (kind - 1).min(4) },
+    )
+}
+
+/// What the signals that went behind flights cost before our set, by the type of the queue (direct, bundle, compute, copy,
+/// unknown), in microseconds, since the last line: how many, and the sums of the time from the title's call to the line
+/// (our lane), in the line while the thread that lands was busy with earlier flights, in the line while the card had not
+/// run the flights before it, in its own landing, and of flights behind it in the landing it was told in.
+static TOLD: [[AtomicU64; 6]; 5] = [const { [const { AtomicU64::new(0) }; 6] }; 5];
+
+/// A signal that went behind flights was set: its queue's type (`call_of`) and the parts of its latency.
+pub(crate) fn told(kind: u32, lane: u64, busy: u64, card: u64, landing: u64, behind: u64) {
+    let row = &TOLD[(kind as usize).min(4)];
+    for (cell, add) in row.iter().zip([1, lane, busy, card, landing, behind]) {
+        cell.fetch_add(add, Ordering::Relaxed);
+    }
+}
+
+/// [`told`]'s sums since the last call, by the type of queue.
+pub(crate) fn told_take() -> [[u64; 6]; 5] {
+    std::array::from_fn(|t| std::array::from_fn(|i| TOLD[t][i].swap(0, Ordering::Relaxed)))
 }
 
 /// IUnknown 3, object 4, device child 1, fence 3, fence 1 (2, a console
@@ -204,7 +376,7 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = completed_called as *const (); // 0x40
     f[9] = set_event_on_completion as *const (); // 0x48
-    f[10] = signal as *const (); // 0x50
+    f[10] = signal_called as *const (); // 0x50
     f[11] = creation_flags as *const (); // 0x58
     f[12] = gpu_address as *const (); // 0x60
     Table(f)
@@ -246,6 +418,46 @@ mod tests {
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// A set stamps when it was made (the census of the title's fence waits reads it), the queue that signals is noted, and
+    /// the value lives where the title is told (`GetGpuAddress`), on a cache line of its own that is never freed.
+    #[test]
+    fn a_set_is_stamped_and_the_signaller_noted_where_the_title_reads_the_value() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let cell = fence(f).cell;
+        assert_eq!(
+            (
+                cell.first_set_from(0),
+                cell.signaller.load(Ordering::Relaxed)
+            ),
+            (None, 0)
+        );
+        assert_eq!(std::mem::size_of::<Cell>(), 128);
+        note_signaller(f, 2, 9);
+        assert_eq!(cell.signaller.load(Ordering::Relaxed), 3);
+        note_signaller(std::ptr::null(), 2, 9);
+        set(f, 9);
+        assert_eq!(cell.value.load(Ordering::Acquire), 9);
+        #[cfg(windows)]
+        {
+            // The set answers the signal the queue handed us: both times are known, the signal first.
+            let (at, call) = cell.first_set_from(1).expect("a set");
+            assert!(call.is_some_and(|c| c <= at), "{call:?} {at}");
+            assert!(latency_take().0 >= 1);
+            // A set with no signal before it answers none.
+            set(f, 10);
+            assert_eq!(cell.call_of(1), None);
+        }
+        assert_eq!(
+            slot::<extern "system" fn(This) -> u64>(f, 0x60)(f),
+            (&raw const cell.value) as u64
+        );
+        assert_eq!(std::mem::align_of::<Cell>(), 64);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+        // (The cell outlives the fence.)
+        assert!(cell.value.load(Ordering::Acquire) >= 9);
     }
 
     #[test]

@@ -345,7 +345,7 @@ impl Host {
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value, _) => crate::fence::set(fence as crate::object::This, value),
                 }
             }
             if last > 0 {

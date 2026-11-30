@@ -1844,10 +1844,14 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let g = guards_for(first, last, false);
-    let blocks: Vec<usize> = g.held.range(first..last).collect();
+    // (Held or not: one that an asking took for no placeholder's while its address was free ([`guard`]) is asked about
+    // as well, and no probe of the asking is to note it as a hole again against the runtime's word.)
+    let blocks: Vec<usize> = g.absent.range(first..last).collect();
     for block in blocks {
-        g.held.remove(block);
-        unpublish(block);
+        g.allocated.insert(block);
+        if g.held.remove(block) {
+            unpublish(block);
+        }
     }
 }
 
@@ -1871,22 +1875,33 @@ pub(crate) fn look_at_holes() {
         if block >= until {
             until = uncommitted_end(block);
         }
-        if block >= until {
-            // (Or unmapped memory was mapped since the part was taken: told
-            // already, and forgotten.)
-            let g = guards_for(block, block + 1, false);
-            if g.held.remove(block) {
-                unpublish(block);
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| {
-                    tracing::warn!(
-                        address = format_args!("{:#x}", block * BLOCK),
-                        "a placeholder of the title's was filled with nobody telling (VICTORY_KNOWN_HOLES=0 asks every time)"
-                    );
-                });
-            }
+        if block >= until && forget_filled(block) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    address = format_args!("{:#x}", block * BLOCK),
+                    "a placeholder of the title's was filled with nobody telling (VICTORY_KNOWN_HOLES=0 asks every time)"
+                );
+            });
         }
     }
+}
+
+/// [`look_at_holes`] found `block`, a known hole, mapped or committed: forgets it as one, if it still is one under
+/// the lock (it was looked at without it). Whether it did.
+///
+/// The look was made before the lock and the part of the holes was taken before that: the runtime may have mapped the
+/// block, told of it (which forgets it), and unmapped it again, and an asking may have noted the hole anew, all
+/// meanwhile. Forgetting that one would leave the block absent and no longer known as a hole, with nothing to note it
+/// as one again until the runtime maps it next: it would be asked about at every asking, never answered by its bit.
+fn forget_filled(block: usize) -> bool {
+    let g = guards_for(block, block + 1, false);
+    if !g.held.contains(block) || uncommitted_end(block) > block {
+        return false;
+    }
+    g.held.remove(block);
+    unpublish(block);
+    true
 }
 
 /// Whether a block of `[start, end)` is view memory read-only by our hand:
@@ -2042,6 +2057,24 @@ impl Iterator for BitsOf {
 /// faults, and opens it.
 fn open_one_view() -> bool {
     crate::toggled!("VICTORY_OPEN_ONE_VIEW")
+}
+
+/// The frame number the write-fault handler goes by to tell the blocks the title wrote lately ([`lean::hot`]): the title's
+/// frame, and in a test that gave its thread one ([`FRAME_IN_TEST`]), that, so that what other tests do to the frame
+/// counter and to the heat of the blocks (it is for all of memory, and the address of a view a test unmapped is the one
+/// the next test maps) is not seen by it.
+fn frame_now() -> u64 {
+    #[cfg(test)]
+    if let Some(frame) = FRAME_IN_TEST.get() {
+        return frame;
+    }
+    crate::frame::current()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`frame_now`], for what this thread does (none: the title's).
+    static FRAME_IN_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// How long a block the title has just opened by a write is left open by
@@ -2303,6 +2336,10 @@ struct Sets {
     absent: Blocks,
     /// Of those, the ones in placeholders ([`known_holes`]).
     held: Blocks,
+    /// Of the absent blocks, the ones the runtime told as allocated ([`title_memory_allocated`]) while they were holes,
+    /// which are asked about until it tells otherwise: the asking does not note them as holes again, whatever Windows
+    /// shows there. Cleared when a block is noted absent anew.
+    allocated: Blocks,
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: Blocks,
@@ -2318,6 +2355,7 @@ static SETS: Sets = Sets {
     clean: Blocks::new(),
     absent: Blocks::new(),
     held: Blocks::new(),
+    allocated: Blocks::new(),
     foreign: Blocks::new(),
     aliased: Blocks::new(),
 };
@@ -2954,6 +2992,8 @@ pub(crate) fn kernel_reset(at: usize, len: usize) {
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
     let _kind = holds::Tag::new(holds::Kind::Landing);
+    // (`VICTORY_READ_CENSUS`: the pages it watches in this range are written again: that sample ends.)
+    crate::readcensus::before_range(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -3150,19 +3190,32 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
         SETS.absent.range(first..last).filter(|block| !SETS.held.contains(*block)).collect()
     };
-    let mut came: Vec<(usize, bool)> = Vec::new();
+    // (Each: the block, whether it is a view, and whether it is a placeholder's hole to be noted anew.)
+    let mut came: Vec<(usize, bool, bool)> = Vec::new();
     let mut uncommitted_until = first;
+    // Whether the region that the block is in, which is not committed, is a placeholder (asked when a block needs it).
+    let mut placeholders: Option<bool> = None;
     for block in unsure {
         // One question for the blocks of a region.
         if block >= uncommitted_until {
             uncommitted_until = uncommitted_end(block);
+            placeholders = None;
             #[cfg(feature = "diagnostics")]
             tally(9, 1);
         }
         if block >= uncommitted_until {
             // The hole may have been given up, and its address be the
             // title's heap's, or code's, now: not ours to guard.
-            came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+            came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK), false));
+        } else if known_holes() && !SETS.allocated.contains(block) {
+            // Noted absent while Windows showed no placeholder there: the address is free for a moment when a view
+            // is unmapped from a placeholder or mapped into it, and an asking that meets it takes the block for a
+            // hole of the other kind, which is asked about every time and no bit answers. Nothing tells the block
+            // of the runtime again until it is mapped next. Noted anew if it is a placeholder, unless the runtime
+            // told the block as allocated: its word wins, and the block stays asked about until it tells otherwise.
+            if *placeholders.get_or_insert_with(|| placeholder(block) && placeholder(uncommitted_until - 1)) {
+                came.push((block, true, true));
+            }
         }
     }
     let rest = rest();
@@ -3190,8 +3243,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         let mut g = guards_around(at, upto, true);
         #[cfg(feature = "diagnostics")]
         tally(4, 1);
-        for &(block, view) in &came[next_came..next_came + came_here] {
-            if g.absent.remove(block) && !view {
+        for &(block, view, again) in &came[next_came..next_came + came_here] {
+            if again {
+                // (Looked at again under the lock: the runtime may have told of the block since, as allocated, or of
+                // a mapping, which forgets it; nothing is noted anew against its word.)
+                if g.absent.contains(block) && !g.held.contains(block) && !g.allocated.contains(block) {
+                    g.absent.remove(block);
+                }
+            } else if g.absent.remove(block) && !view {
                 g.foreign.insert(block);
             }
         }
@@ -3562,6 +3621,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         }
         if block < uncommitted_until {
             g.absent.insert(block);
+            g.allocated.remove(block);
             if known_holes() && placeholder(block) {
                 g.held.insert(block);
             }
@@ -3698,9 +3758,23 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 pub fn writing(at: usize, len: usize) {
     let _kind = holds::Tag::new(holds::Kind::Kernel);
     // (The kernel's write into a page owed would fail.)
-    crate::land::owed::land_range(at, len);
+    crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::KernelWrite);
     quiet_touched(at, len);
     open_for_writing(at, len);
+}
+
+/// Before the kernel reads title memory `[at, at + len)` for the title (a file or socket write the runtime passes on,
+/// a save the title asks for, a DirectStorage memory source): what shaders wrote there and a lazy landing owes is
+/// landed first, and the traps `VICTORY_GPUPAGES=shadow` set over it come off. The kernel does not fault into our
+/// handler on such a page: its read fails (`ERROR_NOACCESS`), which the title takes for a failed write. The mirror of
+/// [`writing`] (`kernel_will_write`); call it before the call takes any lock of its own.
+pub fn will_read(at: usize, len: usize) {
+    // (Nothing owed and nothing trapped: the usual case, a few loads.)
+    if !crate::pagetrap::armed() && !crate::land::owed::active() {
+        return;
+    }
+    let _kind = holds::Tag::new(holds::Kind::Kernel);
+    crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::KernelRead);
 }
 
 /// [`writing`] without telling the copies that skip refreshes: the landing
@@ -3734,7 +3808,7 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let _kind = holds::Tag::new(holds::Kind::Kernel);
-    crate::land::owed::land_range(at, len);
+    crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::KernelWrite);
     quiet_touched(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
@@ -4486,7 +4560,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let _told = told::begin(told::Kind::Remapped);
     // (Told of what was unmapped before, as well: nothing owed is left to
     // land over the new memory.)
-    crate::land::owed::land_range(at, len);
+    crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::Remap);
     told::mark(told::Step::Tickets);
     crate::texback::remapped(at, len);
     let mut changed = title_memory_changed(at, len);
@@ -4502,7 +4576,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     let _told = told::begin(told::Kind::Unmapping);
     // What shaders wrote there and is owed lands while it is the same memory.
-    crate::land::owed::land_range(at, len);
+    crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::Remap);
     told::mark(told::Step::Tickets);
     crate::texback::remapped(at, len);
     let g = title_memory_changed(at, len);
@@ -4541,9 +4615,9 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     // What shaders wrote there and is owed lands now, while it is the title's
     // memory: after the free it may be another allocation's.
-    if crate::land::owed::active() {
+    if crate::land::owed::active() || crate::pagetrap::on() {
         let len = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
-        crate::land::owed::land_range(at, len);
+        crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::Remap);
     }
     let first = at / BLOCK;
     let noted = [SETS.protected.range(first..).next(), SETS.absent.range(first..).next(), SETS.foreign.range(first..).next()];
@@ -4665,6 +4739,21 @@ pub(crate) fn install() {
         let _in_handler = lean::Faulting::enter();
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
+        // A page the shadow of the lazy landing trapped hard (`crate::pagetrap`, PAGE_NOACCESS): the first access of
+        // any thread lands here, before anything else (the failing exit of our own copies would turn the page into
+        // zeros). The handler makes it readable and the access goes on; a page that is not ours is passed on.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && r.ExceptionInformation[0] != 8
+            && crate::pagetrap::fault(
+                r.ExceptionInformation[1],
+                r.ExceptionAddress as usize,
+                r.ExceptionInformation[0] == 1,
+            )
+        {
+            probe.is(Kind::Owed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // The first touch of a page the read probe armed (`crate::readprobe`):
         // noted, and the access goes on. Another guard page is not ours.
         if r.ExceptionCode == 0x8000_0001u32 as NTSTATUS && r.NumberParameters >= 2 {
@@ -4672,6 +4761,8 @@ pub(crate) fn install() {
             // (Last: a page of a unit that landed since the touch.)
             let ours = crate::land::owed::fault(r.ExceptionInformation[1])
                 || crate::readprobe::fault(r.ExceptionInformation[1], r.ExceptionAddress as usize, write)
+                || crate::readcensus::fault(r.ExceptionInformation[1], r.ExceptionAddress as usize, write)
+                || crate::pagetrap::fault_guard(r.ExceptionInformation[1], r.ExceptionAddress as usize, write)
                 || crate::land::owed::finished_lately(r.ExceptionInformation[1]);
             probe.is(if ours { Kind::Owed } else { Kind::Passed });
             probe.code(r.ExceptionCode as u32);
@@ -4732,7 +4823,7 @@ pub(crate) fn install() {
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
         // other reason).
-        let frame = crate::frame::current();
+        let frame = frame_now();
         // (`VICTORY_GUARD_PARK`: in the handler for this block, for the threads that come in behind this one; None: off.)
         let mut opening: Option<park::Opening> = None;
         for _ in 0..3 {
@@ -5855,6 +5946,26 @@ mod tests {
         }
     }
 
+    /// The frame the faults of this thread go by is `frame` until this is dropped ([`frame_now`]). A test of what a fault
+    /// opens by the heat of the blocks takes a frame of its own, far from the frames the other tests run in (the
+    /// counter is the whole process's, and three tests advance it; the heat of a block is kept for all of memory and
+    /// the address of a view that was unmapped is the one the next map takes): the heat that others left in the
+    /// blocks it uses is long cold in that frame, and nothing they do to the counter changes its age.
+    struct FrameFor;
+
+    impl FrameFor {
+        fn set(frame: u64) -> FrameFor {
+            FRAME_IN_TEST.set(Some(frame));
+            FrameFor
+        }
+    }
+
+    impl Drop for FrameFor {
+        fn drop(&mut self) {
+            FRAME_IN_TEST.set(None);
+        }
+    }
+
     /// This thread owns the memory of `spans` (address, bytes) until it is dropped: no fault of it opens a block
     /// beside its own in any other ([`lean::OWN_IN_TEST`]).
     pub(super) struct OwnFor;
@@ -5874,6 +5985,11 @@ mod tests {
         }
     }
 
+    /// The frames of the two tests that open hot blocks beside a fault ([`FrameFor`]): far from the frames of the title's
+    /// counter in a test run (a few) and from each other, and in the 24 bits the heat keeps.
+    const FRAME_OF_THE_HOT_TEST: u64 = 0x40_0000;
+    const FRAME_OF_THE_OWN_TEST: u64 = 0x80_0000;
+
     /// The pages, of those written, that a check was not told of.
     fn missed(told: &[usize], wrote: &[usize]) -> Vec<usize> {
         wrote.iter().copied().filter(|page| !told.contains(page)).collect()
@@ -5887,14 +6003,21 @@ mod tests {
         use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
         const BLOCKS: usize = 16;
         let _lean = LeanFor::set(4, 0, false);
+        let _frame = FrameFor::set(FRAME_OF_THE_HOT_TEST);
         let (section, guarded, other) = two_views(BLOCKS * BLOCK);
         let _own = OwnFor::set(&[(guarded, BLOCKS * BLOCK), (other, BLOCKS * BLOCK)]);
         let page = |block: usize| guarded / PAGE + block;
         let end = guarded + BLOCKS * BLOCK;
+        // What an earlier test left in the heat of these addresses (it unmapped a view the system gave this one again,
+        // and wrote the blocks beside the ones this test makes hot, in a frame the counter was in then): not hot in
+        // this test's frame, so that a fault does not open it.
+        for block in [2, 3, 8, 10, 11] {
+            lean::faulted(guarded / BLOCK + block, crate::frame::current());
+        }
         assert_eq!(guard(guarded, end), Some((0..BLOCKS).map(page).collect()));
         assert_eq!(guard(guarded, end), Some(Vec::new()), "nothing written yet");
         // Blocks 4 to 7 and 9 were opened by faults in the last frame.
-        let frame = crate::frame::current();
+        let frame = frame_now();
         for block in [4, 5, 6, 7, 9] {
             lean::faulted(guarded / BLOCK + block, frame);
         }
@@ -5940,12 +6063,13 @@ mod tests {
     fn a_fault_opens_no_hot_block_past_the_memory_its_thread_owns() {
         const BLOCKS: usize = 8;
         let _lean = LeanFor::set(8, 0, false);
+        let _frame = FrameFor::set(FRAME_OF_THE_OWN_TEST);
         let (section, guarded, other) = two_views(BLOCKS * BLOCK);
         let end = guarded + BLOCKS * BLOCK;
         // Blocks 0 to 3 are this test's; 4 to 7 are "another test's", lying next to them.
         let _own = OwnFor::set(&[(guarded, 4 * BLOCK), (other, BLOCKS * BLOCK)]);
         assert_eq!(guard(guarded, end).map(|pages| pages.len()), Some(BLOCKS));
-        let frame = crate::frame::current();
+        let frame = frame_now();
         for block in 0..BLOCKS {
             lean::faulted(guarded / BLOCK + block, frame);
         }
@@ -7515,6 +7639,164 @@ mod many_askers_tests {
         super::title_memory_unmapping(at, BLOCKS * PAGE);
     }
 
+    /// The frame's look at the holes decides that a hole was filled before it has the lock: when it has it the hole
+    /// may be a hole again (mapped, told, unmapped and asked about anew meanwhile), and is then left as it is, known
+    /// whole. One that is filled is forgotten, as the runtime's telling would.
+    #[test]
+    fn a_hole_taken_for_filled_is_looked_at_again_under_the_lock() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const BLOCKS: usize = 4;
+        // SAFETY (all): a placeholder and a section of our own, which stay.
+        let (at, section) = unsafe {
+            let _map = super::title_memory_remapping();
+            let at = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
+            (at, section)
+        };
+        let end = at + BLOCKS * PAGE;
+        let block = at / PAGE + 1;
+        writes(at, end, true).expect("a view");
+        assert!(super::published(at, end), "the holes are known whole");
+        // Taken for filled by a look that was made before the lock: it is a hole.
+        assert!(!super::forget_filled(block));
+        assert!(!super::forget_filled(block + 1), "no matter which of them");
+        assert!(super::published(at, end), "as it was");
+        assert!(super::guards_for(block, block + 1, false).held.contains(block));
+        // Mapped, and nobody told yet: the look that finds it so forgets it as a hole.
+        // SAFETY: the placeholder's block, split off and given a view of the section.
+        unsafe {
+            let to = at + PAGE;
+            VirtualFree(to as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            let view = MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                to as *const _,
+                PAGE as u64,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(view.Value as usize, to);
+        }
+        // (Another test's look at the holes may have been first.)
+        super::forget_filled(block);
+        assert!(!super::guards_for(block, block + 1, false).held.contains(block));
+        assert!(!super::published(at, end), "asked about again");
+        super::title_memory_remapped(at + PAGE, PAGE);
+        assert!(!super::guards_for(block, block + 1, false).absent.contains(block), "told");
+        super::title_memory_unmapping(at, BLOCKS * PAGE);
+    }
+
+    /// A block of a placeholder that was noted absent while Windows showed it as free (the address is, for a moment,
+    /// when a view is unmapped from the placeholder or mapped into it) is noted as a hole of a placeholder at the next
+    /// asking, and known by its bit.
+    #[test]
+    fn a_placeholder_noted_absent_but_not_held_is_known_whole_at_the_next_asking() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const BLOCKS: usize = 4;
+        // SAFETY: a placeholder of our own, which stays.
+        let at = unsafe {
+            let _map = super::title_memory_remapping();
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize
+        };
+        let end = at + BLOCKS * PAGE;
+        let block = at / PAGE + 2;
+        writes(at, end, true).expect("a view");
+        assert!(super::published(at, end));
+        {
+            // As an asking leaves a block that it met when its address was free: absent, not held, not known.
+            let g = super::guards_for(block, block + 1, false);
+            assert!(g.held.remove(block) && g.absent.contains(block));
+            super::unpublish(block);
+        }
+        assert!(!super::published(at, end));
+        writes(at, end, true).expect("a view");
+        assert!(super::published(at, end), "known whole again");
+        assert!(super::guards_for(block, block + 1, false).held.contains(block));
+        super::title_memory_unmapping(at, BLOCKS * PAGE);
+    }
+
+    /// The runtime's word wins over the asking's second look at a hole: a block it told as allocated is asked about,
+    /// though it still is a placeholder, until it tells otherwise, and is not noted a hole again by the asking that
+    /// puts right a block noted absent while its address was free. That one is put right, by the same asking, unless
+    /// the runtime told of it too.
+    #[test]
+    fn a_block_told_as_allocated_stays_asked_about_while_one_noted_while_free_is_put_right() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const BLOCKS: usize = 4;
+        // SAFETY: a placeholder of our own, which stays.
+        let at = unsafe {
+            let _map = super::title_memory_remapping();
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize
+        };
+        let end = at + BLOCKS * PAGE;
+        let first = at / PAGE;
+        // (The block, as an asking that met its address free leaves it.)
+        let left_free = |block: usize| {
+            let g = super::guards_for(block, block + 1, false);
+            assert!(g.held.remove(block) && g.absent.contains(block));
+            super::unpublish(block);
+        };
+        let held = |block: usize| super::guards_for(block, block + 1, false).held.contains(block);
+        writes(at, end, true).expect("a view");
+        assert!(super::published(at, end));
+        // Block 1: told as allocated, there is none. Block 2: left by an asking that met it free. Block 3: both.
+        super::title_memory_allocated(at + PAGE, PAGE);
+        left_free(first + 2);
+        left_free(first + 3);
+        super::title_memory_allocated(at + 3 * PAGE, PAGE);
+        for _ in 0..3 {
+            writes(at, end, true).expect("a view");
+            assert!(held(first), "untouched");
+            assert!(!held(first + 1), "told: asked about");
+            assert!(held(first + 2), "put right");
+            assert!(!held(first + 3), "told after it was left: asked about");
+            assert!(super::published(at, at + PAGE) && !super::published(at + PAGE, at + 2 * PAGE));
+            assert!(super::published(at + 2 * PAGE, at + 3 * PAGE) && !super::published(at + 3 * PAGE, end));
+            // (The look at the holes keeps their word as well.)
+            super::look_at_holes();
+            assert!(!super::published(at + PAGE, at + 2 * PAGE) && !super::published(at + 3 * PAGE, end));
+        }
+        // Told of a mapping and an unmapping there: forgotten, and noted anew at the next asking, which is put right
+        // again if it meets the address free.
+        super::title_memory_remapped(at + PAGE, PAGE);
+        super::title_memory_remapped(at + 3 * PAGE, PAGE);
+        writes(at, end, true).expect("a view");
+        assert!(super::published(at, end), "known whole again");
+        left_free(first + 1);
+        writes(at, end, true).expect("a view");
+        assert!(held(first + 1) && held(first + 3));
+        assert!(super::published(at, end));
+        super::title_memory_unmapping(at, BLOCKS * PAGE);
+    }
+
     /// Pages mapped into a placeholder, written and unmapped again, each by a
     /// thread of its own as the runtime does it, while others ask about all
     /// of it: what was written, and that a page came or went, is told to
@@ -7598,6 +7880,14 @@ mod many_askers_tests {
                     }
                 });
             }
+            // (The frame looks at a part of the known holes each time, whoever maps and asks: `look_at_holes`.)
+            let looking = &stop;
+            s.spawn(move || {
+                while !looking.load(Ordering::Relaxed) {
+                    super::look_at_holes();
+                    std::thread::yield_now();
+                }
+            });
             let failed = mappers.into_iter().map(|m| m.join()).filter(Result::is_err).count();
             stop.store(true, Ordering::Relaxed);
             assert_eq!(failed, 0);

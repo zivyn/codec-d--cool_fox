@@ -543,13 +543,24 @@ pub(crate) fn active() -> bool {
 /// Before our own read or the kernel's write of title memory `[at, at + len)`:
 /// what of it is owed is landed.
 pub(crate) fn land_range(at: usize, len: usize) {
-    land_range_counted(at, len);
+    land_range_for(at, len, crate::pagetrap::Cause::Reader);
+}
+
+/// [`land_range`], for a cause (`VICTORY_GPUPAGES=shadow` counts what ended its samples by it).
+pub(crate) fn land_range_for(at: usize, len: usize, cause: crate::pagetrap::Cause) {
+    land_range_counted_for(at, len, cause);
 }
 
 /// [`land_range`], and what it found: the units over the pages, the number this thread landed, the number it waited
 /// for another thread to land (`super::urgent` and the log of a stall of the title's memory calls name the cause of a
 /// wait by these).
 pub(crate) fn land_range_counted(at: usize, len: usize) -> super::urgent::Found {
+    land_range_counted_for(at, len, crate::pagetrap::Cause::Remap)
+}
+
+fn land_range_counted_for(at: usize, len: usize, cause: crate::pagetrap::Cause) -> super::urgent::Found {
+    // (`VICTORY_GPUPAGES=shadow`: the traps it set over these pages come off, as a lazy landing would land them.)
+    crate::pagetrap::release(at, len, cause);
     let mut found = super::urgent::Found::default();
     if ACTIVE.load(Ordering::SeqCst) == 0 {
         return found;

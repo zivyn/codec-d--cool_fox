@@ -187,12 +187,13 @@ pub(super) fn late_line(frames: f64) {
             c[5],
         );
     }
-    let [calls, waited] = super::present_aside::PRESENT.take_stats();
+    let [calls, waited, lag] = super::present_aside::PRESENT.take_stats();
     if calls > 0 {
         tracing::info!(
-            "the swap chain's Present made by a thread of its own, per frame (VICTORY_PRESENT_ASIDE): {:.2} calls; the lane stood {:.2} ms at the next present waiting for the one before it",
+            "the swap chain's Present made by a thread of its own, per frame (VICTORY_PRESENT_THREAD, VICTORY_PRESENT_ASIDE): {:.2} calls; the lane stood {:.2} ms at the next present waiting for the one before it; the thread began a call {:.3} ms after it was given",
             calls as f64 / frames,
             waited as f64 / 1000.0 / frames,
+            lag as f64 / 1000.0 / calls as f64,
         );
     }
     card_steps::log(frames);

@@ -50,6 +50,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::This;
+use super::clane::{self, Foot, Pending, Reach, Role, Verdict};
 
 /// What stands between an entry and its going ([`Work::gate`]).
 pub(super) enum Gate<A> {
@@ -149,6 +150,20 @@ pub(super) trait Work: Send {
     fn early(&self, _queue: usize, _bits: u64) -> u8 {
         0
     }
+    /// Whether `queue` is the title's compute queue, which a split line gives a lane of its own
+    /// (`VICTORY_COMPUTE_LANE`, [`clane`]).
+    fn compute_queue(_queue: usize) -> bool {
+        false
+    }
+    /// The title memory it writes and reads, for the compute lane's gate: or that that is not known.
+    fn foot(&self) -> Foot {
+        Foot::nothing()
+    }
+    /// Whether it may go before entries that touch `older`: it reads nothing they write, writes nothing they write and
+    /// writes nothing they read. The compute lane's gate lets it go before them if it does.
+    fn apart(&self, _older: &Reach) -> bool {
+        true
+    }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
 }
@@ -164,6 +179,8 @@ struct Entry<W> {
     along: usize,
     /// It took along what it could ahead of its turn and is prepared as it is: nothing more is taken into it.
     prepared: bool,
+    /// What it writes, for the compute lane's gate, once that asked.
+    foot: Foot,
     what: W,
 }
 
@@ -193,6 +210,21 @@ struct State<W> {
     /// An entry named past an older one that is held, until the lane does it: no other submission or present is done
     /// before it (`step`), whatever the older one is freed by meanwhile. Its stage A has its number already.
     pinned: Option<u64>,
+    /// With the compute lane ([`clane`]): the queue and the number of the entry that thread is doing, and, for the thread
+    /// of the other queues, what the entry it is doing writes (`Unknown` from the moment it is taken until its group is
+    /// known): the compute lane's gate reads it.
+    running_c: Option<(usize, u64)>,
+    running_foot: Option<(u64, Foot)>,
+    /// The first present the graphics lane stands at with nothing else free while the compute queue has older entries: the
+    /// compute lane forces what it stands at, as one lane would at a present.
+    force_c: Option<u64>,
+    /// [`State::asked`] and [`State::served`] of the compute lane.
+    asked_c: u64,
+    served_c: u64,
+    /// Entries the graphics lane has done (or put back): what the compute lane's gate was last refused at, as the number of
+    /// the submission and this count, so that a look that finds the same is not made again.
+    epoch: u64,
+    refused: Option<(u64, u64)>,
 }
 
 thread_local! {
@@ -242,7 +274,8 @@ pub(super) fn pipeline_prepare() -> bool {
     // (May change while the title runs, `VICTORY_AB`: what it asks of the item at hand is read once, and the refreshes
     // begun stay joined, `crate::host::prefetch::join`.) Stage A is the same thread, begun earlier.
     let asked = crate::ab::live_flag!("VICTORY_PIPELINE_PREPARE");
-    asked || stage_a()
+    // (Not with the compute lane: its entries are not in the first-of-the-line's reach of stage A.)
+    (asked || stage_a()) && !clane::on()
 }
 
 /// Whether the next submission's refreshes are offered before the steps of the one being prepared, for the copies it
@@ -254,13 +287,13 @@ pub(super) fn stage_a() -> bool {
         return true;
     }
     // (May change while the title runs, `VICTORY_AB`: read once for an item at hand, and what was offered stays joined.)
-    crate::ab::live_flag!("VICTORY_STAGE_A")
+    crate::ab::live_flag!("VICTORY_STAGE_A") && !clane::on()
 }
 
 /// Whether the next submission's whole preparing before its lists go to the card is done by a thread of ours while the
 /// one before is sent (`VICTORY_STAGE_A_STEPS=1`, with [`stage_a`]; off by default): see `crate::host::front`.
 pub(super) fn stage_front() -> bool {
-    crate::ab::live_flag!("VICTORY_STAGE_A_STEPS")
+    crate::ab::live_flag!("VICTORY_STAGE_A_STEPS") && !clane::on()
 }
 
 /// While our thread does an entry: the first of the line, if it is a submission of the same queue, takes along what
@@ -414,8 +447,15 @@ pub(super) struct Lane<W: Work> {
     state: Mutex<State<W>>,
     /// Something to look at.
     work: Condvar,
+    /// Something for the compute lane to look at.
+    work_c: Condvar,
     /// Something was done, or a look at the line ended.
     moved: Condvar,
+    /// The line is split between two lanes ([`clane`]): the compute queue's entries are done by the thread of
+    /// [`Role::Compute`], the others by [`Role::Main`].
+    split: std::sync::atomic::AtomicBool,
+    /// The compute lane's submissions are held behind older entries of the graphics lane they conflict with.
+    gate: std::sync::atomic::AtomicBool,
 }
 
 impl<W: Work> Lane<W> {
@@ -433,10 +473,32 @@ impl<W: Work> Lane<W> {
                 named: None,
                 named_past: false,
                 pinned: None,
+                running_c: None,
+                running_foot: None,
+                force_c: None,
+                asked_c: 0,
+                served_c: 0,
+                epoch: 0,
+                refused: None,
             }),
             work: Condvar::new(),
+            work_c: Condvar::new(),
             moved: Condvar::new(),
+            split: std::sync::atomic::AtomicBool::new(false),
+            gate: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Splits the line between the lanes (before any entry is put in it); `gate`: the compute lane's submissions are
+    /// held behind older entries of the graphics lane they conflict with.
+    pub(super) fn split(&self, on: bool, gate: bool) {
+        self.split.store(on, Relaxed);
+        self.gate.store(on && gate, Relaxed);
+    }
+
+    /// Whether `queue`'s entries are the compute lane's.
+    fn is_compute(&self, queue: usize) -> bool {
+        self.split.load(Relaxed) && W::compute_queue(queue)
     }
 
     fn lock(&self) -> MutexGuard<'_, State<W>> {
@@ -463,7 +525,7 @@ impl<W: Work> Lane<W> {
         } else {
             0
         };
-        state.items.push_back(Entry { number, queue, round, stamp, along: 0, prepared: false, what });
+        state.items.push_back(Entry { number, queue, round, stamp, along: 0, prepared: false, foot: Foot::Unset, what });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -472,9 +534,18 @@ impl<W: Work> Lane<W> {
         for what in what {
             Self::put(&mut state, queue, what);
         }
-        state.asked += 1;
+        let compute = self.is_compute(queue);
+        if compute {
+            state.asked_c += 1;
+        } else {
+            state.asked += 1;
+        }
         drop(state);
-        self.work.notify_one();
+        if compute {
+            self.work_c.notify_one();
+        } else {
+            self.work.notify_one();
+        }
     }
 
     /// Adds `what` if `queue` has anything in the line or being done (or
@@ -482,14 +553,27 @@ impl<W: Work> Lane<W> {
     /// in between.
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
         let mut state = self.lock();
-        if always || state.running == Some(queue) || state.held == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
+        let busy = state.running == Some(queue)
+            || state.held == Some(queue)
+            || state.running_c.is_some_and(|(q, _)| q == queue)
+            || state.items.iter().any(|e| e.queue == queue);
+        if always || busy {
             Self::put(&mut state, queue, what);
         } else {
             now();
         }
-        state.asked += 1;
+        let compute = self.is_compute(queue);
+        if compute {
+            state.asked_c += 1;
+        } else {
+            state.asked += 1;
+        }
         drop(state);
-        self.work.notify_one();
+        if compute {
+            self.work_c.notify_one();
+        } else {
+            self.work.notify_one();
+        }
     }
 
     /// Has the line looked at: something an entry stands at may have moved.
@@ -499,8 +583,15 @@ impl<W: Work> Lane<W> {
             return;
         }
         state.asked += 1;
+        let split = self.split.load(Relaxed);
+        if split {
+            state.asked_c += 1;
+        }
         drop(state);
         self.work.notify_one();
+        if split {
+            self.work_c.notify_one();
+        }
     }
 
     /// Waits until everything in the line that is free to run has been done
@@ -515,15 +606,25 @@ impl<W: Work> Lane<W> {
             self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
         folded.iter().for_each(W::settle);
         let mut state = self.lock();
-        if state.items.is_empty() && state.running.is_none() && state.held.is_none() {
+        if state.items.is_empty() && state.running.is_none() && state.held.is_none() && state.running_c.is_none() {
             return false;
         }
         state.asked += 1;
         let ticket = state.asked;
+        let split = self.split.load(Relaxed);
+        let ticket_c = if split {
+            state.asked_c += 1;
+            state.asked_c
+        } else {
+            0
+        };
         self.work.notify_one();
+        if split {
+            self.work_c.notify_one();
+        }
         // Bounded (`crate::degrade`): a lane that is stuck inside a call of the card's or the system's would hold the
         // title's thread here for as long as it stands, and the title ends itself after 30 s without a frame.
-        crate::degrade::wait_while_with(begin, &self.moved, state, |s| s.served < ticket).1
+        crate::degrade::wait_while_with(begin, &self.moved, state, |s| s.served < ticket || (split && s.served_c < ticket_c)).1
     }
 
     /// Waits until at most `most` presents are in the line, as long as the bound allows (`crate::degrade`): a lane
@@ -552,49 +653,85 @@ impl<W: Work> Lane<W> {
     /// (`crate::degrade`).
     pub(super) fn wait_runs(&self, most: usize) {
         let state = self.lock();
-        let _ = crate::degrade::wait_while(crate::degrade::Site::RunsLine, &self.moved, state, |s| s.runs > most && s.served < s.asked);
+        let split = self.split.load(Relaxed);
+        let _ = crate::degrade::wait_while(crate::degrade::Site::RunsLine, &self.moved, state, |s| {
+            s.runs > most && (s.served < s.asked || (split && s.served_c < s.asked_c))
+        });
     }
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        self.serve_as(Role::All)
+    }
+
+    /// Whether everything asked of the lane has been looked at.
+    fn looked_at(state: &State<W>, compute: bool) -> bool {
+        if compute { state.asked_c == state.served_c } else { state.asked == state.served }
+    }
+
+    /// [`Lane::serve`] for one lane of a split line.
+    fn serve_as(&self, role: Role) -> ! {
+        let compute = role == Role::Compute;
+        let split = self.split.load(Relaxed);
+        let cv = if compute { &self.work_c } else { &self.work };
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
-                while state.asked == state.served {
-                    if state.items.is_empty() {
+                while Self::looked_at(&state, compute) {
+                    // (What is this lane's: with one lane, all of it.)
+                    let ours = |e: &Entry<W>| !split || W::compute_queue(e.queue) == compute;
+                    if !state.items.iter().any(ours) {
                         let began = Instant::now();
-                        state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
-                        let idle_ns = began.elapsed().as_nanos() as u64;
-                        crate::host::waits::idle(crate::host::waits::Wait::IdleTitle, idle_ns);
-                        super::ahead::idle(idle_ns);
+                        // (Waiting for a job is not spun at: `VICTORY_PARK_SPIN_US`.)
+                        #[cfg(feature = "diagnostics")]
+                        let _idle = crate::parks::idle();
+                        state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                        if !compute {
+                            let idle_ns = began.elapsed().as_nanos() as u64;
+                            crate::host::waits::idle(crate::host::waits::Wait::IdleTitle, idle_ns);
+                            super::ahead::idle(idle_ns);
+                        }
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours (what it stands at is counted: the lists not translated, a fence, a value).
-                        let stands = state.items.front().map_or(crate::host::waits::Wait::IdleGate, |e| e.what.idle_wait());
-                        if stands == crate::host::waits::Wait::IdleTranslate && urgent() {
-                            if let Some(first) = state.items.front() {
+                        let first = state.items.iter().find(|e| ours(e));
+                        let stands = first.map_or(crate::host::waits::Wait::IdleGate, |e| e.what.idle_wait());
+                        if !compute && stands == crate::host::waits::Wait::IdleTranslate && urgent() {
+                            if let Some(first) = first {
                                 first.what.hurry();
                             }
                         }
                         let began = Instant::now();
+                        #[cfg(feature = "diagnostics")]
+                        let _idle = crate::parks::idle();
                         let (back, out) =
-                            self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                            cv.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
-                        let idle_ns = began.elapsed().as_nanos() as u64;
-                        crate::host::waits::idle(stands, idle_ns);
-                        super::ahead::idle(idle_ns);
+                        if !compute {
+                            let idle_ns = began.elapsed().as_nanos() as u64;
+                            crate::host::waits::idle(stands, idle_ns);
+                            super::ahead::idle(idle_ns);
+                        }
                         if out.timed_out() {
                             break;
                         }
                     }
                 }
-                (state.asked, state.next)
+                (if compute { state.asked_c } else { state.asked }, state.next)
             };
-            crate::sched::lane_sync();
-            crate::lane7::lane_sync();
-            self.look(limit);
+            if !compute {
+                crate::sched::lane_sync();
+                crate::lane7::lane_sync();
+                #[cfg(feature = "diagnostics")]
+                crate::parks::lane_sync();
+            }
+            self.look_role(limit, role);
             let mut state = self.lock();
-            state.served = state.served.max(asked);
+            if compute {
+                state.served_c = state.served_c.max(asked);
+            } else {
+                state.served = state.served.max(asked);
+            }
             drop(state);
             self.moved.notify_all();
         }
@@ -605,6 +742,11 @@ impl<W: Work> Lane<W> {
         while self.step(limit) {}
     }
 
+    /// [`Lane::look`] for one lane of a split line.
+    fn look_role(&self, limit: u64, role: Role) {
+        while self.step_role(limit, fast(), role) {}
+    }
+
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
         let (number, queue, round, stamp, runs) = (entry.number, entry.queue, entry.round, entry.stamp, usize::from(entry.what.runs()));
@@ -612,14 +754,17 @@ impl<W: Work> Lane<W> {
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, round, stamp, along: 0, prepared: false, what });
+            state.items.insert(at + i, Entry { number, queue, round, stamp, along: 0, prepared: false, foot: Foot::Unset, what });
         }
     }
 
     /// What follows `entry` in its queue, if that can go with it: taken along, as
     /// [`Work::take_along`] says. How many submissions that was.
     /// Looking from place `from` of the line on (the entry is out of it: what stands there is what stood behind it).
-    fn gather(&self, entry: &mut Entry<W>, from: usize, limit: u64) -> usize {
+    ///
+    /// `check` (the compute lane's gate): whether the entry with that number may be taken along; one that may not stays
+    /// where it is, and nothing more is taken.
+    fn gather(&self, entry: &mut Entry<W>, from: usize, limit: u64, check: Option<&dyn Fn(u64, &W) -> bool>) -> usize {
         let mut added = 0;
         while entry.what.runs() {
             let next = {
@@ -648,8 +793,12 @@ impl<W: Work> Lane<W> {
                 self.lock().items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, round, stamp, along, prepared, what } = next;
+            let Entry { number, queue, round, stamp, along, prepared, foot, what } = next;
             let submission = what.runs();
+            if submission && check.is_some_and(|ok| !ok(number, &what)) {
+                self.lock().items.insert(at, Entry { number, queue, round, stamp, along, prepared, foot, what });
+                break;
+            }
             match entry.what.take_along(what) {
                 Ok(run) => {
                     added += usize::from(run);
@@ -659,7 +808,7 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, round, stamp, along, prepared, what });
+                    self.lock().items.insert(at, Entry { number, queue, round, stamp, along, prepared, foot, what });
                     break;
                 }
             }
@@ -749,7 +898,7 @@ impl<W: Work> Lane<W> {
         // (The queue stays `running`, or `held`: a thread that gives it something meanwhile puts it in the line.)
         if !entry.prepared {
             // (What stands before it on its queue stays where it is, and goes first: it is not taken along.)
-            entry.along += self.gather(&mut entry, at, limit);
+            entry.along += self.gather(&mut entry, at, limit, None);
             entry.prepared = true;
         }
         let found = entry.what.peek().map(|lists| (entry.number, lists, entry.what.parts()));
@@ -865,7 +1014,7 @@ impl<W: Work> Lane<W> {
             break (entry, at, state.next);
         };
         if !entry.prepared {
-            entry.along += self.gather(&mut entry, at, limit);
+            entry.along += self.gather(&mut entry, at, limit, None);
             entry.prepared = true;
         }
         let found = entry.what.peek().map(|lists| (entry.number, lists, entry.what.parts()));
@@ -1022,12 +1171,42 @@ impl<W: Work> Lane<W> {
     }
 
     /// Does one entry: the oldest that is the first of its queue and free to
-    /// run. Whether there was one. Only one thread calls this.
+    /// run. Whether there was one. Only one thread calls this (two with the compute lane: one for each [`Role`]).
     fn step(&self, limit: u64) -> bool {
         self.step_with(limit, fast())
     }
 
     fn step_with(&self, limit: u64, bits: u64) -> bool {
+        self.step_role(limit, bits, Role::All)
+    }
+
+    /// What the graphics lane has pending before `limit`, for the compute lane's gate: the entry it is doing and the
+    /// entries in the line (not the compute queue's), with what each writes (asked once for each entry).
+    fn pending(&self, limit: u64) -> Pending {
+        let mut state = self.lock();
+        let State { items, running_foot, .. } = &mut *state;
+        let mut entries = Vec::new();
+        if let Some((number, foot)) = running_foot.as_ref() {
+            entries.push((*number, foot.arc()));
+        }
+        for e in items.iter_mut().take_while(|e| e.number < limit) {
+            if W::compute_queue(e.queue) {
+                continue;
+            }
+            if matches!(e.foot, Foot::Unset) {
+                let made = Instant::now();
+                e.foot = if e.what.folded() { Foot::Unknown } else { e.what.foot() };
+                clane::foot_made(made.elapsed().as_micros() as u64);
+            }
+            entries.push((e.number, e.foot.arc()));
+        }
+        Pending { entries }
+    }
+
+    /// The lane `role` is does its next entry. `Role::All`: the one lane of a line that is not split.
+    fn step_role(&self, limit: u64, bits: u64, role: Role) -> bool {
+        let split = self.split.load(Relaxed);
+        let role = if split { role } else { Role::All };
         let mut phase = crate::crit::phase(crate::crit::p::STEP);
         // Each queue's first entry, oldest first, and whether the pin holds it back.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool, bool, u8)> = Vec::new();
@@ -1036,6 +1215,10 @@ impl<W: Work> Lane<W> {
         let mut folded = false;
         // Whether an entry is pinned (named past an older one that is held) and waits for its turn.
         let mut pinned = false;
+        // (Split line: the oldest entry of the compute queue and the one its lane is doing, which a present of the other
+        // lane comes behind.)
+        let mut first_c: Option<u64> = None;
+        let doing_c: Option<u64>;
         {
             let mut state = self.lock();
             if let Some(number) = state.pinned {
@@ -1047,8 +1230,18 @@ impl<W: Work> Lane<W> {
                 }
             }
             let only = state.pinned;
+            doing_c = state.running_c.map(|(_, number)| number);
             for e in state.items.iter().take_while(|e| e.number < limit) {
-                if !heads.iter().any(|h| h.1 == e.queue) {
+                let of_compute = split && W::compute_queue(e.queue);
+                if of_compute && first_c.is_none() {
+                    first_c = Some(e.number);
+                }
+                let mine = match role {
+                    Role::All => true,
+                    Role::Main => !of_compute,
+                    Role::Compute => of_compute,
+                };
+                if mine && !heads.iter().any(|h| h.1 == e.queue) {
                     // What calls the host (a submission, a present) other than the pinned one waits for it.
                     let held = only.is_some_and(|n| e.number != n && ((e.what.runs() && !e.what.folded()) || e.what.shows()));
                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows(), held, e.what.early(e.queue, bits)));
@@ -1059,17 +1252,30 @@ impl<W: Work> Lane<W> {
         let Some(&(first, ..)) = heads.first() else {
             return false;
         };
-        let free = |(number, _, ask, shows, held, _): &(u64, usize, Option<W::Ask>, bool, bool, u8)| {
+        // (A present of the graphics lane comes behind what the compute queue was given before it too.)
+        let first_all =
+            if role == Role::Main { [Some(first), first_c, doing_c].into_iter().flatten().min().unwrap_or(first) } else { first };
+        // (The compute lane asks for a value without waiting for the card: a wait for it is met when it is known.)
+        let met = |ask: &W::Ask| if role == Role::Compute { W::met_now(ask) } else { W::met(ask) };
+        // (`now`: without a wait for the card, for the entries that go ahead of older ones.)
+        let free = |(number, _, ask, shows, held, _): &(u64, usize, Option<W::Ask>, bool, bool, u8), now: bool| {
             !held
                 && match ask {
-                    Some(ask) => W::met(ask),
+                    Some(ask) => {
+                        if now {
+                            W::met_now(ask)
+                        } else {
+                            met(ask)
+                        }
+                    }
                     // A present comes behind everything given before it.
-                    None => !shows || *number == first || !super::forces(),
+                    None => !shows || *number == first_all || !super::forces(),
                 }
         };
         // The oldest first of the entries that go ahead of older ones (`VICTORY_FENCE_FAST`), then the oldest.
-        let ahead = if bits != 0 && heads.iter().any(|h| h.5 != 0) { heads.iter().find(|h| h.5 != 0 && free(*h)) } else { None };
-        let ready = ahead.or_else(|| heads.iter().find(|h| free(*h)));
+        let ahead =
+            if bits != 0 && heads.iter().any(|h| h.5 != 0) { heads.iter().find(|h| h.5 != 0 && free(*h, true)) } else { None };
+        let ready = ahead.or_else(|| heads.iter().find(|h| free(*h, false)));
         if let Some(head) = ahead {
             if head.0 != first {
                 FAST[usize::from(head.5)].fetch_add(1, Relaxed);
@@ -1089,22 +1295,65 @@ impl<W: Work> Lane<W> {
                 if pinned {
                     return false;
                 }
-                let state = self.lock();
-                if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
-                    return false;
+                let mut state = self.lock();
+                if role == Role::Compute {
+                    // The graphics lane stands at a present that waits for this queue's older entries, with nothing else of
+                    // its own free: what holds them is not kept across the present.
+                    match state.force_c {
+                        Some(present) if first < present => (first, true),
+                        _ => return false,
+                    }
+                } else {
+                    let present = state.items.iter().filter(|e| e.number < limit && e.what.shows()).map(|e| e.number).min();
+                    let Some(present) = present.filter(|_| super::forces()) else {
+                        return false;
+                    };
+                    if first_all < first {
+                        // The oldest of all is the compute queue's (or is being done): its lane is asked to force it.
+                        state.force_c = Some(present);
+                        state.asked_c += 1;
+                        drop(state);
+                        self.work_c.notify_one();
+                        return false;
+                    }
+                    (first, true)
                 }
-                (first, true)
             }
         };
+        if forced && role == Role::Compute {
+            clane::forced();
+        }
+        let gated = role == Role::Compute && self.gate.load(Relaxed) && !forced;
+        let mut epoch = 0;
         let mut entry = {
             let mut state = self.lock();
             let Some(at) = state.items.iter().position(|e| e.number == number) else {
                 return false;
             };
+            epoch = state.epoch;
+            if gated && state.refused == Some((number, epoch)) {
+                // (The graphics lane has done nothing since the gate refused it: nothing to look at again.)
+                return false;
+            }
             let Some(entry) = state.items.remove(at) else {
                 return false;
             };
-            state.running = Some(entry.queue);
+            if role == Role::Compute {
+                state.running_c = Some((entry.queue, entry.number));
+                if forced {
+                    state.force_c = None;
+                }
+            } else {
+                state.running = Some(entry.queue);
+                if entry.what.shows() {
+                    // (The present goes: what it asked of the compute lane is over.)
+                    state.force_c = None;
+                }
+                if split && self.gate.load(Relaxed) {
+                    // (Not known until what it takes along is.)
+                    state.running_foot = Some((entry.number, Foot::Unknown));
+                }
+            }
             if state.pinned == Some(entry.number) {
                 state.pinned = None;
             }
@@ -1116,19 +1365,71 @@ impl<W: Work> Lane<W> {
             // everything after it (they share its number; the first of them
             // is found first).
             let mut state = self.lock();
-            state.running = None;
+            Self::not_running(&mut state, role);
             let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
             Self::unfold(&mut state, at, entry);
             drop(state);
             self.moved.notify_all();
             return true;
         }
+        // The compute lane's gate: a submission goes before older entries of the graphics lane only if they have nothing it
+        // touches (`VICTORY_COMPUTE_LANE=1`); otherwise it is back where it was, and looked at again when one of them is done.
+        let mut pending: Option<Pending> = None;
+        if gated && entry.what.runs() {
+            let looked = Instant::now();
+            let pend = self.pending(limit);
+            let verdict = pend.verdict(entry.number, |older| entry.what.apart(older));
+            clane::gate_said(verdict, looked.elapsed().as_micros() as u64);
+            match verdict {
+                Verdict::Alone | Verdict::Apart => {
+                    if verdict == Verdict::Apart {
+                        clane::went_ahead();
+                    }
+                    pending = Some(pend);
+                }
+                Verdict::Conflict | Verdict::Unknown => {
+                    let mut state = self.lock();
+                    state.running_c = None;
+                    state.refused = Some((entry.number, epoch));
+                    let at = state.items.iter().position(|e| e.number >= entry.number).unwrap_or(state.items.len());
+                    state.items.insert(at, entry);
+                    return false;
+                }
+            }
+        }
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.) Not for what
         // was taken along ahead of its turn, and is being prepared as it is
         // (`VICTORY_STAGE_A`).
+        let mut added = 0;
         if !forced && !entry.prepared {
-            runs += self.gather(&mut entry, 0, limit);
+            let ok = |n: u64, what: &W| -> bool {
+                pending
+                    .as_ref()
+                    .is_none_or(|pend| matches!(pend.verdict(n, |older| what.apart(older)), Verdict::Alone | Verdict::Apart))
+            };
+            let check: Option<&dyn Fn(u64, &W) -> bool> = if pending.is_some() { Some(&ok) } else { None };
+            added = self.gather(&mut entry, 0, limit, check);
+            runs += added;
+        }
+        if role != Role::Compute
+            && split
+            && self.gate.load(Relaxed)
+            && self.lock().items.iter().any(|e| W::compute_queue(e.queue) && e.what.runs())
+        {
+            // What this group touches, for the compute lane's gate (not asked for when that lane has nothing waiting: it
+            // reads it as not known, and looks again when this entry is done).
+            let foot = match &entry.foot {
+                Foot::Known(_) if added == 0 => entry.foot.clone(),
+                _ if entry.what.runs() => {
+                    let made = Instant::now();
+                    let foot = entry.what.foot();
+                    clane::foot_made(made.elapsed().as_micros() as u64);
+                    foot
+                }
+                _ => Foot::nothing(),
+            };
+            self.lock().running_foot = Some((entry.number, foot));
         }
         ROUND.set(entry.round);
         STAMP.set(entry.stamp);
@@ -1148,7 +1449,8 @@ impl<W: Work> Lane<W> {
         AHEAD.with(|a| *a.borrow_mut() = ahead);
         DOING.set(true);
         entry.what.seen(entry.queue);
-        let stamped = crate::crit::lane_job();
+        // (The critical-path trace's lane is one thread: the compute lane has its own count, `clane::line`.)
+        let stamped = if role == Role::Compute { (0, 0) } else { crate::crit::lane_job() };
         phase.next(crate::crit::p::JOB);
         entry.what.go(forced);
         phase.next(crate::crit::p::STEP);
@@ -1159,12 +1461,37 @@ impl<W: Work> Lane<W> {
         STAMP.set(0);
         {
             let mut state = self.lock();
-            state.running = None;
+            Self::not_running(&mut state, role);
             state.presents -= usize::from(shows);
             state.runs -= runs;
+            if role != Role::Compute {
+                state.epoch += 1;
+            }
+            if split {
+                // The other lane may stand at what this one did: a fence it signalled, a value it wrote, a submission it sent.
+                if role == Role::Compute {
+                    if state.items.iter().any(|e| !W::compute_queue(e.queue)) {
+                        state.asked += 1;
+                        self.work.notify_one();
+                    }
+                } else if state.items.iter().any(|e| W::compute_queue(e.queue)) {
+                    state.asked_c += 1;
+                    self.work_c.notify_one();
+                }
+            }
         }
         self.moved.notify_all();
         true
+    }
+
+    /// The entry `role` was doing is done (or was put back).
+    fn not_running(state: &mut State<W>, role: Role) {
+        if role == Role::Compute {
+            state.running_c = None;
+        } else {
+            state.running = None;
+            state.running_foot = None;
+        }
     }
 }
 
@@ -1356,8 +1683,12 @@ impl Work for Job {
     }
 
     fn early(&self, queue: usize, bits: u64) -> u8 {
-        if bits & FAST_COMPUTE != 0 && !self.shows() && !matches!(self, Job::Value(..)) && is_compute(queue) {
-            return 2;
+        if !self.shows() && is_compute(queue) {
+            // (A wait for a memory value goes ahead only when it is known to be met, `Work::met_now`: with bit 8.)
+            let wanted = if matches!(self, Job::Value(..)) { FAST_VALUE } else { FAST_COMPUTE };
+            if bits & wanted != 0 {
+                return 2;
+            }
         }
         if bits & FAST_CHEAP != 0 && matches!(self, Job::Signal(..) | Job::Wait(..)) {
             return 1;
@@ -1456,8 +1787,48 @@ impl Work for Job {
         Ok(run)
     }
 
+    fn compute_queue(queue: usize) -> bool {
+        is_compute(queue)
+    }
+
+    fn foot(&self) -> Foot {
+        match self {
+            Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => {
+                let hosts: Vec<&crate::host::HostList> = order.iter().map(|&i| lists[i].host()).collect();
+                match (crate::host::clane_written(&hosts), crate::host::clane_read(&hosts)) {
+                    (Some(writes), Some(reads)) => Foot::of(writes, reads),
+                    _ => Foot::Unknown,
+                }
+            }
+            Job::Lists(..) => Foot::Unknown,
+            _ => Foot::nothing(),
+        }
+    }
+
+    fn apart(&self, older: &Reach) -> bool {
+        match self {
+            Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => {
+                let hosts: Vec<&crate::host::HostList> = order.iter().map(|&i| lists[i].host()).collect();
+                match (crate::host::clane_written(&hosts), crate::host::clane_read(&hosts)) {
+                    (Some(writes), Some(reads)) => older.apart_from(&reads, &writes),
+                    _ => false,
+                }
+            }
+            // (What is not a submission touches nothing; one whose lists are not known is not asked.)
+            Job::Lists(..) => false,
+            _ => true,
+        }
+    }
+
     fn go(self, forced: bool) {
         let began = Instant::now();
+        let (kinds_runs, kinds_signals, kinds_waits) = match &self {
+            Job::Run(..) => (1, 0, 0),
+            Job::Joined(_, _, _, parts, signals) => (1 + parts.len() as u64, signals.len() as u64, 0),
+            Job::Signal(..) => (0, 1, 0),
+            Job::Wait(..) | Job::Value(..) => (0, 0, 1),
+            _ => (0, 0, 0),
+        };
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
@@ -1481,6 +1852,8 @@ impl Work for Job {
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 match crate::host::host() {
                     Some(host) => {
+                        // (With the compute lane: one submission at a time from preparing to sending.)
+                        let _turn = clane::turn();
                         let plan = super::timelines::begin(host, queue, &value_writes(&lists, &order));
                         host.execute_late(lists, order);
                         super::timelines::end(host, plan);
@@ -1497,6 +1870,7 @@ impl Work for Job {
                 });
                 match crate::host::host() {
                     Some(host) => {
+                        let _turn = clane::turn();
                         let plan = super::timelines::begin(host, queue, &value_writes(&lists, &order));
                         host.execute_parts(lists, order, &parts);
                         super::timelines::end(host, plan);
@@ -1542,7 +1916,12 @@ impl Work for Job {
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
-        STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let us = began.elapsed().as_micros() as u64;
+        if clane::worked_here() {
+            clane::did(kinds_runs, kinds_signals, kinds_waits, us);
+        } else {
+            STATS[BUSY].fetch_add(us, Relaxed);
+        }
     }
 }
 
@@ -1553,15 +1932,20 @@ static LANE: Lane<Job> = Lane::new();
 /// order, so what the queue is given next runs after the work the signal stands behind: `host::precise::signalled`),
 /// not only when the landing of that work has set the fence; bit 2, a signal or a wait of a queue that is free to go
 /// goes before older entries of other queues (it costs nothing and moves its queue on); bit 4, the first entry of the
-/// compute queue that is free to go goes before older entries of other queues. Each queue keeps its own order, and an
+/// compute queue that is free to go goes before older entries of other queues; bit 8, a wait of the compute queue for a memory
+/// value that is known to be met goes before them too (its submission was held behind the older entries of the graphics
+/// queue by that wait alone: it is not a candidate of bit 4). Each queue keeps its own order, and an
 /// entry whose ask is not met waits as ever.
 const FAST_WAIT: u64 = 1;
 const FAST_CHEAP: u64 = 2;
 const FAST_COMPUTE: u64 = 4;
+/// Bit 8: a wait of the compute queue for a memory value goes ahead of older entries of other queues when it is known to be
+/// met (the graphics submission that writes the value has been sent: `late_met_known`), as the entries of bit 4 do.
+const FAST_VALUE: u64 = 8;
 
 fn fast() -> u64 {
     fn of(text: Option<&str>) -> u64 {
-        text.map(str::trim).and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) & 7
+        text.map(str::trim).and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) & 15
     }
     crate::ab::live_value!("VICTORY_FENCE_FAST", u64, of)
 }
@@ -1760,6 +2144,40 @@ fn started() -> bool {
             tracing::warn!("VICTORY_ASYNC_SUBMIT=1 needs the relay and lists cut at their waits: submissions are prepared by the thread that makes them");
             return false;
         }
+        // The compute queue's own lane (`VICTORY_COMPUTE_LANE`, [`clane`]): its thread is there before anything is in the line.
+        if clane::mode() != 0 {
+            if super::timelines::mode_of(std::env::var("VICTORY_ASYNC_COMPUTE").ok().as_deref()) != 0 {
+                tracing::warn!("VICTORY_COMPUTE_LANE is not used with VICTORY_ASYNC_COMPUTE (the lists of the compute queue are of another type there): one lane");
+            } else {
+                LANE.split(true, clane::mode() == 1);
+                let compute = || {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                    // SAFETY: this thread's own priority.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                    crate::cores::keep_helper_on_fast_cores("victory-clane");
+                    crate::threadcpu::register("clane");
+                    clane::this_is_the_compute_lane();
+                    OURS.set(true);
+                    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve_as(Role::Compute)));
+                    if ended.is_err() {
+                        crate::host::fail(format_args!("the thread that prepares and sends the compute queue's submissions panicked"));
+                    }
+                };
+                match std::thread::Builder::new().name("victory-clane".into()).spawn(compute) {
+                    Ok(_) => {
+                        clane::set_on();
+                        tracing::info!(
+                            mode = clane::mode(),
+                            "the compute queue's submissions are prepared and sent by a thread of their own, one submission at a time with the graphics queue's (VICTORY_COMPUTE_LANE)"
+                        );
+                    }
+                    Err(e) => {
+                        LANE.split(false, false);
+                        tracing::warn!(error = %e, "no thread for the compute queue's lane: one lane");
+                    }
+                }
+            }
+        }
         let worker = || {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
             // SAFETY: this thread's own priority.
@@ -1770,7 +2188,9 @@ fn started() -> bool {
             crate::sched::this_is_the_lane();
             crate::lane7::adopt_this_thread();
             OURS.set(true);
-            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                LANE.serve_as(if clane::on() { Role::Main } else { Role::All })
+            }));
             if ended.is_err() {
                 // Nothing would ever be sent again, and the title's thread
                 // would stand at its next present for good.
@@ -1961,6 +2381,7 @@ fn value_writes(lists: &[crate::list::Detached], order: &[usize]) -> Vec<(usize,
 
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
+    clane::line(frames);
     super::timelines::line(frames);
     crate::host::lanes::line(frames);
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
@@ -2057,6 +2478,9 @@ mod tests {
         Slow(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
         Signal(usize, u64, Log),
         Present(&'static str, Log),
+        /// A present whose call is made by the presenter thread (`VICTORY_PRESENT_THREAD`): the lane logs `lane <name>` and
+        /// hands the call over; the thread logs `call <name>` once the gate (if any) is open.
+        Aside(&'static str, Log, &'static crate::host::present_aside::Aside, Option<Arc<(Mutex<bool>, Condvar)>>),
         /// Takes others of its kind, waits that are met, and signals along.
         Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
         /// A submission that was given a round of the heaps' records as it
@@ -2068,6 +2492,11 @@ mod tests {
         /// A submission that came in with a ticket (kept in the cell) and logs the stamp it is done with; takes others
         /// of its kind and plain ones along.
         Stamped(&'static str, Log, Arc<std::sync::atomic::AtomicU64>),
+        /// A submission that writes and reads title memory (ranges), and checks, when it goes, that the fences it stands
+        /// behind have the values it needs.
+        Writes(&'static str, Log, Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<(usize, u64)>),
+        /// A submission whose lists are not known (the compute lane's gate holds back what it may touch).
+        Unknown(&'static str, Log),
     }
 
     impl Work for T {
@@ -2082,18 +2511,18 @@ mod tests {
             crate::fence::completed(ask.0 as This) >= ask.1
         }
         fn shows(&self) -> bool {
-            matches!(self, T::Present(..))
+            matches!(self, T::Present(..) | T::Aside(..))
         }
         fn gate(&self) -> Gate<(usize, u64)> {
             match self {
                 &T::Wait(fence, value) => Gate::Met((fence, value), "a test wait is not met"),
                 T::Signal(..) => Gate::Go,
-                T::Present(..) => Gate::No("a test present"),
+                T::Present(..) | T::Aside(..) => Gate::No("a test present"),
                 _ => Gate::No("a test submission"),
             }
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Round(..) | T::Peek(..) | T::Stamped(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Round(..) | T::Peek(..) | T::Stamped(..) | T::Writes(..) | T::Unknown(..))
         }
         fn waits(&self) -> bool {
             matches!(self, T::Wait(..))
@@ -2150,10 +2579,36 @@ mod tests {
                 other => Err(other),
             }
         }
-        fn early(&self, queue: usize, bits: u64) -> u8 {
+        fn compute_queue(queue: usize) -> bool {
             // (Queue 9 stands for the compute queue.)
-            if bits & FAST_COMPUTE != 0 && queue == 9 && !self.shows() {
-                return 2;
+            queue == 9
+        }
+        fn foot(&self) -> Foot {
+            match self {
+                T::Writes(_, _, writes, reads, _) => Foot::of(writes.clone(), reads.clone()),
+                T::Unknown(..) => Foot::Unknown,
+                _ => Foot::nothing(),
+            }
+        }
+        fn apart(&self, older: &Reach) -> bool {
+            match self {
+                T::Writes(_, _, writes, reads, _) => {
+                    let (mut writes, mut reads) = (writes.clone(), reads.clone());
+                    clane::merge(&mut writes);
+                    clane::merge(&mut reads);
+                    older.apart_from(&reads, &writes)
+                }
+                T::Unknown(..) => false,
+                _ => true,
+            }
+        }
+        fn early(&self, queue: usize, bits: u64) -> u8 {
+            // (Queue 9 stands for the compute queue; a wait stands for a wait for a memory value.)
+            if queue == 9 && !self.shows() {
+                let wanted = if matches!(self, T::Wait(..)) { FAST_VALUE } else { FAST_COMPUTE };
+                if bits & wanted != 0 {
+                    return 2;
+                }
             }
             if bits & FAST_CHEAP != 0 && matches!(self, T::Signal(..) | T::Wait(..)) {
                 return 1;
@@ -2167,7 +2622,32 @@ mod tests {
                         FORCED_HERE.with(|f| f.set(f.get() + 1));
                     }
                 }
-                T::Run(name, log) | T::Present(name, log) => log.lock().unwrap().push(name.into()),
+                T::Run(name, log) | T::Present(name, log) | T::Unknown(name, log) => log.lock().unwrap().push(name.into()),
+                T::Aside(name, log, aside, hold) => {
+                    log.lock().unwrap().push(format!("lane {name}"));
+                    // (As the host does: the call is given after the one before it is over, which `run` waits for.)
+                    aside
+                        .run(
+                            "victory-present-test",
+                            Box::new(move || {
+                                if let Some(hold) = hold {
+                                    let mut open = hold.0.lock().unwrap();
+                                    while !*open {
+                                        open = hold.1.wait(open).unwrap();
+                                    }
+                                }
+                                log.lock().unwrap().push(format!("call {name}"));
+                            }),
+                        )
+                        .ok()
+                        .unwrap();
+                }
+                T::Writes(name, log, _, _, needs) => {
+                    for (fence, value) in needs {
+                        assert!(crate::fence::completed(fence as This) >= value, "{name} went before its fence had the value {value}");
+                    }
+                    log.lock().unwrap().push(name.into());
+                }
                 T::Round(name, _, log) => log.lock().unwrap().push(format!("{name} round {}", round())),
                 T::Stamped(name, log, _) => log.lock().unwrap().push(format!("{name} stamp {}", stamp())),
                 T::Peek(name, log) => {
@@ -2281,6 +2761,21 @@ mod tests {
         let log = log.lock().unwrap();
         assert!(log.iter().position(|e| e == "a1") < log.iter().position(|e| e == "shown"), "{log:?}");
         assert_eq!(log.len(), 3);
+    }
+
+    /// `VICTORY_FENCE_FAST` bit 8: a wait of the compute queue (for a memory value) that is known to be met goes before older
+    /// entries of the graphics queue, so the submission behind it is the compute queue's first entry, which bit 4 takes ahead.
+    #[test]
+    fn a_wait_of_the_compute_queue_that_is_met_goes_ahead_with_bit_eight() {
+        for (bits, expected) in [(FAST_COMPUTE, ["g1", "c1"]), (FAST_COMPUTE | FAST_VALUE, ["c1", "g1"])] {
+            let (log, f) = (Log::default(), fence());
+            crate::fence::set(f as This, 1);
+            let lane = Lane::new();
+            lane.push(1, [T::Run("g1", log.clone())]);
+            lane.push(9, [T::Wait(f, 1), T::Run("c1", log.clone())]);
+            look_bits(&lane, bits);
+            assert_eq!(*log.lock().unwrap(), expected, "bits {bits}");
+        }
     }
 
     /// A queue's order is kept, a wait for another queue's signal holds only
@@ -2997,6 +3492,80 @@ mod tests {
         }
     }
 
+    /// PRESENT3: with the call of the present on the presenter thread (`VICTORY_PRESENT_THREAD`), the title's gate still
+    /// means "the lane finished the submission of the frame before": it opens when the lane has handed the call over, while
+    /// the call itself stands; the lane goes on to the next frame's lists; and the next call is made only after this one
+    /// has come back.
+    #[test]
+    fn the_gate_opens_when_the_lane_has_handed_the_call_over_not_when_it_returns() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let aside: &'static crate::host::present_aside::Aside = Box::leak(Box::new(crate::host::present_aside::Aside::new()));
+        let log: Log = Default::default();
+        let hold = Arc::new((Mutex::new(false), Condvar::new()));
+        lane.push(1, [T::Run("lists 1", log.clone())]);
+        lane.push(1, [T::Aside("present 1", log.clone(), aside, Some(hold.clone()))]);
+        // The gate of the title's present 1 (no present in the line): the lane is done with the frame.
+        lane.wait_presents(0);
+        assert_eq!(*log.lock().unwrap(), ["lists 1", "lane present 1"], "the call has not returned and the gate is open");
+        // The next frame's lists are done while the call stands.
+        lane.push(1, [T::Run("lists 2", log.clone())]);
+        lane.wait_runs(0);
+        assert_eq!(*log.lock().unwrap(), ["lists 1", "lane present 1", "lists 2"]);
+        // Present 2 is the lane's, and it waits to hand its call over until call 1 is back (so lists 3 wait behind it).
+        lane.push(1, [T::Aside("present 2", log.clone(), aside, None)]);
+        lane.push(1, [T::Run("lists 3", log.clone())]);
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(log.lock().unwrap().len(), 4, "the lane stands at the hand-over of call 2, behind call 1: {:?}", log.lock().unwrap());
+        *hold.0.lock().unwrap() = true;
+        hold.1.notify_all();
+        lane.wait_presents(0);
+        lane.wait_runs(0);
+        aside.join();
+        let log = log.lock().unwrap();
+        assert_eq!(log[..5], ["lists 1", "lane present 1", "lists 2", "lane present 2", "call present 1"]);
+        // (Once call 2 is given it runs beside the lane: lists 3 and call 2 may come in either order.)
+        let mut last = log[5..].to_vec();
+        last.sort();
+        assert_eq!(last, ["call present 2", "lists 3"]);
+    }
+
+    /// Whatever the calls' lengths: each call is made after the lane handed it over (which is after the frame's lists), and
+    /// before the next call; the gate of a bound of 1 never lets the title more than a frame ahead of the lane.
+    #[test]
+    fn calls_are_made_after_their_lists_and_in_the_order_of_the_frames() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let aside: &'static crate::host::present_aside::Aside = Box::leak(Box::new(crate::host::present_aside::Aside::new()));
+        let log: Log = Default::default();
+        let names: Vec<(&'static str, &'static str)> = (0..40)
+            .map(|i| {
+                (
+                    &*Box::leak(format!("lists {i}").into_boxed_str()),
+                    &*Box::leak(format!("present {i}").into_boxed_str()),
+                )
+            })
+            .collect();
+        for &(lists, present) in &names {
+            lane.push(1, [T::Run(lists, log.clone())]);
+            lane.push(1, [T::Aside(present, log.clone(), aside, None)]);
+            // (The title's gate.)
+            lane.wait_presents(1);
+        }
+        lane.wait_presents(0);
+        aside.join();
+        let log = log.lock().unwrap();
+        let at = |what: String| log.iter().position(|l| *l == what).unwrap_or_else(|| panic!("{what} is not in {log:?}"));
+        assert_eq!(log.len(), 40 * 3);
+        for i in 0..40 {
+            let (lists, handed, call) = (at(format!("lists {i}")), at(format!("lane present {i}")), at(format!("call present {i}")));
+            assert!(lists < handed && handed < call, "frame {i}: lists, hand-over, call: {lists} {handed} {call}");
+            if i > 0 {
+                assert!(at(format!("call present {}", i - 1)) < call, "calls in the order of the frames");
+            }
+        }
+    }
+
     /// HANG1, a lane that is stuck inside a call that does not come back (the card's or the system's, with the card at
     /// its budget): the title's thread that waits for it (a present, a drain before a synchronous submission) is not
     /// held for as long as the lane stands. It comes back "degraded" within the bound, and the ones that follow at
@@ -3165,5 +3734,346 @@ mod tests {
         assert!(lane.prefold_after().is_none(), "queue 3 stands at a wait that is not met");
         crate::fence::set(unmet as This, 9);
         assert!(lane.prefold_after().is_some(), "met now");
+    }
+
+    /// A split line (the compute queue is queue 9 in these tests), with or without the gate.
+    fn split_lane(gate: bool) -> Lane<T> {
+        let lane = Lane::new();
+        lane.split(true, gate);
+        lane
+    }
+
+    /// The entries `role` does, looking once at what is in the line now.
+    fn lane_does(lane: &Lane<T>, role: Role) -> usize {
+        let limit = lane.lock().next;
+        let mut done = 0;
+        while lane.step_role(limit, 0, role) {
+            done += 1;
+        }
+        done
+    }
+
+    fn writes(name: &'static str, log: &Log, writes: &[(usize, usize)], reads: &[(usize, usize)]) -> T {
+        T::Writes(name, log.clone(), writes.to_vec(), reads.to_vec(), Vec::new())
+    }
+
+    /// `VICTORY_COMPUTE_LANE`: each lane of a split line does only its own queues, whoever came first; a line that is not split
+    /// does the oldest first as before.
+    #[test]
+    fn each_lane_of_a_split_line_does_only_its_own_queues() {
+        let fill = |lane: &Lane<T>, log: &Log| {
+            lane.push(1, [T::Run("g1", log.clone())]);
+            lane.push(9, [T::Run("c1", log.clone())]);
+            lane.push(1, [T::Run("g2", log.clone())]);
+            lane.push(9, [T::Run("c2", log.clone())]);
+        };
+        let (log, lane) = (Log::default(), split_lane(false));
+        fill(&lane, &log);
+        assert_eq!(lane_does(&lane, Role::Compute), 2);
+        assert_eq!(*log.lock().unwrap(), ["c1", "c2"]);
+        assert_eq!(lane_does(&lane, Role::Main), 2);
+        assert_eq!(*log.lock().unwrap(), ["c1", "c2", "g1", "g2"]);
+        {
+            let state = lane.lock();
+            assert_eq!((state.runs, state.items.len()), (0, 0));
+        }
+        // The other way round.
+        let (log, lane) = (Log::default(), split_lane(false));
+        fill(&lane, &log);
+        assert_eq!(lane_does(&lane, Role::Main), 2);
+        assert_eq!(lane_does(&lane, Role::Compute), 2);
+        assert_eq!(*log.lock().unwrap(), ["g1", "g2", "c1", "c2"]);
+        // Not split: one lane, the oldest first.
+        let (log, lane) = (Log::default(), Lane::new());
+        fill(&lane, &log);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1", "c1", "g2", "c2"]);
+    }
+
+    /// The compute queue stands at the graphics queue's fence and the graphics queue at the compute queue's: each lane goes on when
+    /// the other has signalled, in its queue's order, and the values are the ones the title gave.
+    #[test]
+    fn the_lanes_of_a_split_line_wait_for_each_others_fences_and_keep_their_queues_order() {
+        let (log, f, h) = (Log::default(), fence(), fence());
+        let lane = split_lane(false);
+        lane.push(9, [T::Wait(f, 1), T::Run("c1", log.clone())]);
+        lane.push_behind(9, false, T::Signal(h, 1, log.clone()), || panic!("the queue is not empty"));
+        lane.push(1, [T::Run("g1", log.clone())]);
+        lane.push_behind(1, false, T::Signal(f, 1, log.clone()), || panic!("the queue is not empty"));
+        lane.push(1, [T::Wait(h, 1), T::Run("g2", log.clone())]);
+        assert_eq!(lane_does(&lane, Role::Compute), 0, "the wait is not met");
+        assert_eq!(lane_does(&lane, Role::Main), 2, "g1 and its signal; then the graphics queue stands at the compute queue's fence");
+        assert_eq!((value(f), value(h)), (1, 0));
+        assert_eq!(lane_does(&lane, Role::Compute), 3, "the wait, c1 and the signal");
+        assert_eq!(value(h), 1);
+        assert_eq!(lane_does(&lane, Role::Main), 2, "the wait and g2");
+        assert_eq!(*log.lock().unwrap(), ["g1", "signal 1", "c1", "signal 1", "g2"]);
+    }
+
+    /// A present comes behind everything given before it, the compute queue's too; when nothing else is free and a wait of the
+    /// compute queue is not met, the compute lane forces it for the present, as one lane would.
+    #[test]
+    fn a_present_of_a_split_line_stands_at_the_compute_queues_older_entries_and_forces_them() {
+        let (log, f) = (Log::default(), fence());
+        let lane = split_lane(false);
+        lane.push(1, [T::Run("g1", log.clone())]);
+        lane.push(9, [T::Run("c1", log.clone())]);
+        lane.push(1, [T::Present("shown", log.clone())]);
+        assert_eq!(lane_does(&lane, Role::Main), 1, "the present stands at c1");
+        assert_eq!(lane_does(&lane, Role::Compute), 1);
+        assert_eq!(lane_does(&lane, Role::Main), 1);
+        assert_eq!(*log.lock().unwrap(), ["g1", "c1", "shown"]);
+        // The compute queue's wait is never met: the present forces it.
+        let (log, lane) = (Log::default(), split_lane(false));
+        lane.push(9, [T::Wait(f, 77), T::Run("c1", log.clone())]);
+        lane.push(1, [T::Run("g1", log.clone())]);
+        lane.push(1, [T::Present("shown", log.clone())]);
+        assert_eq!(lane_does(&lane, Role::Main), 1, "g1; the present asks for the compute queue to be forced");
+        assert_eq!(lane.lock().force_c, Some(3));
+        assert_eq!(lane_does(&lane, Role::Compute), 2, "the wait, forced, and c1");
+        assert!(lane.lock().force_c.is_none());
+        assert_eq!(lane_does(&lane, Role::Main), 1);
+        assert_eq!(*log.lock().unwrap(), ["g1", "c1", "shown"]);
+        assert_eq!(FORCED_HERE.with(|f| f.get()), 1);
+        // With one lane that has the compute queue's entry as its oldest, the same wait is forced by the same rule.
+        let (log, lane) = (Log::default(), Lane::new());
+        lane.push(9, [T::Wait(f, 77), T::Run("c1", log.clone())]);
+        lane.push(1, [T::Present("shown", log.clone())]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["c1", "shown"]);
+    }
+
+    /// The gate: a compute submission goes before older graphics entries only if it reads nothing they write and writes
+    /// nothing they write; one that does, and one behind an entry that is not known, waits for them.
+    #[test]
+    fn the_gate_holds_a_compute_submission_behind_the_older_graphics_entries_it_touches() {
+        // It reads what an older submission writes: held until that is done.
+        let (log, lane) = (Log::default(), split_lane(true));
+        lane.push(1, [writes("g1", &log, &[(0, 100)], &[])]);
+        lane.push(9, [writes("c1", &log, &[], &[(50, 60)])]);
+        assert_eq!(lane_does(&lane, Role::Compute), 0);
+        assert_eq!(lane.lock().running_c, None, "put back where it was");
+        assert_eq!(lane_does(&lane, Role::Main), 1);
+        assert_eq!(lane_does(&lane, Role::Compute), 1);
+        assert_eq!(*log.lock().unwrap(), ["g1", "c1"]);
+        // It writes what an older submission writes, or what it reads.
+        for (older_writes, older_reads) in [(vec![(0, 100)], vec![]), (vec![], vec![(0, 100)])] {
+            let (log, lane) = (Log::default(), split_lane(true));
+            lane.push(1, [writes("g1", &log, &older_writes, &older_reads)]);
+            lane.push(9, [writes("c1", &log, &[(90, 95)], &[])]);
+            assert_eq!(lane_does(&lane, Role::Compute), 0);
+            assert_eq!(lane_does(&lane, Role::Main), 1);
+            assert_eq!(lane_does(&lane, Role::Compute), 1);
+        }
+        // Reading what an older submission reads is no conflict.
+        let (log, lane) = (Log::default(), split_lane(true));
+        lane.push(1, [writes("g1", &log, &[(300, 400)], &[(0, 100)])]);
+        lane.push(9, [writes("c1", &log, &[], &[(50, 60)])]);
+        assert_eq!(lane_does(&lane, Role::Compute), 1);
+        // It touches nothing they write: it goes first, and the gate's second look finds it still first of its queue.
+        let (log, lane) = (Log::default(), split_lane(true));
+        lane.push(1, [writes("g1", &log, &[(0, 100)], &[])]);
+        lane.push(9, [writes("c1", &log, &[(500, 510)], &[(200, 300)])]);
+        assert_eq!(lane_does(&lane, Role::Compute), 1);
+        assert_eq!(lane_does(&lane, Role::Main), 1);
+        assert_eq!(*log.lock().unwrap(), ["c1", "g1"]);
+        // What is younger than it does not hold it.
+        let (log, lane) = (Log::default(), split_lane(true));
+        lane.push(9, [writes("c1", &log, &[], &[(50, 60)])]);
+        lane.push(1, [writes("g1", &log, &[(0, 100)], &[])]);
+        assert_eq!(lane_does(&lane, Role::Compute), 1);
+        // An older entry that is not known holds it, whatever it is.
+        let (log, lane) = (Log::default(), split_lane(true));
+        lane.push(1, [T::Unknown("g1", log.clone())]);
+        lane.push(9, [writes("c1", &log, &[], &[(500, 510)])]);
+        assert_eq!(lane_does(&lane, Role::Compute), 0);
+        assert_eq!(lane_does(&lane, Role::Main), 1);
+        assert_eq!(lane_does(&lane, Role::Compute), 1);
+        // The entry the graphics lane is doing counts as pending (its writes are known when what it took along is).
+        let (log, lane) = (Log::default(), split_lane(true));
+        lane.lock().next = 5;
+        {
+            let mut state = lane.lock();
+            state.running = Some(1);
+            state.running_foot = Some((3, Foot::of(vec![(0, 100)], vec![])));
+        }
+        lane.push(9, [writes("c1", &log, &[], &[(50, 60)])]);
+        assert_eq!(lane_does(&lane, Role::Compute), 0);
+        lane.lock().running_foot = Some((3, Foot::Unknown));
+        lane.push(9, [writes("c2", &log, &[], &[(500, 510)])]);
+        assert_eq!(lane_does(&lane, Role::Compute), 0, "not known yet: held");
+        {
+            // (What the graphics lane's step would have done: it is done, and the gate is looked at again.)
+            let mut state = lane.lock();
+            state.running = None;
+            state.running_foot = None;
+            state.epoch += 1;
+        }
+        assert_eq!(lane_does(&lane, Role::Compute), 2);
+        // Without the gate it goes at once.
+        let (log, lane) = (Log::default(), split_lane(false));
+        lane.push(1, [writes("g1", &log, &[(0, 100)], &[])]);
+        lane.push(9, [writes("c1", &log, &[], &[(50, 60)])]);
+        assert_eq!(lane_does(&lane, Role::Compute), 1);
+    }
+
+    /// Whatever the order the title's calls and the two lanes' steps come in: each queue's entries are done in its order,
+    /// signals take the values the title gave them in order, an entry behind a wait goes only when the fence has the value, a
+    /// present comes after everything given before it on both queues, and with the gate a submission never goes before an older
+    /// one of the other lane that writes what it reads or writes. Nothing is lost or done twice, and the line ends empty.
+    #[test]
+    fn two_lanes_keep_the_queues_order_the_waits_the_presents_and_the_gate_whatever_the_interleaving() {
+        struct Random(u64);
+        impl Random {
+            fn next(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 11) as usize % n.max(1)
+            }
+        }
+        let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+        for gate in [false, true] {
+            for seed in 1..=150u64 {
+                let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+                let (log, lane) = (Log::default(), split_lane(gate));
+                // The graphics queue's fence takes 1, 2, ...; the compute queue's 1001, 1002, ... (told apart in the log).
+                let (fa, fc) = (fence(), fence());
+                let (mut va, mut vc) = (0u64, 1000u64);
+                // What each queue was given, in order (names in the log), what each submission touches, and the waits
+                // that stand before the next submission of a queue.
+                let mut queues: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+                let mut touches: Vec<(String, bool, Vec<(usize, usize)>, Vec<(usize, usize)>)> = Vec::new();
+                let mut presents: Vec<String> = Vec::new();
+                let mut needs: [Vec<(usize, u64)>; 2] = [Vec::new(), Vec::new()];
+                let mut id = 0u64;
+                let block = |random: &mut Random| -> Vec<(usize, usize)> {
+                    let b = random.next(8) * 100;
+                    if random.next(3) == 0 { Vec::new() } else { vec![(b, b + 100)] }
+                };
+                for _ in 0..140 {
+                    match random.next(11) {
+                        0 | 1 => {
+                            // A graphics submission on queue 1 or 2.
+                            id += 1;
+                            let name = leak(format!("r{id}"));
+                            let (w, r) = (block(&mut random), block(&mut random));
+                            touches.push((name.to_string(), false, w.clone(), r.clone()));
+                            queues[0].push(name.to_string());
+                            lane.push(1, [T::Writes(name, log.clone(), w, r, std::mem::take(&mut needs[0]))]);
+                        }
+                        2 | 3 => {
+                            // A compute submission, behind a wait for a graphics value the title has already signalled.
+                            if va > 0 && random.next(2) == 0 {
+                                let v = 1 + random.next(va as usize) as u64;
+                                lane.push(9, [T::Wait(fa, v)]);
+                                needs[1].push((fa, v));
+                            }
+                            id += 1;
+                            let name = leak(format!("r{id}"));
+                            let (w, r) = (block(&mut random), block(&mut random));
+                            touches.push((name.to_string(), true, w.clone(), r.clone()));
+                            queues[1].push(name.to_string());
+                            lane.push(9, [T::Writes(name, log.clone(), w, r, std::mem::take(&mut needs[1]))]);
+                        }
+                        4 => {
+                            va += 1;
+                            let value = va;
+                            queues[0].push(format!("signal {value}"));
+                            let now_log = log.clone();
+                            lane.push_behind(1, false, T::Signal(fa, value, log.clone()), || {
+                                now_log.lock().unwrap().push(format!("signal {value}"));
+                                crate::fence::set(fa as This, value);
+                            });
+                        }
+                        5 => {
+                            vc += 1;
+                            let value = vc;
+                            queues[1].push(format!("signal {value}"));
+                            let now_log = log.clone();
+                            lane.push_behind(9, false, T::Signal(fc, value, log.clone()), || {
+                                now_log.lock().unwrap().push(format!("signal {value}"));
+                                crate::fence::set(fc as This, value);
+                            });
+                        }
+                        6 => {
+                            // The graphics queue waits for a compute value the title has already signalled.
+                            if vc > 1000 {
+                                let v = 1001 + random.next((vc - 1000) as usize) as u64;
+                                lane.push_behind(1, crate::fence::completed(fc as This) < v, T::Wait(fc, v), || {});
+                                needs[0].push((fc, v));
+                            }
+                        }
+                        7 => {
+                            id += 1;
+                            let name = leak(format!("p{id}"));
+                            presents.push(name.to_string());
+                            queues[0].push(name.to_string());
+                            lane.push(1, [T::Present(name, log.clone())]);
+                        }
+                        8 => {
+                            lane_does(&lane, Role::Main);
+                        }
+                        _ => {
+                            lane_does(&lane, Role::Compute);
+                        }
+                    }
+                    if random.next(3) == 0 {
+                        lane_does(&lane, if random.next(2) == 0 { Role::Main } else { Role::Compute });
+                    }
+                }
+                // Everything the title gave goes: the lanes look in turns until neither moves (a present forces what stands).
+                for _ in 0..1000 {
+                    let moved = lane_does(&lane, Role::Main) + lane_does(&lane, Role::Compute);
+                    if moved == 0 {
+                        break;
+                    }
+                }
+                let state = lane.lock();
+                assert!(state.items.is_empty() && state.running.is_none() && state.running_c.is_none(), "seed {seed}: the line did not end empty");
+                assert_eq!((state.presents, state.runs), (0, 0), "seed {seed}");
+                drop(state);
+                let log = log.lock().unwrap().clone();
+                let at = |name: &str| log.iter().position(|l| l == name);
+                // Each queue's entries are done once and in its order.
+                for (q, names) in queues.iter().enumerate() {
+                    let mut last = None;
+                    for name in names {
+                        let place = at(name).unwrap_or_else(|| panic!("seed {seed} gate {gate}: {name} was not done; log {log:?}"));
+                        assert_eq!(log.iter().filter(|l| *l == name).count(), 1, "seed {seed}: {name} twice");
+                        assert!(last.is_none_or(|l| l < place), "seed {seed} gate {gate}: queue {q} out of order at {name}: {log:?}");
+                        last = Some(place);
+                    }
+                }
+                // A present comes after everything given before it, on both queues (ids are in the title's order).
+                for present in &presents {
+                    let number: u64 = present[1..].parse().unwrap();
+                    let place = at(present).unwrap();
+                    for (name, ..) in &touches {
+                        if name[1..].parse::<u64>().unwrap() < number {
+                            assert!(at(name).unwrap() < place, "seed {seed} gate {gate}: {name} after the present {present}: {log:?}");
+                        }
+                    }
+                }
+                // The gate: no compute submission before an older graphics one it conflicts with.
+                if gate {
+                    for (c, is_compute, cw, cr) in &touches {
+                        if !is_compute {
+                            continue;
+                        }
+                        let cn: u64 = c[1..].parse().unwrap();
+                        for (g, g_compute, gw, gr) in &touches {
+                            if *g_compute || g[1..].parse::<u64>().unwrap() >= cn {
+                                continue;
+                            }
+                            let touching = |a: &[(usize, usize)], b: &[(usize, usize)]| a.iter().any(|x| b.iter().any(|y| x.0 < y.1 && y.0 < x.1));
+                            if touching(gw, cr) || touching(gw, cw) || touching(gr, cw) {
+                                assert!(at(g).unwrap() < at(c).unwrap(), "seed {seed}: {c} went before the older {g} that it touches: {log:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

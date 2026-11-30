@@ -423,30 +423,47 @@ fn age_of(entry: u32, frame: u64) -> Option<u32> {
     Some(now.wrapping_sub(entry >> 8) & FRAME_MASK)
 }
 
-fn slot(block: usize) -> &'static AtomicU32 {
-    &HEAT[block % SLOTS]
+/// The entry of `block` in `table` (a table of the heat of blocks, [`HEAT`] or a test's own).
+fn slot_in(table: &[AtomicU32], block: usize) -> &AtomicU32 {
+    &table[block % table.len()]
 }
 
 /// A write fault opened `block` in frame `frame`: how many frames before that something was noted of it (none:
 /// never).
 pub(super) fn faulted(block: usize, frame: u64) -> Option<u32> {
-    age_of(slot(block).swap(pack(frame, 0), Relaxed), frame)
+    faulted_in(&HEAT, block, frame)
+}
+
+fn faulted_in(table: &[AtomicU32], block: usize, frame: u64) -> Option<u32> {
+    age_of(slot_in(table, block).swap(pack(frame, 0), Relaxed), frame)
 }
 
 /// How many frames before `frame` `block` was opened by a fault of its own or kept hot (none: never).
 pub(super) fn age(block: usize, frame: u64) -> Option<u32> {
-    age_of(slot(block).load(Relaxed), frame)
+    age_in(&HEAT, block, frame)
+}
+
+fn age_in(table: &[AtomicU32], block: usize, frame: u64) -> Option<u32> {
+    age_of(slot_in(table, block).load(Relaxed), frame)
 }
 
 /// Whether `block` was opened in this frame or the one before.
 pub(super) fn hot(block: usize, frame: u64) -> bool {
-    age(block, frame).is_some_and(|age| age <= 1)
+    hot_in(&HEAT, block, frame)
+}
+
+fn hot_in(table: &[AtomicU32], block: usize, frame: u64) -> bool {
+    age_in(table, block, frame).is_some_and(|age| age <= 1)
 }
 
 /// `block` was opened in frame `frame` with the one that faulted. It stays hot for [`STREAK_MAX`] frames more at
 /// most, without a fault of its own: a block the title no longer writes is not opened for ever.
 pub(super) fn kept(block: usize, frame: u64) {
-    let slot = slot(block);
+    kept_in(&HEAT, block, frame);
+}
+
+fn kept_in(table: &[AtomicU32], block: usize, frame: u64) {
+    let slot = slot_in(table, block);
     let entry = slot.load(Relaxed);
     if age_of(entry, frame).is_some_and(|age| age <= 1) && entry & 0xFF < STREAK_MAX {
         slot.store(pack(frame, (entry & 0xFF) + 1), Relaxed);
@@ -506,18 +523,22 @@ mod tests {
 
     #[test]
     fn a_block_is_hot_this_frame_and_the_next_and_kept_for_a_few_frames_without_a_fault() {
+        // The heat of a table of this test's own: the blocks of the title's memory, which the tests of the guards
+        // fault in and out of the real one, may share any slot of it (a block is taken modulo its size).
+        let table: Vec<AtomicU32> = (0..64).map(|_| AtomicU32::new(0)).collect();
+        let hot = |block: usize, frame: u64| hot_in(&table, block, frame);
         // Blocks no memory has.
         let block = 0x7000_0123usize;
-        assert_eq!(age(block, 100), None);
+        assert_eq!(age_in(&table, block, 100), None);
         assert!(!hot(block, 100));
-        assert_eq!(faulted(block, 100), None);
-        assert_eq!(age(block, 100), Some(0));
+        assert_eq!(faulted_in(&table, block, 100), None);
+        assert_eq!(age_in(&table, block, 100), Some(0));
         assert!(hot(block, 100) && hot(block, 101) && !hot(block, 102));
         // Opened with a neighbour in the next frames: kept up to the streak, then it cools.
         let mut frame = 101;
         let mut kept_frames = 0u32;
         while hot(block, frame) && kept_frames < 20 {
-            kept(block, frame);
+            kept_in(&table, block, frame);
             frame += 1;
             kept_frames += 1;
         }
@@ -528,7 +549,7 @@ mod tests {
         );
         assert!(!hot(block, frame));
         // A fault of its own makes it hot again, with the age of the last note.
-        assert_eq!(faulted(block, frame + 5), Some(7));
+        assert_eq!(faulted_in(&table, block, frame + 5), Some(7));
         assert!(hot(block, frame + 5));
     }
 

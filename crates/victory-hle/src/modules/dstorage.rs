@@ -1543,6 +1543,7 @@ impl std::ops::Deref for Source {
 fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
+        victory_gpu::kernel_will_read(request.source as usize, size);
         // SAFETY: the title's source holds `size` bytes until completion.
         return Ok(Source::Memory(unsafe {
             std::slice::from_raw_parts(request.source.cast(), size)
@@ -1793,6 +1794,7 @@ const READ_RETRIES: u32 = 8;
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
+        victory_gpu::kernel_will_read(request.source as usize, out.len());
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());

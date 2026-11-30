@@ -45,8 +45,9 @@ static HOST: [AtomicU64; 12] = zeros();
 /// (what is noted and told of each page), in them (the wall time of the
 /// group's host calls), after them; and pages left alone because they showed
 /// what was asked already (`VICTORY_ALIAS_FAST`); and of the alias maps by runs (`VICTORY_ALIAS_RUNS`): the pages they
-/// mapped, the views those are, the joins of placeholders they made and the runs the host did not give as one view.
-static PHASES: [AtomicU64; 8] = zeros();
+/// mapped, the views those are, the joins of placeholders they made, the runs the host did not give as one view, and the
+/// pages of calls past the cap of `VICTORY_ALIAS_RUNS_MAX` that went page by page.
+static PHASES: [AtomicU64; 9] = zeros();
 static LAST: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
 /// Of the title thread's time in each kind of call, by what it was spent on ([`Phase`]): ns.
@@ -486,10 +487,19 @@ pub(super) fn run_refused() {
     PHASES[7].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Pages of an alias call past the cap on its pages by runs (`VICTORY_ALIAS_RUNS_MAX`), changed page by page.
+pub(super) fn run_capped(pages: u64) {
+    PHASES[8].fetch_add(pages, Ordering::Relaxed);
+}
+
 fn phases_line(w: &Window) -> String {
+    let capped = match w.phases.get(8) {
+        Some(&pages) if pages > 0 => format!(", {pages} pages past the cap of VICTORY_ALIAS_RUNS_MAX page by page"),
+        _ => String::new(),
+    };
     let runs = if w.phases[5] + w.phases[7] > 0 {
         format!(
-            "; alias runs: {} pages in {} views ({:.1} a view), {} joins of placeholders, {} runs refused by the host",
+            "; alias runs: {} pages in {} views ({:.1} a view), {} joins of placeholders, {} runs refused by the host{capped}",
             w.phases[4],
             w.phases[5],
             w.phases[4] as f64 / w.phases[5].max(1) as f64,

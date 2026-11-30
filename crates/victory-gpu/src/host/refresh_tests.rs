@@ -200,6 +200,23 @@ thread_local! {
     static FRONT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// DLANE1: the lane reads the pages a dirty copy's ledger holds from its record (`VICTORY_DIRTY_MASK`) on this thread; undone, also by a
+/// panic.
+struct MaskOn;
+
+impl MaskOn {
+    fn on() -> MaskOn {
+        crate::dirtylane::force_mask(Some(true));
+        MaskOn
+    }
+}
+
+impl Drop for MaskOn {
+    fn drop(&mut self) {
+        crate::dirtylane::force_mask(None);
+    }
+}
+
 /// Runs `test` with the submissions of this thread refreshing as in [`FRONT`] says, whichever way it ends.
 fn in_front(test: impl FnOnce()) {
     struct Back;
@@ -616,6 +633,37 @@ fn landings_title_writes_and_patching_refreshes_at_once_with_the_whole_lane_bund
     in_front(|| at_once_all(true, true, true, true));
 }
 
+/// DLANE1: the stress model with the lane deciding by copy number and by the pages a dirty copy's ledger holds
+/// (`VICTORY_DIRTY_MASK`): a copy the writers keep dirty is left out where its ledger holds no page, and at every still moment the
+/// copies and the card's side hold title memory.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_when_the_lane_acts_by_copy_number_with_the_held_pages_mask() {
+    let _mask = MaskOn::on();
+    at_once_with(false, true, true);
+}
+
+/// The same with the lane acting by span (stage 2).
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_when_the_lane_acts_with_the_held_pages_mask() {
+    let _mask = MaskOn::on();
+    at_once(false, true);
+}
+
+/// The same with every lever of the bundle on, and the checks of what the levers leave out at the still moments: a span the lane left
+/// out of a dirty copy holds title memory exactly, and the journal agrees.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_whole_lane_bundle_and_the_held_pages_mask() {
+    let _mask = MaskOn::on();
+    in_front(|| at_once_all(false, true, true, true));
+}
+
+/// The patching variant of that.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_with_the_whole_lane_bundle_and_the_held_pages_mask() {
+    let _mask = MaskOn::on();
+    in_front(|| at_once_all(true, true, true, true));
+}
+
 /// The first of the two, the refreshes of each submission done in front of its steps, as the lane does them, the prune of the spans
 /// across the kept threads (from two spans) with the lines of the copies asked for ahead (`VICTORY_REFRESH_PRUNE`,
 /// `VICTORY_REFRESH_PREFETCH`): what the copies hold at the end is what title memory holds, with the writers, the
@@ -654,6 +702,67 @@ fn landings_title_writes_and_light_refreshes_at_once_when_the_lane_acts_with_who
 /// The refreshes in front of the steps with the prune across threads and the lines ahead, and whole pages.
 #[test]
 fn landings_title_writes_and_light_refreshes_at_once_with_the_front_pruned_across_threads_and_whole_pages() {
+    in_front(|| in_whole(|| at_once(false, false)));
+}
+
+/// `VICTORY_RPOOL` (perf/rpool1) on for every thread until dropped, also by a panic: the refreshes run on kept threads.
+struct Rpool;
+
+impl Rpool {
+    fn on(mask: u64) -> Rpool {
+        crate::rpool1::force(Some(mask));
+        Rpool
+    }
+}
+
+impl Drop for Rpool {
+    fn drop(&mut self) {
+        crate::rpool1::force(None);
+    }
+}
+
+/// The two cuts of the refresh pool's jobs (the scratch of a refresh, the jobs in chunks, costliest first), each alone and
+/// both, on the model of the first test of this file: after every round each range a copy was refreshed in holds title memory
+/// byte for byte, as it does without them.
+#[test]
+fn refreshed_ranges_hold_title_memory_with_the_pool_cuts() {
+    for mask in [crate::rpool1::SCRATCH, crate::rpool1::CHUNK, crate::rpool1::SCRATCH | crate::rpool1::CHUNK] {
+        let _on = Rpool::on(mask);
+        in_front(refreshed_ranges_hold_title_memory);
+    }
+}
+
+/// The stress model with writers, landings and flights going (the 120 rounds of `at_once`), the front flush pruned across threads
+/// and given to the kept threads in chunks, with the scratch of each refresh: the copies hold title memory at every still moment.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_pool_cuts() {
+    for mask in [crate::rpool1::SCRATCH, crate::rpool1::CHUNK, crate::rpool1::SCRATCH | crate::rpool1::CHUNK] {
+        let _on = Rpool::on(mask);
+        in_front(|| at_once(false, false));
+    }
+}
+
+/// The patching variant of the same.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_with_the_pool_cuts() {
+    for mask in [crate::rpool1::SCRATCH, crate::rpool1::CHUNK, crate::rpool1::SCRATCH | crate::rpool1::CHUNK] {
+        let _on = Rpool::on(mask);
+        in_front(|| at_once(true, false));
+    }
+}
+
+/// The whole lane bundle (the lane deciding by copy number, with its audit) with both cuts: what the lane keeps is refreshed
+/// by the cuts' path and holds title memory at every still moment.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_whole_lane_bundle_and_the_pool_cuts() {
+    let _on = Rpool::on(crate::rpool1::SCRATCH | crate::rpool1::CHUNK);
+    in_front(|| at_once_all(false, true, true, true));
+}
+
+/// The first of the two, with the refreshes taking whole pages, and both cuts.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_whole_pages_and_the_pool_cuts() {
+    let _on = Rpool::on(crate::rpool1::SCRATCH | crate::rpool1::CHUNK);
     in_front(|| in_whole(|| at_once(false, false)));
 }
 
@@ -1072,7 +1181,7 @@ fn the_gate_under_flights_leaves_alone_only_what_the_title_did_not_write() {
         crate::watch::ask_once(&asked);
         assert_eq!(c.shadow.merge_under_writes_with(c.start, c.len, &mut runs, Locks::Wait), Merged::Done);
         crate::watch::ask_once_end();
-        let _ = crate::shadow::under_gated();
+        let _ = crate::shadow::under_gated_here();
         let mut last = 0u32;
         for round in 0..8u32 {
             // The title writes a dword in the odd rounds and nothing in the others.
@@ -1096,7 +1205,8 @@ fn the_gate_under_flights_leaves_alone_only_what_the_title_did_not_write() {
             assert_eq!(word(c.data), last, "gate {gate}, round {round}: the copy holds the title's last word");
             held_by_gate[which].push(word(c.data));
         }
-        let [_, ranges] = crate::shadow::under_gated();
+        // (This thread's own count: `under_gated()` is the process's, moved and taken by other tests and the frame line.)
+        let [_, ranges] = crate::shadow::under_gated_here();
         if gate && driven {
             assert!(ranges >= 4, "the rounds in which nothing was written were left alone ({ranges})");
         } else {

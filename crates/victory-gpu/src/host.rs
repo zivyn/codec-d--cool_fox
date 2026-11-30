@@ -2134,6 +2134,10 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// largest cost of one (told from 2^22 on), likewise.
 static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Executions of batched indirect records that ran no work after the clamp (no groups, no vertices, no instances), and
+/// all the executions of those, since the last frame line (from the lists' budget buffers, as [`BUDGET_NOTES`]).
+pub(crate) static EMPTY_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Whether a list's indirect-work budget lives in the card's own memory
 /// (`VICTORY_INDIRECT_CARD_BUDGET=0` keeps it in memory the CPU maps, as
 /// before). The clamp charges it with atomics, at least two in a row for
@@ -4090,6 +4094,56 @@ fn join_refusal_with<'a>(
         _ => Some(NoJoin::Written),
     }
 }
+/// The title memory `runs` write, for the compute lane's gate (`VICTORY_COMPUTE_LANE`): what their shaders may write as
+/// declared, what their lists write for sure when they are done (values, read-backs), and the destinations of the title
+/// buffer copies their steps do; `None` if a step of ours may write anywhere.
+pub(crate) fn clane_written(runs: &[&HostList]) -> Option<Vec<(usize, usize)>> {
+    let mut out: Vec<(usize, usize)> = declared_writes(runs).into_iter().flat_map(|(_, ranges)| ranges).collect();
+    for list in runs {
+        let deferred = list.deferred();
+        out.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+        out.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        for step in &deferred.copies {
+            match step {
+                Step::Run(_) => return None,
+                &Step::Copy(dst, _, len) => out.push((dst, dst + len)),
+                Step::Placed(p) => out.push((p.dst, p.dst + p.len)),
+                _ => {}
+            }
+        }
+    }
+    let mut merged = Vec::new();
+    join_ranges(&mut merged, out);
+    Some(merged)
+}
+
+/// The title memory the steps of `runs` read (the ranges of copies they refresh, what their buffer copies, fills, textures
+/// and planes take, and what shaders may write, which they may read as well), for the compute lane's gate; `None` if a step
+/// of ours may read anywhere.
+pub(crate) fn clane_read(runs: &[&HostList]) -> Option<Vec<(usize, usize)>> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for list in runs {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
+            match step {
+                Step::Run(_) => return None,
+                &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => out.push((src, src + len)),
+                Step::Refresh(_, at, len) | Step::GpuWrite(_, at, len) => out.push((*at, *at + *len)),
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    out.push((at, at + len));
+                }
+                &Step::Plane((at, len), _) => out.push((at, at.saturating_add(len))),
+                Step::Host(_, (from, to), _) => out.push((*from, *to)),
+                Step::Placed(p) => out.push((p.src, p.src + p.len)),
+            }
+        }
+    }
+    let mut merged = Vec::new();
+    join_ranges(&mut merged, out);
+    Some(merged)
+}
+
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
 pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool {
     let (address, bytes) = wait.place();
@@ -4230,7 +4284,7 @@ mod panel;
 mod onepass;
 mod pieces;
 mod place;
-mod present_aside;
+pub(crate) mod present_aside;
 pub(crate) use place::{copy_ordered, enhanced_barriers};
 pub(crate) mod precise;
 mod prefetch;
@@ -5744,7 +5798,10 @@ impl HostList {
                 let (refused, biggest) = (words.add(3).read_volatile(), words.add(4).read_volatile());
                 BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
-                for k in 0..5 {
+                let (empty, all) = (words.add(5).read_volatile(), words.add(6).read_volatile());
+                EMPTY_NOTES[0].fetch_add(u64::from(empty), Ordering::Relaxed);
+                EMPTY_NOTES[1].fetch_add(u64::from(all), Ordering::Relaxed);
+                for k in 0..7 {
                     words.add(k).write_volatile(0);
                 }
             });
@@ -5785,7 +5842,7 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        let zeros = [0u64, 4, 8, 12, 16, 20, 24].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
@@ -5826,7 +5883,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, 24);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -5891,16 +5948,23 @@ impl HostList {
         }
         if args.packed {
             let closed = args.jobs.swap(0, Ordering::Relaxed);
+            let before = args.cursor.clone();
             let (index, at) = args.cursor.next(closed);
-            trim::STATS[2].fetch_add(1, Ordering::Relaxed);
-            trim::STATS[3].fetch_add(u64::from(closed), Ordering::Relaxed);
             if index == args.dense.len() {
-                let made = host()?.uav_buffer(trim::BUFFER_BYTES)?;
+                let Some(made) = host().and_then(|h| h.uav_buffer(trim::BUFFER_BYTES)) else {
+                    // (REVIEW53: no buffer for the batch: the cursor is as it was, so that the next batch finds the buffer it
+                    // is given in the state its place says, and the jobs of the batch before it are counted again.)
+                    args.cursor = before;
+                    args.jobs.store(closed, Ordering::Relaxed);
+                    return None;
+                };
                 name(&made, || format!("indirect batches, packed {:#x}", trim::BUFFER_BYTES));
                 trim::STATS[0].fetch_add(1, Ordering::Relaxed);
                 trim::STATS[1].fetch_add(trim::BUFFER_BYTES, Ordering::Relaxed);
                 args.dense.push(made);
             }
+            trim::STATS[2].fetch_add(1, Ordering::Relaxed);
+            trim::STATS[3].fetch_add(u64::from(closed), Ordering::Relaxed);
             args.used += 1;
             let buffer = args.dense[index].clone();
             // (A buffer's first batch of a recording finds it as the recording before left it, common; the later ones
@@ -7262,10 +7326,15 @@ impl Host {
                 // (Inside the block of unsafe above: our swap chain, whose back buffer's copy was sent before this call.)
                 // (`VICTORY_FG_SYNC=1`: one vertical blank between frames while frame generation runs; 0 otherwise.)
                 // (The call is timed for the watch of `crate::stuck`: a Present that does not come back is dumped and helped.)
-                let _ = {
+                let result = {
                     let _in_call = crate::stuck::PRESENT.enter();
                     swap_chain.Present(crate::streamline::present_interval(), DXGI_PRESENT(0))
                 };
+                // (On the presenter thread the lane does not see a failed call: a device that was removed or reset is said once,
+                // with the reason the device gives; every call after it fails the same, and the title's own checks end the run.)
+                if result.is_err() {
+                    present_aside::failed(frame, result, &swap_chain);
+                }
                 let returned = crate::pace::mark();
                 crate::crit::host_present(frame, 2);
                 crate::streamline::present_returned(called);

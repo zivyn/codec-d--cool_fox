@@ -293,7 +293,15 @@ impl Shadow {
                     differing_streak(map, at, same, || Self::written_after(at, now), now)
                 };
                 if stale {
-                    let decision = self.decision_at(at, bound);
+                    // (Where the 256 bytes first differ and what each side holds there: the heads alone say nothing when the first 16 match.)
+                    let first_diff = copy
+                        .iter()
+                        .zip(&title[..n])
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    let there = first_diff & !7..(first_diff & !7) + 8;
+                    let there = there.start..there.end.min(n);
+                    let decision = self.decision_at(at, bound, (from, to));
                     let said = SAID.fetch_add(1, Relaxed) + 1;
                     let loud = said <= 64 || said.is_power_of_two();
                     if decision.stale {
@@ -312,6 +320,9 @@ impl Shadow {
                                 on_the_card = self.card.is_some(),
                                 title_head = format_args!("{:02x?}", &title[..n.min(16)]),
                                 copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
+                                first_diff,
+                                title_there = format_args!("{:02x?}", &title[there.clone()]),
+                                copy_there = format_args!("{:02x?}", &copy[there.clone()]),
                                 decision = %decision.text(self),
                                 detail = %self.stale_detail(at),
                                 "a span that a lever of the refresh path left out holds a block that is not title memory, under three askings in a row, and the journal says the copy was stale when the lever decided (a page written after the copy took it, by an asking up to the decision's): the lever was wrong (VICTORY_REFRESH_CHECK=1)"
@@ -333,6 +344,9 @@ impl Shadow {
                                 on_the_card = self.card.is_some(),
                                 title_head = format_args!("{:02x?}", &title[..n.min(16)]),
                                 copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
+                                first_diff,
+                                title_there = format_args!("{:02x?}", &title[there.clone()]),
+                                copy_there = format_args!("{:02x?}", &copy[there.clone()]),
                                 decision = %decision.text(self),
                                 detail = %self.stale_detail(at),
                                 "a block of a span that a lever of the refresh path left out differs from title memory under three askings in a row, and the journal says the copy was current when the lever decided: not the lever's (a refresh without it takes the pages the journal says were written, and none here); a write nothing noted, or bytes of the copy that are not title memory's (VICTORY_REFRESH_CHECK=1)"
@@ -352,10 +366,20 @@ impl Shadow {
     /// audit, if it had never taken the page, or the page was written after the copy took it by an asking up to the
     /// decision's and after the ledger existed. A write numbered above `bound` (found by an asking made after the decision) is
     /// the next submission's, as in `stale_by`.
-    pub(crate) fn decision_at(&self, at: usize, bound: u64) -> Decision {
+    ///
+    /// `span` is the span the lever left out (PRUNE1). The range a refresh takes whole is the span, whose ends are rarely on a
+    /// block's: the refresh's note (`ranged`) vouches for `[from, to)` and for no more, so a block that the span holds only in
+    /// part (the first and the last) is current by it for the part the span holds (`Shadow::copy_stale` and the gates of the
+    /// prune read `ranged(from, to)` of the span, never of the block). Asking for a range that holds the whole 64 KiB block,
+    /// as this did, found none for those two blocks and called them "never taken": the 4 WARNs of PLAN3-CTRL-CHK, all at the
+    /// unaligned start of a span whose interior blocks the same rule called current.
+    pub(crate) fn decision_at(&self, at: usize, bound: u64, span: (usize, usize)) -> Decision {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let page = at / PAGE;
-        let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+        let (lo, hi) = (
+            (page * PAGE).max(start).max(span.0),
+            ((page + 1) * PAGE).min(end).min(span.1),
+        );
         let ranged = self.ranged(lo, hi);
         let copied = self
             .copied

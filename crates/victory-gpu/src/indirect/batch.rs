@@ -21,6 +21,15 @@ use crate::host::transition;
 pub(crate) const JOBS: u32 = 256;
 /// The bytes of its table in upload memory: the count, then the jobs.
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
+/// Where in a job's place the 64-bit word is that says whether the clamped record runs any work (1) or none (0): after
+/// the commands of a folded run's execution, which fill 52 bytes at most, and 8-byte aligned as predication wants.
+/// `SOURCE` writes it (`PREDICATE`); `VICTORY_INDIRECT_PREDICATE` makes the execution depend on it.
+pub(crate) const PREDICATE: u64 = 56;
+/// The operation `SetPredication` is given for that word. D3D12 enables the predication, which leaves out the commands
+/// under it, when the word matches the operation: `EQUAL_ZERO` leaves them out while the word is 0 (a record that runs no
+/// work), `NOT_EQUAL_ZERO` the other way round (REVIEW53: the execution had `NOT_EQUAL_ZERO` with this word at 1 for "runs
+/// work", so it left out every execution that did something and ran the empty ones).
+pub(crate) const PREDICATION_OP: D3D12_PREDICATION_OP = D3D12_PREDICATION_OP_EQUAL_ZERO;
 /// The bytes of a clamped record's place in the scratch buffer: room for
 /// the record (at most 5 words) and the root arguments a folded execution's
 /// command sets in front of it (`VICTORY_INDIRECT_FOLD`: up to 11 to 13
@@ -60,6 +69,11 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+// The executions of the group that run no work after the clamp, and all of them (`EMPTY`, `PREDICATE`).
+groupshared uint empty_n;
+groupshared uint total_n;
+// Where in a job's place the word is that says whether its record runs work (`PREDICATE`).
+static const uint PREDICATE = 56;
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
@@ -80,6 +94,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+        empty_n = 0;
+        total_n = 0;
     }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
@@ -176,16 +192,39 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
     }
+    // What the record asks for after the clamp and the budget: a record that runs no work is told in the word
+    // after its slot's commands (`PREDICATE`), which `ExecuteIndirect` can be predicated on, and counted in the
+    // budget's words 5 and 6 (executions that ran nothing, executions) for the log.
+    uint work = 0;
+    if (active) {
+        if (fits[gi] == 0) {
+            record[0] = 0;
+            record[1] = 0;
+            if (kind > 1) {
+                record[2] = 0;
+            }
+        }
+        if (kind <= 1) {
+            work = (record[0] != 0 && record[1] != 0) ? 1u : 0u;
+        } else {
+            work = (record[0] != 0 && record[1] != 0 && record[2] != 0) ? 1u : 0u;
+        }
+        uint was;
+        InterlockedAdd(total_n, job.x >> 16, was);
+        if (work == 0) {
+            InterlockedAdd(empty_n, job.x >> 16, was);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0 && n > 0 && total_n > 0) {
+        uint was;
+        budget.InterlockedAdd(20, empty_n, was);
+        budget.InterlockedAdd(24, total_n, was);
+    }
     if (!active) {
         return;
     }
-    if (fits[gi] == 0) {
-        record[0] = 0;
-        record[1] = 0;
-        if (kind > 1) {
-            record[2] = 0;
-        }
-    }
+    dst_args.Store2(job.z + PREDICATE, uint2(work, 0));
     // A folded execution's command: the root arguments it sets, then the record.
     uint prefix = job.w & 15u;
     for (uint p = 0; p < prefix; p++) {

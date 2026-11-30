@@ -43,6 +43,18 @@ fn forced_limit() -> u32 {
 }
 
 impl Shadow {
+    /// The class of copy a landing of this one is counted under by the read census
+    /// (`crate::readcensus`).
+    pub(crate) fn census_class(&self) -> usize {
+        match (self.card.is_some(), self.gpu_only.load(Ordering::Acquire)) {
+            (true, true) => 0,
+            (true, false) => 1,
+            _ if self.window => 2,
+            _ if self.len >= 1 << 20 => 3,
+            _ => 4,
+        }
+    }
+
     /// What the piece at offsets `[lo, hi)` of this copy is to a lazy landing. `index`: the copies there are
     /// ([`super::overlap_index`]).
     pub(crate) fn own_class(&self, lo: usize, hi: usize, index: &OverlapIndex) -> OwnClass {

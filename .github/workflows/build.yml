@@ -324,7 +324,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: ["1", "2", "2f", "2w"]
+        mode: ["1", "2", "2f", "2w", "2r"]
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
@@ -336,6 +336,7 @@ jobs:
           VICTORY_PAGE_REFRESH: ${{ matrix.mode == '1' && '1' || '2' }}
           VICTORY_REFRESH_FASTGATE: ${{ matrix.mode == '2f' && '1' || '0' }}
           VICTORY_REFRESH_WHOLE: ${{ matrix.mode == '2w' && '1' || '0' }}
+          VICTORY_RPOOL: ${{ matrix.mode == '2r' && '1' || '0' }}
         run: |
           set -o pipefail
           # Mode 2w (VICTORY_REFRESH_WHOLE=1 for every copy) fails two models of exact bytes BY DESIGN (perf/refresh4, refresh4.md

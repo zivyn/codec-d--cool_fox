@@ -8,7 +8,7 @@
 //! refreshes, declares written or places on, the title memory its shaders declare written, which its flight lands later),
 //! and only worth it if N+1 is in the line, translated, early enough in N's executing to be worked on beside it.
 //!
-//! This counts both, for pairs of consecutive submissions of the lane (sampled: one in `VICTORY_PIPE_SAMPLE`, 4 if unset;
+//! This counts both, for pairs of consecutive submissions of the lane (sampled: one in `VICTORY_PIPE_SAMPLE`, 8 if unset;
 //! the pair is the one that is the *foot* of the footprint, N, and the one after it, the *eval*, N+1; with 1 every
 //! submission is both):
 //!
@@ -67,10 +67,10 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PIPE").is_ok_and(|v| v.split(',').any(|t| t.trim() == "census")))
 }
 
-/// One pair in this many is looked at (`VICTORY_PIPE_SAMPLE`, 4 if unset, at least 1).
+/// One pair in this many is looked at (`VICTORY_PIPE_SAMPLE`, 8 if unset, at least 1).
 fn sample() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_PIPE_SAMPLE").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4).max(1))
+    *N.get_or_init(|| std::env::var("VICTORY_PIPE_SAMPLE").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(8).max(1))
 }
 
 /// Since the last line: submissions of the lane, nanoseconds the census itself took, pairs with no footprint of the

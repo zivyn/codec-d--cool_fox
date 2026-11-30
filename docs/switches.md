@@ -289,7 +289,7 @@ switch is read.
 | `VICTORY_PAGE_REFRESH` | 2 (driven; `=0` the old walk, `=1` shadow) | yes | Refreshes driven by pages the title wrote: 0 the old walk, 1 shadow mode, 2 driven mode (the default since integ/validation-40: R1-AB1, 19 pairs, frame -1.15 +-0.77 ms, `MISSED` 0 over 6,175 spans). In `VICTORY_AB` name it with its off value (`VICTORY_PAGE_REFRESH=0`): arm A is the default, 2. |
 | `VICTORY_PIPELINE_BOOST` | off | yes | Raise the level of pipelines being made, per pipeline at its time. |
 | `VICTORY_PIPE` | off | no | (perf/pipe2) A text of names, `census` the one there is: the census of a pipelined lane (PIPE1-LANE E0), diagnostics only and no change of behaviour. For pairs of consecutive submissions of the lane it counts what share of the preparing of the second (gather, asking, title bytes under flights, refresh walk) does not depend on what the first writes (its steps into title memory, the copies it refreshes or declares, the title memory its shaders declare written), how much of the first one's executing the second was in the line and translated for, and the product of the two (kill line 0.35), and says it in two lines every 5 s (`pipe census`). |
-| `VICTORY_PIPE_SAMPLE` | 4 (at least 1) | no | (perf/pipe2) With `VICTORY_PIPE=census`: one pair in this many is looked at (1: every submission, both the first and the second of a pair). |
+| `VICTORY_PIPE_SAMPLE` | 8 (at least 1) | no | (perf/pipe2) With `VICTORY_PIPE=census`: one pair in this many is looked at (1: every submission, both the first and the second of a pair). |
 | `VICTORY_PIPELINE_NOW_FIRST` | on (`=0` or `VICTORY_COLD_START=0` off) | yes | Of the requested pipelines a worker takes first one a draw of this frame or the one before asked for (also in the resolves' lane); else the oldest. |
 | `VICTORY_PIPELINE_PREPARE` | off | yes | Begin the next submission refreshes on another thread while the current one is sent. |
 | `VICTORY_PIPELINE_PRIORITY` | on (=0 turns off) | yes | Pipelines the title waits on or touches go first in the queue. |
@@ -901,7 +901,7 @@ translation of shaders.
 | `VICTORY_PICKED_MB` | 32 | number |  |  |  | MiB of picked buffers looked at in turn per frame. |
 | `VICTORY_PICKED_WRITES` | off | number |  |  |  | Stage 1 declares what is found as written, 2 also lands it. |
 | `VICTORY_PIPE` | off | text |  |  | diag | (perf/pipe2) A text of names, `census` the one there is: the census of a pipelined lane (PIPE1-LANE E0), no change of behaviour: the independent share of the preparing of a submission against what the one before writes, and how much of its executing the next was in the line for (`pipe census` lines every 5 s). |
-| `VICTORY_PIPE_SAMPLE` | 4 | number |  |  | diag | With `VICTORY_PIPE=census`: one pair of submissions in this many is looked at. |
+| `VICTORY_PIPE_SAMPLE` | 8 | number |  |  | diag | With `VICTORY_PIPE=census`: one pair of submissions in this many is looked at. |
 | `VICTORY_PIPELINE_AHEAD` | automatic: on while the process compiles more than it loads (=1 always, =0 never) | flag |  |  |  | Queue a pipeline at bind time, ahead of the draw or dispatch. |
 | `VICTORY_PIPELINE_BOOK` | off | flag |  |  |  | Keep the pipelines the title creates, to make host pipelines ahead of later runs. |
 | `VICTORY_PIPELINE_BOOST` | off | flag |  | live |  | Raise the level of pipelines being made, per pipeline at its time. |

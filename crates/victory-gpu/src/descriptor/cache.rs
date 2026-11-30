@@ -30,7 +30,7 @@ use crate::host::host;
 const ENTRIES: usize = 1 << 16;
 
 /// What an entry's descriptor was made for. A key of 0: empty (a record's key is never 0).
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Meta {
     key: u64,
     serial: u64,

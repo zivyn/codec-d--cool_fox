@@ -345,7 +345,7 @@ impl Host {
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value, _) => crate::fence::set(fence as crate::object::This, value),
                 }
             }
             if last > 0 {
@@ -742,7 +742,9 @@ impl Host {
         phase.next(crate::crit::p::AHEAD);
         // (The records of the pass go with what is ahead by number of copy: they are used together or not at all.)
         // (Not with stage A: its thread does the front refreshes.)
-        let front_pass = staged_number.is_none() && pass.is_some() && refresh_front() && !refresh_sizing() && !refresh_check();
+        // (`VICTORY_REFRESH_CHECK` looks at the steps by address, so it takes the front without the pass; with the lane deciding by copy
+        // number it keeps the pass and looks at each refresh of the copies the lane left out instead: `dirtylane::check_left_out`.)
+        let front_pass = staged_number.is_none() && pass.is_some() && refresh_front() && !refresh_sizing() && (!refresh_check() || crate::dirtylane::stage3());
         if staged_number.is_some() {
             // (Done by the thread of stage A.)
         } else if refresh_front() {
@@ -879,6 +881,15 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        // Of the big ranges declared as the pieces found written (`crate::wide`): the part of each copy's looked at in turn,
+        // or with the check what the lists left out; cut to what this submission declares.
+        if crate::wide::on() {
+            picked.wide = if crate::wide::check() {
+                crate::wide::rest(HostList::wide_rest_of(runs), &declared)
+            } else {
+                crate::wide::look(&declared)
+            };
+        }
         // What it declares written is in the line before the card is given
         // anything of it (`VICTORY_PENDING_FLIGHT=1`).
         let pending = (late && pending_flights()).then(|| {
@@ -1221,6 +1232,9 @@ impl Host {
             if timing() {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                if super::cmdtrace::on() {
+                    super::cmdtrace::list(crate::queue::presented(), this_submission, i, runs[i].queue_kind(), &runs[i].ordered(frequency));
+                }
                 let slow = runs[i].slowest(frequency, usize::MAX);
                 // (The list's commands added up, by the pipelines it binds: to put beside the laps of an untimed run.)
                 spans::timed_list(runs[i].with_pipeline_names(spans::label_of), slow.iter().map(|(ms, _)| *ms).sum());

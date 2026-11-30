@@ -1,4 +1,6 @@
 mod alias;
+mod check1;
+mod dirty;
 
 use super::Batch;
 use crate::shadow::Shadow;
@@ -8,12 +10,12 @@ use windows_sys::Win32::System::Memory::{
     VirtualAlloc,
 };
 
-const PAGE: usize = 64 << 10;
+pub(super) const PAGE: usize = 64 << 10;
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
 /// Title memory for the tests (never given back: copies of it stay in
 /// the guards): write-watched, or a view of a section.
-fn title(len: usize, view: bool) -> usize {
+pub(super) fn title(len: usize, view: bool) -> usize {
     // SAFETY: plain allocations.
     let at = unsafe {
         if view {
@@ -30,7 +32,30 @@ fn title(len: usize, view: bool) -> usize {
         }
     };
     assert_ne!(at, 0);
+    if WHOLE.with(|w| w.get()) {
+        // (`VICTORY_REFRESH_WHOLE` for the copies of this memory: the refreshes run on other threads, so the memory is named.)
+        crate::refresh4::force_range(at, len);
+    }
     at
+}
+
+thread_local! {
+    /// Whether the title memory this thread's test makes (`title`) has the refreshes of its copies take whole pages
+    /// (`VICTORY_REFRESH_WHOLE`).
+    pub(super) static WHOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `test` with the title memory it makes refreshed by whole pages, whichever way it ends.
+pub(super) fn in_whole(test: impl FnOnce()) {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WHOLE.with(|w| w.set(false));
+        }
+    }
+    let _back = Back;
+    WHOLE.with(|w| w.set(true));
+    test();
 }
 
 /// Title memory of `blocks` pages in a placeholder, one view to a page,
@@ -77,15 +102,15 @@ fn with_holes(blocks: usize) -> usize {
     }
 }
 
-fn memory(len: usize) -> *mut u8 {
+pub(super) fn memory(len: usize) -> *mut u8 {
     // SAFETY: a plain allocation.
     unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast() }
 }
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -99,18 +124,94 @@ pub(super) use crate::watch::ASKING_TESTS as ONE;
 
 /// Prepares as a submission does: one asking for all the ranges, the
 /// refreshes in several flushes, the asking's end.
-fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
+pub(super) fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
     crate::watch::ask_once(&asked);
+    let front = FRONT.with(|f| f.get());
     let mut batch = Batch::default();
+    let mut pass = None;
+    if crate::dirtylane::acting() {
+        if crate::dirtylane::stage3() {
+            // With the lane deciding by copy number (`VICTORY_DIRTY_LANE=3`, on this thread): the front flush of the submission as the
+            // pass over its steps makes it; the copies the lane leaves out whole have no span and what is ahead for each is the hull
+            // of its refreshes, which the steps below find by the copy's number.
+            pass = Some(front_by_pass(&mut batch, ranges, None));
+        } else {
+            // With the lane driven by the pages written acting (`VICTORY_DIRTY_LANE=2`, on this thread): the front flush of the
+            // submission, whose spans a copy's record says clean are left out of it and not refreshed by the steps below, which
+            // find them among what is ahead.
+            let spans: Vec<_> = ranges.iter().map(|(shadow, at, len)| (shadow.clone(), *at, *at + *len)).collect();
+            for (shadow, from, to) in &spans {
+                batch.put_ahead(Arc::as_ptr(shadow) as usize, *from, *to);
+            }
+            batch.front = true;
+            batch.front_go(spans, Vec::new(), None, false);
+        }
+    }
     for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
+        if front {
+            // (As the lane's: the refreshes in front of the steps, the prune across the kept threads and the lines ahead.)
+            let spans = part.iter().map(|(shadow, at, len)| (shadow.clone(), *at, *at + *len)).collect();
+            Batch::new(true).front_go(spans, Vec::new(), None, false);
+            continue;
+        }
         for (shadow, at, len) in part {
-            batch.add(shadow, *at, *len);
+            add_step(&mut batch, pass.as_ref(), shadow, *at, *len);
         }
         batch.flush();
     }
     crate::watch::ask_once_end();
+}
+
+/// The front flush of a submission whose steps are `ranges` (refreshes of a copy: address, length) and, if `copy`, a title copy of
+/// that many bytes to that address, as `Batch::refresh_front_pass` makes it from the pass over the lists (`VICTORY_ONE_PASS`).
+/// The pass is given back: the steps that follow ask what is ahead by the copy's number in it ([`add_step`]).
+fn front_by_pass(
+    batch: &mut Batch,
+    ranges: &[(Arc<Shadow>, usize, usize)],
+    copy: Option<(usize, usize)>,
+) -> super::onepass::Pass {
+    let mut steps: Vec<super::Step> = ranges
+        .iter()
+        .map(|(shadow, at, len)| super::Step::Refresh(shadow.clone(), *at, *len))
+        .collect();
+    if let Some((dst, len)) = copy {
+        steps.push(super::Step::Copy(dst, 0x1000, len));
+    }
+    let mut pass = super::onepass::Pass::default();
+    pass.add(&[steps]);
+    batch.refresh_front_pass(&mut pass, &[]);
+    pass
+}
+
+/// A step that refreshes `[at, at + len)` of `shadow`: by the copy's number in the pass if the front flush was made by one.
+fn add_step(batch: &mut Batch, pass: Option<&super::onepass::Pass>, shadow: &Arc<Shadow>, at: usize, len: usize) {
+    match pass.and_then(|pass| pass.copies.iter().position(|c| Arc::ptr_eq(c, shadow))) {
+        Some(number) => batch.add_at(number, shadow, at, len),
+        None => batch.add(shadow, at, len),
+    }
+}
+
+thread_local! {
+    /// Whether this thread's [`submission`]s refresh in front, by `Batch::front_go`, as the lane does, with the prune across
+    /// threads from two spans on and the lines of the spans ahead asked for (`VICTORY_REFRESH_PRUNE`, `VICTORY_REFRESH_PREFETCH`).
+    static FRONT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `test` with the submissions of this thread refreshing as in [`FRONT`] says, whichever way it ends.
+fn in_front(test: impl FnOnce()) {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            FRONT.with(|f| f.set(false));
+            crate::refresh3::force(None, false);
+        }
+    }
+    let _back = Back;
+    FRONT.with(|f| f.set(true));
+    crate::refresh3::force(Some(2), true);
+    test();
 }
 
 /// Whatever is written where, by the title or by us, and whichever
@@ -459,7 +560,16 @@ impl Carded {
 /// `VICTORY_TEST_ROUNDS`, if what is landed is noted before it is in.)
 #[test]
 fn landings_title_writes_and_light_refreshes_at_once() {
-    at_once(false);
+    at_once(false, false);
+}
+
+/// The same with the lane driven by the pages written acting (`VICTORY_DIRTY_LANE=2`) on the submitting thread, in the driven
+/// page mode: each submission's refreshes are the front flush of the lane, which leaves out the spans of copies its records say
+/// hold nothing new, and nothing else refreshes them; the copies must still hold title memory (and the card's side the
+/// card's) at every still moment, and the audit's takes (every fifth flush) find nothing where a record said clean.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_when_the_lane_acts() {
+    at_once(false, true);
 }
 
 /// The same with the thread that lands also taking the landed pages into the copies shaders never write
@@ -468,13 +578,129 @@ fn landings_title_writes_and_light_refreshes_at_once() {
 /// threads did patch.
 #[test]
 fn landings_title_writes_and_patching_refreshes_at_once() {
-    at_once(true);
+    at_once(true, false);
 }
 
-fn at_once(patch: bool) {
+/// The patching variant with the lane acting.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_when_the_lane_acts() {
+    at_once(true, true);
+}
+
+/// The same with the lane deciding by copy number (`VICTORY_DIRTY_LANE=3`, with the pass over the steps `VICTORY_ONE_PASS`): each
+/// submission's front flush is made from the pass, and a copy whose record says it holds nothing new is left out whole.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_when_the_lane_acts_by_copy_number() {
+    at_once_with(false, true, true);
+}
+
+/// The patching variant with the lane deciding by copy number.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_when_the_lane_acts_by_copy_number() {
+    at_once_with(true, true, true);
+}
+
+/// REVLANE: every lever at once on the stress model of this file: the lane deciding by copy number with its audit, the front flush
+/// pruned across threads with the lines of the copies asked for ahead, the gate under flights in every round, and shaders writing
+/// words nobody declared (what a narrowed declaration leaves out until a look finds it). At every still moment the copies and the
+/// card's side hold title memory, and no older value went over the undeclared words.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_whole_lane_bundle() {
+    in_front(|| at_once_all(false, true, true, true));
+}
+
+/// The patching variant of the bundle.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_with_the_whole_lane_bundle() {
+    in_front(|| at_once_all(true, true, true, true));
+}
+
+/// The first of the two, the refreshes of each submission done in front of its steps, as the lane does them, the prune of the spans
+/// across the kept threads (from two spans) with the lines of the copies asked for ahead (`VICTORY_REFRESH_PRUNE`,
+/// `VICTORY_REFRESH_PREFETCH`): what the copies hold at the end is what title memory holds, with the writers, the
+/// landings and the flights going.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_front_pruned_across_threads() {
+    in_front(|| at_once(false, false));
+}
+
+/// The second of the two, the same way.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_with_the_front_pruned_across_threads() {
+    in_front(|| at_once(true, false));
+}
+
+/// The stress tests again with the refreshes taking the whole pages they touch (`VICTORY_REFRESH_WHOLE`): the copies must hold
+/// title memory (and the card's side the card's) at every still moment, the undeclared words of the first copy must not be
+/// overwritten by an older value, and what landings owed and flights wrote is never written over by a widened refresh.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_whole_pages() {
+    in_whole(|| at_once(false, false));
+}
+
+/// The patching one, the same way.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_with_whole_pages() {
+    in_whole(|| at_once(true, false));
+}
+
+/// With the lane acting (the driven page mode: the ledger's pages settle as whole pages are taken), the same way.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_when_the_lane_acts_with_whole_pages() {
+    in_whole(|| at_once(false, true));
+}
+
+/// The refreshes in front of the steps with the prune across threads and the lines ahead, and whole pages.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_front_pruned_across_threads_and_whole_pages() {
+    in_front(|| in_whole(|| at_once(false, false)));
+}
+
+fn at_once(patch: bool, acting: bool) {
+    at_once_with(patch, acting, false);
+}
+
+/// [`at_once`]; with `stage3` (and `acting`) the lane decides by copy number, through the pass over the steps.
+fn at_once_with(patch: bool, acting: bool, stage3: bool) {
+    at_once_all(patch, acting, stage3, false);
+}
+
+/// The whole bundle of levers that skip work in the refresh path (REVLANE): the lane deciding by copy number (with its audit), the
+/// front flush pruned across threads with the lines ahead (the caller's [`in_front`]), the puttings in under flights left alone where
+/// the ledger says nobody wrote (every round, not every third), and the narrowed declarations of `VICTORY_WIDE_PIECES` as they
+/// look to the refresh: shaders of the first copy write words nobody declared (found late, or never), through a copy that keeps
+/// what shaders store (`keep_stores`), and no older value may ever go up over them.
+fn at_once_all(patch: bool, acting: bool, stage3: bool, bundle: bool) {
     use super::merge_under_try_first;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     assert!(crate::safecopy::on());
+    /// The lane acts on this thread, with an audit every fifth flush; undone at the end, also by a panic.
+    struct Acts;
+    impl Drop for Acts {
+        fn drop(&mut self) {
+            crate::dirtylane::force_acting(None);
+            crate::refresh1::force_inline(None);
+        }
+    }
+    let _acts = acting.then(|| {
+        crate::dirtylane::force_acting(Some(5));
+        if stage3 {
+            crate::dirtylane::force_stage3();
+        }
+        crate::refresh1::force_inline(Some(u64::MAX));
+        Acts
+    });
+    let left_out_before = crate::dirtylane::acted_totals().0;
+    /// CHECK1: the checks of what the levers leave out are on at the still moments of the bundle (undone, also by a panic).
+    struct Looks;
+    impl Drop for Looks {
+        fn drop(&mut self) {
+            crate::shadow::skipcheck::force(None);
+        }
+    }
+    let _looks = Looks;
+    let levers = [crate::shadow::skipcheck::Skip::Lane, crate::shadow::skipcheck::Skip::Prune, crate::shadow::skipcheck::Skip::Walk];
+    let looked_before = levers.map(crate::shadow::skipcheck::totals);
     const LEN: usize = 24 * PAGE;
     let rounds: usize = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
     let region = title(LEN, true);
@@ -492,7 +718,11 @@ fn at_once(patch: bool) {
     let patched_before = crate::shadow::patch::COUNT[crate::shadow::patch::PATCHED].load(Ordering::Relaxed);
     // What was last written so, by offset.
     let mut undeclared = std::collections::HashMap::new();
-    let exact = std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0");
+    let exact = bundle || std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0");
+    if bundle {
+        // (As the heap's window of the game: only the dwords the title changes go up, whole pages never, once a copy was taken.)
+        carded[0].shadow.keep_stores();
+    }
     let stop = AtomicBool::new(false);
     // Also when an assertion fails on one of the threads.
     struct Stop<'a>(&'a AtomicBool);
@@ -572,7 +802,7 @@ fn at_once(patch: bool) {
         let check = |round: usize, random: &mut Random, quiet: bool| {
             // (Every third round the puttings in stand under an asking and leave alone what the ledger says nobody wrote,
             // `VICTORY_UNDER_GATE`, as a submission's do; the rounds after it and the end hold what it leaves to the proof.)
-            let gated = round % 3 == 2;
+            let gated = bundle || round % 3 == 2;
             crate::shadow::under_gate_for_test(gated.then_some(true));
             crate::pagedrive::force_mode(gated.then_some(2));
             let standing = gated.then(|| {
@@ -616,10 +846,23 @@ fn at_once(patch: bool) {
                 };
                 ranges.push((shadow.clone(), start + from, n));
             }
+            // (The lane that acts needs the ledgers settled by the refreshes: the driven mode.)
+            crate::pagedrive::force_mode(acting.then_some(2));
             submission(&ranges, 1 + random.below(3));
+            if acting && quiet {
+                // (Nothing writes, no flight is in the air: a second submission of the same ranges finds the copies clean and the
+                // lane leaves them out; the copies must still hold title memory when the test looks.)
+                submission(&ranges, 1);
+            }
+            crate::pagedrive::force_mode(None);
             carded.iter().for_each(Carded::send);
         };
         let mut value = 1u32;
+        if bundle {
+            // (Every page of every copy taken once, whole, before a shader writes a word nobody declares: a page never taken goes up
+            // whole, which is the copy's first take and not what the bundle is about.)
+            check(0, &mut random, true);
+        }
         for round in 0..rounds {
             if patch {
                 // (What a refresh that took landed pages teaches a copy, as often as the test's rounds need.)
@@ -673,7 +916,23 @@ fn at_once(patch: bool) {
                 assert!(!stop.load(Ordering::Relaxed), "the landing thread failed");
                 std::thread::yield_now();
             }
+            // (The bundle's still moments are where the bytes of what the levers left out are looked at: nobody writes, no flight is in
+            // the air, so each span a lever leaves out holds title memory exactly, and the journal and the gate's look agree with the
+            // ledgers. With the writers going the check's three askings in a row are not a statement about a moment.)
+            if bundle {
+                crate::shadow::skipcheck::force(Some(true));
+            }
+            let before = (levers.map(crate::shadow::skipcheck::totals), crate::shadow::skipcheck::gate_totals());
             check(round, &mut random, true);
+            if bundle {
+                crate::shadow::skipcheck::force(None);
+                let after = (levers.map(crate::shadow::skipcheck::totals), crate::shadow::skipcheck::gate_totals());
+                for (i, lever) in levers.iter().enumerate() {
+                    assert_eq!(after.0[i][2], before.0[i][2], "round {round}: a span {lever:?} left out differs from title memory: {:?} {:?}", before.0[i], after.0[i]);
+                    assert_eq!(after.0[i][3], before.0[i][3], "round {round}: a span {lever:?} left out is stale: {:?} {:?}", before.0[i], after.0[i]);
+                }
+                assert_eq!(after.1[1], before.1[1], "round {round}: the gate left a range alone that the journal says was written: {:?} {:?}", before.1, after.1);
+            }
             // SAFETY: the test's own memory, written by nobody now.
             let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(at as *const u8, len) };
             let first = |a: &[u8], b: &[u8]| a.iter().zip(b).position(|(x, y)| x != y);
@@ -699,6 +958,35 @@ fn at_once(patch: bool) {
         }
         drop(fly);
     });
+    // The dense index of the lane driven by the pages written (`VICTORY_DIRTY_LANE`, shadow, always on in the tests) never
+    // said "nothing is to be taken" where the walk took pages, nor where the journal says a copy is stale.
+    // (LANE11: in the old walk, mode 0, nothing drained the queue of notes before the shadow read the record, and the rounds that
+    // force the driven mode settle the ledgers: `dirtylane::entry` drains now, and this holds in every mode.)
+    {
+        let ids: Vec<u64> = carded.iter().map(|c| c.shadow.ledger().id()).chain(plains.iter().map(|p| p.0.ledger().id())).collect();
+        let missed = crate::dirtylane::missed_ids();
+        assert!(ids.iter().all(|id| !missed.contains(id)), "the dense index disagreed with the walk: {missed:?}");
+    }
+    if bundle {
+        let looked = levers.map(crate::shadow::skipcheck::totals);
+        let blocks: Vec<u64> = looked.iter().zip(&looked_before).map(|(a, b)| a[1] - b[1]).collect();
+        eprintln!("bundle: blocks looked at in what the levers left out at the still moments: lane {}, prune {}, walk's prune {}", blocks[0], blocks[1], blocks[2]);
+        if acting {
+            assert!(blocks[0] > 0, "the check never looked at a span the lane left out: the test proves nothing about it");
+        }
+    }
+    if bundle {
+        // (Counted by every test of the process that gates; this one gates in each of its rounds.)
+        let [spans, ranges] = crate::shadow::under_gated();
+        eprintln!("bundle: the gate left alone {spans} spans and {ranges} ranges (all tests since the last look)");
+    }
+    if acting {
+        assert!(
+            crate::dirtylane::acted_totals().0 > left_out_before,
+            "the lane never left a span out: the test proves nothing"
+        );
+        assert!(crate::dirtylane::acting(), "the audit never put the lane back to the shadow");
+    }
     if patch {
         use crate::shadow::patch::{COUNT, OVER, PATCHED};
         let (over, patched) = (COUNT[OVER].load(Ordering::Relaxed), COUNT[PATCHED].load(Ordering::Relaxed));

@@ -33,29 +33,51 @@ use victory_shader::emit::{
 use super::*;
 use crate::pipeline::host::Stage;
 
-/// Since the last line: runs made, the dispatches in them, their groups, and the runs of one dispatch; runs made
-/// where the next dispatch had another program or other heaps, no room, a wait to be made, the end of the stream's
-/// plan, or nothing to wait for (a dispatch that joins nothing); runs the card could not be given; dispatches of programs
-/// translated for runs that may not join one (a root view, a texture), and dispatches of programs that are not
-/// translated for runs at all.
-pub(crate) static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Since the last line (indexes in the constants below): runs made, the dispatches in them, their groups, and the runs of
+/// one dispatch; the reasons runs were made when they were (the next dispatch had another program, other heaps, a program
+/// not translated for runs, a program that cannot join, no room in the table; a wait to be made for a hazard; the end of
+/// the stream's plan; nothing to join); runs the card could not be given; dispatches of programs translated for runs that
+/// may not join one (a root view, a texture); dispatches of programs that are not translated for runs at all; and what the
+/// stream's scan for a run saw (scans, plans of two or more, what stopped each).
+pub(crate) static COUNTS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 
 /// The line of what the runs came to, per frame (with the one of the executions: [`crate::list::runs_line`]).
+///
+/// With `VICTORY_FUSE_RUNS` on and no run made at all, a line says why that can be (the programs are not translated for
+/// runs: `VICTORY_FUSE_DISPATCH=1` was not set when the cache was made), so a pilot row cannot pass for a fused one.
 pub(crate) fn line(frames: f64) {
     let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
-    if c[0] == 0 || frames <= 0.0 {
+    let on = crate::list::thin::fuse_runs_on();
+    if frames <= 0.0 || (c[0] == 0 && !(on && c[11] + c[10] > 0)) {
         return;
     }
     let per = |v: u64| v as f64 / frames;
+    if c[0] == 0 {
+        tracing::warn!(
+            "dispatches made one per frame (VICTORY_FUSE_RUNS is on): no run was made; {:.0} dispatches of programs that are not translated for runs (VICTORY_FUSE_DISPATCH=1 when the cache was made?), {:.0} of programs for runs that cannot join (a root view, a texture)",
+            per(c[11]),
+            per(c[10]),
+        );
+        return;
+    }
+    let fused = c[0].saturating_sub(c[3]);
     tracing::info!(
-        "dispatches made one per frame (VICTORY_FUSE_RUNS): {:.0} runs of {:.1} dispatches on average ({:.0} of one dispatch), {:.0} dispatches made {:.0} fewer, {:.0} groups a run; runs ended by {:.0} another program or heaps, {:.0} no room, {:.0} a wait, {:.0} the stream's plan, {:.0} no plan; {:.0} not made; {:.0} dispatches of programs for runs that cannot join, {:.0} of programs not for runs",
-        per(c[0]),
-        c[1] as f64 / c[0] as f64,
-        per(c[3]),
+        "dispatches made one per frame (VICTORY_FUSE_RUNS): {:.0} dispatches in {:.0} runs, {:.0} launches saved; {:.0} runs fused ({:.1} dispatches on average, {:.0} groups a run) and {:.0} of one dispatch; runs ended by {:.0} another program, {:.0} other heaps, {:.0} a program not translated for runs, {:.0} a program that cannot join, {:.0} no room, {:.0} a held wait for a hazard, {:.0} the stream's plan, {:.0} nothing to join; {:.0} not made; dispatches that stay alone per frame: {:.0} of programs for runs that cannot join, {:.0} of programs not for runs; the stream's scans: {:.0}, {:.0} planned a run, stopped by {:.0} a title wait the host does not hold (VICTORY_PRECISE_BARRIERS holds them), {:.0} another call that records work, {:.0} the end of the stream",
         per(c[1]),
+        per(c[0]),
         per(c[1].saturating_sub(c[0])),
+        per(fused),
+        if fused == 0 {
+            0.0
+        } else {
+            c[1].saturating_sub(c[3]) as f64 / fused as f64
+        },
         c[2] as f64 / c[0] as f64,
+        per(c[3]),
         per(c[4]),
+        per(c[12]),
+        per(c[13]),
+        per(c[14]),
         per(c[5]),
         per(c[6]),
         per(c[7]),
@@ -63,15 +85,31 @@ pub(crate) fn line(frames: f64) {
         per(c[9]),
         per(c[10]),
         per(c[11]),
+        per(c[18]),
+        per(c[19]),
+        per(c[15]),
+        per(c[16]),
+        per(c[17]),
     );
 }
 
-/// Why a run was made: counts in [`COUNTS`] from 4 on.
+/// The stream scanned ahead from a dispatch (`list::thin`): `n` dispatches may be one run (1: none follows), and what
+/// stopped the scan: 0 a title wait the host does not hold, 1 another call that records work, 2 the end of the stream.
+pub(crate) fn scanned(n: u32, stop: usize) {
+    COUNTS[18].fetch_add(1, Relaxed);
+    COUNTS[19].fetch_add(u64::from(n >= 2), Relaxed);
+    COUNTS[15 + stop.min(2)].fetch_add(1, Relaxed);
+}
+
+/// Why a run was made: counts in [`COUNTS`] from 4 on (and 12 to 14, which came later).
 const OTHER: usize = 4;
 const ROOM: usize = 5;
 pub(super) const WAIT: usize = 6;
 const PLAN: usize = 7;
 const ALONE: usize = 8;
+const HEAPS: usize = 12;
+const NOT_SHAPED: usize = 13;
+const CANNOT_JOIN: usize = 14;
 
 /// The groups of a run in all, at most (the program counts them in 31 bits).
 const MOST_GROUPS: u64 = (u32::MAX >> 1) as u64;
@@ -125,6 +163,9 @@ struct Run {
     /// The user data of all, one dispatch after the other.
     values: Vec<u32>,
     total: u64,
+    /// The program's name, for the note of the run in a trace (`VICTORY_PERFCMD`).
+    #[cfg(feature = "diagnostics")]
+    name: String,
 }
 
 impl State {
@@ -156,12 +197,16 @@ impl State {
         let Some(run) = &self.fuse.run else { return };
         let stage = p.stages.first();
         let size = groups.iter().map(|&g| u64::from(g)).product::<u64>();
-        let why = if !shaped
-            || run.pso != p.pso.as_raw() as usize
-            || run.heaps != self.heaps
-            || !stage.is_some_and(joinable)
-        {
+        // (The order is the order of what the next dispatch is: a program not for runs, one that cannot join, another
+        // program, other heaps, then what only the run's table decides.)
+        let why = if !shaped {
+            NOT_SHAPED
+        } else if !stage.is_some_and(joinable) {
+            CANNOT_JOIN
+        } else if run.pso != p.pso.as_raw() as usize {
             OTHER
+        } else if run.heaps != self.heaps {
+            HEAPS
         } else if !fuse_fits(run.groups.len() + 1, run.dwords) || run.total + size > MOST_GROUPS {
             ROOM
         } else {
@@ -191,6 +236,10 @@ impl State {
         self.fuse.cur.resize(dwords, 0);
         if self.fuse.run.is_none() {
             let spare = self.fuse.spare.take().unwrap_or_default();
+            #[cfg(feature = "diagnostics")]
+            let mut spare = spare;
+            #[cfg(feature = "diagnostics")]
+            spare.name.clone_from(&p.name);
             self.fuse.run = Some(Run {
                 pso: p.pso.as_raw() as usize,
                 heaps: self.heaps,
@@ -260,12 +309,33 @@ impl State {
             } else {
                 fuse_fill(out, run.dwords, &run.groups, &run.values)?
             };
+            // One row of a trace for the run, as for any dispatch (its members are not noted one by one: they are
+            // not commands of the card).
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                format!(
+                    "dispatch {}x{}x{} g {}x{}x{} {}{}",
+                    dims[0],
+                    dims[1],
+                    dims[2],
+                    dims[0],
+                    dims[1],
+                    dims[2],
+                    run.name,
+                    if n > 1 {
+                        format!(" fused {n}")
+                    } else {
+                        String::new()
+                    },
+                )
+            });
             // SAFETY: an open list that has the run's pipeline, root signature and heaps (the dispatches that joined
             // were bound with them, and nothing else was recorded since: `fuse_room`).
             unsafe {
                 list.list.SetComputeRootConstantBufferView(run.param, gpu);
                 list.list.Dispatch(dims[0], dims[1], dims[2]);
             }
+            list.drew();
             Some(())
         })();
         if made.is_some() {
@@ -292,8 +362,25 @@ mod tests {
     /// A run of members is the table the program reads, whatever the dispatches' groups.
     #[test]
     fn the_counts_have_room_for_every_reason() {
-        for why in [OTHER, ROOM, WAIT, PLAN, ALONE] {
+        let mut seen = std::collections::HashSet::new();
+        for why in [
+            OTHER,
+            ROOM,
+            WAIT,
+            PLAN,
+            ALONE,
+            HEAPS,
+            NOT_SHAPED,
+            CANNOT_JOIN,
+        ] {
             assert!(why < COUNTS.len());
+            // (None of them is a count of the other kinds: runs, dispatches, groups, runs of one, not made, dispatches
+            // that stay alone, the scans.)
+            assert!(!matches!(why, 0..=3 | 9..=11 | 15..=19));
+            assert!(seen.insert(why), "{why} names two reasons");
+        }
+        for scan in [18usize, 19, 15, 16, 17] {
+            assert!(scan < COUNTS.len());
         }
         assert!(MOST_GROUPS < u64::from(u32::MAX));
     }

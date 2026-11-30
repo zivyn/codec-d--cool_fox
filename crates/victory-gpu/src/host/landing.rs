@@ -438,6 +438,8 @@ pub(super) fn relay_worker() {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
                 }
+                // (`VICTORY_FENCE_EARLY`: up to the first signal, if flights with something to land stand behind it.)
+                let n = early::cut(&line.line[..n], early::mode());
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 // Nothing behind them, and the title is told something: the
@@ -457,7 +459,11 @@ pub(super) fn relay_worker() {
             }
         };
         match next {
-            Ok((items, tail)) => host.relay_land(items, tail, &mut fetch),
+            Ok((items, tail)) => {
+                early::took();
+                host.relay_land(items, tail, &mut fetch);
+                early::landed();
+            }
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
@@ -1313,9 +1319,12 @@ impl Host {
         let mut last = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
+        // (The flights that stand behind the signal in this landing: what a landing up to the signal would not have landed.)
+        let mut flights_behind = items.iter().filter(|l| matches!(l, Late::Run(_))).count();
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
+                    flights_behind -= 1;
                     last = flight.number;
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
@@ -1336,7 +1345,8 @@ impl Host {
                     what.write(at as *mut u8, bytes);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
-                Late::Signal(fence, value) => {
+                Late::Signal(fence, value, stamps) => {
+                    early::told(fence, value, stamps, flights_behind);
                     crate::fence::set(fence as crate::object::This, value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }

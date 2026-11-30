@@ -363,7 +363,8 @@ pub(crate) fn heat_pass() {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let p = heat::params();
+    let base = heat::params();
+    let p = base;
     let now = crate::host::now_ms();
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let frame = crate::frame::current();
@@ -393,6 +394,23 @@ pub(crate) fn heat_pass() {
     }
     st.was_on = true;
     let memory = host.video_memory();
+    // With `VICTORY_PLACE_AUTO` the numbers come from the room the card gives now (`crate::placeauto`): the pool of windows and
+    // promotions, the line, the textures' margin, and the give-back of first-come copies.
+    let auto_params;
+    let p: &Params = if crate::placeauto::on() {
+        let budget = memory.map_or(0, |m| m[0]);
+        crate::placeauto::note_budget(budget);
+        auto_params = crate::placeauto::heat_params(
+            base,
+            budget,
+            crate::room::distressed(),
+            super::WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+            crate::placeauto::config(),
+        );
+        &auto_params
+    } else {
+        base
+    };
     let seen = scan(frames, p);
     let cands: Vec<Cand> = seen.iter().map(|s| s.cand.clone()).collect();
     // What the pass saw, for the line.
@@ -460,6 +478,26 @@ pub(crate) fn heat_pass() {
     }
     let halted = now < st.halted_until;
     let over = inputs.used.saturating_sub(heat::ceiling(p, &inputs));
+    // The pressure on the card (`VICTORY_PLACE_AUTO`): the line, the textures' margin, the textures on screen that wait for
+    // tiles. What can move goes back, coldest first, and nothing is promoted while it lasts.
+    let pressure = crate::placeauto::on().then(|| {
+        let on_screen = crate::priority::reclaim_need(
+            crate::resource::headroom_lately(),
+            crate::tiles::hot_want(),
+        );
+        crate::placeauto::pressure(&inputs, p, on_screen)
+    });
+    let over = match &pressure {
+        Some(pr) => {
+            let movable_held: u64 = cands
+                .iter()
+                .filter(|c| c.on_card && c.movable)
+                .map(|c| c.bytes)
+                .sum();
+            crate::placeauto::to_free(pr, movable_held).max(over)
+        }
+        None => over,
+    };
     let promoted = heat::promoted_bytes();
     let room = if halted {
         0
@@ -479,6 +517,7 @@ pub(crate) fn heat_pass() {
         .map(|(i, s)| (s.cand.id, i))
         .collect();
     // Back first: what goes frees the card for the passes after.
+    let mut gave_back = 0u64;
     for id in &plan.demote {
         let Some(&at) = by_id.get(id) else { continue };
         let s = &seen[at];
@@ -486,6 +525,7 @@ pub(crate) fn heat_pass() {
             Ok(()) => {
                 stat::add(stat::DEMOTED, 1);
                 stat::add(stat::DEMOTED_BYTES, s.cand.bytes);
+                gave_back += s.cand.bytes;
                 say(
                     &mut st,
                     if s.cand.promoted {
@@ -500,6 +540,9 @@ pub(crate) fn heat_pass() {
             Err(Why::Lost) => stat::add(stat::LOST_RACE, 1),
             Err(Why::Failed) => stat::add(stat::FAILED, 1),
         }
+    }
+    if let Some(pr) = &pressure {
+        crate::placeauto::pass_done(pr, if pr.total() > 0 { gave_back } else { 0 });
     }
     for id in &plan.promote {
         let Some(&at) = by_id.get(id) else { continue };

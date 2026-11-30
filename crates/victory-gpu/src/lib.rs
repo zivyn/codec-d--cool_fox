@@ -86,9 +86,12 @@ mod precompiled;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
+mod wide;
+#[cfg(windows)]
 mod pool;
 #[cfg(windows)]
 mod ram;
+pub mod rescue;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
@@ -125,11 +128,21 @@ mod memory;
 #[cfg(windows)]
 mod sizes;
 #[cfg(windows)]
+pub mod bvhcalls;
+#[cfg(windows)]
+mod geoready;
+#[cfg(windows)]
 mod bvhres;
 #[cfg(windows)]
 mod pagedrive;
 #[cfg(windows)]
+mod dirtylane;
+#[cfg(windows)]
 mod refresh1;
+#[cfg(windows)]
+mod refresh3;
+#[cfg(windows)]
+mod refresh4;
 #[cfg(windows)]
 mod placedcache;
 #[cfg(windows)]
@@ -149,6 +162,8 @@ pub mod signature;
 pub mod streamline;
 #[cfg(windows)]
 mod heat;
+#[cfg(windows)]
+mod placeauto;
 #[cfg(windows)]
 mod hotkeys;
 #[cfg(windows)]

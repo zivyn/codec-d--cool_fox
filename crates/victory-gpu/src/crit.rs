@@ -31,6 +31,7 @@
 
 mod chain;
 mod math;
+pub(crate) mod own;
 mod path;
 mod ring;
 
@@ -341,6 +342,7 @@ pub(crate) fn wait_end(began: u64, class: usize, what: usize) {
     }
     let (frame, end) = (title_frame(), ticks());
     let took = end.saturating_sub(began);
+    own::wait(took);
     SLOTS.add(frame, TA_WAIT, took);
     let pt = thread_id() == PRESENT_TID.load(Relaxed);
     if pt {
@@ -361,6 +363,7 @@ pub(crate) fn wait_end(began: u64, class: usize, what: usize) {
             }
         }
         chain::wait_ended(end, took, class, what, first, deeper);
+        own::snapshot(math::EV_TWAIT, end, frame, chain::thread_index());
     }
 }
 
@@ -784,7 +787,16 @@ pub(crate) fn line() {
     for text in lines {
         tracing::info!("{}", text);
     }
+    // (TITLE6: where the title threads' time goes in our code, over the frames since the last line.)
+    let frames_now = TITLE_N.load(Acquire);
+    let frames = frames_now.saturating_sub(OWN_LAST.swap(frames_now, Relaxed));
+    for text in own::lines(frames as f64) {
+        tracing::info!("{}", text);
+    }
 }
+
+/// The title frame the last line of [`own::lines`] was said at.
+static OWN_LAST: AtomicU64 = AtomicU64::new(0);
 
 /// A bell that a thread waits for: rung any number of times while it is away, it answers once.
 struct Bell {

@@ -269,11 +269,16 @@ impl Lines {
         spans::line(frames);
         bus::line(frames);
         crate::heat::line(frames);
+        crate::shadow::place_line();
         crate::echo::line(frames);
         crate::shadow::back_line(frames);
         crate::pagedrive::line(frames);
+        crate::dirtylane::line(frames);
+        crate::shadow::skipcheck::line(frames);
         crate::refresh1::line(frames);
         super::pieces::line(frames);
+        crate::refresh3::line(frames);
+        crate::refresh4::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         #[cfg(feature = "diagnostics")]

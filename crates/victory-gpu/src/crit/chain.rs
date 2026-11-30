@@ -69,6 +69,11 @@ thread_local! {
     static INDEX: Cell<u32> = const { Cell::new(0) };
 }
 
+/// Whether the calling thread has a number (it is a title thread that waited in one of the title's imports).
+pub(super) fn numbered() -> bool {
+    INDEX.with(Cell::get) != 0
+}
+
 /// The number of the calling thread, from 1, in the order the threads are first seen (kind 13 says which thread it is).
 pub(super) fn thread_index() -> u32 {
     let i = INDEX.with(Cell::get);
@@ -206,6 +211,7 @@ pub(super) fn woke(what: usize, kind: u64, count: u64) {
             deeper[1],
         ],
     );
+    super::own::snapshot(math::EV_TWAKE, t, frame, tidx);
 }
 
 /// A title thread was in one of our calls for `ns` (a memory import: `site` says which, `pages` how big).

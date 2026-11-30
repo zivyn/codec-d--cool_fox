@@ -16,6 +16,8 @@
 //!   block, not at the stripe, for that long: most of the faults that find the block open (112 a frame, 19 of the 33 ms
 //!   a frame of the title's threads in faults, TITLE4-CHK) are threads that slept on a stripe while another thread
 //!   opened the very block they wrote ([`wait_for_open`]).
+//! - `VICTORY_GUARD_PARK=<microseconds>`: a title thread that wrote a block another thread is already in the handler for
+//!   sleeps on the block's slot, not in the queue of the stripe, and goes on when that thread is done (`super::park`, GUARD2).
 //! - `VICTORY_ALIAS_BATCH=1`: the other views of a run of blocks are made
 //!   read-only by one change of protection for each run of them that lies
 //!   side by side (`super::cover_batched`).
@@ -77,11 +79,13 @@ pub(crate) struct Extra {
     pub(crate) pin_notes: u32,
     /// Pins blocks that have no other view too.
     pub(crate) pin_all: bool,
+    /// `VICTORY_GUARD_PARK`, microseconds.
+    pub(crate) park_us: u64,
 }
 
 #[cfg(test)]
 impl Extra {
-    pub(crate) const OFF: Extra = Extra { wait_us: 0, pin_frames: 0, pin_streak: 3, pin_notes: 6, pin_all: false };
+    pub(crate) const OFF: Extra = Extra { wait_us: 0, pin_frames: 0, pin_streak: 3, pin_notes: 6, pin_all: false, park_us: 0 };
 }
 
 #[cfg(test)]

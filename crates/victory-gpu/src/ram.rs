@@ -48,15 +48,56 @@ const GIB: u64 = 1 << 30;
 /// Blocks of staging that are always allowed, whatever the PC has free.
 pub(crate) const FREE_BLOCKS: u64 = 8;
 
-/// Whether the governor runs (`VICTORY_RAM_GOVERN=1`).
+/// Whether the governor runs (`VICTORY_RAM_GOVERN=1`, or `VICTORY_RAM_SMALL=2`).
 pub(crate) fn on() -> bool {
-    crate::ab::live_flag!("VICTORY_RAM_GOVERN")
+    crate::ab::live_flag!("VICTORY_RAM_GOVERN") || small() >= 2
 }
 
-/// Whether what is kept for reuse is let go of while nothing is made (`VICTORY_RAM_IDLE=1`; read once).
+/// Whether what is kept for reuse is let go of while nothing is made (`VICTORY_RAM_IDLE=1`, or `VICTORY_RAM_SMALL`; read
+/// once). `VICTORY_RAM_IDLE=0` keeps it off whatever the bundle says.
 pub(crate) fn idle_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RAM_IDLE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_RAM_IDLE") {
+        Some(v) => v == "1",
+        None => small() >= 1,
+    })
+}
+
+/// RAM4: `VICTORY_RAM_SMALL`, the memory switches for a PC that has little of it, in one place (read once).
+///
+/// - `0` (unset): none of this; each switch is its own.
+/// - `1`: what lets go of memory nobody uses and costs the picture nothing: the pool of prelude pairs (`VICTORY_PRELUDE_POOL`),
+///   the trim of idle host lists (`VICTORY_LIST_TRIM`), the idle trim (`VICTORY_RAM_IDLE`) and the drain of sparse staging
+///   blocks (`VICTORY_STAGING_DRAIN`), and the pools let go sooner while the PC is short of memory ([`pressure`]).
+/// - `2`: also what needs the picture checked: `VICTORY_LAZY_LIST`, the governor (`VICTORY_RAM_GOVERN`) and the caps and
+///   finer windows of `VICTORY_RAM_LEAN=2`.
+/// - `auto`: `1` on a PC of 32 GiB of memory or less ([`crate::residency::limited_host_ram`], which `VICTORY_RAM_TOTAL_GB`
+///   can set), else `0`. This is what the default becomes once the pilot rows say the bundle costs no frame time.
+///
+/// A switch of the bundle that is set on its own wins when it says `0` (only `VICTORY_RAM_IDLE`, `VICTORY_STAGING_DRAIN` and
+/// `VICTORY_RAM_LEAN` can be told apart from the bundle that way; for the others use `VICTORY_RAM_SMALL=0` and name the
+/// ones that are wanted). The A/B of the pools' own switches means nothing while the bundle is on.
+pub(crate) fn small() -> u8 {
+    static TIER: OnceLock<u8> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        let value = crate::defaults::var("VICTORY_RAM_SMALL").ok();
+        small_of(value.as_deref(), crate::residency::limited_host_ram)
+    })
+}
+
+/// The tier a value of `VICTORY_RAM_SMALL` asks for (`limited`: whether the PC has 32 GiB or less, asked only for `auto`).
+fn small_of(value: Option<&str>, limited: impl FnOnce() -> bool) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("auto") => u8::from(limited()),
+        _ => 0,
+    }
+}
+
+/// How short the PC is of memory now, 0 (plenty) to 3 (critical); always 0 while the governor does not run.
+pub(crate) fn pressure() -> u8 {
+    LEVEL.load(Relaxed)
 }
 
 /// `VICTORY_UPLOAD_FLUSH=<MiB>` (MEMOWN1; off by default, read once; 0 or unset is off): after blocks of staging were let go and
@@ -423,8 +464,10 @@ pub(crate) fn admit_buffer(bytes: u64, speculative: bool, baking: bool) -> bool 
 /// later starts it too).
 pub(crate) fn ensure_started() {
     static STARTED: AtomicBool = AtomicBool::new(false);
+    // (OOM1: the switch is read here, on a thread that may allocate, and never on the heap's own failure path.)
+    crate::rescue::init();
     if STARTED.load(Relaxed)
-        || !(on() || idle_on() || flush_mib() > 0 || crate::host::pools::wants_tick())
+        || !(on() || idle_on() || flush_mib() > 0 || crate::host::pools::wants_tick() || crate::rescue::enabled())
         || STARTED.swap(true, Relaxed)
     {
         return;
@@ -467,6 +510,9 @@ fn run() {
     let mut idle = false;
     let mut idle_trim = 0u64;
     let mut flush = Flush::default();
+    // OOM1: the level the commit rescue watches while the governor is off, and what it keeps from one look to the next.
+    let mut watch = crate::rescue::Watch::default();
+    let mut watched = Level::Plenty;
     loop {
         // While the system says low memory its event stays signaled, and a wait on it would return at once: it is
         // waited on only while it is not, so that the first signal is met when it comes.
@@ -499,7 +545,21 @@ fn run() {
                 level = Level::Plenty;
                 LEVEL.store(0, Relaxed);
             }
-            applied = apply(wanted(level, idle), applied);
+            // OOM1 (`VICTORY_COMMIT_RESCUE`): the PC's memory level is read all the same, and what the host keeps is let go
+            // of in advance, and the title's watchdog held, while it is at tight or worse.
+            if crate::rescue::enabled()
+                && let Some((avail, commit, _)) = crate::residency::read_memory()
+            {
+                let low = low || handle.is_some_and(signaled);
+                watched = level_of(watched, avail, commit, low, the_bounds());
+                LEVEL.store(watched as u8, Relaxed);
+                watch.look(now, watched as u8, false);
+            } else if watched != Level::Plenty {
+                watched = Level::Plenty;
+                LEVEL.store(0, Relaxed);
+                watch.look(now, 0, false);
+            }
+            applied = apply(wanted(watched, idle), applied);
             idle_step(idle, was_idle, now, &mut idle_trim);
             continue;
         }
@@ -531,6 +591,8 @@ fn run() {
                 "host memory level changed"
             );
         }
+        // OOM1: the title's watchdog is held while the level is tight or worse (the governor trims by itself).
+        watch.look(now, level as u8, true);
         // The pressure state the old code keeps (and its log lines) follows at this pace too.
         crate::residency::refresh();
         applied = apply(wanted(level, idle), applied);
@@ -566,6 +628,19 @@ fn apply(now: Caps, was: Caps) -> Caps {
         crate::host::set_send_cap(now.send);
     }
     now
+}
+
+/// The commit rescue's first tier ([`crate::rescue`]): everything kept for reuse that a lock that is free lets go of: scratch
+/// chunks no list holds, memory the submissions send up with and the empty blocks of staging. The bytes.
+pub(crate) fn let_go_pools() -> u64 {
+    crate::host::trim_spare_nowait(0) + crate::host::trim_send_nowait(0) + crate::pool::trim_staging(0)
+}
+
+/// The commit rescue's last tier: the staging pieces textures keep as the reference of an unchanged texture, and the blocks
+/// that empties. A texture that is sampled again is detiled and uploaded once more.
+pub(crate) fn let_go_caches() -> u64 {
+    let pieces = crate::texture::let_go_stagings_for_rescue();
+    pieces + crate::pool::trim_staging(0)
 }
 
 /// Lets go of what is kept past the caps now.
@@ -611,6 +686,12 @@ pub(crate) fn line() -> String {
     )
 }
 
+/// For the memory line (OOM1): what the commit rescue did.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line_rescue() -> String {
+    crate::rescue::line()
+}
+
 /// For the memory line (RAM3): what the two switches let go, and what the staging is now: blocks alive against the bytes of
 /// staging buffers alive (the gap is what the drain is for).
 #[cfg(feature = "diagnostics")]
@@ -644,6 +725,18 @@ mod tests {
         enter: 2 * GIB,
         critical: GIB,
     };
+
+    #[test]
+    fn the_small_pc_bundle_reads_its_tier() {
+        assert_eq!(small_of(None, || panic!("not asked")), 0);
+        assert_eq!(small_of(Some("0"), || panic!("not asked")), 0);
+        assert_eq!(small_of(Some("1"), || panic!("not asked")), 1);
+        assert_eq!(small_of(Some(" 2 "), || panic!("not asked")), 2);
+        assert_eq!(small_of(Some("yes"), || panic!("not asked")), 0);
+        // `auto` is the first tier on a PC of 32 GiB or less, none on a bigger one.
+        assert_eq!(small_of(Some("auto"), || true), 1);
+        assert_eq!(small_of(Some("auto"), || false), 0);
+    }
 
     #[test]
     fn the_bounds_follow_the_size_of_the_pc() {

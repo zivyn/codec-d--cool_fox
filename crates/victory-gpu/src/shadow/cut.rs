@@ -67,6 +67,11 @@ impl CutNote {
     }
 }
 
+/// Whether a piece's note stands for this thread (its refresh is a piece of a longer span: [`CutNote`]).
+pub(super) fn standing() -> bool {
+    NOTE.with(|note| !note.get().is_null())
+}
+
 /// Whether a piece's note is standing for this thread; if so the range `[from, to)` taken under `now` is put there.
 pub(super) fn noted(from: usize, to: usize, now: u64) -> bool {
     NOTE.with(|note| {
@@ -113,6 +118,7 @@ impl Shadow {
         if to - from >= ranged[1].1 - ranged[1].0 {
             ranged[1] = (from, to, now);
         }
+        crate::dirtylane::publish_ranged(self.ledger.slot(), &ranged);
         if from <= start && to >= end {
             self.whole.fetch_max(now, Ordering::Release);
         }

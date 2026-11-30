@@ -316,8 +316,16 @@ pub(crate) fn idle_now() -> (usize, u64) {
 /// milliseconds did not need. How many went.
 #[cfg(windows)]
 pub(crate) fn trim_idle(now: u64, idle: u64, keep: usize) -> usize {
+    trim_idle_with(now, idle, keep, true)
+}
+
+/// [`trim_idle`], taking the lock only if it is free when `wait` is false (the commit rescue).
+#[cfg(windows)]
+pub(crate) fn trim_idle_with(now: u64, idle: u64, keep: usize, wait: bool) -> usize {
     let gone: Vec<Idle> = {
-        let mut pool = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut pool) = (if wait { Some(IDLE.lock().unwrap_or_else(|e| e.into_inner())) } else { crate::rescue::try_lock(&IDLE) }) else {
+            return 0;
+        };
         let n = crate::host::pools::stale_prefix(pool.0.len(), |i| pool.0[i].3, now, idle, keep);
         let gone: Vec<Idle> = pool.0.drain(..n).collect();
         pool.1 = pool.1.saturating_sub(gone.iter().map(|i| i.1).sum::<u64>());
@@ -957,6 +965,8 @@ const UAV_BARRIER: Barrier = Barrier {
 #[cfg(windows)]
 pub(crate) fn emit_uav_wait(list: &crate::host::HostList) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| "wait held title wait".to_owned());
     // SAFETY: the same layout; no resource named.
     let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
     // SAFETY: an open list.
@@ -1001,6 +1011,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             crate::barrier::EMITTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::barrier::EMITTED[1].fetch_add(host.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("barrier title legacy, {} host barriers", host.len()));
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
@@ -1981,6 +1993,8 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
             crate::barrier::EMITTED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| "wait title pipeline sync".to_owned());
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
@@ -2295,6 +2309,15 @@ fn fuse_begin(this: This) {
 fn fuse_end(this: This) {
     with_state(this, |list, s| s.fuse_end(list));
 }
+
+/// The stream scanned for dispatches that may be one run (`crate::draw::fuse::scanned`).
+#[cfg(windows)]
+fn fuse_scanned(n: u32, stop: usize) {
+    crate::draw::fuse::scanned(n, stop);
+}
+
+#[cfg(not(windows))]
+fn fuse_scanned(_: u32, _: usize) {}
 
 #[cfg(not(windows))]
 fn fuse_begin(_: This) {}
@@ -2623,6 +2646,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             true
         };
         if wait {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| "wait title barrier group".to_owned());
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.

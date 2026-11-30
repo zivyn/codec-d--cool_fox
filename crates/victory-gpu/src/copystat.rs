@@ -1200,6 +1200,7 @@ fn log_memory() {
     // RAM2: the governor's level, what it refused and let go.
     tracing::info!("{}", crate::ram::line());
     tracing::info!("{}", crate::ram::line_ram3());
+    tracing::info!("{}", crate::ram::line_rescue());
     // Round 4: which lines of code hold the PC's memory the card reaches,
     // and what is kept for reuse (what `VICTORY_RAM_LEAN` caps).
     let totals = crate::sites::totals();
@@ -1451,6 +1452,7 @@ pub(crate) fn present_begins() {
 /// A frame was presented.
 pub(crate) fn presented() {
     add(C::Frames, 1);
+    crate::draw::known::frame_end();
     PRESENTED_AT.store(now_us(), Relaxed);
     RECORDED_SINCE.store(false, Relaxed);
     SUBMITTED_SINCE.store(false, Relaxed);

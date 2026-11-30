@@ -174,6 +174,42 @@ pub(super) struct Batch {
     pub(super) pass_used: bool,
     /// What the flush that is under way is for (the lane's kept waits are told apart by it: [`waits::Site`]).
     pub(super) why: Why,
+    /// The title memory the submission's steps write (`Step::Copy`, a copy at its place), as `(from, to)`: the lane driven by
+    /// the pages written never leaves out a span that shares a page with it ([`crate::dirtylane::Written`]).
+    pub(super) front_written: Vec<(usize, usize)>,
+    /// The flush of the front refreshes the lane acts for ([`crate::dirtylane::Act`]), when `refresh_front_pass` made it before
+    /// the copies were held and has left the spans out already.
+    pub(super) act: Option<crate::dirtylane::Act>,
+    /// With `VICTORY_REFRESH_CHECK` (CHECK1/S2-2): the spans a lever left out of the front flush that is being made, and which
+    /// lever, looked at by bytes when the flush is done (`Batch::front_go`).
+    pub(super) left: Vec<LeftOut>,
+}
+
+/// A span of a copy that a lever left out of a front flush (`VICTORY_REFRESH_CHECK`).
+pub(super) type LeftOut = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::skipcheck::Skip);
+
+/// `cut(spans)` (a prune, or the lane's retain), and with `noting` the spans it took out put into `left` as left out by
+/// `lever`. In a test, `skipcheck::broken(lever)` makes the cut take out every span (a deliberately wrong lever). (The cuts
+/// keep the order of what stays; which of equal spans went is of no consequence here.)
+fn noting_left(
+    spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    left: &mut Vec<LeftOut>,
+    lever: crate::shadow::skipcheck::Skip,
+    noting: bool,
+    cut: impl FnOnce(&mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>),
+) {
+    if !noting {
+        cut(spans);
+        return;
+    }
+    let before = spans.clone();
+    cut(spans);
+    if crate::shadow::skipcheck::broken(lever) {
+        spans.clear();
+    }
+    let key = |s: &(std::sync::Arc<crate::shadow::Shadow>, usize, usize)| (std::sync::Arc::as_ptr(&s.0) as usize, s.1, s.2);
+    let kept: std::collections::HashSet<(usize, usize, usize)> = spans.iter().map(key).collect();
+    left.extend(before.into_iter().filter(|s| !kept.contains(&key(s))).map(|(shadow, from, to)| (shadow, from, to, lever)));
 }
 
 /// What a flush of a batch's pending refreshes is for.
@@ -418,8 +454,17 @@ pub(super) fn narrow_on() -> bool {
 /// brought up to date (`VICTORY_REFRESH_CHECK=1`; the bytes of whole pages of
 /// it that the journal tells written since the copy took them are counted).
 pub(super) fn refresh_check() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1"))
+    // (The same switch as the copies' own look after a refresh, and a test's own for its thread: `shadow::skipcheck`.)
+    crate::shadow::skipcheck::on()
+}
+
+/// Whether the journal looks at what the front flush's steps refer to, once the flush is done ([`check_front`]): whenever
+/// `VICTORY_REFRESH_CHECK=1`. (CHECK1/S2-1: it was `narrow_on() && refresh_check()`, so a row that did not set
+/// `VICTORY_REFRESH_NARROW` did not look at the front flush's skips at all. Turning the narrowing on instead, to get the
+/// look, would change what is refreshed in the row under test; the look does not need it: without narrowing a copy's span is
+/// the hull of what its steps refer to, which contains each referenced range, and `check_front` cuts those to the spans.)
+pub(super) fn front_checking() -> bool {
+    refresh_check()
 }
 
 /// Of [`Batch::refresh_front`], with [`refresh_check`]: each range the steps
@@ -943,6 +988,8 @@ impl Batch {
     /// among what is refreshed ahead, so that the steps that name it do not refresh it again, and is not refreshed (nor
     /// looked at) here.
     pub(super) fn refresh_front_skipping(&mut self, runs: &[&HostList], parts: &[usize], skip: Option<&front2::Certified>) {
+        // (The lane that decides by copy number needs the pass over the steps: without it, it acts as stage 2.)
+        crate::dirtylane::no_pass();
         // (With `VICTORY_LEAN_STEPS` the thread's kept table and list, emptied: the copies' holds are let go at the
         // end, with the list of what the steps touch, whichever way they go out of this function.)
         thread_local! {
@@ -951,13 +998,29 @@ impl Batch {
         }
         let mut copies = scratch::Lean::of(&COPIES, self.lean);
         let mut due = Vec::new();
+        let mut written = Vec::new();
+        // (Nothing but the dirty lane reads `written`: with the lane off it is not built.)
+        let keep_written = crate::dirtylane::on();
         let mut touches = scratch::Lean::of(&TOUCHES, self.lean);
+        // (`VICTORY_REFRESH_PREFETCH`: the lines of the copy a few steps ahead, which the prune that follows reads.)
+        let prefetch = crate::refresh3::prefetch_on();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
                 touches.push(Touch::Part);
             }
             let mut last = 0;
-            for step in &list.deferred().copies {
+            let mut asked_for = 0;
+            let deferred = list.deferred();
+            for (at_step, step) in deferred.copies.iter().enumerate() {
+                if prefetch
+                    && let Some(Step::Refresh(ahead, ..)) = deferred.copies.get(at_step + crate::refresh3::STEPS_AHEAD)
+                {
+                    let key = std::sync::Arc::as_ptr(ahead) as usize;
+                    if key != asked_for {
+                        ahead.prefetch_gate();
+                        asked_for = key;
+                    }
+                }
                 match step {
                     Step::Refresh(shadow, at, len) => {
                         #[cfg(feature = "diagnostics")]
@@ -975,16 +1038,23 @@ impl Batch {
                             due.push(staging.clone());
                         }
                     }
+                    // (What the lane driven by the pages written leaves alone: `crate::dirtylane::Written`.)
+                    &Step::Copy(dst, _, len) if keep_written => written.push((dst, dst + len)),
+                    Step::Placed(p) if keep_written => {
+                        written.push((p.dst, p.dst + p.len));
+                        written.push((p.src, p.src + p.len));
+                    }
                     _ => {}
                 }
             }
         }
+        self.front_written = written;
         if refresh_sizing() {
             let (bytes, count) = referenced_bytes(&touches);
             REFRESH_SIZE[5].fetch_add(bytes, Ordering::Relaxed);
             REFRESH_SIZE[6].fetch_add(count, Ordering::Relaxed);
         }
-        let checking = narrow_on() && refresh_check();
+        let checking = front_checking();
         let referenced: Vec<(usize, usize, usize)> = if checking {
             touches.iter().filter_map(|t| if let Touch::Refresh(copy, from, to) = t { Some((*copy, *from, *to)) } else { None }).collect()
         } else {
@@ -1027,24 +1097,87 @@ impl Batch {
     pub(super) fn refresh_front_pass(&mut self, pass: &mut onepass::Pass, parts: &[usize]) {
         let mut due = Vec::new();
         let wide = wide_textures();
-        pass.front_spans(parts, refresh_narrow_gap(), |staging| {
-            if wide && self.texture_due(staging) {
-                due.push(staging.clone());
-            }
-        });
+        // The lane driven by the pages written (`VICTORY_DIRTY_LANE=2`, `=3`): made first, the notes of the asking are in the ledgers
+        // and the table of the asking runs is read before anything is decided. With `=3` the copies whose records say they hold
+        // nothing new are decided by number while the spans are made, and have no span at all (`Pass::skipped`).
+        self.front_written = std::mem::take(&mut pass.written);
+        let mut act = crate::dirtylane::Act::begin(&self.front_written);
+        if let Some(act) = act.as_mut() {
+            act.check_refs(refresh_check());
+        }
+        {
+            let lane = act.as_mut().filter(|act| act.stage3()).map(|act| act as &mut dyn crate::dirtylane::Lane3);
+            pass.front_spans(
+                parts,
+                refresh_narrow_gap(),
+                |staging| {
+                    if wide && self.texture_due(staging) {
+                        due.push(staging.clone());
+                    }
+                },
+                lane,
+            );
+        }
         // Those a copy noted as holding nothing new are left out before the copies are held (a hold and a let go of each of
         // the 9,000 spans a frame, on the submitting thread): the same ones `front_go` would leave out, in the same order.
         const FEW: usize = 256;
-        let pruned = pass.spans.len() > FEW;
+        // With `=2` (and `=3`, for the spans of the copies it kept): the spans a copy's dense record says hold nothing new
+        // are left out here too, before the copies are held (they stay among what is ahead, below, as the prune's do).
+        let acted: Vec<(u32, usize, usize)>;
+        // (`VICTORY_REFRESH_CHECK`, CHECK1/S2-2: what the lane and the prune leave out of the copies it keeps is looked at by bytes
+        // after the flush, with the lever that left it out: `self.left`, made empty by the last flush.)
+        let noting = refresh_check();
+        self.left.clear();
+        let live: &[(u32, usize, usize)] = match act.as_mut() {
+            Some(act) => {
+                let began = std::time::Instant::now();
+                let left = &mut self.left;
+                acted = pass
+                    .spans
+                    .iter()
+                    .copied()
+                    .filter(|&(number, from, to)| {
+                        let copy = &pass.copies[number as usize];
+                        let skip = act.skips(copy.dirty_slot(), from, to) || (noting && crate::shadow::skipcheck::broken(crate::shadow::skipcheck::Skip::Lane));
+                        if skip && noting {
+                            left.push((copy.clone(), from, to, crate::shadow::skipcheck::Skip::Lane));
+                        }
+                        !skip
+                    })
+                    .collect();
+                act.filtered = true;
+                act.timed(began);
+                &acted
+            }
+            None => &pass.spans,
+        };
+        let pruned = live.len() > FEW;
         let spans: Vec<_> = if pruned {
-            let all = pass.spans.len();
-            let kept = unnoted_spans(&pass.copies, &pass.spans, self.lean);
+            let all = live.len();
+            let prune = crate::refresh3::Prune::read();
+            let mut kept = if prune.on() { crate::refresh3::unnoted(&pass.copies, live, self.lean, prune) } else { unnoted_spans(&pass.copies, live, self.lean) };
+            if noting {
+                let lever = if prune.on() { crate::shadow::skipcheck::Skip::Prune } else { crate::shadow::skipcheck::Skip::Walk };
+                if crate::shadow::skipcheck::broken(lever) {
+                    kept.clear();
+                }
+                let mut stays = vec![false; live.len()];
+                for &i in &kept {
+                    stays[i] = true;
+                }
+                for (i, &(number, from, to)) in live.iter().enumerate().filter(|&(i, _)| !stays[i]) {
+                    self.left.push((pass.copies[number as usize].clone(), from, to, lever));
+                }
+            }
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - kept.len()) as u64, Ordering::Relaxed);
-            kept.into_iter().map(|i| (pass.copies[pass.spans[i].0 as usize].clone(), pass.spans[i].1, pass.spans[i].2)).collect()
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = all;
+            kept.into_iter().map(|i| (pass.copies[live[i].0 as usize].clone(), live[i].1, live[i].2)).collect()
         } else {
-            pass.spans.iter().map(|&(number, from, to)| (pass.copies[number as usize].clone(), from, to)).collect()
+            live.iter().map(|&(number, from, to)| (pass.copies[number as usize].clone(), from, to)).collect()
         };
+        self.act = act;
         self.front = true;
         if !self.pass_used {
             self.pass_used = true;
@@ -1054,7 +1187,16 @@ impl Batch {
         for &(number, from, to) in &pass.spans {
             self.ahead_idx.put(number as usize, from, to, &mut self.unsorted);
         }
+        // (The copies the lane left out whole: what is ahead for each is the one range of all its refreshes.)
+        for &(number, from, to) in &pass.skipped {
+            self.ahead_idx.put(number as usize, from, to, &mut self.unsorted);
+        }
         self.front_go(spans, due, None, pruned);
+        // `VICTORY_REFRESH_CHECK` with the lane deciding by copy number: each refresh of the copies left out is looked at by the
+        // journal, before the asking stands no more.
+        if !pass.skipped_refs.is_empty() {
+            crate::dirtylane::check_left_out(&pass.copies, &pass.skipped_refs);
+        }
     }
 
     /// The refreshes in front of the steps: `spans` (the copies' ranges) and the textures `due` brought up to date, on
@@ -1072,6 +1214,14 @@ impl Batch {
             FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         }
         let _flush = crate::timeline::span("refreshes of copies");
+        // The lane driven by the pages written (`VICTORY_DIRTY_LANE`, `crate::dirtylane`): with `=2` the spans a copy's dense
+        // record says hold nothing new, and nothing writes, and an asking covers, are left out below (a flush of
+        // `refresh_front_pass` has done it already); with `=1` (and in the audited flushes) the record's say is only counted.
+        let mut act = self.act.take().or_else(|| crate::dirtylane::Act::begin(&self.front_written));
+        self.front_written.clear();
+        if act.is_none() {
+            crate::dirtylane::flush_begin(&spans);
+        }
         REFRESH_SIZE[0].fetch_add(spans.len() as u64, Ordering::Relaxed);
         REFRESH_SIZE[1].fetch_add(spans.iter().map(|s| (s.2 - s.1) as u64).sum(), Ordering::Relaxed);
         let started = std::time::Instant::now();
@@ -1081,6 +1231,17 @@ impl Batch {
         const FEW: usize = 256;
         let mut spans = spans;
         let spans_in = spans.len();
+        // (`VICTORY_REFRESH_CHECK`: the spans a lever leaves out are looked at by bytes when the flush is done, CHECK1/S2-2; those
+        // `refresh_front_pass` left out are here already.)
+        let noting = refresh_check();
+        let mut left = std::mem::take(&mut self.left);
+        let lean = self.lean;
+        if let Some(act) = act.as_mut().filter(|act| !act.filtered) {
+            noting_left(&mut spans, &mut left, crate::shadow::skipcheck::Skip::Lane, noting, |spans| act.retain(spans));
+        }
+        // (`VICTORY_REFRESH_PRUNE`, `VICTORY_REFRESH_PREFETCH`: read once, for the whole flush.)
+        let prune = crate::refresh3::Prune::read();
+        let lever = if prune.on() { crate::shadow::skipcheck::Skip::Prune } else { crate::shadow::skipcheck::Skip::Walk };
         #[cfg(feature = "diagnostics")]
         let mut lap = std::time::Instant::now();
         if spans.len() > FEW && !pruned {
@@ -1088,7 +1249,13 @@ impl Batch {
             // touched since, need no thread (nor asking ahead).
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            retain_unnoted(&mut spans, self.lean);
+            noting_left(&mut spans, &mut left, lever, noting, |spans| {
+                if prune.on() {
+                    crate::refresh3::retain_spans(spans, lean, prune, |shadow, from, to| shadow.nothing_new_noted(from, to - from));
+                } else {
+                    retain_unnoted(spans, lean);
+                }
+            });
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
@@ -1096,7 +1263,13 @@ impl Batch {
         if !many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            noting_left(&mut spans, &mut left, lever, noting, |spans| {
+                if prune.on() {
+                    crate::refresh3::retain_spans(spans, lean, prune, |shadow, from, to| shadow.nothing_new(from, to - from));
+                } else {
+                    spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                }
+            });
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
@@ -1104,6 +1277,9 @@ impl Batch {
         Self::lap(&mut lap, crate::copystat::C::FlushPruneNs);
         let prune_ns = started.elapsed().as_nanos() as u64;
         let spans_left = spans.len();
+        if act.is_none() {
+            crate::dirtylane::flush_left(&spans);
+        }
         REFRESH_SIZE[2].fetch_add(spans.len() as u64, Ordering::Relaxed);
         if refresh_lpt() {
             longest_first(&mut spans);
@@ -1182,6 +1358,10 @@ impl Batch {
         // Before the asking stands no more: the journal says what it found.
         if let Some(check) = &check {
             check_front(check.copies, check.referenced, check.span_ranges);
+        }
+        // What the lane and the prune left out: the bytes of each span against title memory, under the asking that stands.
+        for (shadow, from, to, lever) in &left {
+            shadow.look_skipped(*from, *to, *lever);
         }
         if ahead {
             crate::watch::ask_ahead_done();
@@ -1361,13 +1541,19 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
+        // (`VICTORY_REFRESH_PRUNE`, `VICTORY_REFRESH_PREFETCH`: read once, for the whole flush.)
+        let prune = crate::refresh3::Prune::read();
         #[cfg(feature = "diagnostics")]
         let mut lap = std::time::Instant::now();
         if light && self.refreshes.len() > FEW {
             // (As in `refresh_front`.)
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            retain_unnoted(&mut self.refreshes, self.lean);
+            if prune.on() {
+                crate::refresh3::retain_spans(&mut self.refreshes, self.lean, prune, |shadow, from, to| shadow.nothing_new_noted(from, to - from));
+            } else {
+                retain_unnoted(&mut self.refreshes, self.lean);
+            }
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
@@ -1375,7 +1561,11 @@ impl Batch {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if prune.on() {
+                crate::refresh3::retain_spans(&mut self.refreshes, self.lean, prune, |shadow, from, to| shadow.nothing_new(from, to - from));
+            } else {
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);

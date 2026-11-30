@@ -30,10 +30,13 @@ use current::Current;
 mod overlap;
 mod own;
 pub(crate) mod patch;
+mod prefetch;
 mod promote;
 mod rearm;
 mod small;
+pub(crate) mod skipcheck;
 mod snap;
+mod whole;
 pub(crate) mod zero;
 #[cfg(test)]
 mod refresh1_tests;
@@ -463,6 +466,8 @@ fn card_limits() -> (u64, u64) {
         if card_all() {
             min_bytes = 0;
         }
+        // (`VICTORY_PLACE_AUTO`: the budget the layer counts, for the room it keeps for windows before any is made.)
+        crate::placeauto::note_budget(vram_budget.unwrap_or(0));
         tracing::info!(
             vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
@@ -556,10 +561,39 @@ pub(crate) fn card_room_kept() -> u64 {
     );
     // (The big ones' too, until one comes: the small ones used up all of the
     // rest before it did.)
-    if big_first() {
+    let kept = if big_first() {
         kept + big_reserve(CARD_BIG[0].load(Ordering::Relaxed), CARD_BIG[1].load(Ordering::Relaxed))
     } else {
         kept
+    };
+    // (`VICTORY_PLACE_AUTO`: what is left of the windows' pool is kept as well, so that the textures do not fill it first.)
+    kept + window_reserve()
+}
+
+/// The bytes of the windows' pool of `VICTORY_PLACE_AUTO` that no copy holds yet (0 with the switch off).
+fn window_reserve() -> u64 {
+    if !crate::placeauto::on() {
+        return 0;
+    }
+    crate::placeauto::reserve(
+        crate::placeauto::budget(),
+        crate::room::distressed(),
+        WINDOW_CARD_BYTES
+            .load(Ordering::Relaxed)
+            .saturating_add(crate::heat::promoted_bytes()),
+        crate::placeauto::config(),
+    )
+}
+
+/// The line of `VICTORY_PLACE_AUTO` for the frame line (nothing with the switch off).
+pub(crate) fn place_line() {
+    if let Some(text) = crate::placeauto::line(
+        small::held(),
+        small::limits().most,
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+        crate::heat::promoted_bytes(),
+    ) {
+        tracing::info!("{text}");
     }
 }
 
@@ -905,6 +939,10 @@ fn window_line() -> u64 {
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     let most = window_card_most();
+    // (`VICTORY_PLACE_AUTO` sizes the pool by the room the card gives, unless `VICTORY_CARD_WINDOWS_MB` says a number.)
+    if most == 0 && crate::placeauto::on() {
+        return window_room_auto(size);
+    }
     if most == 0 || !cards() {
         return None;
     }
@@ -919,6 +957,49 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     }
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let buffer = host.uav_buffer(size);
+    if buffer.is_none() {
+        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    buffer
+}
+
+/// [`window_room_for`] with `VICTORY_PLACE_AUTO`: a window goes to the card while the pool (a share of the budget the layer
+/// counts) has room for it, the card stays under the line of `crate::placeauto` and the governor has not lowered the budget.
+fn window_room_auto(size: u64) -> Option<ID3D12Resource> {
+    if !cards() {
+        return None;
+    }
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    let memory = host.video_memory();
+    let [budget, used, ..] = memory?;
+    crate::placeauto::note_budget(budget);
+    let config = crate::placeauto::config();
+    let distressed = crate::room::distressed();
+    let held = WINDOW_CARD_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(crate::heat::promoted_bytes());
+    if !crate::placeauto::window_admits(budget, used, size, held, distressed, config)
+        || crate::room::denies(memory, size, crate::room::Kind::CardCopy)
+    {
+        crate::placeauto::refused(size);
+        return None;
+    }
+    // (Counted before it is made, so that windows made at once do not pass the pool together.)
+    let most = crate::placeauto::budgets(budget, distressed, config).windows;
+    let before = WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+    if before
+        .saturating_add(crate::heat::promoted_bytes())
+        .saturating_add(size)
+        > most
+    {
+        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        crate::placeauto::refused(size);
         return None;
     }
     let buffer = host.uav_buffer(size);
@@ -4832,6 +4913,12 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
     Some(out)
 }
 
+/// Whether `[start, start + len)` lies wholly in title memory the page protection forbids the card to write
+/// ([`title_memory_gpu_readonly`]): neither a shader nor a card copy can change it.
+pub(crate) fn wholly_gpu_readonly(start: u64, len: u64) -> bool {
+    writable_subranges(start, len).is_some_and(|rest| rest.is_empty())
+}
+
 // SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
 // written only on the submitting thread.
 unsafe impl Send for Shadow {}
@@ -4931,6 +5018,42 @@ impl Shadow {
     /// The pages noted written since the copy took them (`crate::pagedrive`).
     pub(crate) fn ledger(&self) -> &crate::pagedrive::Ledger {
         &self.ledger
+    }
+
+    /// The copy's record in the dense index of the lane driven by the pages written (`crate::dirtylane`).
+    pub(crate) fn dirty_slot(&self) -> u32 {
+        self.ledger.slot()
+    }
+
+    /// The copy's record says ranges are declared to shaders (`pending` is not empty). Called with `pending`'s lock held
+    /// at each place that changes it, so the bit is `pending`'s state whenever the lock is free.
+    fn dirty_flight(&self, flying: bool) {
+        let slot = self.ledger.slot();
+        if flying {
+            crate::dirtylane::set(slot, crate::dirtylane::FLIGHT);
+        } else {
+            crate::dirtylane::clear(slot, crate::dirtylane::FLIGHT);
+        }
+    }
+
+    /// The copy's record says whether the copy is known write-watched, from `watched` as it is now (read again after the
+    /// bit is changed, so that two threads that store at once leave the bit of the last store).
+    fn dirty_watched(&self) {
+        let slot = self.ledger.slot();
+        if slot == crate::dirtylane::NONE {
+            return;
+        }
+        loop {
+            let seen = self.watched.load(Ordering::SeqCst);
+            if matches!(seen, 1 | GUARDED) {
+                crate::dirtylane::clear(slot, crate::dirtylane::UNWATCHED);
+            } else {
+                crate::dirtylane::set(slot, crate::dirtylane::UNWATCHED);
+            }
+            if self.watched.load(Ordering::SeqCst) == seen {
+                break;
+            }
+        }
     }
 
     /// Shaders were declared to write a title buffer that is in place: they write the title's own bytes, which no
@@ -5131,6 +5254,24 @@ impl Shadow {
         if len == 0 {
             return;
         }
+        // A range so big that nearly all of it is never written: only the pieces found written are declared
+        // (`crate::wide`, `VICTORY_WIDE_PIECES`).
+        // (Only of a copy that keeps the shaders' stores: otherwise a refresh would send title bytes over what was left
+        // undeclared, `crate::wide::allowed`.)
+        if len as usize >= crate::wide::least()
+            && self.card.is_some()
+            && crate::wide::on()
+            && crate::wide::allowed(self)
+            && list.defer_wide_writes(self, address as usize, len as usize)
+        {
+            self.written.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.shader_writes_runs(list, address, len);
+    }
+
+    /// [`Shadow::shader_writes`] for the range as it is declared (a run of what `crate::wide` narrowed it to, or all).
+    pub(crate) fn shader_writes_runs(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         if gpu_ro_skip()
             && let Some(ranges) = writable_subranges(address, len)
         {
@@ -5194,6 +5335,7 @@ impl Shadow {
         if self.card.is_some() {
             pending.push(range);
             self.pending_n.store(pending.len(), Ordering::Release);
+            self.dirty_flight(true);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -5219,6 +5361,7 @@ impl Shadow {
         }
         pending.push(range);
         self.pending_n.store(pending.len(), Ordering::Release);
+        self.dirty_flight(true);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = before.get_or_insert_with(|| pooled(total));
@@ -5518,6 +5661,7 @@ impl Shadow {
             pending.retain(|r| !ranges.contains(r));
         }
         self.pending_n.store(pending.len(), Ordering::Release);
+        self.dirty_flight(!pending.is_empty());
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -5608,7 +5752,13 @@ impl Shadow {
         if from >= to {
             return true;
         }
-        self.gate_by_ledger(from, to) && !crate::land::owed::owed_in(from, to - from)
+        let quiet = (self.gate_by_ledger(from, to) && !crate::land::owed::owed_in(from, to - from)) || skipcheck::broken_gate();
+        // (CHECK1, `VICTORY_REFRESH_CHECK=1`: a range the gate leaves alone is asked of the journal, which does not share the
+        // ledger's facts; if it says a page was written the merge runs as without the gate. `broken_gate`: a test's wrong gate.)
+        if quiet && skipcheck::on() && self.gate_omits(from, to) {
+            return false;
+        }
+        quiet
     }
 
     /// What [`Shadow::under_quiet`] stops at for `[from, to)` (inside the copy), in words: the first condition that fails, or "quiet".
@@ -6011,13 +6161,15 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
-        self.looked.store(crate::frame::current() + 1, Ordering::Relaxed);
+        self.note_looked();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return 0;
         }
         self.probe(from, to);
+        // (`VICTORY_REFRESH_WHOLE`: the whole pages the range touches; the split around the ranges shaders write is of that.)
+        let (from, to) = self.widened(from, to);
         let mut busy: Vec<(usize, usize)> = self
             .pending
             .lock()
@@ -6065,7 +6217,7 @@ impl Shadow {
         if self.place.is_some() {
             return true;
         }
-        self.looked.store(crate::frame::current() + 1, Ordering::Relaxed);
+        self.note_looked();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -6310,16 +6462,20 @@ impl Shadow {
     /// The write watch answers again for a copy that was marked not watched: what it took before is forgotten, every
     /// range is taken whole once more at its next refresh, and the mark comes off ([`rearm`]).
     fn rearm_now(&self) {
+        // (The record first: no span is skipped by what is forgotten below.)
+        crate::dirtylane::set(self.ledger.slot(), crate::dirtylane::UNWATCHED);
         {
             // (Under `copied`'s lock, which `ranged` is locked inside of: a refresh that holds it finishes first.)
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             rearm::forget_taken(&mut copied);
             *self.ranged.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+            crate::dirtylane::publish_ranged(self.ledger.slot(), &Default::default());
             self.whole.store(0, Ordering::Release);
         }
         self.settled.void();
         *self.quiet.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.watched.store(0, Ordering::Relaxed);
+        self.dirty_watched();
         let now = crate::host::coarse_ms();
         self.rearm.rearmed(now);
         if self.len >= (1 << 20) {
@@ -6357,6 +6513,7 @@ impl Shadow {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                self.dirty_watched();
                 let copied = self.copy_stale(from, to, now, &written, mode);
                 self.refresh_check(from, to, now);
                 #[cfg(feature = "diagnostics")]
@@ -6368,6 +6525,7 @@ impl Shadow {
                 return copied;
             }
             let before = self.watched.swap(NOT_WATCHED, Ordering::Relaxed);
+            self.dirty_watched();
             if self.place.is_none() {
                 let wait = self.rearm.mark(crate::host::coarse_ms());
                 if before != NOT_WATCHED && self.len >= (1 << 20) {
@@ -6850,6 +7008,13 @@ impl Shadow {
         let since = self.ledger.since();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let last = (to - 1) / PAGE;
+        // What the dense index (`VICTORY_DIRTY_LANE`, shadow) says of this refresh, and, when it says nothing is to be
+        // taken, what the journal says of it: the two must agree with what the walk finds (`crate::dirtylane`).
+        let index = crate::dirtylane::entry(self.ledger.slot(), from, to);
+        // (Only a write numbered at or below this refresh's asking counts: a note made since is queued for the ledgers and is
+        // for the next submission, as the walk takes it.)
+        let journal_says = index == Some(crate::dirtylane::Why::Skip)
+            && crate::watch::journal_stale_pages(from, to, base, &copied, ranged, since, 64).iter().any(|&(_, written, _)| written <= now);
         // Pages taken, by cause ([`CAUSES`]).
         let mut cause = [0u64; 4];
         for page in from / PAGE..=last {
@@ -6931,7 +7096,11 @@ impl Shadow {
             self.learn_landed();
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        if crate::refresh4::stats_on() {
+            crate::refresh4::taken((start, end), (from, to), &runs);
+        }
         let bytes = self.take_all(runs);
+        crate::dirtylane::took(self.ledger.id(), self.ledger.slot(), (from, to), index, &cause, journal_says);
         // (A piece of a span cut for the threads, `VICTORY_REFRESH_PIECES`, leaves it to the note of its span: `cut`.)
         if crate::watch::light() && !cut::noted(from, to, now) {
             // All of the range is in the copy as of this asking.
@@ -6940,6 +7109,7 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            crate::dirtylane::publish_ranged(self.ledger.slot(), &ranged);
             if from <= start && to >= end {
                 self.whole.fetch_max(now, Ordering::Release);
             }
@@ -7066,7 +7236,7 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let _counted = crate::propcount::taking(self, from, to);
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        let Some(card) = self.card.as_ref().filter(|_| self.keeps_stores()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
@@ -7193,6 +7363,12 @@ impl Shadow {
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
         self.changes_only.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether what shaders store in the copy and nobody declared stays: only the dwords the title changes go up
+    /// ([`Shadow::keep_stores`], a window's copy, `VICTORY_SEND_CHANGED`). `crate::wide` narrows only these.
+    pub(crate) fn keeps_stores(&self) -> bool {
+        self.changes_only.load(Ordering::Relaxed) || send_changed()
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.

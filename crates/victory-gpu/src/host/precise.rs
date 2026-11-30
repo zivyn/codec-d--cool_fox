@@ -377,7 +377,7 @@ pub(crate) fn signalled(fence: usize, value: u64) -> bool {
 
 /// [`signalled`] for the flights' line `late`.
 fn signalled_in(late: &[super::Late], fence: usize, value: u64) -> bool {
-    late.iter().any(|late| matches!(late, super::Late::Signal(f, v) if *f == fence && *v >= value))
+    late.iter().any(|late| matches!(late, super::Late::Signal(f, v, _) if *f == fence && *v >= value))
 }
 
 /// A wait for a fence that nothing along signals ends the joining: counted by whether the flights' signals meet it.
@@ -792,7 +792,11 @@ mod tests {
     #[test]
     fn a_signal_in_the_flights_line_meets_a_wait_for_the_same_fence_and_no_more_than_it_gives() {
         use crate::host::Late;
-        let line = [Late::Write(0x1000, crate::queue::Written::Value(1), 4), Late::Signal(7, 5), Late::Signal(9, 2)];
+        let line = [
+            Late::Write(0x1000, crate::queue::Written::Value(1), 4),
+            Late::Signal(7, 5, Default::default()),
+            Late::Signal(9, 2, Default::default()),
+        ];
         assert!(signalled_in(&line, 7, 5));
         assert!(signalled_in(&line, 7, 3), "a lower value than the signal gives");
         assert!(!signalled_in(&line, 7, 6), "a higher one is not met");

@@ -619,6 +619,33 @@ impl Staging {
     }
 }
 
+/// The commit rescue's last tier ([`crate::rescue`]): lets go of the staging buffers no list holds and none used for two
+/// frames and a second (at most 256 a call), whatever the blocks they lie in hold; a lock that is busy is skipped. They go
+/// through [`crate::host::retire`] as the idle ones do. The bytes of the buffers.
+pub(crate) fn let_go_stagings_for_rescue() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let gone: Vec<Arc<Staging>> = {
+        let Ok(mut map) = STAGING.try_lock() else {
+            return 0;
+        };
+        let Some(map) = map.as_mut() else {
+            return 0;
+        };
+        let keys: Vec<usize> = map
+            .iter()
+            .filter(|(_, s)| Arc::strong_count(s) == 1 && crate::host::long_ago(s.used.load(Relaxed), 1_000, 2))
+            .map(|(key, _)| *key)
+            .take(256)
+            .collect();
+        keys.into_iter().filter_map(|key| map.remove(&key)).collect()
+    };
+    let bytes: u64 = gone.iter().map(|s| s.bytes).sum();
+    for staging in gone {
+        crate::host::retire(staging);
+    }
+    bytes
+}
+
 /// `VICTORY_STAGING_DRAIN` ([`crate::pool::drain_on`]): lets go of the staging buffers that lie in `blocks` (blocks of
 /// staging being emptied), that no list holds and that no list recorded a use of for `DRAIN_IDLE_MS`, at most
 /// `DRAIN_MOST` a call; they go through [`crate::host::retire`] as the idle ones do. The texture makes a staging

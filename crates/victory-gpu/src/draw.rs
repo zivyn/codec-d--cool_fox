@@ -492,6 +492,61 @@ fn batches() -> u8 {
     })
 }
 
+/// Whether a dispatch that stores to no buffer leaves the open batch alone (`VICTORY_BATCH_STORES`; off by default).
+/// Arguments live in buffers: a dispatch whose program has no store, atomic or scalar-memory write to buffer memory (it
+/// writes textures only, or nothing) cannot have changed a record the batch clamped, so the title's wait for it has
+/// nothing to wait for on the batch's account and the batch goes on past the wait, where the pass of a new one (two
+/// waits of ours, two state changes, a dispatch, the root signature and pipeline set again after it) is saved.
+/// Read at each dispatch, so that the A/B can flip it at any instant: a batch is valid in both arms, the switch only
+/// decides how soon one is given up.
+fn batch_stores() -> bool {
+    crate::ab::live_flag!("VICTORY_BATCH_STORES")
+}
+
+/// What a recorded dispatch (`stores`: its program can store to buffer memory) does to the batch `open` (`Some(wrote)`
+/// when there is one: whether dispatches since it may have written arguments): the batch after it. `mode` is
+/// [`batches`], `on` is [`batch_stores`].
+fn after_dispatch(mode: u8, on: bool, stores: bool, open: Option<bool>) -> Option<bool> {
+    match open {
+        None => None,
+        Some(_) if on && !stores => open,
+        Some(_) if mode == 2 => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// Whether [`after_dispatch`] reads `stores` (and the frame-rate line's count of what left the batch alone): only for an
+/// open batch, with the switch on. Otherwise the dispatch's shaders are not looked at.
+fn needs_stores(open: Option<bool>, on: bool) -> bool {
+    open.is_some() && on
+}
+
+/// What a wait of the title (a barrier, a pipeline sync) does to the batch `open`: one that dispatches may have
+/// written arguments for is given up, the others stand.
+fn after_wait(open: Option<bool>) -> Option<bool> {
+    open.filter(|wrote| !wrote)
+}
+
+/// Since the last frame-rate line: batches opened, dispatches that left the batch alone because their program stores
+/// to no buffer, dispatches that marked it written (or ended it), batches given up at a wait of the title for those.
+static BATCH_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// For the frame-rate line: what became of the clamp batches (`VICTORY_BATCH_STORES`).
+pub(crate) fn batch_line(frames: f64) {
+    let c: Vec<f64> = BATCH_COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if c.iter().sum::<f64>() == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "clamp batches per frame (VICTORY_BATCH_STORES={}): {:.1} opened; with one open, {:.1} dispatches that store to no buffer left it alone, {:.1} that may store marked it written; {:.1} given up at a wait of the title",
+        u8::from(batch_stores()),
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+    );
+}
+
 /// What `first_use` is asked about a list's batch: once per recording.
 const BATCH_USE: usize = usize::MAX - 0x78;
 
@@ -1367,6 +1422,7 @@ pub(crate) mod bufnan;
 pub(crate) mod changed;
 pub(crate) mod fold;
 pub(crate) mod fuse;
+pub(crate) mod known;
 pub(crate) mod ready;
 pub(crate) mod overlay;
 pub(crate) mod sparse;
@@ -2071,16 +2127,24 @@ impl State {
             }
             count = slot + 1;
             if v.address == 0 || v.size == 0 {
+                if crate::geom::look() {
+                    crate::geom::add(crate::geom::C::EmptySlot, 1);
+                }
                 continue;
             }
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+            let Some(shadow) = crate::geom::find(v.address, u64::from(v.size)) else {
                 if crate::geom::look() {
                     crate::geom::add(crate::geom::C::NoCopy, 1);
                 }
+                if crate::geom::hold() {
+                    // (`VICTORY_GEOM_HOLD`: not a vertex slot that reads zeros.)
+                    crate::geom::add(crate::geom::C::HoldSkipped, 1);
+                    return false;
+                }
                 continue;
             };
-            if crate::geom::look() {
-                crate::geom::view(false, u64::from(v.size), shadow.geom_look(v.address, u64::from(v.size)));
+            if !Self::geom_view(&mut self.geom, list, &shadow, false, v.address, v.size) {
+                return false;
             }
             shadow.refresh(list, v.address, u64::from(v.size));
             *view = D3D12_VERTEX_BUFFER_VIEW {
@@ -2095,14 +2159,17 @@ impl State {
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+            let Some(shadow) = crate::geom::find(v.address, u64::from(v.size)) else {
                 if crate::geom::look() && v.address != 0 {
                     crate::geom::add(crate::geom::C::NoCopy, 1);
                 }
+                if crate::geom::hold() && v.address != 0 {
+                    crate::geom::add(crate::geom::C::HoldSkipped, 1);
+                }
                 return false;
             };
-            if crate::geom::look() {
-                crate::geom::view(true, u64::from(v.size), shadow.geom_look(v.address, u64::from(v.size)));
+            if !Self::geom_view(&mut self.geom, list, &shadow, true, v.address, v.size) {
+                return false;
             }
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
@@ -4344,8 +4411,11 @@ impl State {
             }
             return;
         }
+        // (A member of a run is not a command of the card: the run is noted when it is made, `fuse`.)
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        if !shaped {
+            list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z} g {}x{}x{}", groups[0], groups[1], groups[2]), true));
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_builder(self.pipeline as This) {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
@@ -4391,7 +4461,7 @@ impl State {
             unsafe { list.list.Dispatch(x, y, z) };
             list.drew();
         }
-        self.buffers_written();
+        self.dispatched(p);
         // What it wrote, scanned for NaN and infinities (`VICTORY_BUFFER_NAN`); that replaces the
         // list's compute root signature and pipeline.
         #[cfg(feature = "diagnostics")]
@@ -5639,19 +5709,27 @@ impl State {
 }
 
 impl State {
-    /// Shaders that can write buffers were recorded: arguments may be others
-    /// from here on.
-    fn buffers_written(&mut self) {
+    /// A dispatch with the pipeline `p` was recorded: if its shaders can write buffers, arguments may be others from
+    /// here on ([`after_dispatch`]).
+    fn dispatched(&mut self, p: &HostPipeline) {
         if crate::geom::active() {
             self.geom.dispatched(self.pipeline);
         }
-        match &mut self.batch {
-            Some(batch) if batches() == 2 => batch.wrote = true,
-            batch => *batch = None,
+        let open = self.batch.as_ref().map(|b| b.wrote);
+        let on = batch_stores();
+        // (Whether the shaders store is looked at only where the answer is read: a batch is open and the switch is on.)
+        let stores = needs_stores(open, on) && p.stages.iter().any(|stage| stage.translated().stores);
+        let after = after_dispatch(batches(), on, stores, open);
+        if open.is_some() {
+            BATCH_COUNTS[if on && !stores { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+        }
+        match (&mut self.batch, after) {
+            (Some(batch), Some(wrote)) => batch.wrote = wrote,
+            (batch, _) => *batch = None,
         }
     }
 
-    /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
+    /// A draw with the pipeline `p` was recorded (as [`State::dispatched`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
         #[cfg(feature = "diagnostics")]
@@ -5710,9 +5788,47 @@ impl State {
         }
     }
 
+    /// A vertex or index view (`index`) of the draw about to be recorded, on `shadow`: counted (`VICTORY_GEOM_LOOK`),
+    /// and with `VICTORY_GEOM_HOLD` a view longer than its copy says the draw is not to be recorded (false), and a
+    /// view under a shader write of a submission in the air gets a wait for every earlier shader write first (once
+    /// until the next dispatch or wait of the title: [`crate::geom::Pending::covered`]).
+    fn geom_view(geom: &mut crate::geom::Pending, list: &HostList, shadow: &crate::shadow::Shadow, index: bool, address: u64, size: u32) -> bool {
+        use crate::geom::{self, C, Hold};
+        if !geom::look() && !geom::hold() {
+            return true;
+        }
+        let seen = shadow.geom_look(address, u64::from(size));
+        if geom::look() {
+            geom::view(index, u64::from(size), seen);
+        }
+        let short = u64::from(size) > shadow.left(address);
+        if short {
+            geom::add(C::Short, 1);
+        }
+        if !geom::hold() {
+            return true;
+        }
+        match geom::decide(short, seen.0, geom.covered()) {
+            Hold::Draw => true,
+            Hold::Wait => {
+                geom.cover();
+                geom::add(C::HoldWaits, 1);
+                // SAFETY: an open list; a UAV barrier names no resource.
+                unsafe { list.list.ResourceBarrier(&[geom::uav_barrier()]) };
+                true
+            }
+            Hold::Skip => {
+                geom::add(C::HoldSkipped, 1);
+                false
+            }
+        }
+    }
+
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
-        if self.batch.as_ref().is_some_and(|b| b.wrote) {
+        let open = self.batch.as_ref().map(|b| b.wrote);
+        if after_wait(open).is_none() && open.is_some() {
+            BATCH_COUNTS[3].fetch_add(1, Ordering::Relaxed);
             self.batch = None;
         }
     }
@@ -5747,6 +5863,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
+        BATCH_COUNTS[0].fetch_add(1, Ordering::Relaxed);
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at))
     }
@@ -5777,6 +5894,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place_unique(id, offset, kind)?;
+        BATCH_COUNTS[0].fetch_add(1, Ordering::Relaxed);
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at))
     }
@@ -5787,7 +5905,25 @@ impl State {
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
+    ///
+    /// The executions of the programs that shade ray-tracing hits that are to run (the structure builder is on, or
+    /// `VICTORY_RT_RESOLVE=1`) are counted as run or dropped ([`crate::pipeline::resolve_line`]).
     pub(crate) fn execute_indirect(
+        &mut self,
+        list: &HostList,
+        shape: (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        let hits = crate::pipeline::is_resolve_running(self.pipeline as This);
+        let ran = self.execute_indirect_now(list, shape, arguments, count);
+        if hits {
+            crate::pipeline::note_resolve(ran);
+        }
+        ran
+    }
+
+    fn execute_indirect_now(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
@@ -5870,6 +6006,10 @@ impl State {
             },
             None => None,
         };
+        #[cfg(feature = "diagnostics")]
+        if known::on() {
+            known::note(kind, max == 1 && count.is_none(), arguments, len, &args);
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()
@@ -6044,7 +6184,7 @@ impl State {
             self.mesh_scissor(list, false);
         }
         if kind == DISPATCH {
-            self.buffers_written();
+            self.dispatched(p);
         } else {
             self.drew(Some(p));
         }
@@ -7306,6 +7446,96 @@ mod state_filter_tests {
         assert!(state.root_changed(false, 3, 1, 10));
         TEST_STATE_FILTER.store(u8::MAX, Ordering::Relaxed);
         assert_eq!((state.calls[0], state.calls[1]), (4, 1));
+    }
+
+    /// What a dispatch did to the open batch before `VICTORY_BATCH_STORES`: every dispatch marked it written (mode 2) or
+    /// ended it.
+    fn old_after_dispatch(mode: u8, open: Option<bool>) -> Option<bool> {
+        match open {
+            Some(_) if mode == 2 => Some(true),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn with_the_switch_off_a_dispatch_does_to_the_batch_what_it_always_did() {
+        for mode in 0..=2u8 {
+            for stores in [false, true] {
+                for open in [None, Some(false), Some(true)] {
+                    assert_eq!(
+                        after_dispatch(mode, false, stores, open),
+                        old_after_dispatch(mode, open),
+                        "mode {mode}, stores {stores}, open {open:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The shaders of a dispatch are looked at only where the answer is read: with the switch off, or no batch open,
+    /// the batch ends up as if they had been, whatever they store.
+    #[test]
+    fn the_shaders_of_a_dispatch_are_looked_at_only_where_the_answer_is_read() {
+        assert!(!needs_stores(Some(true), false) && !needs_stores(None, true) && !needs_stores(None, false));
+        assert!(needs_stores(Some(false), true) && needs_stores(Some(true), true));
+        for mode in 0..=2u8 {
+            for on in [false, true] {
+                for real in [false, true] {
+                    for open in [None, Some(false), Some(true)] {
+                        let looked = needs_stores(open, on) && real;
+                        assert_eq!(
+                            after_dispatch(mode, on, looked, open),
+                            after_dispatch(mode, on, real, open),
+                            "mode {mode}, on {on}, stores {real}, open {open:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dispatch_that_can_store_to_buffers_does_the_same_with_the_switch_on() {
+        for mode in 0..=2u8 {
+            for open in [None, Some(false), Some(true)] {
+                assert_eq!(after_dispatch(mode, true, true, open), old_after_dispatch(mode, open), "mode {mode}, open {open:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dispatch_that_stores_to_no_buffer_leaves_the_batch_as_it_is_with_the_switch_on() {
+        for mode in 0..=2u8 {
+            for open in [None, Some(false), Some(true)] {
+                assert_eq!(after_dispatch(mode, true, false, open), open, "mode {mode}, open {open:?}");
+            }
+        }
+    }
+
+    /// The title's order of work, by what the batch is after each step: a pass that writes textures, then a wait, then
+    /// the draws that read arguments.
+    #[test]
+    fn a_batch_goes_past_the_wait_for_dispatches_that_write_textures_only() {
+        let run = |on: bool, dispatches: &[bool]| {
+            // The batch opens at the first execution, and the title's dispatches come before the wait.
+            let mut batch = Some(false);
+            for &stores in dispatches {
+                batch = after_dispatch(2, on, stores, batch);
+            }
+            after_wait(batch)
+        };
+        // Off: any dispatch, whatever it writes, and the wait ends the batch.
+        assert_eq!(run(false, &[false, false]), None);
+        // On: texture passes only: it stands.
+        assert_eq!(run(true, &[false, false, false]), Some(false));
+        // On: one that can store to a buffer among them: the wait ends it, wherever it is.
+        assert_eq!(run(true, &[false, true, false]), None);
+        assert_eq!(run(true, &[true]), None);
+        // No dispatch: no change either way (a wait alone never ended a batch).
+        assert_eq!(run(false, &[]), Some(false));
+        assert_eq!(run(true, &[]), Some(false));
+        // A wait with no batch open leaves none.
+        assert_eq!(after_wait(None), None);
     }
 
     #[test]

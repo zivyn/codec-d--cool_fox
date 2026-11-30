@@ -31,7 +31,9 @@ use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
 mod faultstat;
+mod holds;
 mod lean;
+mod park;
 mod private;
 pub(crate) mod preask;
 mod stripes;
@@ -359,6 +361,8 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn fault_lines(frames: f64) -> Vec<String> {
     let mut lines = faultstat::lines(frames);
+    lines.push(holds::stat::line(frames));
+    lines.push(park::line(frames));
     lines.extend(private::lines(frames));
     lines
 }
@@ -1088,6 +1092,16 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
     crate::inplace::shown_elsewhere(at / BLOCK * BLOCK, at.saturating_add(len))
 }
 
+/// The pages that other views show of the title memory `[at, at + len)`, each as the range `(from, to)` of the page at its
+/// own address (what [`wrote`] notes for them): a write into `[at, at + len)` is a write there too.
+pub(crate) fn shown_elsewhere_pages(at: usize, len: usize) -> Vec<(usize, usize)> {
+    elsewhere(at, len)
+        .into_iter()
+        .flat_map(|(_, others)| others)
+        .map(|other| (other / PAGE * PAGE, other / PAGE * PAGE + PAGE))
+        .collect()
+}
+
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`]. Adds what was
@@ -1132,6 +1146,51 @@ pub(crate) fn asked_with(start: usize, end: usize, list: bool) -> Option<(u64, V
 pub(crate) fn covered(start: usize, end: usize) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     published(start, end) || journal().covers(first, last)
+}
+
+/// The asking runs that stand (the one a submission's `ask_once` left, and the ones that stand beside it), read once and kept
+/// as a table: [`Coverage::covers`] says what [`covered`] says for a range, with a bisection and no look at the journal (the
+/// lane that acts asks it of ~5,000 spans a flush: `crate::dirtylane`). It is a picture of the moment [`Coverage::take`] was
+/// called: a run that ends later (`ask_once_end`) is still in it, as it is for a span the walk looked at a moment before.
+#[derive(Default)]
+pub(crate) struct Coverage {
+    /// The page runs `(first, last)`, by first.
+    runs: Vec<(usize, usize)>,
+    /// The highest `last` of the runs up to this one.
+    reach: Vec<usize>,
+}
+
+impl Coverage {
+    /// Reads the runs that stand now.
+    pub(crate) fn take(&mut self) {
+        self.runs.clear();
+        {
+            let j = journal();
+            self.runs.extend_from_slice(&j.ahead);
+            for s in &j.standing {
+                self.runs.extend_from_slice(&s.ranges);
+            }
+        }
+        self.runs.sort_unstable();
+        self.reach.clear();
+        let mut highest = 0;
+        for run in &self.runs {
+            highest = highest.max(run.1);
+            self.reach.push(highest);
+        }
+    }
+
+    /// How many runs it holds.
+    pub(crate) fn len(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// As [`covered`]: a run holds all of the pages of `[start, end)`, or its blocks are known by their bits.
+    pub(crate) fn covers(&self, start: usize, end: usize) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let at = self.runs.partition_point(|r| r.0 <= first);
+        (at > 0 && self.reach[at - 1] >= last) || published(start, end)
+    }
 }
 
 /// Whether the journal says a page of `[start, end)` was written after the copy with the notes `copied` (from page
@@ -2527,6 +2586,22 @@ struct Guards {
     n: usize,
     #[allow(dead_code)]
     gate: Option<Gate>,
+    /// What the thread was doing when it took them (for the log of who holds the stripes, `holds`).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    kind: holds::Kind,
+    /// When it had them.
+    #[cfg(feature = "diagnostics")]
+    since: std::time::Instant,
+}
+
+impl Drop for Guards {
+    fn drop(&mut self) {
+        // (The stripes themselves are let go when the fields are dropped, just after this.)
+        #[cfg(feature = "diagnostics")]
+        if !self.stripes.is_empty() {
+            holds::stat::released(self.kind, self.since.elapsed());
+        }
+    }
 }
 
 impl std::ops::Deref for Guards {
@@ -2547,10 +2622,18 @@ fn lock_stripe(stripe: usize) -> std::sync::MutexGuard<'static, ()> {
     // (Known to the threads that let go of stripes for the ones that want them, `VICTORY_GUARD_HANDOFF`, until this one has it.)
     let _waiting = lean::Waiting::on(stripe);
     #[cfg(feature = "diagnostics")]
-    let (holder, began) = (faultstat::holder(stripe), std::time::Instant::now());
-    let g = waited(3, || STRIPE[stripe].0.lock().unwrap_or_else(|e| e.into_inner()));
+    let (holder, holder_kind, began) = (faultstat::holder(stripe), holds::stat::holder_kind(stripe), std::time::Instant::now());
+    let g = {
+        let _own = crate::crit::own::scope(crate::crit::own::Cat::FaultWait);
+        waited(3, || STRIPE[stripe].0.lock().unwrap_or_else(|e| e.into_inner()))
+    };
     #[cfg(feature = "diagnostics")]
-    faultstat::waited_on(holder, began.elapsed());
+    {
+        faultstat::waited_on(holder, began.elapsed());
+        if lean::faulting() {
+            holds::stat::waited_on(holder_kind, began.elapsed());
+        }
+    }
     g
 }
 
@@ -2576,6 +2659,9 @@ impl Guards {
             mask: 0,
             n: 1,
             gate: None,
+            kind: holds::Kind::Other,
+            #[cfg(feature = "diagnostics")]
+            since: std::time::Instant::now(),
         }
     }
 
@@ -2587,10 +2673,12 @@ impl Guards {
         let started = std::time::Instant::now();
         let gate = gated().then(|| if n == 0 { Gate::Write(gate_write()) } else { Gate::Read(gate_read()) });
         let mut stripes = Vec::with_capacity(mask.count_ones() as usize);
+        let kind = holds::current();
         let mut left = mask;
         while left != 0 {
             let stripe = left.trailing_zeros() as usize;
             stripes.push(lock_stripe(stripe));
+            holds::stat::took(stripe, kind);
             #[cfg(feature = "diagnostics")]
             faultstat::held(stripe);
             left &= left - 1;
@@ -2604,7 +2692,15 @@ impl Guards {
             LOCKED[0].fetch_add(1, Relaxed);
             LOCKED[1].fetch_add(stripes.len() as u64, Relaxed);
         }
-        Guards { stripes, mask, n, gate }
+        Guards {
+            stripes,
+            mask,
+            n,
+            gate,
+            kind,
+            #[cfg(feature = "diagnostics")]
+            since: std::time::Instant::now(),
+        }
     }
 
     /// The stripes of the blocks of `ranges` and of `blocks`.
@@ -2843,6 +2939,7 @@ pub(crate) fn kernel_reset(at: usize, len: usize) {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    let _kind = holds::Tag::new(holds::Kind::Landing);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -2976,6 +3073,7 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    let _kind = holds::Tag::new(holds::Kind::Ask);
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -3556,6 +3654,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    let _kind = holds::Tag::new(holds::Kind::Kernel);
     // (The kernel's write into a page owed would fail.)
     crate::land::owed::land_range(at, len);
     quiet_touched(at, len);
@@ -3592,6 +3691,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    let _kind = holds::Tag::new(holds::Kind::Kernel);
     crate::land::owed::land_range(at, len);
     quiet_touched(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -3710,6 +3810,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
+    let _kind = holds::Tag::new(holds::Kind::Remap);
     if !view_guard() {
         return;
     }
@@ -3737,6 +3838,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// ([`views_mapped`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
+    let _kind = holds::Tag::new(holds::Kind::Remap);
     preask::invalidate(at, len);
     quiet_touched(at, len);
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
@@ -4465,6 +4567,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> Guards {
+    let _kind = holds::Tag::new(holds::Kind::Remap);
     told::mark(told::Step::Asked);
     preask::invalidate(at, len);
     quiet_touched(at, len);
@@ -4511,6 +4614,8 @@ pub(crate) fn install() {
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         use faultstat::{Kind, Probe};
         crate::place::note_cpu();
+        let _kind = holds::Tag::new(holds::Kind::Fault);
+        let _own = crate::crit::own::scope(crate::crit::own::Cat::Fault);
         let _fault = crate::timeline::span("a fault looked at");
         // (What the trip costs, by kind, in a diagnostics build; and a thread in the handler may look for a busy
         // stripe for a while, `VICTORY_FAULT_SPIN`.)
@@ -4586,6 +4691,8 @@ pub(crate) fn install() {
         // again since that (then it is ours again, not read-only for some
         // other reason).
         let frame = crate::frame::current();
+        // (`VICTORY_GUARD_PARK`: in the handler for this block, for the threads that come in behind this one; None: off.)
+        let mut opening: Option<park::Opening> = None;
         for _ in 0..3 {
             if !PROTECTED.any(block, block + 1) && writable(at) {
                 #[cfg(feature = "diagnostics")]
@@ -4595,6 +4702,22 @@ pub(crate) fn install() {
             }
             // (`VICTORY_FAULT_AROUND`: with it, the blocks the title writes beside this one, in runs, in the same
             // call; without it, this one.)
+            // (`VICTORY_GUARD_PARK`: a thread that wrote a block another thread is already opening sleeps behind it, in place of
+            // the queue of the stripe, and goes on without the stripe when the block is open.)
+            let sleep_us = park::park_us();
+            if sleep_us != 0 {
+                let mine = opening.get_or_insert_with(|| park::Opening::enter(block));
+                if mine.others() {
+                    #[cfg(feature = "diagnostics")]
+                    let slept = std::time::Instant::now();
+                    if mine.park(std::time::Duration::from_micros(sleep_us), || !PROTECTED.any(block, block + 1)) && writable(at) {
+                        #[cfg(feature = "diagnostics")]
+                        probe.waited(slept.elapsed().as_nanos() as u64);
+                        probe.is(Kind::Seen);
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                }
+            }
             let (first, past) = lean::plan(block, frame);
             #[cfg(feature = "diagnostics")]
             let began = std::time::Instant::now();
@@ -4629,6 +4752,8 @@ pub(crate) fn install() {
                 probe.waited(waited.as_nanos() as u64);
             }
             if opened != 0 {
+                // (The block is open: the threads that sleep behind this one go on now, with the stripe still held.)
+                drop(opening.take());
                 for opened_here in first..past {
                     opened_block(opened_here, Some(aliased_here && opened_here == block));
                 }
@@ -6869,6 +6994,27 @@ mod many_askers_tests {
         writes_to_views_are_not_lost_extra::<3, 12, 4>(0, MIXED, Lean::OFF, Extra { wait_us: 60, ..Extra::OFF });
     }
 
+    /// GUARD2: with the threads that wrote a block another is opening sleeping behind it in place of the queue of the stripe
+    /// (`VICTORY_GUARD_PARK`), in the modes of the guards, with the writes to views through three addresses, blocks that rest,
+    /// the other switches that wait or leave blocks open and a limit so short that some run out of it: no write is lost, and
+    /// the threads were parked.
+    #[test]
+    fn faults_that_sleep_behind_the_opener_lose_no_write() {
+        use super::lean::{Extra, Lean};
+        let seen = || {
+            let parks = &super::park::PARKS;
+            parks[0].load(std::sync::atomic::Ordering::Relaxed) + parks[1].load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = seen();
+        for (shards, rest) in [(0, 0), (64, 0), (2, 50)] {
+            let extra = Extra { park_us: 400, ..Extra::OFF };
+            writes_to_views_are_not_lost_extra::<3, 12, 4>(rest, shards, Lean::OFF, extra);
+            writes_to_views_are_not_lost_extra::<1, 12, 4>(rest, shards, Lean { around: 4, spin_us: 40, batch: true, handoff_us: 0 }, Extra { park_us: 30, wait_us: 100, ..extra });
+        }
+        writes_to_views_are_not_lost_extra::<3, 12, 4>(0, MIXED, Lean::OFF, Extra { park_us: 1500, pin_frames: 8, pin_streak: 1, pin_notes: 2, ..Extra::OFF });
+        assert!(seen() > before, "no thread slept behind another: the park was not exercised");
+    }
+
     /// TITLE5: blocks with another view left open for a number of frames and banned when asked about too often
     /// (`VICTORY_GUARD_PIN`), in the modes of the guards and with the other switches that leave blocks open: every write
     /// is told, and the pin was exercised.
@@ -6903,7 +7049,7 @@ mod many_askers_tests {
         };
         // (With the switches of TITLE5 as well: the faults that look at their block, and the pin.)
         let extra = if lean_on {
-            super::lean::Extra { wait_us: 60, pin_frames: 40, pin_streak: 1, pin_notes: 3, pin_all: false }
+            super::lean::Extra { wait_us: 60, pin_frames: 40, pin_streak: 1, pin_notes: 3, pin_all: false, park_us: 400 }
         } else {
             super::lean::Extra::OFF
         };

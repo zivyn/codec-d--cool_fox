@@ -207,6 +207,19 @@ fn hog_wants_more(free: u64, commit_left: u64, aim: u64, held: u64) -> bool {
     free > aim && commit_left > 2 * GIB + 256 * MIB && held < 24 * GIB
 }
 
+/// `VICTORY_PRESSURE_HOG_COMMIT=<MiB>` (OOM1): the hog aims at this much commit left instead of at the free physical memory
+/// (and past the floor of 2 GiB it keeps otherwise): it takes another block while more than the aim and one block remain.
+/// The pilot's way of making the PC run out of commit with the game in the dayroom (`tasks\oom1.md`); the user's other
+/// programs meet the same wall while it holds, so the hold is short.
+fn hog_commit_aim() -> Option<u64> {
+    std::env::var("VICTORY_PRESSURE_HOG_COMMIT").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mib| mib * MIB)
+}
+
+/// [`hog_wants_more`] for a commit aim: the commit left is over the aim and one more block, and the hog under 48 GiB.
+fn hog_wants_more_commit(commit_left: u64, aim: u64, held: u64) -> bool {
+    commit_left > aim + 256 * MIB && held < 48 * GIB
+}
+
 fn start_hog() {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
     static ONCE: OnceLock<()> = OnceLock::new();
@@ -219,7 +232,12 @@ fn start_hog() {
             let mut blocks: Vec<usize> = Vec::new();
             let step = 256 * MIB;
             while let Some(status) = memory_status() {
-                if !hog_wants_more(status.ullAvailPhys, status.ullAvailPageFile, free * MIB, blocks.len() as u64 * step) {
+                let held = blocks.len() as u64 * step;
+                let wants = match hog_commit_aim() {
+                    Some(aim) => hog_wants_more_commit(status.ullAvailPageFile, aim, held),
+                    None => hog_wants_more(status.ullAvailPhys, status.ullAvailPageFile, free * MIB, held),
+                };
+                if !wants {
                     break;
                 }
                 // SAFETY: memory of ours, touched below and released at the end.
@@ -420,6 +438,10 @@ mod tests {
         // Never past the commit floor, nor the limit.
         assert!(!hog_wants_more(8 * GIB, 2 * GIB + 256 * MIB, 1500 * MIB, GIB));
         assert!(!hog_wants_more(30 * GIB, 60 * GIB, 1500 * MIB, 24 * GIB));
+        // (OOM1) the commit aim: on while more than the aim and a block remain, whatever the free physical memory is.
+        assert!(hog_wants_more_commit(8 * GIB, 512 * MIB, 20 * GIB));
+        assert!(!hog_wants_more_commit(512 * MIB + 256 * MIB, 512 * MIB, 20 * GIB));
+        assert!(!hog_wants_more_commit(30 * GIB, 512 * MIB, 48 * GIB));
     }
 
     #[test]

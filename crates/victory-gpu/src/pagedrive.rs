@@ -42,8 +42,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{
-    AtomicU64, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
+    AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -125,6 +125,8 @@ pub(crate) struct Ledger {
     /// been applied before the ledger existed, and the copy took its bytes after the write (so the ledger lacking it
     /// is right and the journal's "stale" is not a loss: the shadow check leaves such notes out).
     since: AtomicU64,
+    /// The copy's record in the dense index (`crate::dirtylane`): `NONE` until registered, and after it is retired.
+    slot: AtomicU32,
 }
 
 impl Ledger {
@@ -136,7 +138,33 @@ impl Ledger {
             dirty: Mutex::new(BTreeMap::new()),
             count: AtomicUsize::new(0),
             since: AtomicU64::new(0),
+            slot: AtomicU32::new(crate::dirtylane::NONE),
         })
+    }
+
+    /// The copy's record in the dense index (`crate::dirtylane::NONE`: none).
+    pub(crate) fn slot(&self) -> u32 {
+        self.slot.load(Acquire)
+    }
+
+    /// The copy's number.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The first page the copy covers.
+    #[cfg(test)]
+    pub(crate) fn first_page(&self) -> usize {
+        self.first
+    }
+
+    /// Whether the copy's `DIRTY` bit is the ledger's: set exactly when the ledger holds a page. Both change under the
+    /// ledger's lock, which is held here, so it is true at any instant (tests).
+    #[cfg(test)]
+    pub(crate) fn flag_consistent(&self) -> bool {
+        let dirty = self.dirty();
+        let slot = self.slot();
+        slot == crate::dirtylane::NONE || (crate::dirtylane::flags(slot) & crate::dirtylane::DIRTY != 0) == !dirty.is_empty()
     }
 
     /// The asking number before which notes may have been applied without this ledger (0: none, as a ledger that is
@@ -161,6 +189,8 @@ impl Ledger {
             dirty.insert(page, w);
         }
         self.count.store(dirty.len(), Release);
+        // (The record's bit is set under the lock the entry went in under: the two never disagree for a reader that holds it.)
+        crate::dirtylane::set(self.slot(), crate::dirtylane::DIRTY);
         true
     }
 
@@ -216,6 +246,9 @@ impl Ledger {
             }
         }
         self.count.store(dirty.len(), Release);
+        if dirty.is_empty() {
+            crate::dirtylane::clear(self.slot(), crate::dirtylane::DIRTY);
+        }
         drop(dirty);
         if gone > 0 {
             count(CLEARED, gone);
@@ -283,6 +316,8 @@ impl Plane {
         }
         // (Read once the ledger is in the index: a note numbered above it is queued after, and applied to the ledger.)
         ledger.since.store(crate::watch::asked_so_far(), Release);
+        // The copy's record, before a note can reach it.
+        ledger.slot.store(crate::dirtylane::alloc(), Release);
         if ledger.end - ledger.first > BIG {
             index.big.push(ledger.clone());
             return;
@@ -298,6 +333,9 @@ impl Plane {
         if index.all.remove(&ledger.id).is_none() {
             return;
         }
+        // (The record goes back for another copy: nothing refreshes this one any more, and a ledger that is retired
+        // names no record.)
+        crate::dirtylane::free(ledger.slot.swap(crate::dirtylane::NONE, AcqRel));
         if ledger.end - ledger.first > BIG {
             index.big.retain(|l| l.id != ledger.id);
             return;

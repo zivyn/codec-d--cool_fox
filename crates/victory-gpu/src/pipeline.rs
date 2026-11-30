@@ -179,7 +179,9 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
+                let began = std::time::Instant::now();
                 let done = translate(&self.container);
+                library::spent(&library::TRANSLATE_US, began);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -542,6 +544,39 @@ pub(crate) fn is_resolve_idle(this: This) -> bool {
         RESOLVES_IDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     idle
+}
+
+/// Whether the title's pipeline `this` is one of the programs that shade ray-tracing hits and they are to run
+/// (the structure builder is on, or `VICTORY_RT_RESOLVE=1`).
+#[cfg(windows)]
+pub(crate) fn is_resolve_running(this: This) -> bool {
+    !this.is_null() && !resolves_idle() && pipeline(this).rt_resolve
+}
+
+/// Indirect executions of the hit shading, since the last line: run, dropped.
+#[cfg(windows)]
+static RESOLVES_RUN: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// One execution of hit shading that was to run: `ran` is whether the host recorded it.
+#[cfg(windows)]
+pub(crate) fn note_resolve(ran: bool) {
+    RESOLVES_RUN[usize::from(!ran)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The line: the executions of the hit shading that were to run, per frame, run and dropped (RTB4: with the builder
+/// on, the picture's traced light is only what these write, and a dropped one is light that is not there).
+#[cfg(windows)]
+pub(crate) fn resolve_line(frames: f64) {
+    let [run, dropped] =
+        [0, 1].map(|i| RESOLVES_RUN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if run + dropped > 0 && frames > 0.0 {
+        tracing::info!(
+            "indirect executions of the ray-tracing hit shading per frame (the structure builder is on or VICTORY_RT_RESOLVE=1): {:.1} run, {:.1} dropped",
+            run as f64 / frames,
+            dropped as f64 / frames
+        );
+    }
 }
 
 /// The line: the dispatches of hit shading left out per frame (while idle).
@@ -1244,6 +1279,13 @@ mod cold;
 mod library;
 #[cfg(windows)]
 mod make;
+
+/// Whether `VICTORY_COLD_WORKERS` is on, as read (on unless it or `VICTORY_COLD_START` says `0`): the extra compile
+/// workers of a cold start also exist on a machine with 32 GB or less and rest once the title stops stalling on
+/// pipelines. The start-up line of defaults (`room::start`) says it.
+pub(crate) fn cold_workers_on() -> bool {
+    make::cold_workers()
+}
 #[cfg(windows)]
 pub(crate) mod sampler_table;
 

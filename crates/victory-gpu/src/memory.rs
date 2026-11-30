@@ -221,6 +221,8 @@ struct Memory {
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
     stats: Stats,
+    /// What the geometry descriptions named lately (`crate::geoready`).
+    geometry: crate::geoready::Recent,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
     #[cfg(feature = "diagnostics")]
@@ -451,6 +453,7 @@ impl Memory {
             frame: u64::MAX,
             refused: Default::default(),
             stats: Stats::default(),
+            geometry: Default::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
             #[cfg(feature = "diagnostics")]
@@ -777,6 +780,24 @@ impl Memory {
             end += 1;
         }
         self.bring(first, end);
+    }
+
+    /// Makes ready the buffers the geometry descriptions of the structures the title just handed to its builder
+    /// name (`crate::geoready`): their index, vertex and transform pages, which no root argument of a dispatch
+    /// names. Nothing unless the builder is on.
+    fn name_geometry(&mut self) {
+        let pages = crate::geoready::take();
+        if pages.is_empty() {
+            return;
+        }
+        let before = self.pages.len();
+        let mut bytes = 0;
+        for &(first, end) in &pages {
+            bytes += (end - first) * PAGE;
+            self.ready(first * PAGE, (end - first) * PAGE);
+        }
+        crate::geoready::made(bytes, self.pages.len().saturating_sub(before) as u64);
+        self.geometry.add(self.frame, &pages);
     }
 
     /// [`Memory::ready`] for the pages of a view the builder was given to write: pages that come
@@ -1171,6 +1192,10 @@ impl Memory {
         // Several threads find the same page empty: a page counts once.
         pages.sort_unstable();
         pages.dedup();
+        if crate::geoready::on() {
+            let empty: Vec<u64> = pages.iter().copied().filter(|&p| self.copy_of(p).is_none()).collect();
+            self.geometry.late(self.frame, &empty);
+        }
         // With the tiers: a page that is held was noted because it carries the reference bit
         // (`MEMORY_PROBE`): it was used. Not a fault.
         let frame = self.frame;
@@ -1366,6 +1391,7 @@ impl Memory {
             );
         }
         crate::sizes::report();
+        crate::geoready::report(frames);
         self.stats.from = Some((now, self.frame));
     }
 }
@@ -1577,6 +1603,9 @@ pub(crate) fn ready(
         m.record_moves(list);
     }
     m.spare(builds);
+    if builds {
+        m.name_geometry();
+    }
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.

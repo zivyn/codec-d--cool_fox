@@ -26,6 +26,9 @@ pub mod code_patch;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+// (`VICTORY_POKE` is a diagnostics aid, like its call site: not compiled into the release exe, but into the tests.)
+#[cfg(any(feature = "diagnostics", test))]
+pub mod poke;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;

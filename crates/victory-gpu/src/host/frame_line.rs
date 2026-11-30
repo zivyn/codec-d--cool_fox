@@ -223,6 +223,7 @@ pub(super) fn late_line(frames: f64) {
         }
     }
     crate::picked::log(frames);
+    crate::wide::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
     if late_exact() {

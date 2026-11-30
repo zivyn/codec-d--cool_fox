@@ -324,7 +324,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: ["1", "2", "2f"]
+        mode: ["1", "2", "2f", "2w"]
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
@@ -335,9 +335,18 @@ jobs:
         env:
           VICTORY_PAGE_REFRESH: ${{ matrix.mode == '1' && '1' || '2' }}
           VICTORY_REFRESH_FASTGATE: ${{ matrix.mode == '2f' && '1' || '0' }}
+          VICTORY_REFRESH_WHOLE: ${{ matrix.mode == '2w' && '1' || '0' }}
         run: |
           set -o pipefail
-          cargo test -p victory-gpu --lib --locked --no-fail-fast -- --skip pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws 2>&1 | tee "$RUNNER_TEMP/test.log"
+          # Mode 2w (VICTORY_REFRESH_WHOLE=1 for every copy) fails two models of exact bytes BY DESIGN (perf/refresh4, refresh4.md
+          # section 2): a widened refresh also reads the bytes of the page it was not asked for, so "what the last refresh that
+          # named a byte read" and "0 bytes copied" are not what the switch does. Skipped under 2w only; every other test (the
+          # 120-round landing stress tests among them) runs with the switch on.
+          skip_whole=""
+          if [ "$VICTORY_REFRESH_WHOLE" = "1" ]; then
+            skip_whole="--skip refresh_tests::a_title_copy_flushes_only_the_refreshes_of_its_pages --skip refresh_tests::unchanged_ranges_are_known"
+          fi
+          cargo test -p victory-gpu --lib --locked --no-fail-fast -- --skip pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws $skip_whole 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Summary
         if: ${{ !cancelled() }}
         run: bash .github/scripts/test-summary.sh "victory-gpu lib with VICTORY_PAGE_REFRESH=${{ matrix.mode }}" "$RUNNER_TEMP/test.log"
@@ -458,7 +467,8 @@ jobs:
 
   # The cost of the audio DSP's convolution on the runner's CPU, optimized
   # (the unit tests run unoptimized): milliseconds a block, first version
-  # against ours, written to the job summary.
+  # against ours, and what a command of the audio decoder costs the title's
+  # thread by mode (apu_bench), written to the job summary.
   bench-audio:
     if: ${{ inputs.bench_audio }}
     runs-on: windows-latest
@@ -473,13 +483,14 @@ jobs:
         run: |
           set -o pipefail
           cargo test --release -p victory-hle --lib --locked -- --ignored --nocapture --test-threads=1 convolution_bench 2>&1 | tee "$RUNNER_TEMP/bench.log"
+          cargo test --release -p victory-hle --lib --locked -- --ignored --nocapture --test-threads=1 apu_bench 2>&1 | tee -a "$RUNNER_TEMP/bench.log"
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
           {
             echo "## Audio DSP convolution (release, $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null || echo "runner CPU"))"
             echo '```'
-            grep -h "convolution_bench" "$RUNNER_TEMP/bench.log" || true
+            grep -h "convolution_bench\|apu_bench" "$RUNNER_TEMP/bench.log" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

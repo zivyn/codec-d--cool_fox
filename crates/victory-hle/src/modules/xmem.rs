@@ -219,6 +219,23 @@ pub extern "system" fn XMemVirtualAlloc(
         )
     };
     let mut at = allocate(&mut parameter);
+    // OOM1 (`VICTORY_COMMIT_RESCUE`): a commit the PC has no room for. The title does not check what a console always gives:
+    // what we hold that is optional is let go of and the call is made again, for a bounded time.
+    if at.is_null()
+        && kind & MEM_COMMIT != 0
+        && victory_gpu::rescue::is_commit_refusal(
+            std::io::Error::last_os_error().raw_os_error(),
+            // (A 32-bit request with no room below 4 GiB: not enough address space, not a PC out of commit; the guards
+            // below make way for it.)
+            constrained && highest < FOUR_GIB,
+        )
+        && let Some(again) = victory_gpu::rescue::retry("virtual memory", size, true, || {
+            let at = allocate(&mut parameter);
+            (!at.is_null()).then_some(at as usize)
+        })
+    {
+        at = again as *mut c_void;
+    }
     // A 32-bit request that found no room below 4 GiB: the guards there
     // make way for it.
     if at.is_null() && constrained && highest < FOUR_GIB {
@@ -2668,7 +2685,15 @@ fn commit(base: usize, len: usize) -> bool {
         return true; // sections are committed whole there
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    let ask = || !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null();
+    if ask() {
+        return true;
+    }
+    let error = std::io::Error::last_os_error();
+    // OOM1 (`VICTORY_COMMIT_RESCUE`): the PC has no commit left. A console never says no to this and the title does not
+    // look: what we hold that is optional is let go of and the call made again, for a bounded time, before it is refused.
+    // (Nothing here waits for a lock of ours: see `victory_gpu::rescue`.)
+    if victory_gpu::rescue::is_memory_error(error.raw_os_error()) && victory_gpu::rescue::retry("physical pages", len, true, || ask().then_some(())).is_some() {
         return true;
     }
     commit_refused(len, "physical pages", std::io::Error::last_os_error());

@@ -655,6 +655,8 @@ mod tests {
     /// ends as the last call left it, nothing is left in the queue.
     #[test]
     fn threads_that_hand_over_and_threads_that_wait_meet_without_loss() {
+        // (Not while a test has views fenced off from `await_all`: the queue is to be empty at the end.)
+        let _turn = STALLING.lock().unwrap_or_else(|e| e.into_inner());
         force(2);
         std::thread::scope(|scope| {
             for t in 0..4usize {

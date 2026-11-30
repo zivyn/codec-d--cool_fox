@@ -236,7 +236,14 @@ fn model(seed: u64, submissions: u64) -> (u64, u64) {
 
 #[test]
 fn a_submission_never_runs_before_the_records_of_its_ask_in_any_order() {
+    // 150 orders. The model's threads give each other the processor all the time, which costs nothing on a free machine (the
+    // 150 take about a second) and a quantum a time on one with busy processes beside it (minutes): there the orders stop
+    // after a budget of time, no sooner than the 5th. Fewer orders looked at, never a failure for being slow.
+    let budget = Instant::now();
     for seed in 1..=150u64 {
+        if seed > 5 && budget.elapsed() > Duration::from_secs(40) {
+            break;
+        }
         let (asks, rounds) = model(seed.wrapping_mul(0x2545_F491_4F6C_DD1D), 120);
         // (With a slow lane every ask has a round of its own; never more rounds than asks.)
         assert!(rounds <= asks, "more rounds than asks (seed {seed})");

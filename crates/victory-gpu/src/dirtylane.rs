@@ -584,7 +584,14 @@ pub(crate) fn flush_left(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize,
 /// A refresh of `[from, to)` of a copy begins (`Shadow::copy_stale`, the copy's lock held): what the index says. `None` with
 /// the switch off, and when the lane acts, outside the audited flushes.
 pub(crate) fn entry(slot: u32, from: usize, to: usize) -> Option<Why> {
-    watching().then(|| decide_covered(slot, from, to))
+    watching().then(|| {
+        // The notes this refresh's own asking made (a section view: `writes_with` -> `writes` notes the blocks the title wrote,
+        // right before this) are queued, not yet in the ledgers, and the record is the ledger's. The driven modes drain before
+        // the walk (`pagedrive::written`); the old walk (mode 0, `VICTORY_PAGE_REFRESH=0`, or the A/B arm of it) does not, and
+        // the record then said `Skip` for a copy whose page the walk takes at once (LANE11).
+        crate::pagedrive::drain();
+        decide_covered(slot, from, to)
+    })
 }
 
 /// A refresh of `[from, to)` of the copy `id` is done. `why` is what [`entry`] said, `cause` the pages it took by cause

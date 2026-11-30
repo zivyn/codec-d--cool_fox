@@ -200,6 +200,23 @@ thread_local! {
     static FRONT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// DLANE1: the lane reads the pages a dirty copy's ledger holds from its record (`VICTORY_DIRTY_MASK`) on this thread; undone, also by a
+/// panic.
+struct MaskOn;
+
+impl MaskOn {
+    fn on() -> MaskOn {
+        crate::dirtylane::force_mask(Some(true));
+        MaskOn
+    }
+}
+
+impl Drop for MaskOn {
+    fn drop(&mut self) {
+        crate::dirtylane::force_mask(None);
+    }
+}
+
 /// Runs `test` with the submissions of this thread refreshing as in [`FRONT`] says, whichever way it ends.
 fn in_front(test: impl FnOnce()) {
     struct Back;
@@ -613,6 +630,37 @@ fn landings_title_writes_and_light_refreshes_at_once_with_the_whole_lane_bundle(
 /// The patching variant of the bundle.
 #[test]
 fn landings_title_writes_and_patching_refreshes_at_once_with_the_whole_lane_bundle() {
+    in_front(|| at_once_all(true, true, true, true));
+}
+
+/// DLANE1: the stress model with the lane deciding by copy number and by the pages a dirty copy's ledger holds
+/// (`VICTORY_DIRTY_MASK`): a copy the writers keep dirty is left out where its ledger holds no page, and at every still moment the
+/// copies and the card's side hold title memory.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_when_the_lane_acts_by_copy_number_with_the_held_pages_mask() {
+    let _mask = MaskOn::on();
+    at_once_with(false, true, true);
+}
+
+/// The same with the lane acting by span (stage 2).
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_when_the_lane_acts_with_the_held_pages_mask() {
+    let _mask = MaskOn::on();
+    at_once(false, true);
+}
+
+/// The same with every lever of the bundle on, and the checks of what the levers leave out at the still moments: a span the lane left
+/// out of a dirty copy holds title memory exactly, and the journal agrees.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_whole_lane_bundle_and_the_held_pages_mask() {
+    let _mask = MaskOn::on();
+    in_front(|| at_once_all(false, true, true, true));
+}
+
+/// The patching variant of that.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_with_the_whole_lane_bundle_and_the_held_pages_mask() {
+    let _mask = MaskOn::on();
     in_front(|| at_once_all(true, true, true, true));
 }
 

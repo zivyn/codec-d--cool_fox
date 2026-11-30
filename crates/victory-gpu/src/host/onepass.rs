@@ -738,7 +738,10 @@ impl Pass {
                 let number = number as usize;
                 let st = &mut self.lane[number];
                 if st.state == CANDIDATE {
-                    if st.refs > 0 && lane.leave_out(self.slots[number], st.refs as usize) {
+                    if st.refs > 0
+                        && lane.hull_clean(self.slots[number], st.hull.0, st.hull.1)
+                        && lane.leave_out(self.slots[number], st.refs as usize)
+                    {
                         st.state = LEFT_OUT_WHOLE;
                         self.skipped.push((number as u32, st.hull.0, st.hull.1));
                     } else {

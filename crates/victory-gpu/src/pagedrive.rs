@@ -127,6 +127,10 @@ pub(crate) struct Ledger {
     since: AtomicU64,
     /// The copy's record in the dense index (`crate::dirtylane`): `NONE` until registered, and after it is retired.
     slot: AtomicU32,
+    /// DLANE1: how many pages `dirty` holds in each of 64 buckets of the copy's pages, `1 << shift` pages a bucket. Changed only
+    /// with `dirty`'s lock held; the record's `held` mask is the buckets above 0.
+    buckets: [AtomicU32; 64],
+    shift: u32,
 }
 
 impl Ledger {
@@ -139,6 +143,8 @@ impl Ledger {
             count: AtomicUsize::new(0),
             since: AtomicU64::new(0),
             slot: AtomicU32::new(crate::dirtylane::NONE),
+            buckets: [const { AtomicU32::new(0) }; 64],
+            shift: crate::dirtylane::shift_for(first, end),
         })
     }
 
@@ -164,7 +170,10 @@ impl Ledger {
     pub(crate) fn flag_consistent(&self) -> bool {
         let dirty = self.dirty();
         let slot = self.slot();
-        slot == crate::dirtylane::NONE || (crate::dirtylane::flags(slot) & crate::dirtylane::DIRTY != 0) == !dirty.is_empty()
+        // (DLANE1: and the record's mask of buckets is exactly the buckets the held pages lie in.)
+        let want = dirty.keys().fold(0u64, |mask, &p| mask | 1 << crate::dirtylane::bucket_of(self.first, self.shift, p));
+        slot == crate::dirtylane::NONE
+            || ((crate::dirtylane::flags(slot) & crate::dirtylane::DIRTY != 0) == !dirty.is_empty() && crate::dirtylane::held(slot) == want)
     }
 
     /// The asking number before which notes may have been applied without this ledger (0: none, as a ledger that is
@@ -183,14 +192,23 @@ impl Ledger {
             return false;
         }
         let mut dirty = self.dirty();
-        let was = dirty.insert(page, now).filter(|&w| w > now);
+        let old = dirty.insert(page, now);
+        let was = old.filter(|&w| w > now);
         if let Some(w) = was {
             // (Numbers only grow; an older note after a newer one keeps the newer.)
             dirty.insert(page, w);
         }
         self.count.store(dirty.len(), Release);
+        let slot = self.slot();
+        if old.is_none() && slot != crate::dirtylane::NONE {
+            // (DLANE1: the bucket's bit is set before the copy's `DIRTY`, so a reader that sees the bit sees the mask.)
+            let b = crate::dirtylane::bucket_of(self.first, self.shift, page);
+            if self.buckets[b].fetch_add(1, Relaxed) == 0 {
+                crate::dirtylane::held_set(slot, b);
+            }
+        }
         // (The record's bit is set under the lock the entry went in under: the two never disagree for a reader that holds it.)
-        crate::dirtylane::set(self.slot(), crate::dirtylane::DIRTY);
+        crate::dirtylane::set(slot, crate::dirtylane::DIRTY);
         true
     }
 
@@ -239,10 +257,17 @@ impl Ledger {
         }
         let mut dirty = self.dirty();
         let mut gone = 0u64;
+        let slot = self.slot();
         for &(page, bound) in taken {
             if dirty.get(&page).is_some_and(|&w| w <= bound) {
                 dirty.remove(&page);
                 gone += 1;
+                if slot != crate::dirtylane::NONE {
+                    let b = crate::dirtylane::bucket_of(self.first, self.shift, page);
+                    if self.buckets[b].fetch_sub(1, Relaxed) == 1 {
+                        crate::dirtylane::held_clear(slot, b);
+                    }
+                }
             }
         }
         self.count.store(dirty.len(), Release);
@@ -317,7 +342,9 @@ impl Plane {
         // (Read once the ledger is in the index: a note numbered above it is queued after, and applied to the ledger.)
         ledger.since.store(crate::watch::asked_so_far(), Release);
         // The copy's record, before a note can reach it.
-        ledger.slot.store(crate::dirtylane::alloc(), Release);
+        let slot = crate::dirtylane::alloc();
+        ledger.slot.store(slot, Release);
+        crate::dirtylane::geometry(slot, ledger.first, ledger.shift);
         if ledger.end - ledger.first > BIG {
             index.big.push(ledger.clone());
             return;

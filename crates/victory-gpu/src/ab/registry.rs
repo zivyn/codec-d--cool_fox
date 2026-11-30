@@ -73,6 +73,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_DIAG_LEAN", Kind::Count),
     ("VICTORY_DIRTY_LANE_ACT", Kind::Flag),
     ("VICTORY_DIRTY_LANE_ACT3", Kind::Flag),
+    ("VICTORY_DIRTY_MASK", Kind::Flag),
     ("VICTORY_DROP_EARLY", Kind::Flag),
     ("VICTORY_DSP_CONVOLVE", Kind::Flag),
     ("VICTORY_DSP_CONVOLVE_GAIN", Kind::Float),

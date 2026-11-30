@@ -12,6 +12,8 @@ mod ahead;
 #[cfg(windows)]
 mod behind;
 #[cfg(windows)]
+mod clane;
+#[cfg(windows)]
 pub(crate) mod timelines;
 
 const QUEUE_IIDS: [Iid; 4] = [

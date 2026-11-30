@@ -422,6 +422,24 @@ thread_local! {
     pub(super) static AHEAD: std::cell::RefCell<Ahead> = std::cell::RefCell::new(Ahead::default());
 }
 
+/// Adds the title memory `ops` write to `written`, if `keep` (the dirty lane's records are kept: `crate::dirtylane::on`).
+/// Nothing but the lane reads the list, so with the lane off the walk of every list's ops is not made at all.
+fn note_written(written: &mut Vec<(usize, usize)>, keep: bool, ops: &[(u32, Op)]) {
+    if !keep {
+        return;
+    }
+    for (_, op) in ops {
+        match *op {
+            Op::Copy { dst, len, .. } => written.push((dst, dst + len)),
+            Op::Placed { dst, src, len } => {
+                written.push((dst, dst + len));
+                written.push((src, src + len));
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Pass {
     /// How many lists are in it.
     pub(super) fn lists(&self) -> usize {
@@ -459,16 +477,7 @@ impl Pass {
             });
             self.map.push(number);
         }
-        for (_, op) in summary.ops() {
-            match *op {
-                Op::Copy { dst, len, .. } => self.written.push((dst, dst + len)),
-                Op::Placed { dst, src, len } => {
-                    self.written.push((dst, dst + len));
-                    self.written.push((src, src + len));
-                }
-                _ => {}
-            }
-        }
+        note_written(&mut self.written, crate::dirtylane::on(), summary.ops());
         let textures = self.textures.len();
         self.textures.extend(summary.textures.iter().cloned());
         let map = &self.map;
@@ -813,6 +822,24 @@ impl Ahead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the dirty lane off nothing is built of the ranges the lists write (nothing but the lane reads them); with it on
+    /// a copy is one range and a copy at its place is two.
+    #[test]
+    fn the_written_ranges_are_built_only_for_the_dirty_lane() {
+        let ops = [
+            (0, Op::Copy { dst: 100, src: 900, len: 10 }),
+            (1, Op::Placed { dst: 200, src: 300, len: 5 }),
+            (2, Op::Texture(0)),
+        ];
+        let mut off = Vec::new();
+        note_written(&mut off, false, &ops);
+        assert!(off.is_empty());
+        assert_eq!(off.capacity(), 0, "not even a reservation");
+        let mut on = Vec::new();
+        note_written(&mut on, true, &ops);
+        assert_eq!(on, [(100, 110), (200, 205), (300, 305)]);
+    }
 
     /// A small generator of numbers (xorshift).
     struct Dice(u64);

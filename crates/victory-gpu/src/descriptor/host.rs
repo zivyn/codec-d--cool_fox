@@ -1087,6 +1087,9 @@ struct Waiting {
     /// The moment (`crate::mosaic4::clock`, never 0) from which a look at an uploaded slot is due as well, whichever
     /// of the frame and the moment comes first (`VICTORY_RECHECK_MS`); 0: by the frame alone.
     due_ms: u64,
+    /// The moment (`crate::mosaic4::clock`) the slot was uploaded from memory that read as blank (zeros), 0: it did not.
+    /// Such a source is followed closely (`crate::mosaic4::blank_gap_ms`) and counted when a look finds it filled.
+    blank: u64,
     /// The frame it was written in.
     written: u64,
     /// Which write of the queue put it here: the pass hands it back with
@@ -1135,7 +1138,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         self.bits.put(index);
-        self.slots.insert(index, Waiting { due, due_ms: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     fn remove(&mut self, index: u32) {
@@ -1286,8 +1289,16 @@ impl TextureQueue {
 
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
     /// waiting for such a look.
-    fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
-        self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
+    fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64, u64)> {
+        self.slots.get(&index).filter(|w| w.checked.2 != 0).map(|w| (w.checked.0, w.checked.1, w.checked.2, w.checked.3, w.checked.4, w.blank))
+    }
+
+    /// Slot `index` (as handed out with `write`) was uploaded from memory that read as blank at moment `since`; 0: it did
+    /// not.
+    fn set_blank(&mut self, index: u32, write: u64, since: u64) {
+        if let Some(w) = self.same(index, write) {
+            w.blank = since;
+        }
     }
 
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
@@ -1299,7 +1310,7 @@ impl TextureQueue {
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         self.bits.put(index);
-        self.slots.insert(index, Waiting { due, due_ms: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2410,8 +2421,13 @@ impl HostHeap {
     }
 
     /// See [`TextureQueue::checked`].
-    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
+    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64, u64)> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
+    }
+
+    /// See [`TextureQueue::set_blank`].
+    pub(crate) fn texture_slot_blank(&self, index: u32, write: u64, since: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).set_blank(index, write, since);
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -7287,7 +7303,8 @@ mod tests {
             }
             // Clean: the next look, as the pass schedules it (the pass's own function).
             let looks = q.checked(1).unwrap().3;
-            let Some((due, looks)) = crate::mosaic4::next_look(looks, || false, None, Some(120), clock_on, &frames, frame, clock)
+            let blank = q.checked(1).unwrap().5 != 0;
+            let Some((due, looks)) = crate::mosaic4::next_look(looks, blank, || false, None, Some(120), clock_on, &frames, frame, clock)
             else {
                 break;
             };

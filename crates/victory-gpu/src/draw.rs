@@ -1423,6 +1423,22 @@ fn late_finding_aliases(index: u32, at: u64, len: u64, looks: u8, frames_after_u
     );
 }
 
+/// Whether an upload asks the scan of its source for blankness (MOSAIC4: with the clock on, which follows a blank source
+/// closely, and in the diagnostics build, which counts them).
+fn scan_blank() -> bool {
+    cfg!(feature = "diagnostics") || crate::mosaic4::clock_on()
+}
+
+/// The upload of slot `index` read a source that `blank` says was zeros (or none): noted for the looks, and counted.
+fn note_blank(host: &crate::descriptor::host::HostHeap, index: u32, write: u64, blank: bool) {
+    if blank {
+        crate::mosaic4::ZERO[0].fetch_add(1, Ordering::Relaxed);
+    }
+    if blank || crate::mosaic4::clock_on() {
+        host.texture_slot_blank(index, write, if blank { crate::mosaic4::clock() } else { 0 });
+    }
+}
+
 /// When the first look at a texture just uploaded is due: in `again_in` frames, and with `VICTORY_RECHECK_MS` also at the
 /// time the first of `crate::mosaic4::gap_ms` says (a look that follows a finding, a frame later, has no time).
 fn first_due(again_in: u64, frame: u64) -> (u64, u64) {
@@ -3924,7 +3940,7 @@ impl State {
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
             let mut found_by_look = false;
-            if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
+            if let Some((at, len, print, looks, uploaded, blank)) = host.texture_slot_checked(index) {
                 let (now, parts) = crate::texture::fingerprint_parts(at, len);
                 if now == print {
                     changed::baseline(index, parts);
@@ -3950,6 +3966,7 @@ impl State {
                     // `VICTORY_RECHECK_LATE_MS` have passed, whichever is first.)
                     match crate::mosaic4::next_look(
                         looks,
+                        blank != 0,
                         || changed::was_late(index),
                         recheck_every(),
                         changed::late_every(),
@@ -3968,6 +3985,12 @@ impl State {
                 // Past the byte budget the look has seen the change and the upload waits: the slot stays due.
                 if over {
                     continue;
+                }
+                // MOSAIC4: a texture uploaded while its memory was blank (zeros) that is filled now: counted, with how long
+                // the card showed the blank one.
+                if blank != 0 {
+                    crate::mosaic4::ZERO[1].fetch_add(1, Ordering::Relaxed);
+                    crate::mosaic4::ZERO[2].fetch_add(crate::mosaic4::clock().saturating_sub(blank), Ordering::Relaxed);
                 }
                 if recheck_soon() {
                     again_in = 1;
@@ -4240,9 +4263,10 @@ impl State {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                 match memory {
                     Some((at, len)) => {
-                        let (print, parts) = crate::texture::fingerprint_parts(at, len);
+                        let (print, parts, blank) = crate::texture::fingerprint_scan(at, len, scan_blank());
                         changed::baseline(index, parts);
                         host.texture_slot_recheck_by(index, write, first_due(again_in, frame), (at, len), print, 0, frame);
+                        note_blank(host, index, write, blank);
                     }
                     None => host.texture_slot_done(index, write, again),
                 }
@@ -4400,9 +4424,10 @@ impl State {
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
-                    let (print, parts) = crate::texture::fingerprint_parts(at, len);
+                    let (print, parts, blank) = crate::texture::fingerprint_scan(at, len, scan_blank());
                     changed::baseline(index, parts);
                     host.texture_slot_recheck_by(index, write, first_due(again_in, frame), (at, len), print, 0, frame);
+                    note_blank(host, index, write, blank);
                 }
                 None => host.texture_slot_done(index, write, again),
             }

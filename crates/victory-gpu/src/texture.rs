@@ -2048,6 +2048,28 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
 /// [`fingerprint`], and the digests of its windows (start, middle, end; a memory of 48 KiB or less is the start's
 /// alone, the others 0), folded to 64 bits: for finding which part of a texture changed.
 pub(crate) fn fingerprint_parts(at: u64, len: u64) -> (u64, [u64; 3]) {
+    let (print, parts, _) = fingerprint_scan(at, len, false);
+    (print, parts)
+}
+
+/// Whether at least 99 of every 100 64-bit words of `buf` are zero, or are the same word as the first (MOSAIC4: a memory
+/// the title has not filled yet reads as zeros; the sum of `words`, `zero` and `same` over the windows of a fingerprint).
+fn census(buf: &[u8], first: &mut Option<u64>, words: &mut u64, zero: &mut u64, same: &mut u64) {
+    for chunk in buf.chunks_exact(8) {
+        let word = u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let first = *first.get_or_insert(word);
+        *words += 1;
+        *zero += u64::from(word == 0);
+        *same += u64::from(word == first);
+    }
+}
+
+/// [`fingerprint_parts`], and with `blank` asked for (it costs a pass over the bytes read, once at an upload, not at a look):
+/// whether the memory the windows read was all zeros or one repeated word (99 % of the words), which is what a texture reads
+/// as before the title filled it, and what the pages that are not there read as. The three windows of a texture that is
+/// not small are the start (where the smallest mips lie), the middle and the end of its memory, and the largest mip,
+/// the finest and three quarters of the bytes, lies from a quarter on: the middle and the end windows are in it.
+pub(crate) fn fingerprint_scan(at: u64, len: u64, blank: bool) -> (u64, [u64; 3], bool) {
     const WINDOW: usize = 16 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2055,6 +2077,7 @@ pub(crate) fn fingerprint_parts(at: u64, len: u64) -> (u64, [u64; 3]) {
     let len = len as usize;
     let mut print = 0u128;
     let mut parts = [0u64; 3];
+    let (mut first, mut words, mut zero, mut same) = (None, 0u64, 0u64, 0u64);
     READ.with(|read| {
         let mut read = read.borrow_mut();
         read.resize(3 * WINDOW, 0);
@@ -2064,6 +2087,9 @@ pub(crate) fn fingerprint_parts(at: u64, len: u64) -> (u64, [u64; 3]) {
             let one = digest(&read[..bytes]).0;
             parts[k] = one as u64 ^ (one >> 64) as u64;
             print = print.rotate_left(37) ^ one;
+            if blank {
+                census(&read[..bytes], &mut first, &mut words, &mut zero, &mut same);
+            }
         };
         if len <= 3 * WINDOW {
             take(0, 0, len);
@@ -2073,8 +2099,9 @@ pub(crate) fn fingerprint_parts(at: u64, len: u64) -> (u64, [u64; 3]) {
             take(2, len - WINDOW, WINDOW);
         }
     });
-    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    (u64::from_le_bytes(first) | 1, parts)
+    let folded = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+    let blank = blank && words > 0 && (zero * 100 >= words * 99 || same * 100 >= words * 99);
+    (u64::from_le_bytes(folded) | 1, parts, blank)
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -3010,7 +3037,38 @@ mod allocation_costs {
 
 #[cfg(test)]
 mod fingerprint_tests {
-    use super::{fingerprint, fingerprint_parts};
+    use super::{fingerprint, fingerprint_parts, fingerprint_scan};
+
+    /// The scan says a texture is blank (all zeros, or one word repeated, 99 %) and a picture is not; the windows of a
+    /// fingerprint are the same either way.
+    #[test]
+    fn the_scan_tells_a_blank_memory_from_a_filled_one() {
+        const LEN: usize = 1 << 20;
+        let mut memory = vec![0u8; LEN];
+        let at = memory.as_ptr() as u64;
+        let (print, parts, blank) = fingerprint_scan(at, LEN as u64, true);
+        assert!(blank);
+        assert_eq!((print, parts), fingerprint_parts(at, LEN as u64), "the windows do not depend on the scan");
+        assert!(!fingerprint_scan(at, LEN as u64, false).2, "not asked: not said");
+        // A few bytes written (a header, one block): still blank.
+        memory[100] = 7;
+        memory[LEN - 3] = 9;
+        assert!(fingerprint_scan(at, LEN as u64, true).2);
+        // One repeated word.
+        let fill = vec![0xABu8; 64 << 10];
+        assert!(fingerprint_scan(fill.as_ptr() as u64, fill.len() as u64, true).2);
+        // A picture (every word different) is not, and neither is a texture whose middle and end are filled.
+        let picture: Vec<u8> = (0..LEN as u32).flat_map(|k| k.wrapping_mul(2654435761).to_le_bytes()).take(LEN).collect();
+        assert!(!fingerprint_scan(picture.as_ptr() as u64, LEN as u64, true).2);
+        let mut half = vec![0u8; LEN];
+        half[LEN / 2..].copy_from_slice(&picture[LEN / 2..]);
+        assert!(!fingerprint_scan(half.as_ptr() as u64, LEN as u64, true).2);
+        // The windows of the 1 MiB memory that is blank at its start (the small mips) and filled in the finest mip, that
+        // lies from a quarter on, differ from the blank one's in the middle and the end windows.
+        let blank_parts = fingerprint_parts(vec![0u8; LEN].as_ptr() as u64, LEN as u64).1;
+        let filled = fingerprint_parts(half.as_ptr() as u64, LEN as u64).1;
+        assert_eq!((filled[0] == blank_parts[0], filled[1] != blank_parts[1], filled[2] != blank_parts[2]), (true, true, true));
+    }
 
     /// MOSAIC4: a texture uploaded while its memory was all zeros (a black face) is found by a look when the title fills it:
     /// the fingerprint of zeros is not the fingerprint of anything filled in a window it reads, whatever the window; a fill
@@ -3031,7 +3089,8 @@ mod fingerprint_tests {
         // Small textures are read whole: any byte.
         let mut small = vec![0u8; 20 << 10];
         let zeros = fingerprint(small.as_ptr() as u64, small.len() as u64);
-        small[small.len() - 1] = 9;
+        let last = small.len() - 1;
+        small[last] = 9;
         assert_ne!(fingerprint(small.as_ptr() as u64, small.len() as u64), zeros);
         // The blind spot, between the windows.
         memory[300_000] = 1;

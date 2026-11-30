@@ -76,6 +76,22 @@ pub(crate) fn parse_table(text: Option<&str>) -> Vec<u64> {
     }
 }
 
+/// The looks at a texture uploaded from blank memory (zeros: not filled by the title yet), as times since the upload: 0.25,
+/// 0.75 and 2 s, then every 2 s to 30 s, then every 10 s to 60 s. Such a texture is the common case of the mosaic ("uploaded
+/// before the title filled it"), followed as MOSAIC=2 follows a noisy source, but by time and for a minute.
+pub(crate) const BLANK_TABLE_MS: [u64; 20] = [
+    250, 750, 2_000, 4_000, 6_000, 8_000, 10_000, 12_000, 14_000, 16_000, 18_000, 20_000, 22_000,
+    24_000, 26_000, 28_000, 30_000, 40_000, 50_000, 60_000,
+];
+
+/// The gap in ms before look `n` of a texture uploaded from blank memory.
+pub(crate) fn blank_gap_ms(n: usize) -> Option<u64> {
+    static GAPS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    GAPS.get_or_init(|| gaps_of(&BLANK_TABLE_MS))
+        .get(n)
+        .copied()
+}
+
 /// The gaps between looks (the first from the upload) of a table of times since the upload.
 pub(crate) fn gaps_of(table: &[u64]) -> Vec<u64> {
     table
@@ -163,6 +179,7 @@ pub(crate) fn due(frames: Option<u64>, ms: Option<u64>, frame: u64, clock: u64) 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn next_look(
     looks: u8,
+    blank: bool,
     late: impl FnOnce() -> bool,
     every: Option<u64>,
     late_every: Option<u64>,
@@ -172,10 +189,12 @@ pub(crate) fn next_look(
     clock: u64,
 ) -> Option<((u64, u64), u8)> {
     let next = usize::from(looks) + 1;
-    let (by_frames, by_time) = (
-        frames.get(next).copied(),
-        if clock_on { gap_ms(next) } else { None },
-    );
+    let gap = if blank {
+        blank_gap_ms(next)
+    } else {
+        gap_ms(next)
+    };
+    let (by_frames, by_time) = (frames.get(next).copied(), if clock_on { gap } else { None });
     if by_frames.is_some() || by_time.is_some() {
         return Some((due(by_frames, by_time, frame, clock), looks + 1));
     }
@@ -187,6 +206,10 @@ pub(crate) fn next_look(
     (by_frames.is_some() || by_time.is_some())
         .then(|| (due(by_frames, by_time, frame, clock), looks))
 }
+
+/// Uploads from blank memory (zeros, or one repeated word); of them, found filled by a look; the ms the card showed the
+/// blank ones, summed (the line says the mean).
+pub(crate) static ZERO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Looks handed to the pass because they were due by their time alone; looks of that kind left for a later pass by the
 /// budget; the oldest one left, in ms overdue, at its worst (the line says it).
@@ -356,6 +379,7 @@ pub(crate) fn used() -> bool {
     clock_on()
         || alias_on()
         || LATE_SEEN[0].load(Relaxed) != 0
+        || ZERO[0].load(Relaxed) != 0
         || LOOKS
             .iter()
             .chain(ALIAS.iter())
@@ -367,6 +391,7 @@ pub(crate) fn line() -> String {
     let [timed, deferred, oldest] = [0, 1, 2].map(|i| LOOKS[i].load(Relaxed));
     let [ranges, expanded, slots, us, capped, dropped] =
         [0, 1, 2, 3, 4, 5].map(|i| ALIAS[i].load(Relaxed));
+    let [blank, filled, blank_ms] = [0, 1, 2].map(|i| ZERO[i].load(Relaxed));
     let [served, uploaded] = [0, 1].map(|i| SERVED[i].load(Relaxed));
     let [seen, aliased] = [0, 1].map(|i| LATE_SEEN[i].load(Relaxed));
     format!(
@@ -376,11 +401,13 @@ pub(crate) fn line() -> String {
          shown elsewhere, {expanded} joined ranges at those addresses, {slots} slots made due only by them ({served} served, \
          {uploaded} of them uploaded, counted in the diagnostics build), {:.1} ms, {capped} passes left part of the written \
          ranges for the next (cap of {ALIAS_PAGES} pages), {dropped} written ranges dropped (list full); late findings \
-         described: {seen} seen, {aliased} with pages shown elsewhere",
+         described: {seen} seen, {aliased} with pages shown elsewhere; zero sources: {blank} uploads from blank memory, \
+         {filled} found filled by a look, mean lasted {:.1} s",
         u8::from(clock_on()),
         budget(),
         u8::from(alias_on()),
         us as f64 / 1e3,
+        blank_ms as f64 / 1e3 / filled.max(1) as f64,
     )
 }
 
@@ -413,6 +440,7 @@ mod tests {
         let next = |looks, late, clock_on| {
             next_look(
                 looks,
+                false,
                 || late,
                 None,
                 Some(120),
@@ -433,9 +461,41 @@ mod tests {
         let last = (DEFAULT_TABLE_MS.len() - 1) as u8;
         assert_eq!(next(last, false, true), None);
         assert_eq!(next(last, true, true), Some(((220, 5_000 + 8_000), last)));
+        // A blank source is followed closely for a minute: every 2 s to 30 s, where the default table has gaps up to 10 s.
+        let blank = |looks, clock_on| {
+            next_look(
+                looks,
+                true,
+                || false,
+                None,
+                Some(120),
+                clock_on,
+                &frames,
+                100,
+                5_000,
+            )
+        };
+        assert_eq!(blank(0, true), Some(((112, 5_500), 1)));
+        assert_eq!(blank(5, true), Some(((u64::MAX, 7_000), 6)));
+        assert_eq!(blank(19, true), None);
+        assert_eq!(
+            blank(5, false),
+            None,
+            "no clock: the frames' five looks, then nothing"
+        );
         // The diagnostic every-N-frames look applies to every slot.
         assert_eq!(
-            next_look(4, || false, Some(7), None, false, &frames, 100, 5_000),
+            next_look(
+                4,
+                false,
+                || false,
+                Some(7),
+                None,
+                false,
+                &frames,
+                100,
+                5_000
+            ),
             Some(((107, 0), 4))
         );
     }

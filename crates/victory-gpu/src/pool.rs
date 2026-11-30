@@ -1769,7 +1769,8 @@ mod tests {
             assert!(began.elapsed() < std::time::Duration::from_millis(150), "the pool was held while a block was made");
             assert_eq!(MAKING.load(Ordering::SeqCst), 1, "answered only after the block was made");
             for a in askers {
-                assert_eq!(a.join().unwrap(), Some(7));
+                // (From the new block, or from the room the piece given back made in the first, which they look at again.)
+                assert!(matches!(a.join().unwrap(), Some(1 | 7)));
             }
         });
         assert_eq!(MADE.load(Ordering::SeqCst), 1, "one block, whoever asked");

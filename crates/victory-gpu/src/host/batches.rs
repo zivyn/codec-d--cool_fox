@@ -1184,7 +1184,7 @@ impl Batch {
         } else {
             live.iter().map(|&(number, from, to)| (pass.copies[number as usize].clone(), from, to)).collect()
         };
-        let bound = act.as_ref().map_or(u64::MAX, |act| act.bound());
+        let bound = u64::MAX;
         self.act = act;
         self.front = true;
         if !self.pass_used {
@@ -1209,7 +1209,7 @@ impl Batch {
             }
         });
         if !pass.skipped_refs.is_empty() {
-            crate::dirtylane::check_left_out(&pass.copies, &pass.skipped_refs, bound);
+            crate::dirtylane::check_left_out(&pass.copies, &pass.skipped_refs, u64::MAX);
         }
     }
 

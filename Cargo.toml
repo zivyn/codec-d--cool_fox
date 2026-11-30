@@ -87,3 +87,11 @@ inherits = "diag"
 lto = "thin"
 codegen-units = 1
 incremental = false
+
+# The same for the release build and the tests of the benches (`bench-lto` job): release code generation with thin LTO
+# and one codegen unit (the job sets `RUSTFLAGS` for x86-64-v3 and builds the plain release beside it).
+[profile.release-lto]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+incremental = false

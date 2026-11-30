@@ -211,6 +211,72 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  # The benches that exercise the lane's kind of code (the refresh walk, the landing merge, the list translators' lookups, the
+  # write-watch asking, the audio DSP), built plain (release) and as release-lto with x86-64-v3, run alternately five times
+  # on one runner, medians compared in the summary. Runs with bench_land on the branch perf/lane13.
+  bench-lto:
+    if: ${{ inputs.bench_land && github.ref_name == 'perf/lane13' }}
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - name: Build the test programs, plain and LTO
+        run: |
+          set -o pipefail
+          CARGO_TARGET_DIR="$PWD/t-plain" cargo test --release --no-run -p victory-gpu -p victory-hle --lib --locked
+          CARGO_TARGET_DIR="$PWD/t-lto" RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --profile release-lto --no-run -p victory-gpu -p victory-hle --lib --locked
+      - name: Run alternately
+        run: |
+          mkdir -p "$RUNNER_TEMP/b"
+          one() {
+            # $1 plain|lto, $2 round
+            if [ "$1" = plain ]; then export CARGO_TARGET_DIR="$PWD/t-plain"; prof="--release"; unset RUSTFLAGS
+            else export CARGO_TARGET_DIR="$PWD/t-lto"; prof="--profile release-lto"; export RUSTFLAGS="-C target-cpu=x86-64-v3"; fi
+            cargo test $prof -p victory-gpu --lib --locked -- --ignored --nocapture --test-threads=1 refresh_bench land_merge_bench list2_bench wwatch1_bench_kernel_asking > "$RUNNER_TEMP/b/$1-$2-gpu.log" 2>&1 || true
+            cargo test $prof -p victory-hle --lib --locked -- --ignored --nocapture --test-threads=1 convolution_bench apu_bench > "$RUNNER_TEMP/b/$1-$2-hle.log" 2>&1 || true
+          }
+          for i in 1 2 3 4 5; do
+            if [ $((i % 2)) = 1 ]; then one plain $i; one lto $i; else one lto $i; one plain $i; fi
+          done
+      - name: Compare
+        if: ${{ !cancelled() }}
+        run: |
+          cat > "$RUNNER_TEMP/cmp.py" <<'PY'
+          import glob, os, re, statistics, sys, collections
+          d = sys.argv[1]
+          vals = collections.defaultdict(lambda: collections.defaultdict(list))
+          for f in sorted(glob.glob(os.path.join(d, "*.log"))):
+              variant = os.path.basename(f).split("-")[0]
+              for line in open(f, encoding="utf-8", errors="replace"):
+                  if "bench" not in line or "processor" in line or line.startswith(("running", "test ")):
+                      continue
+                  nums = re.findall(r"-?\d+(?:\.\d+)?", line)
+                  key = re.sub(r"-?\d+(?:\.\d+)?", "#", line.strip())[:110]
+                  for i, n in enumerate(nums):
+                      vals[(key, i)][variant].append(float(n))
+          print("| line (numbers as #) | n | plain median | lto median | lto vs plain |")
+          print("|---|---|---|---|---|")
+          for (key, i), v in sorted(vals.items()):
+              if len(v["plain"]) < 3 or len(v["lto"]) < 3:
+                  continue
+              a, b = statistics.median(v["plain"]), statistics.median(v["lto"])
+              if a == 0:
+                  continue
+              print(f"| {key} [{i}] | {len(v['plain'])}/{len(v['lto'])} | {a:g} | {b:g} | {100*(b-a)/a:+.1f} % |")
+          PY
+          {
+            echo "## plain release vs release-lto + x86-64-v3, five alternating runs, medians ($(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" 2>/dev/null || echo "runner CPU"))"
+            python "$RUNNER_TEMP/cmp.py" "$RUNNER_TEMP/b"
+          } | tee "$RUNNER_TEMP/cmp.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: bench-lto
+          path: ${{ runner.temp }}/b/
+          retention-days: 14
+          if-no-files-found: warn
+
   # The tests that need a real card, built here and run on a PC that has one
   # (`gh run download <id> -n probe-memory-cost`): never run on the runner.
   build-probe:

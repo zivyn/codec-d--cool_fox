@@ -1847,6 +1847,8 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     let blocks: Vec<usize> = g.held.range(first..last).collect();
     for block in blocks {
         g.held.remove(block);
+        #[cfg(test)]
+        odd(block, || "title_memory_allocated: held forgotten".to_string());
         unpublish(block);
     }
 }
@@ -4685,10 +4687,7 @@ fn title_memory_changed(at: usize, len: usize) -> Guards {
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
-        let held = g.held.remove(block);
-        #[cfg(test)]
-        odd(block, || format!("told: absent forgotten, held {held}"));
-        if held {
+        if g.held.remove(block) {
             unpublish(block);
         }
     }
@@ -7624,7 +7623,6 @@ mod many_askers_tests {
                             let block = t * 3 + round % 3;
                             let to = at + block * PAGE;
                             let (before, _) = writes(at, end, true).expect("a view");
-                            super::odd(at / PAGE + block, || format!("round {round}: map"));
                             unsafe {
                                 let view = MapViewOfFile3(
                                     section as _,
@@ -7638,9 +7636,7 @@ mod many_askers_tests {
                                     0,
                                 );
                                 assert_eq!(view.Value as usize, to);
-                                super::odd(at / PAGE + block, || format!("round {round}: mapped"));
                                 super::title_memory_remapped(to, PAGE);
-                                super::odd(at / PAGE + block, || format!("round {round}: remapped told"));
                                 (to as *mut u8).write_volatile(round as u8);
                             }
                             let (mapped, written) = writes(at, end, true).expect("a view");
@@ -7649,12 +7645,10 @@ mod many_askers_tests {
                             let (again, written) = writes(to, to + PAGE, true).expect("a view");
                             assert!(number(&written, block) > mapped, "written again: not told");
                             super::title_memory_unmapping(to, PAGE);
-                            super::odd(at / PAGE + block, || format!("round {round}: unmapping told"));
                             unsafe {
                                 let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: to as *mut _ };
                                 assert_ne!(UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER), 0);
                             }
-                            super::odd(at / PAGE + block, || format!("round {round}: unmapped"));
                             let _ = again;
                         }
                     })

@@ -1031,6 +1031,7 @@ fn pooled(size: u64, most: u64) -> bool {
 
 /// A block: a custom heap in the PC's memory, resident and mapped when this returns.
 fn make_shared_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let began = std::time::Instant::now();
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: BLOCK,
         Properties: D3D12_HEAP_PROPERTIES {
@@ -1057,8 +1058,9 @@ fn make_shared_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
     let n = SHARED_COUNT[1].fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_multiple_of(8) {
         tracing::info!(
-            "memory for the PC's side of the copies of title buffers (VICTORY_SHARED_POOL): block {n} of {} MiB made, {} pieces cut so far, {} MB held",
+            "memory for the PC's side of the copies of title buffers (VICTORY_SHARED_POOL): block {n} of {} MiB made in {:.1} ms (by the maker, with no lock held), {} pieces cut so far, {} MB held",
             BLOCK >> 20,
+            began.elapsed().as_secs_f64() * 1000.0,
             SHARED_COUNT[0].load(Ordering::Relaxed),
             SHARED_HELD.load(Ordering::Relaxed) >> 20
         );

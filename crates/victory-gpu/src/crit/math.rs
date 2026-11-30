@@ -45,7 +45,7 @@ pub const GROUP_NAMES: [&str; GROUPS] = [
 /// The phases of the lane's work that are stamped (`crit::phase`): where in a frame the lane's own time goes. Each is the
 /// time between its stamps with the phases nested in it taken out (a phase that calls another does not count it twice),
 /// so the phases of a frame add up to the lane's time in jobs and steps.
-pub const PHASES: usize = 43;
+pub const PHASES: usize = 47;
 pub mod p {
     /// The lane's choosing of the entry to do (the heads of the queues, what follows it that goes along, the look ahead).
     pub const STEP: usize = 0;
@@ -133,6 +133,19 @@ pub mod p {
     pub const KEPT_STALE: usize = 41;
     /// The snapshots of ranges shaders may write.
     pub const KEPT_SNAP: usize = 42;
+    /// Inside the copies in the card's memory (`CARD`, which keeps what is left): what shaders may write through views
+    /// they pick, the ranges the lists declare and the big ranges looked at in turn (`picked::declare`, `declared_writes`,
+    /// `wide`).
+    pub const CARD_DECLARE: usize = 43;
+    /// Inside it too: the flight registered with what it will say of who writes what (`plan::backs_and_writes`) and the
+    /// copies the next submission's refreshes leave out.
+    pub const CARD_PENDING: usize = 44;
+    /// Inside it too: `card_before`, the bytes taken out of the copies, the card's copies recorded and the list that brings
+    /// the copies in the card's memory up to date.
+    pub const CARD_BEFORE: usize = 45;
+    /// Inside the plan (`PLAN`, which keeps what is left: the route, the barrier of the ordered sender, the heaps' round):
+    /// the steps given to the card (`card_steps`).
+    pub const PLAN_STEPS: usize = 46;
 }
 
 /// The names of the phases, for the columns (`lp_<name>_us`, `lpw_<name>_us`) and the summary line.
@@ -180,6 +193,10 @@ pub const PHASE_NAMES: [&str; PHASES] = [
     "kept_card",
     "kept_stale",
     "kept_snap",
+    "card_declare",
+    "card_pending",
+    "card_before",
+    "plan_steps",
 ];
 
 /// The first idle kind of `host::waits::Wait`.
@@ -1008,6 +1025,10 @@ mod tests {
             (p::KEPT_CARD, "kept_card"),
             (p::KEPT_STALE, "kept_stale"),
             (p::KEPT_SNAP, "kept_snap"),
+            (p::CARD_DECLARE, "card_declare"),
+            (p::CARD_PENDING, "card_pending"),
+            (p::CARD_BEFORE, "card_before"),
+            (p::PLAN_STEPS, "plan_steps"),
         ];
         assert_eq!(ids.len(), PHASES);
         for (id, name) in ids {

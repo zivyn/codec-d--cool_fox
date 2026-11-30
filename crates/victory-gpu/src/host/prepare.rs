@@ -509,6 +509,7 @@ impl Host {
         // (`VICTORY_STAGE_A_PLAN`: checked against the line, which must not have had a submission registered since), or they
         // are planned here.
         let planned = staged.as_mut().and_then(front::Front::take_plan);
+        phase.next(crate::crit::p::PLAN_STEPS);
         let own = match planned {
             Some((taken, generation)) => {
                 plan::check(generation);
@@ -517,6 +518,7 @@ impl Host {
             None if late && staged_number.is_none() => self.card_steps(runs, on_compute),
             None => None,
         };
+        phase.next(crate::crit::p::PLAN);
         if let (Some(route), Some(own)) = (route.as_mut(), own.as_ref()) {
             route.add_list(own.list());
         }
@@ -877,6 +879,7 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
+        phase.next(crate::crit::p::CARD_DECLARE);
         let mut picked = crate::picked::declare(runs);
         if precise::views() && precise::check() {
             // (What `VICTORY_PRECISE_VIEWS` left undeclared is only looked at: nothing lands, a change found is said.)
@@ -900,6 +903,7 @@ impl Host {
         }
         // What it declares written is in the line before the card is given
         // anything of it (`VICTORY_PENDING_FLIGHT=1`).
+        phase.next(crate::crit::p::CARD_PENDING);
         let pending = (late && pending_flights()).then(|| {
             let back = crate::picked::with(declared.clone(), &picked.written);
             let mut ranges: Vec<(usize, usize)> = back.iter().flat_map(|(_, ranges)| ranges.iter().copied()).collect();
@@ -930,6 +934,7 @@ impl Host {
         // The list that brings the copies up to date goes with the submission's own lists, in one call (`VICTORY_SYNC_FOLD`): for
         // a submission sent ahead on the host's queue.
         let sync_fold = late && route.is_none() && crate::ab::live_flag!("VICTORY_SYNC_FOLD");
+        phase.next(crate::crit::p::CARD_BEFORE);
         let mut card = self.card_before(&declared, &picked, flown, sync_fold, &mut route, &mut |taken| {
             if told.is_none() {
                 // (Told once, as it may not be offered later either.)
@@ -945,6 +950,7 @@ impl Host {
                 }
             }
         });
+        phase.next(crate::crit::p::CARD);
         // The snapshots given away are done before the copies the lists put into host copies are written, and
         // before the lists go anywhere (what it waits is still the snapshots' time of the frame line).
         #[cfg(feature = "diagnostics")]

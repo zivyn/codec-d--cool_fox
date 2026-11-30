@@ -8,6 +8,14 @@ const LEN: usize = 40 << 20;
 /// A copy of `LEN` bytes of title memory in the card's memory, with no buffer behind it (never let go), from a start that
 /// is a piece.
 fn copy(at: usize) -> std::sync::Arc<Shadow> {
+    let one = card_copy(at);
+    // (As the heap's window is: what shaders store and nobody declares stays, `Shadow::keep_stores`.)
+    one.keep_stores();
+    one
+}
+
+/// A copy in the card's memory that does not keep the shaders' stores: a refresh of it sends whole pages.
+fn card_copy(at: usize) -> std::sync::Arc<Shadow> {
     let data = Box::leak(vec![0u8; LEN].into_boxed_slice()).as_mut_ptr();
     Shadow::unbacked(at as u64, data, LEN as u64, true)
 }
@@ -161,4 +169,102 @@ fn notes_for(copy: &std::sync::Arc<Shadow>, pieces: &[(usize, usize)]) {
     for &(from, to) in pieces {
         found.found(copy, from * PIECE, to * PIECE, false);
     }
+}
+
+/// A big card copy that does not keep the shaders' stores is never narrowed, however much of it was found written and
+/// however long it was learned: the refresh of a copy that sends whole pages would put title bytes over what a shader
+/// stored in a piece the declaration left out. It is declared whole, each time; once it keeps stores it is narrowed.
+#[test]
+fn a_big_copy_that_does_not_keep_stores_is_never_narrowed() {
+    let Some(host) = host() else {
+        return;
+    };
+    let start = 0x5_0000_0000usize;
+    let p = |n: usize| start + n * PIECE;
+    let one = card_copy(start);
+    assert!(!one.keeps_stores());
+    let _forced = force(Forced {
+        on: true,
+        check: false,
+        warm: Some(0),
+        least: Some(1 << 20),
+    });
+    for round in 0..3 {
+        // Pieces found written, as the compare would say, however many times.
+        notes_for(&one, &[(5, 7), (9, 10)]);
+        let list = host.new_list().unwrap();
+        one.shader_writes(&list, start as u64, LEN as u64);
+        assert_eq!(
+            declared(&list),
+            [(start, start + LEN)],
+            "round {round}: whole, not the runs of the noted pieces"
+        );
+    }
+    // (It was never learned either: the compare's notes of a copy `crate::wide` knows nothing of are dropped.)
+    // The same copy once it keeps stores (the structure builder opened it): learned and narrowed from then on.
+    one.keep_stores();
+    one.shader_writes(&host.new_list().unwrap(), start as u64, LEN as u64);
+    notes_for(&one, &[(5, 7), (9, 10)]);
+    let list = host.new_list().unwrap();
+    one.shader_writes(&list, start as u64, LEN as u64);
+    let mut now = declared(&list);
+    now.sort_unstable();
+    assert_eq!(now, [(p(5), p(7)), (p(9), p(10))]);
+}
+
+/// A copy freed and made anew at the same address begins warm: it is declared whole until it has been learned again,
+/// whatever the old copy had found, and a list's memory of a declaration of the old one does not stand in for it.
+#[test]
+fn a_copy_made_anew_at_the_same_address_begins_whole() {
+    let Some(host) = host() else {
+        return;
+    };
+    let start = 0x6_0000_0000usize;
+    let p = |n: usize| start + n * PIECE;
+    let _forced = force(Forced {
+        on: true,
+        check: false,
+        warm: Some(50),
+        least: Some(1 << 20),
+    });
+    let old = copy(start);
+    // Learned: warm for a while, pieces found, then more frames than the warm-up.
+    let list = host.new_list().unwrap();
+    old.shader_writes(&list, start as u64, LEN as u64);
+    assert_eq!(declared(&list), [(start, start + LEN)], "warm: whole");
+    notes_for(&old, &[(5, 7), (9, 10)]);
+    for _ in 0..30 {
+        crate::frame::test_advance();
+    }
+    old.shader_writes(&list, start as u64, LEN as u64);
+    for _ in 0..30 {
+        crate::frame::test_advance();
+    }
+    let learned = host.new_list().unwrap();
+    old.shader_writes(&learned, start as u64, LEN as u64);
+    let mut now = declared(&learned);
+    now.sort_unstable();
+    assert_eq!(
+        now,
+        [(p(5), p(7)), (p(9), p(10))],
+        "the old copy is narrowed"
+    );
+    // The same list, the same range, the same generation of notes: a new copy at the same address (and so the same
+    // range) must still declare, and whole.
+    let new = copy(start);
+    assert_ne!(new.id(), old.id());
+    new.shader_writes(&learned, start as u64, LEN as u64);
+    assert_eq!(
+        declared(&learned).last().copied(),
+        Some((start, start + LEN)),
+        "the new copy is declared whole in the list that held the old one's runs"
+    );
+    let fresh = host.new_list().unwrap();
+    new.shader_writes(&fresh, start as u64, LEN as u64);
+    assert_eq!(declared(&fresh), [(start, start + LEN)]);
+    // Pieces found of the old copy say nothing of the new one (the compare's notes are of the copy asked about).
+    assert!(
+        !declared(&fresh).iter().any(|r| r.1 - r.0 < LEN),
+        "no narrowed run for the new copy"
+    );
 }

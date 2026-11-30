@@ -550,8 +550,20 @@ fn a_span_that_starts_inside_a_block_is_not_called_stale_for_the_block() {
     let region = title(LEN, false);
     let c = Carded::new(region, LEN, 3);
     let (from, to) = (region + PAGE + 0x5c00, region + 5 * PAGE + 0x5c00);
-    front(&c.shadow, region, LEN, from, to);
-    crate::pagedrive::drain();
+    // (The first looks at fresh write-watched memory find its pages written, as `settled` has it: refreshed until the walk's own
+    // prune says there is nothing new in the span.)
+    let mut quiet = false;
+    for _ in 0..8 {
+        front(&c.shadow, region, LEN, from, to);
+        crate::watch::ask_once(&[(region, region + LEN)]);
+        crate::pagedrive::drain();
+        quiet = c.shadow.nothing_new(from, to - from);
+        crate::watch::ask_once_end();
+        if quiet {
+            break;
+        }
+    }
+    assert!(quiet, "the walk's prune never left the unaligned span out");
     skipcheck::force(Some(true));
     let before = skipcheck::totals(Skip::Walk);
     // The copy's bytes are changed with nothing noted, in the first 256 bytes of the span.

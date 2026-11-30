@@ -958,6 +958,8 @@ impl Batch {
         let mut copies = scratch::Lean::of(&COPIES, self.lean);
         let mut due = Vec::new();
         let mut written = Vec::new();
+        // (Nothing but the dirty lane reads `written`: with the lane off it is not built.)
+        let keep_written = crate::dirtylane::on();
         let mut touches = scratch::Lean::of(&TOUCHES, self.lean);
         // (`VICTORY_REFRESH_PREFETCH`: the lines of the copy a few steps ahead, which the prune that follows reads.)
         let prefetch = crate::refresh3::prefetch_on();
@@ -996,8 +998,8 @@ impl Batch {
                         }
                     }
                     // (What the lane driven by the pages written leaves alone: `crate::dirtylane::Written`.)
-                    &Step::Copy(dst, _, len) => written.push((dst, dst + len)),
-                    Step::Placed(p) => {
+                    &Step::Copy(dst, _, len) if keep_written => written.push((dst, dst + len)),
+                    Step::Placed(p) if keep_written => {
                         written.push((p.dst, p.dst + p.len));
                         written.push((p.src, p.src + p.len));
                     }

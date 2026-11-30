@@ -515,6 +515,12 @@ fn after_dispatch(mode: u8, on: bool, stores: bool, open: Option<bool>) -> Optio
     }
 }
 
+/// Whether [`after_dispatch`] reads `stores` (and the frame-rate line's count of what left the batch alone): only for an
+/// open batch, with the switch on. Otherwise the dispatch's shaders are not looked at.
+fn needs_stores(open: Option<bool>, on: bool) -> bool {
+    open.is_some() && on
+}
+
 /// What a wait of the title (a barrier, a pipeline sync) does to the batch `open`: one that dispatches may have
 /// written arguments for is given up, the others stand.
 fn after_wait(open: Option<bool>) -> Option<bool> {
@@ -5695,9 +5701,10 @@ impl State {
         if crate::geom::active() {
             self.geom.dispatched(self.pipeline);
         }
-        let stores = p.stages.iter().any(|stage| stage.translated().stores);
         let open = self.batch.as_ref().map(|b| b.wrote);
         let on = batch_stores();
+        // (Whether the shaders store is looked at only where the answer is read: a batch is open and the switch is on.)
+        let stores = needs_stores(open, on) && p.stages.iter().any(|stage| stage.translated().stores);
         let after = after_dispatch(batches(), on, stores, open);
         if open.is_some() {
             BATCH_COUNTS[if on && !stores { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
@@ -7392,6 +7399,28 @@ mod state_filter_tests {
                         old_after_dispatch(mode, open),
                         "mode {mode}, stores {stores}, open {open:?}"
                     );
+                }
+            }
+        }
+    }
+
+    /// The shaders of a dispatch are looked at only where the answer is read: with the switch off, or no batch open,
+    /// the batch ends up as if they had been, whatever they store.
+    #[test]
+    fn the_shaders_of_a_dispatch_are_looked_at_only_where_the_answer_is_read() {
+        assert!(!needs_stores(Some(true), false) && !needs_stores(None, true) && !needs_stores(None, false));
+        assert!(needs_stores(Some(false), true) && needs_stores(Some(true), true));
+        for mode in 0..=2u8 {
+            for on in [false, true] {
+                for real in [false, true] {
+                    for open in [None, Some(false), Some(true)] {
+                        let looked = needs_stores(open, on) && real;
+                        assert_eq!(
+                            after_dispatch(mode, on, looked, open),
+                            after_dispatch(mode, on, real, open),
+                            "mode {mode}, on {on}, stores {real}, open {open:?}"
+                        );
+                    }
                 }
             }
         }

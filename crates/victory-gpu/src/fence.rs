@@ -30,8 +30,10 @@ pub(crate) const FENCE_IIDS: [Iid; 5] = [
 
 /// What a fence keeps where the title reads it: the value, at the fence's GPU address, and the little the title's wait
 /// loops are told of ([`crate::syncshim`]'s fence waits). It lives on cache lines of its own and is never freed (128
-/// bytes a fence, which a title makes few of): a thread that is still looking at the value of a fence the title has
-/// just released looks at memory that is there, as the title itself may.
+/// bytes a fence): a thread that is still looking at the value of a fence the title has just released looks at memory
+/// that is there, as the title itself may. A released fence's cell goes to a pool ([`Pool`]) and is given to a new fence
+/// only after a quarantine long enough for such a late reader to be gone, so a title that makes fences all the time does
+/// not grow the heap by 128 bytes each.
 #[repr(C, align(64))]
 pub(crate) struct Cell {
     /// Titles read it straight from memory, at the fence's GPU address.
@@ -58,6 +60,17 @@ fn pack(n: u32, us: u64) -> u64 {
 }
 
 impl Cell {
+    /// Makes it the cell of a new fence with `value`, as [`Cell::new`] made it (no fence uses the cell now).
+    fn reuse(&self, value: u64) {
+        for a in self.sets.iter().chain(&self.calls).chain(&self.call_values) {
+            a.store(0, Ordering::Relaxed);
+        }
+        self.nsets.store(0, Ordering::Relaxed);
+        self.ncalls.store(0, Ordering::Relaxed);
+        self.signaller.store(0, Ordering::Relaxed);
+        self.value.store(value, Ordering::Release);
+    }
+
     pub(crate) const fn new(value: u64, signaller: u32) -> Cell {
         Cell {
             value: AtomicU64::new(value),
@@ -130,6 +143,69 @@ pub(crate) fn latency_take() -> (u64, u64, u64) {
     )
 }
 
+/// How long a released fence's cell waits before a new fence may have it (µs): the title polls the address of a fence it
+/// has just released for a few frames at most; this is minutes of them.
+const QUARANTINE_US: u64 = 30_000_000;
+
+/// The cells of released fences, oldest first, each with the time (µs) it was released, and the counts for the log line.
+#[derive(Default)]
+struct Pool {
+    retired: std::collections::VecDeque<(u64, &'static Cell)>,
+    /// Cells allocated, cells given to a new fence again.
+    made: u64,
+    reused: u64,
+}
+
+impl Pool {
+    /// A cell with `initial` for a fence made at `now` (µs): the oldest retired one if it has been out of use for the
+    /// quarantine, a new one otherwise.
+    fn take(&mut self, now: u64, initial: u64) -> &'static Cell {
+        if let Some(&(at, cell)) = self.retired.front()
+            && now.saturating_sub(at) >= QUARANTINE_US
+        {
+            self.retired.pop_front();
+            self.reused += 1;
+            cell.reuse(initial);
+            return cell;
+        }
+        self.made += 1;
+        Box::leak(Box::new(Cell::new(initial, 0)))
+    }
+
+    /// The fence is released at `now` (µs): its cell waits for a new one.
+    fn give_back(&mut self, now: u64, cell: &'static Cell) {
+        self.retired.push_back((now, cell));
+    }
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool {
+    retired: std::collections::VecDeque::new(),
+    made: 0,
+    reused: 0,
+});
+
+/// Microseconds since the first fence work (the pool's clock, which exists on every platform).
+fn pool_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+fn pool_cell(initial: u64) -> &'static Cell {
+    let now = pool_clock();
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let cell = pool.take(now, initial);
+    // (A line when the cells made pass 64, 128, 256 and so on: a title that leaks them shows here, at the log's own pace.)
+    if pool.made >= 64 && pool.made.is_power_of_two() && pool.reused < pool.made {
+        tracing::info!(
+            "fence cells (128 bytes each, kept for late readers of a fence's address): {} made, {} reused, {} released and in quarantine",
+            pool.made,
+            pool.reused,
+            pool.retired.len()
+        );
+    }
+    cell
+}
+
 #[repr(C)]
 struct Fence {
     object: Object,
@@ -137,6 +213,14 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        // (The cell is not freed: a thread may still look at the address. It is given again after the quarantine.)
+        let now = pool_clock();
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).give_back(now, self.cell);
+    }
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -154,7 +238,7 @@ pub(crate) extern "system" fn create(
     tracing::debug!(initial, flags, "fence");
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
-        cell: Box::leak(Box::new(Cell::new(initial, 0))),
+        cell: pool_cell(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
     });
@@ -462,6 +546,53 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
         // (The cell outlives the fence.)
         assert!(cell.value.load(Ordering::Acquire) >= 9);
+    }
+
+    /// A released fence's cell is not freed, and goes to a new fence only after the quarantine, as new as a new one.
+    #[test]
+    fn a_released_cell_is_given_again_only_after_the_quarantine() {
+        let mut pool = Pool::default();
+        let a = pool.take(0, 7);
+        a.call(5, 3);
+        a.stamp(6);
+        a.signaller.store(2, Ordering::Relaxed);
+        a.value.store(9, Ordering::Release);
+        pool.give_back(100, a);
+        // Inside the quarantine: a new cell (the old one may be read yet).
+        let b = pool.take(100 + QUARANTINE_US - 1, 1);
+        assert!(!std::ptr::eq(a, b));
+        assert_eq!((pool.made, pool.reused, pool.retired.len()), (2, 0, 1));
+        // After it: the same cell, as a new one is.
+        let c = pool.take(100 + QUARANTINE_US, 4);
+        assert!(std::ptr::eq(a, c));
+        assert_eq!((pool.made, pool.reused, pool.retired.len()), (2, 1, 0));
+        assert_eq!(c.value.load(Ordering::Acquire), 4);
+        assert_eq!(c.first_set_from(0), None);
+        assert_eq!(c.call_time_of(3), None);
+        assert_eq!(c.signaller.load(Ordering::Relaxed), 0);
+        // The sets and signals count from the first again.
+        assert_eq!(c.stamp(8), None);
+        assert_eq!(c.first_set_from(0).map(|s| s.0), Some(8));
+        // Cells given back come back in order, and no cell is made for them.
+        pool.give_back(200, b);
+        pool.give_back(300, c);
+        let again = (pool.take(200 + QUARANTINE_US, 0), pool.take(300 + QUARANTINE_US, 0));
+        assert!(std::ptr::eq(again.0, b) && std::ptr::eq(again.1, c));
+        assert_eq!(pool.made, 2);
+    }
+
+    /// Releasing the fence puts its cell in the pool, and the cell is still there to read.
+    #[test]
+    fn a_fence_that_is_released_gives_its_cell_back() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let cell = fence(f).cell;
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(pool.retired.iter().any(|&(_, c)| std::ptr::eq(c, cell)));
+        drop(pool);
+        // (Not freed: a late reader finds the value.)
+        assert_eq!(cell.value.load(Ordering::Acquire), 1);
     }
 
     #[test]

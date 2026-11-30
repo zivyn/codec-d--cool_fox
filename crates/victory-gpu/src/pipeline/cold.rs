@@ -83,6 +83,95 @@ pub(super) fn extra_may_take(waiters: u64, cold: bool, queued: u64, general: u64
     waiters > 0 || (cold && queued > general)
 }
 
+/// Whether a machine with 32 GB of memory or less also gets extra workers while the start is cold, and every machine's
+/// extras rest once the title no longer stalls on pipelines (`VICTORY_COLD_WORKERS`, automatic: on unless
+/// `VICTORY_COLD_START=0`; `=0` is the behaviour before: extras only where memory is plentiful, and no resting).
+///
+/// Why: the general workers are two thirds (three quarters, with little memory) of the logical processors so that the
+/// title's frames keep theirs. A start that compiles has no frames to keep them for: the title stands in its waits
+/// (the first launch on an 8-processor box: 6 workers for 290 s with 2 processors idle, 408 s of waits inside the
+/// burst). The extras exist for that, but a PC with 32 GB (the common one) had none at all.
+pub(super) fn cold_workers_wanted(forced: Option<bool>) -> bool {
+    forced.unwrap_or_else(enabled)
+}
+
+/// How long after a draw or dispatch asked for a pipeline that was not made the title counts as stalled on
+/// pipelines: the extra workers keep taking for that long, then rest so the title's frames keep the processors.
+pub(super) const STALL_HOLD_MS: u64 = 8_000;
+
+/// Whether the title is stalled on pipelines: a thread waits for a compute pipeline now, or a draw or dispatch asked
+/// for one that was not made within the last [`STALL_HOLD_MS`], or none has yet (`last_unmade_ms` 0: the title is
+/// still loading and nothing draws; the cold queue is the early list's then).
+pub(super) fn title_stalled(waiters: u64, last_unmade_ms: u64, now_ms: u64) -> bool {
+    waiters > 0 || last_unmade_ms == 0 || now_ms.saturating_sub(last_unmade_ms) < STALL_HOLD_MS
+}
+
+/// [`extra_may_take`] with `VICTORY_COLD_WORKERS` on: the cold part (a deeper queue than the general workers) only
+/// while the title is `stalled`, and on a machine with little memory (`limited`, where the extras are new) only that
+/// part: a warm start's single waits keep the processors for the title as they did.
+pub(super) fn extra_may_take_scaled(
+    waiters: u64,
+    cold: bool,
+    queued: u64,
+    general: u64,
+    stalled: bool,
+    limited: bool,
+) -> bool {
+    let deep = cold && queued > general && stalled;
+    if limited { deep } else { waiters > 0 || deep }
+}
+
+/// The cold prelude (`VICTORY_COLD_PRELUDE=1`, off): on the first start of a cache (no early list: nothing says what
+/// the title will draw with) the compute programs the title creates while it boots are made at the lowest priority
+/// in the processors it leaves idle, so that the world's first frames find some of them made.
+///
+/// A compute pipeline is its program alone, so it can be made before any draw asks for it, and the title creates
+/// all of them at its very start (the first 14 s) while the pool stands idle until the first frame that draws the
+/// world: ~10 s on a PC to the sign-in screen, ~40 s more to a press of a key, and on the 4-core L4 of the pilot 450 s.
+/// About 40 % of the programs below ~24 KB are drawn with by a first world (the rest are for other places); size
+/// does not tell which, so the lane is the order the title creates them in, and they are paced by what the
+/// processors and the memory leave: the lane yields to everything a draw asks for, runs on at most three quarters of
+/// the workers, stops below 4 GB of free memory, and is dropped for good when the title has asked for
+/// [`PRELUDE_WINDOW`] pipelines (the world's burst: a start's menus ask for 30 to 50 in all).
+///
+/// Whether the prelude is on: named (`forced`), at a first launch only.
+pub(super) fn prelude_wanted(forced: Option<bool>, first_launch: bool) -> bool {
+    forced == Some(true) && first_launch
+}
+
+/// The largest container (bytes) a program may have to be made by the prelude: the driver's compile time follows the
+/// size (60 KB, seconds each; 2 to 10 KB, 0.1 to 0.5 s) and a program started when the burst begins holds a worker.
+/// `VICTORY_COLD_PRELUDE_KB`, 24 by default; 0 takes none.
+pub(super) fn prelude_cap(text: Option<&str>) -> usize {
+    text.and_then(|t| t.trim().parse::<usize>().ok())
+        .unwrap_or(24)
+        .saturating_mul(1024)
+}
+
+/// Whether a pipeline of `stages` compute programs and `others` of other stages, its (first) container `bytes` long,
+/// is the prelude's: one compute program alone, not empty, within `cap`.
+pub(super) fn prelude_takes(compute: usize, others: usize, bytes: usize, cap: usize) -> bool {
+    compute == 1 && others == 0 && bytes > 0 && bytes <= cap
+}
+
+/// How many pipelines the title has asked for (a draw or a bind, each once) when the prelude's window is over: the
+/// world's first frames ask for hundreds at once, the menus before it for a few dozen.
+pub(super) const PRELUDE_WINDOW: u64 = 96;
+
+/// Whether the prelude's window is over after `asked` pipelines asked for.
+pub(super) fn prelude_window_over(asked: u64) -> bool {
+    asked >= PRELUDE_WINDOW
+}
+
+/// How many of `workers` may make prelude pipelines at once: three quarters, so the title's threads keep their
+/// processors and a burst finds workers free within the time of one small compile.
+pub(super) fn prelude_limit(workers: usize) -> usize {
+    (workers - workers / 4).max(1)
+}
+
+/// The free memory below which no prelude pipeline starts (the title is loading and comes first).
+pub(super) const PRELUDE_FREE_FLOOR: u64 = 4 << 30;
+
 /// Fewer pipelines queued than this are not a batch worth saying anything about.
 const BATCH: u64 = 8;
 /// How long a batch has run before the first line, and between lines.
@@ -310,6 +399,90 @@ mod tests {
         assert!(!extra_may_take(0, true, 8, 8));
         // Not cold, nobody waits: they sleep.
         assert!(!extra_may_take(0, false, 1000, 8));
+    }
+
+    #[test]
+    fn the_cold_workers_follow_the_cold_start_group_unless_named() {
+        assert!(cold_workers_wanted(Some(true)));
+        assert!(!cold_workers_wanted(Some(false)));
+        // (Unnamed: the group's own switch, on in a test.)
+        assert!(cold_workers_wanted(None));
+    }
+
+    #[test]
+    fn the_title_is_stalled_while_it_waits_or_asked_lately_or_has_not_drawn() {
+        // Nothing has asked for an unmade pipeline yet: still loading.
+        assert!(title_stalled(0, 0, 500_000));
+        // A thread waits for a compute pipeline now.
+        assert!(title_stalled(1, 1, 500_000));
+        // Asked 2 s ago: stalled; asked 8 s ago or more: the frames matter again.
+        assert!(title_stalled(0, 498_000, 500_000));
+        assert!(title_stalled(0, 492_001, 500_000));
+        assert!(!title_stalled(0, 492_000, 500_000));
+        assert!(!title_stalled(0, 100, 500_000));
+        // A clock that went back is not a reason to rest.
+        assert!(title_stalled(0, 600_000, 500_000));
+    }
+
+    #[test]
+    fn the_prelude_is_named_and_only_for_a_cache_nothing_has_drawn_with() {
+        assert!(prelude_wanted(Some(true), true));
+        // Off unless named, and never on a cache with an early list (a warm start, a new driver).
+        assert!(!prelude_wanted(None, true));
+        assert!(!prelude_wanted(Some(false), true));
+        assert!(!prelude_wanted(Some(true), false));
+        // Its size cap: 24 KB, named in KB, 0 takes nothing.
+        assert_eq!(prelude_cap(None), 24 * 1024);
+        assert_eq!(prelude_cap(Some(" 8 ")), 8 * 1024);
+        assert_eq!(prelude_cap(Some("0")), 0);
+        assert_eq!(prelude_cap(Some("many")), 24 * 1024);
+    }
+
+    #[test]
+    fn the_prelude_takes_one_small_compute_program_alone() {
+        let cap = prelude_cap(None);
+        assert!(prelude_takes(1, 0, 600, cap));
+        assert!(prelude_takes(1, 0, cap, cap));
+        assert!(!prelude_takes(1, 0, cap + 1, cap));
+        // A ray-tracing resolve is 60 KB: past any cap.
+        assert!(!prelude_takes(1, 0, 60 * 1024, cap));
+        assert!(!prelude_takes(0, 2, 600, cap));
+        assert!(!prelude_takes(1, 1, 600, cap));
+        assert!(!prelude_takes(1, 0, 0, cap));
+        assert!(!prelude_takes(1, 0, 600, 0));
+    }
+
+    #[test]
+    fn the_prelude_ends_when_the_world_bursts_and_leaves_a_quarter_of_the_workers() {
+        // The menus of a start ask for 30 to 50 (the L4's boot: 49 in 520 s); the world's first frames, hundreds.
+        assert!(!prelude_window_over(0));
+        assert!(!prelude_window_over(49));
+        assert!(!prelude_window_over(PRELUDE_WINDOW - 1));
+        assert!(prelude_window_over(PRELUDE_WINDOW));
+        assert!(prelude_window_over(1_500));
+        assert_eq!(prelude_limit(8), 6);
+        assert_eq!(prelude_limit(6), 5);
+        assert_eq!(prelude_limit(2), 2);
+        assert_eq!(prelude_limit(1), 1);
+        assert_eq!(prelude_limit(16), 12);
+    }
+
+    #[test]
+    fn the_extras_of_a_cold_start_work_only_while_the_title_stalls() {
+        // Cold, deep queue, stalled: all machines.
+        assert!(extra_may_take_scaled(0, true, 9, 8, true, false));
+        assert!(extra_may_take_scaled(0, true, 9, 8, true, true));
+        // The title draws without waiting: they rest, a thread that waits for a compute pipeline excepted (a PC with
+        // memory to spare, as before).
+        assert!(!extra_may_take_scaled(0, true, 1000, 8, false, false));
+        assert!(extra_may_take_scaled(1, false, 0, 8, false, false));
+        // Not deeper than the general workers, or not cold: nothing to add.
+        assert!(!extra_may_take_scaled(0, true, 8, 8, true, false));
+        assert!(!extra_may_take_scaled(0, false, 1000, 8, true, false));
+        // A machine with little memory: a waiting thread alone does not wake them (a warm start as it was).
+        assert!(!extra_may_take_scaled(5, false, 1000, 6, true, true));
+        assert!(!extra_may_take_scaled(5, true, 6, 6, true, true));
+        assert!(extra_may_take_scaled(5, true, 7, 6, true, true));
     }
 
     #[test]

@@ -72,6 +72,19 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
+
+/// Where the workers' time in pipelines went since the start, in microseconds summed over threads: translating
+/// (or reading the translation from the shader cache), the library's load calls (every pipeline asks first; one it
+/// does not hold is a miss), and the driver's compile (`Create...PipelineState`). The rest of a pipeline's time is
+/// the root signature, the library's store and waiting for the CPU. Said with the batch line.
+pub(crate) static TRANSLATE_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LOAD_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DRIVER_US: AtomicU64 = AtomicU64::new(0);
+
+/// Adds the time since `began` to `counter`.
+pub(crate) fn spent(counter: &AtomicU64, began: std::time::Instant) {
+    counter.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
 /// that size is made, filled and written every time pipelines were added,
@@ -674,7 +687,10 @@ fn pipeline_made(
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         COMPILED.with(|c| c.set(true));
-        return create();
+        let began = std::time::Instant::now();
+        let made = create();
+        spent(&DRIVER_US, began);
+        return made;
     };
     let began = std::time::Instant::now();
     // (For the pipelines line: what compiling and loading took.)
@@ -699,6 +715,7 @@ fn pipeline_made(
         let _call = call("load", name);
         load(&library.library, PCWSTR(wide.as_ptr()))
     };
+    spent(&LOAD_US, began);
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
     TRIMMED.store(false, Ordering::Relaxed);
@@ -732,7 +749,10 @@ fn pipeline_made(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        create()?
+        let began = std::time::Instant::now();
+        let made = create();
+        spent(&DRIVER_US, began);
+        made?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     COMPILED.with(|c| c.set(true));
@@ -994,9 +1014,21 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .unwrap_or_default();
         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
+        let _ = STARTED_EMPTY.set(set.is_empty() && DIR.get().is_some());
         *used = Some(set);
     }
     used
+}
+
+/// Whether the early list was empty when this process first read it, with a cache folder to keep one in: no run
+/// of this cache has drawn with anything (the first start after an install, or a cache emptied by hand), so nothing
+/// is known of what the title will draw with. A start with a new driver keeps the list.
+static STARTED_EMPTY: OnceLock<bool> = OnceLock::new();
+
+/// [`STARTED_EMPTY`] (reads the list now if it has not been read).
+pub(crate) fn first_launch() -> bool {
+    drop(used());
+    STARTED_EMPTY.get().copied().unwrap_or(false)
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.

@@ -5497,7 +5497,8 @@ impl HostList {
     /// declared whole (the copy is still being learned). Once a declaration is made it is not made again until a piece is
     /// noted, or the list writes title memory.
     pub(crate) fn defer_wide_writes(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len, crate::wide::generation());
+        // (The copy's id, not its pointer: a copy freed and made anew at the same address may get the same pointer.)
+        let key = (shadow.id() as usize, address, len, crate::wide::generation());
         if self.deferred().wide_seen.contains(&key) {
             return true;
         }

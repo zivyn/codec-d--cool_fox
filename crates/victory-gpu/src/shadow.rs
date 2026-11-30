@@ -5255,7 +5255,14 @@ impl Shadow {
         }
         // A range so big that nearly all of it is never written: only the pieces found written are declared
         // (`crate::wide`, `VICTORY_WIDE_PIECES`).
-        if len as usize >= crate::wide::least() && self.card.is_some() && crate::wide::on() && list.defer_wide_writes(self, address as usize, len as usize) {
+        // (Only of a copy that keeps the shaders' stores: otherwise a refresh would send title bytes over what was left
+        // undeclared, `crate::wide::allowed`.)
+        if len as usize >= crate::wide::least()
+            && self.card.is_some()
+            && crate::wide::on()
+            && crate::wide::allowed(self)
+            && list.defer_wide_writes(self, address as usize, len as usize)
+        {
             self.written.store(true, Ordering::Relaxed);
             return;
         }
@@ -7222,7 +7229,7 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let _counted = crate::propcount::taking(self, from, to);
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        let Some(card) = self.card.as_ref().filter(|_| self.keeps_stores()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
@@ -7349,6 +7356,12 @@ impl Shadow {
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
         self.changes_only.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether what shaders store in the copy and nobody declared stays: only the dwords the title changes go up
+    /// ([`Shadow::keep_stores`], a window's copy, `VICTORY_SEND_CHANGED`). `crate::wide` narrows only these.
+    pub(crate) fn keeps_stores(&self) -> bool {
+        self.changes_only.load(Ordering::Relaxed) || send_changed()
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.

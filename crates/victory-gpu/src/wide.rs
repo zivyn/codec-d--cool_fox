@@ -390,7 +390,7 @@ pub(crate) fn generation() -> u64 {
 /// Since the last frame-rate line: bytes of big ranges asked to be declared, bytes declared of them, bytes looked at,
 /// bytes of rests compared (the check), pieces found by looks and rests, copies warmed again by them, pieces found
 /// all in all.
-static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 const ASKED: usize = 0;
 const DECLARED: usize = 1;
 const LOOKED: usize = 2;
@@ -398,6 +398,30 @@ const REST: usize = 3;
 const LATE: usize = 4;
 const REWARMS: usize = 5;
 const FOUND: usize = 6;
+const REFUSED: usize = 7;
+
+/// Copies (by id) already named as refused by [`allowed`].
+static REFUSED_COPIES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Whether a big range declared of `copy` may be narrowed at all: only a copy that keeps what shaders store in it
+/// (`Shadow::keeps_stores`: it sends only the dwords the title changed). Of any other, a refresh puts a whole page
+/// of title bytes over the card's, and a piece a shader wrote and that was left undeclared would be lost. Counted
+/// (declarations left whole) and said once for each copy.
+pub(crate) fn allowed(copy: &Arc<Shadow>) -> bool {
+    if copy.keeps_stores() {
+        return true;
+    }
+    COUNTS[REFUSED].fetch_add(1, Relaxed);
+    let mut said = REFUSED_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&copy.id()) {
+        said.push(copy.id());
+        let (span, len) = copy.span();
+        tracing::warn!(
+            "VICTORY_WIDE_PIECES: {span:#x}+{len:#x} does not keep the shaders' stores (it sends whole pages): its big declarations stay whole"
+        );
+    }
+    false
+}
 
 /// Shaders may write `[address, address + len)` of `copy` (in the card's memory, `len` of [`least`] or more): the
 /// runs of it to declare, or `None` for all of it.
@@ -406,6 +430,11 @@ pub(crate) fn narrow(copy: &Arc<Shadow>, address: usize, len: usize) -> Option<R
     let (start, _) = copy.span();
     let mut all = copies();
     let all = all.get_or_insert_with(HashMap::new);
+    // A copy that was freed leaves its entry behind (a copy made anew at its address has a new id and its own entry, which
+    // begins warm): drop the dead ones when another is added.
+    if !all.contains_key(&copy.id()) {
+        all.retain(|_, wide| wide.copy.strong_count() > 0);
+    }
     let wide = all.entry(copy.id()).or_insert_with(|| {
         KNOWN.store(true, Relaxed);
         Wide::new(
@@ -570,7 +599,8 @@ pub(crate) fn log(frames: f64) {
     }
     let mb = |i: usize| COUNTS[i].swap(0, Relaxed) as f64 / frames / (1 << 20) as f64;
     let (asked, declared, looked, rest) = (mb(ASKED), mb(DECLARED), mb(LOOKED), mb(REST));
-    let [late, rewarms, found] = [LATE, REWARMS, FOUND].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [late, rewarms, found, refused] =
+        [LATE, REWARMS, FOUND, REFUSED].map(|i| COUNTS[i].swap(0, Relaxed));
     let all = copies();
     let (n, noted): (usize, usize) = all.as_ref().map_or((0, 0), |all| {
         (all.len(), all.values().map(|w| w.count).sum())
@@ -578,7 +608,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "big declared ranges per frame (VICTORY_WIDE_PIECES=1{}): {asked:.0} MB asked of {n} copies, {declared:.1} MB declared, \
          {looked:.1} MB looked at in turn{}; {noted} pieces of 64 KiB noted written in all ({:.0} MB), {found} new since the last line, \
-         of them {late} found by looks{} (declaration left them out), {rewarms} copies declared whole again",
+         of them {late} found by looks{} (declaration left them out), {rewarms} copies declared whole again,          {refused} big declarations of copies that do not keep stores left whole",
         if check() { ", CHECK" } else { "" },
         if check() {
             format!(", {rest:.1} MB of rests compared")

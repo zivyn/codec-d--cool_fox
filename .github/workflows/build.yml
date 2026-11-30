@@ -17,10 +17,6 @@ on:
         description: Build victory-diag.exe (diagnostics)
         type: boolean
         default: true
-      build_diag_lto:
-        description: Build victory-diag-lto.exe (the diag build with thin LTO, one codegen unit and x86-64-v3; slow, cold ~40 min)
-        type: boolean
-        default: false
       test_shader:
         description: Tests of victory-shader
         type: boolean
@@ -186,10 +182,11 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  # The diag build as `diag-lto` (Cargo.toml): thin LTO, one codegen unit, code for x86-64-v3 (AVX2 needed to run it). A
+  # (No input of its own: dispatch is at its 25 inputs. It runs with build_diag on the branch perf/lane13 or one named
+  # `*-lto-diag`.) The diag build as `diag-lto` (Cargo.toml): thin LTO, one codegen unit, code for x86-64-v3 (AVX2 needed to run it). A
   # pair with `build-diag` of the same commit is what the pilot reads (perf/lane13).
   build-diag-lto:
-    if: ${{ inputs.build_diag_lto }}
+    if: ${{ inputs.build_diag && (github.ref_name == 'perf/lane13' || endsWith(github.ref_name, '-lto-diag')) }}
     runs-on: windows-latest
     timeout-minutes: 150
     env:

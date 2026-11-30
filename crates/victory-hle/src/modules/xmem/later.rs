@@ -322,6 +322,10 @@ struct Stall {
 #[cfg(test)]
 static STALL: Mutex<Option<Stall>> = Mutex::new(None);
 
+/// Tests that stall the worker take turns: the worker has one place to stand in.
+#[cfg(test)]
+static STALLING: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 fn stall(at: usize) {
     let mut held = STALL.lock().unwrap_or_else(|e| e.into_inner());
@@ -469,6 +473,7 @@ mod tests {
     /// not taken for free, and an unmapping that ends late cannot meet a view mapped there meanwhile.
     #[test]
     fn a_stalled_worker_is_waited_for_and_its_entry_is_never_dropped() {
+        let _turn = STALLING.lock().unwrap_or_else(|e| e.into_inner());
         let (heap, pages) = views(2);
         let at = heap + PAGE;
         let (entered, entered_rx) = std::sync::mpsc::channel();
@@ -679,6 +684,7 @@ mod tests {
     /// read begins; a read of other bytes leaves it be.
     #[test]
     fn a_read_in_place_finds_the_views_handed_over_in_its_bytes_unmapped() {
+        let _turn = STALLING.lock().unwrap_or_else(|e| e.into_inner());
         let (heap, pages) = views(4);
         let (first, second, other) = (heap, heap + PAGE, heap + 3 * PAGE);
         let (entered, entered_rx) = std::sync::mpsc::channel();

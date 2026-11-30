@@ -6531,17 +6531,39 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED || probing {
             // (Read once: the switch may change while the title runs.)
             let mode = crate::pagedrive::mode();
-            if let Some((now, written)) = crate::watch::writes_with(from, to, true, mode != 2) {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let asked = crate::watch::writes_with(from, to, true, mode != 2);
+            #[cfg(feature = "diagnostics")]
+            crate::rpool1::asking(asking.elapsed().as_nanos() as u64);
+            if let Some((now, written)) = asked {
                 if probing {
                     self.rearm_now();
                 }
+                // (`VICTORY_RPOOL` scratch: what the refresh builds is the thread's, kept from one refresh to the next.)
+                let mut scratch = crate::rpool1::take(crate::rpool1::mask() & crate::rpool1::SCRATCH != 0);
                 // Driven: the pages are the ledger's, not a walk of the journal's entries in the range.
-                let written = if mode == 2 { crate::pagedrive::written(&self.ledger, from, to) } else { written };
+                let written = if mode == 2 {
+                    match scratch.as_mut() {
+                        Some(sc) => {
+                            let mut buffer = std::mem::take(&mut sc.written);
+                            crate::pagedrive::written_into(&self.ledger, from, to, &mut buffer);
+                            buffer
+                        }
+                        None => crate::pagedrive::written(&self.ledger, from, to),
+                    }
+                } else {
+                    written
+                };
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 self.dirty_watched();
-                let copied = self.copy_stale(from, to, now, &written, mode);
+                let copied = self.copy_stale(from, to, now, &written, mode, scratch.as_deref_mut());
+                if let Some(sc) = scratch.as_mut() {
+                    sc.written = written;
+                }
+                crate::rpool1::give(scratch);
                 self.refresh_check(from, to, now);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -7051,7 +7073,19 @@ impl Shadow {
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], mode: u8) -> usize {
+    fn copy_stale(
+        &self,
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+        mode: u8,
+        scratch: Option<&mut crate::rpool1::Scratch>,
+    ) -> usize {
+        // (`VICTORY_RPOOL` scratch: the lists this builds are the thread's, kept; without it they are this call's own.)
+        let lean = scratch.is_some();
+        let mut own = crate::rpool1::Scratch::default();
+        let crate::rpool1::Scratch { settles, again_at, runs, .. } = scratch.unwrap_or(&mut own);
         let base = self.start as usize / PAGE;
         // What is owed over the range is landed before the stamps are held, and looked at again once they are: the
         // pieces a landing keeps are guarded only while nobody holds them (`try_hold_for_keeping`), so a guard that
@@ -7071,7 +7105,6 @@ impl Shadow {
         // The pages the ledger holds in the range (the shadow check, `VICTORY_PAGE_REFRESH=1`), and the entries a page
         // taken removes (`settles`, with the copy's lock held).
         let held = if mode == 1 { crate::pagedrive::written(&self.ledger, from, to) } else { Vec::new() };
-        let mut settles: Vec<(usize, u64)> = Vec::new();
         let mut redundant = 0u64;
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
@@ -7080,9 +7113,8 @@ impl Shadow {
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
-        // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let mut run = None::<(usize, bool)>;
+        // (Pages taken before and written since: in the order of their runs: `again_at`.)
         // (Shadow check: the pages the journal says to take again, but not for the notes made before the ledger existed.)
         let mut journal: Vec<usize> = Vec::new();
         let since = self.ledger.since();
@@ -7161,7 +7193,7 @@ impl Shadow {
                 crate::pagedrive::compare_refresh(&journal, &held, (from, to));
                 crate::pagedrive::extra(redundant);
             }
-            self.ledger.settle(&settles);
+            self.ledger.settle(settles.as_slice());
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some((first, known)) = run {
@@ -7175,11 +7207,23 @@ impl Shadow {
         if cause[1] > 0 {
             self.learn_landed();
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        // (With the scratch: a refresh that took no page it held before has no parts to ask the journal for, and `by_parts` of
+        // none is the runs it was given: the journal's lock is not taken to say so.)
+        let split;
+        let runs: &[(usize, usize, bool)] = if lean && again_at.is_empty() {
+            runs.as_slice()
+        } else {
+            split = by_parts(std::mem::take(runs), again_at.as_slice(), &crate::watch::parts_written(again_at.as_slice()));
+            &split
+        };
         if crate::refresh4::stats_on() {
-            crate::refresh4::taken((start, end), (from, to), &runs);
+            crate::refresh4::taken((start, end), (from, to), runs);
         }
+        #[cfg(feature = "diagnostics")]
+        let taking = std::time::Instant::now();
         let bytes = self.take_all(runs);
+        #[cfg(feature = "diagnostics")]
+        crate::rpool1::taking(taking.elapsed().as_nanos() as u64);
         crate::dirtylane::took(self.ledger.id(), self.ledger.slot(), (from, to), index, &cause, journal_says);
         // (A piece of a span cut for the threads, `VICTORY_REFRESH_PIECES`, leaves it to the note of its span: `cut`.)
         if crate::watch::light() && !cut::noted(from, to, now) {
@@ -7200,18 +7244,18 @@ impl Shadow {
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
-    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+    fn take_all(&self, runs: &[(usize, usize, bool)]) -> usize {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
-            for (from, to, known) in runs {
+            for &(from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
-        for (from, to, known) in runs {
+        for &(from, to, known) in runs {
             let mut at = from;
             while at < to {
                 // Whole pages to a part.

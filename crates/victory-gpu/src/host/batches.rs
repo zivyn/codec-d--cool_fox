@@ -890,7 +890,10 @@ impl Batch {
         let us = started.elapsed().as_micros() as u64;
         shadow.note_refresh_cost(us);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::range(from, to - from, us, 0);
+        {
+            crate::copystat::range(from, to - from, us, 0);
+            crate::rpool1::single(copied as u64);
+        }
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
     }
@@ -1346,6 +1349,24 @@ impl Batch {
         let expected_us: u64 = if limit > 0 { spans.iter().map(|(shadow, from, to)| predicted_us(shadow, *from, *to)).sum() } else { 0 };
         let inlined = limit > 0 && due.is_empty() && expected_us <= limit;
         let (jobs, textures) = (plan.as_ref().map_or(groups.len(), |plan| plan.pieces.len() - due.len()), due.len());
+        // `VICTORY_RPOOL=chunk`: the jobs in chunks, the costliest first (read once: the switch may change while the title runs).
+        let chunked = plan.is_none() && !inlined && groups.len() + due.len() > 1 && crate::rpool1::mask() & crate::rpool1::CHUNK != 0;
+        let chunk_cost: Vec<u64> = if chunked {
+            groups
+                .iter()
+                .map(|group| {
+                    group
+                        .iter()
+                        .map(|&i| {
+                            let (shadow, from, to) = &spans[i];
+                            predicted_us(shadow, *from, *to)
+                        })
+                        .sum()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let pool_began = std::time::Instant::now();
         if let Some(plan) = plan.take() {
             if inlined {
@@ -1361,6 +1382,18 @@ impl Batch {
                 Self::refresh_group(&spans, group, many);
             }
             crate::refresh1::job(pool_began.elapsed().as_nanos() as u64);
+        } else if chunked {
+            // (The lane's wait here is counted by `_site`: [`waits::Site::Front`] is a `JoinRefresh`.)
+            let chunks = crate::rpool1::plan(&chunk_cost, crate::rpool1::CHUNK_US, crate::rpool1::MOST_JOBS);
+            let textures = due.len();
+            crate::shadow::wide_each(textures + chunks.len(), move |c| match c.checked_sub(textures) {
+                None => {
+                    let job_began = std::time::Instant::now();
+                    due[c].refresh();
+                    crate::refresh1::job(job_began.elapsed().as_nanos() as u64);
+                }
+                Some(k) => Self::refresh_chunk(&spans, &groups, chunks.jobs(k), many),
+            });
         } else {
             // (The lane's wait here is counted by `_site`: [`waits::Site::Front`] is a `JoinRefresh`.)
             crate::shadow::wide_each(groups.len() + due.len(), move |g| {
@@ -1404,6 +1437,45 @@ impl Batch {
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// The jobs of one chunk (`VICTORY_RPOOL=chunk`: `chunk` holds numbers of `groups`), one after the other, as
+    /// [`Batch::refresh_group`] does each, with the counters of the phase added once for all of them.
+    fn refresh_chunk(
+        spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+        groups: &[Vec<usize>],
+        chunk: &[u32],
+        many: bool,
+    ) {
+        let _one = crate::timeline::span("a chunk of copies' refreshes");
+        let began = std::time::Instant::now();
+        let (mut us_sum, mut bytes, mut refreshed) = (0u64, 0u64, 0u64);
+        for &g in chunk {
+            for &i in &groups[g as usize] {
+                let (shadow, from, to) = &spans[i];
+                if many && shadow.nothing_new(*from, *to - *from) {
+                    #[cfg(feature = "diagnostics")]
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let one = std::time::Instant::now();
+                let copied = shadow.update(*from, *to - *from);
+                let us = one.elapsed().as_micros() as u64;
+                shadow.note_refresh_cost(us);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::range(*from, *to - *from, us, 0);
+                us_sum += us;
+                bytes += copied as u64;
+                refreshed += 1;
+            }
+        }
+        PREPARING[0].fetch_add(us_sum, Ordering::Relaxed);
+        PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
+        crate::refresh1::job(began.elapsed().as_nanos() as u64);
+        #[cfg(feature = "diagnostics")]
+        crate::rpool1::chunked(chunk.len(), refreshed, bytes);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = refreshed;
     }
 
     /// The spans of one copy (`group`: their numbers in `spans`), one after the other: those that a look finds nothing new in

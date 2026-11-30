@@ -211,6 +211,16 @@ impl Ledger {
             .collect()
     }
 
+    /// [`Ledger::dirty_in`] into `out` (emptied first): the buffer is the caller's, kept from one refresh to the next
+    /// (`VICTORY_RPOOL`).
+    pub(crate) fn dirty_in_into(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
+        out.clear();
+        if self.len() == 0 || first >= last {
+            return;
+        }
+        out.extend(self.dirty().range(first..last).map(|(&p, &w)| (p, w)));
+    }
+
     /// Whether a page of `[first, last)` was noted after the copy took it: `taken` holds, for each page from `first`,
     /// the asking after which the copy took it (0: never), and `ranged` the asking after which a range that holds them
     /// all was taken whole (0: none). The journal's rule, over the pages held.
@@ -477,6 +487,14 @@ pub(crate) fn written(ledger: &Ledger, from: usize, to: usize) -> Vec<(usize, u6
     let list = ledger.dirty_in(from / PAGE, to.div_ceil(PAGE));
     count(LISTED_PAGES, list.len() as u64);
     list
+}
+
+/// [`written`] into the caller's buffer (`VICTORY_RPOOL`): the same pages, no allocation of its own.
+pub(crate) fn written_into(ledger: &Ledger, from: usize, to: usize, out: &mut Vec<(usize, u64)>) {
+    drain();
+    count(LISTED, 1);
+    ledger.dirty_in_into(from / PAGE, to.div_ceil(PAGE), out);
+    count(LISTED_PAGES, out.len() as u64);
 }
 
 /// [`crate::watch::nothing_new`] by the ledger (mode 2): nothing of `[start, end)` was written that the copy does not

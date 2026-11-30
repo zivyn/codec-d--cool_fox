@@ -3736,6 +3736,67 @@ void main(uint3 group : SV_GroupID) {
         }
     }
 
+    /// The word the batched clamp writes after each record (`batch::PREDICATE`) says whether the clamped record runs any
+    /// work, and the budget's words 5 and 6 count the executions that run none and all of them: draws with no vertex or
+    /// no instance, dispatches and mesh dispatches with a zero dimension, and a record the budget refuses.
+    #[test]
+    fn warp_batch_writes_whether_a_record_runs_work() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let source = batch::SOURCE.replace("REST ?", "false ?");
+        let pass = make_from(&warp.device, &source).expect("the batched clamp must compile on WARP");
+        assert!(source.contains("PREDICATE = 56") && batch::PREDICATE == 56 && u64::from(batch::SLOT) >= batch::PREDICATE + 8);
+        // (kind, the record's words, whether it runs work)
+        let cases: [(u32, [u32; 4], bool); 8] = [
+            (0, [3, 1, 0, 0], true),
+            (0, [3, 0, 0, 0], false),
+            (0, [0, 5, 0, 0], false),
+            (2, [1, 1, 1, 0], true),
+            (2, [4, 0, 1, 0], false),
+            (10, [2, 1, 1, 0], true),
+            (10, [0, 1, 1, 0], false),
+            // More than a draw is let run (2^23 vertices an instance): the clamp empties it.
+            (0, [1 << 24, 1, 0, 0], false),
+        ];
+        let (_src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(1024);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let dst = warp.default_uav(64 << 10);
+        batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+        // SAFETY: mapped buffers, which the list has not read yet.
+        let mut table = unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            for (r, (_, words, _)) in cases.iter().enumerate() {
+                for (w, word) in words.iter().enumerate() {
+                    src_ptr.cast::<u32>().add(r * 4 + w).write_volatile(*word);
+                }
+            }
+            batch::Table::new(table_ptr, 0, [1, 0, 0, 0])
+        };
+        for (r, (kind, _, _)) in cases.iter().enumerate() {
+            assert_eq!(table.place(1, r as u64 * 16, *kind), Some(r as u64 * u64::from(batch::SLOT)));
+        }
+        // SAFETY: an open list; the records are readable as arguments.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&back, 0, &dst, 0, 1024);
+        }
+        warp.submit_and_wait();
+        for (r, (kind, _, runs)) in cases.iter().enumerate() {
+            let at = r * batch::SLOT as usize + batch::PREDICATE as usize;
+            // SAFETY: the list has run; mapped words.
+            let (word, high) = unsafe {
+                (back_ptr.cast::<u8>().add(at).cast::<u32>().read_unaligned(), back_ptr.cast::<u8>().add(at + 4).cast::<u32>().read_unaligned())
+            };
+            assert_eq!((word, high), (u32::from(*runs), 0), "kind {kind}, record {r}");
+        }
+        // SAFETY: the list has run; mapped words.
+        let (empty, all) = unsafe { (budget_ptr.cast::<u32>().add(5).read_volatile(), budget_ptr.cast::<u32>().add(6).read_volatile()) };
+        assert_eq!((empty, all), (cases.iter().filter(|c| !c.2).count() as u32, cases.len() as u32));
+    }
+
     /// Two batches through a host list, twice (the second recording finds
     /// the scratch buffer as the first one's end left it): executions with
     /// nothing between them read what they asked for, of two source buffers,

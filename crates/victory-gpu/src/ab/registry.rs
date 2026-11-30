@@ -114,6 +114,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_HEAT", Kind::Flag),
     ("VICTORY_HOLDER_INDEX", Kind::Flag),
     ("VICTORY_INDIRECT_FOLD", Kind::Flag),
+    ("VICTORY_INDIRECT_PREDICATE", Kind::Flag),
     ("VICTORY_JOIN_PARTS", Kind::Flag),
     ("VICTORY_JOIN_RAMP", Kind::Modes(&["1"])),
     ("VICTORY_JOIN_WAITS", Kind::Flag),

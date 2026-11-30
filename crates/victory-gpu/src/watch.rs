@@ -3163,10 +3163,16 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     };
     let mut came: Vec<(usize, bool)> = Vec::new();
     let mut uncommitted_until = first;
+    // Whether the region that the block is in, which is not committed, is a placeholder.
+    let mut placeholders = false;
     for block in unsure {
         // One question for the blocks of a region.
         if block >= uncommitted_until {
             uncommitted_until = uncommitted_end(block);
+            placeholders = block < uncommitted_until
+                && known_holes()
+                && placeholder(block)
+                && placeholder(uncommitted_until - 1);
             #[cfg(feature = "diagnostics")]
             tally(9, 1);
         }
@@ -3174,6 +3180,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // The hole may have been given up, and its address be the
             // title's heap's, or code's, now: not ours to guard.
             came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+        } else if placeholders {
+            // Noted absent while Windows showed no placeholder there: the address is free for a moment when a view
+            // is unmapped from a placeholder or mapped into it, and an asking that meets it takes the block for a
+            // hole of the other kind, which is asked about every time and no bit answers. Nothing tells the block
+            // of the runtime again until it is mapped next. Noted anew: it is a placeholder.
+            came.push((block, true));
         }
     }
     let rest = rest();
@@ -7582,6 +7594,43 @@ mod many_askers_tests {
         assert!(!super::published(at, end), "asked about again");
         super::title_memory_remapped(at + PAGE, PAGE);
         assert!(!super::guards_for(block, block + 1, false).absent.contains(block), "told");
+        super::title_memory_unmapping(at, BLOCKS * PAGE);
+    }
+
+    /// A block of a placeholder that was noted absent while Windows showed it as free (the address is, for a moment,
+    /// when a view is unmapped from the placeholder or mapped into it) is noted as a hole of a placeholder at the next
+    /// asking, and known by its bit.
+    #[test]
+    fn a_placeholder_noted_absent_but_not_held_is_known_whole_at_the_next_asking() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const BLOCKS: usize = 4;
+        // SAFETY: a placeholder of our own, which stays.
+        let at = unsafe {
+            let _map = super::title_memory_remapping();
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize
+        };
+        let end = at + BLOCKS * PAGE;
+        let block = at / PAGE + 2;
+        writes(at, end, true).expect("a view");
+        assert!(super::published(at, end));
+        {
+            // As an asking leaves a block that it met when its address was free: absent, not held, not known.
+            let g = super::guards_for(block, block + 1, false);
+            assert!(g.held.remove(block) && g.absent.contains(block));
+            super::unpublish(block);
+        }
+        assert!(!super::published(at, end));
+        writes(at, end, true).expect("a view");
+        assert!(super::published(at, end), "known whole again");
+        assert!(super::guards_for(block, block + 1, false).held.contains(block));
         super::title_memory_unmapping(at, BLOCKS * PAGE);
     }
 

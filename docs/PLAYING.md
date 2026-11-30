@@ -4,14 +4,15 @@ A guide for someone who downloaded a release and wants to play: how to run it, w
 when something goes wrong. For how it works inside, see the [README](../README.md), [switches.md](switches.md) and
 [architecture.md](architecture.md).
 
-**Honest summary.** The game starts, runs and plays on an 8 GB NVIDIA card (RTX 4060 class), but slowly (about 10 frames a
-second rendered, about 20 shown with frame generation), the first start takes minutes, and the picture is darker than the
-console's. The prologue, from the cell to the store, is what has been tested. **Nothing after the store has been played
-on a current build**, so expect surprises there. This is a work in progress, not a finished port.
+**Honest summary.** The game starts, runs and plays on an 8 GB NVIDIA card (RTX 4060 class) with 32 to 40 GB of RAM, but
+slowly (about 11 to 15 frames a second rendered, about twice that shown with frame generation), the first start takes
+minutes, and the picture is darker and colder than the console's. The prologue, from the cell to the store, is what has been
+tested. **Nothing after the store has been played on a current build**, so expect surprises there. This is a work in
+progress, not a finished port.
 
-This guide describes `integ/validation-37`, the candidate for the next `main`. A build older than that lacks some of the
-parts below; the text says which. Anything marked **(unverified)** was written from the code and our notes, not seen working
-on a PC.
+This guide describes `integ/validation-49c` (`49bc1d283`), the candidate for the next `main`. The current `main` is
+`integ/validation-48`; the text says where 49c differs. A build older than that lacks some of the parts below. Anything
+marked **(unverified)** was written from the code and our notes, not seen working on a PC.
 
 ## Requirements
 
@@ -20,7 +21,9 @@ on a PC.
 - **Windows 10 or 11, 64-bit**, a CPU with AVX2, and a Direct3D 12 graphics card with shader model 6.6 and mesh shader
   support (an NVIDIA RTX card, in practice; AMD and Intel are not tested, **unverified**).
 - **Memory:** the test PC has 40 GB. The game process holds about 20 GB while playing and up to about 27 GB during the first
-  start. 32 GB of RAM is a sensible floor; with 16 GB it probably does not fit (**unverified**).
+  start. 32 GB of RAM is a sensible floor and 40 GB is comfortable; with 16 GB it probably does not fit (**unverified**).
+  Keep the Windows page file on (system managed) and close browsers and other big programs before the first
+  start.
 - **Video memory:** tested on 8 GB. Frame generation is turned on automatically only when the card's memory budget is at
   least 6,500 MB, so a 6 GB card runs without it. Less than 8 GB has not been tried.
 - **Disk:** the cache is about 1.5 GB on the test PC after a few runs (shaders 0.5 GB, pipelines 0.8 GB, patched game
@@ -44,17 +47,23 @@ The tested PC: RTX 4060 8 GB, Ryzen 5 5500, 40 GB RAM, Windows 11. Only that PC 
 
 **What happens, and how long.**
 
-- The window opens and the title boots: about 100 seconds before anything moves. On a first start the picture may stay
-  black or frozen for long stretches while the game's shaders compile. This is normal.
+- The window opens and the title boots: about 100 seconds before anything moves on a warm start, and much longer on a first
+  start. **Most of a first start is the title's own boot** (it loads its data and asks for hardly any shaders while it does),
+  not our compile; the shaders the world needs are compiled on top of that and finish around when the world appears. The
+  picture may stay black or frozen for long stretches. This is normal, and the title bar says which stage it is in.
 - **First start on an empty cache:** about 21 minutes to reach the world, measured on the test PC with a build before
-  `integ/validation-36`. Since `integ/validation-36` the compile runs in parallel and the estimate is 5 to 8 minutes, **not
-  yet measured on the game**. The progress is on the **window's title bar**: `COMPILING SHADERS 412/1130 - ABOUT 4 MIN`
-  (pipelines ready of pipelines asked for so far; the total grows while the game discovers more). Let it run.
+  `integ/validation-36`. Since then the compile runs in parallel and the ray-tracing programs that cannot work without their
+  structures are left out. On a weaker PC (8 processor threads, 31 GB) a first start with a build of that kind took about
+  12 minutes to the world, and a second start on the same cache about 11: the compile added only about 1.5 minutes, and
+  roughly 8 to 9 minutes of both were the title's own boot. Expect 8 to 15 minutes on a first start, **not re-measured on
+  the test PC**. The progress is on the **window's title bar**: `COMPILING SHADERS 412/1130 - ABOUT 4 MIN` (pipelines ready
+  of pipelines asked for so far; the total grows while the game discovers more). Let it run.
 - **Later starts:** about 2.7 minutes to the world, measured. Every start compiles a part of the pipelines again (about two
   minutes of that), so a start is never instant.
 - Compiling again from scratch happens after you delete the cache, after a new graphics driver (the driver's own cache is
   new), and after switching DLSS on or off once (the title runs another game image, built on first use).
-- Do not start the game twice at once.
+- Do not start the game twice at once, and do not use the PC for other heavy work during the first start: the compile takes
+  most of the processor, and a start that fights another program for memory is slower and can freeze.
 
 **Where the files go.** Everything goes into one folder, `victory-data`, **beside the folder of your game** (a game in
 `D:\Games\MyDump` gives `D:\Games\victory-data`), never into your user profile or `%TEMP%`. Inside:
@@ -126,6 +135,27 @@ a variable is in [the switches section](#switches-a-player-may-touch).
 Not RTX, no NVIDIA files, or a card below the memory floor: no warning, one line at the start, and the game's own upscaler
 runs.
 
+## What is on by default, and why
+
+The executable runs with its best known settings with no variable set (the `Play-VIctory.cmd` launcher adds none of them).
+Each of these won a measurement on the test PC before becoming a default, and each can be turned off for a run by setting its
+variable to `0` (how: [the switches section](#switches-a-player-may-touch)). At the start, with `VICTORY_LOG=info`, one log
+line, `switches on by default in this build`, says what each is as read.
+
+| Switch | What it does | Turn it off |
+|---|---|---|
+| `VICTORY_HEAP_PRIVATE` (since 46f) | Keeps the title's descriptor tables in memory the operating system can watch, so the game's threads stop taking page faults writing them. About 4 to 7.5 ms off the game's own frame. | `=0` |
+| `VICTORY_UPLOAD_LEVELS`, `VICTORY_TEX_ONSCREEN`, `VICTORY_ROOM_PRIO`, `VICTORY_TEX_RECHECK_LATE=120` (since 46f) | The texture levers. Upload only the mip levels whose bytes changed, send the textures on screen first, give them video memory taken from textures that are not on screen, and look again, late, at textures the game rewrites. 68 % less texture upload, the cutscene 7.6 s shorter, finer textures where you look. | `=0` each (`ROOM_PRIO` brings `TEX_ONSCREEN` with it, so turn both off to drop both) |
+| `VICTORY_DLSS_ROOM` (since 47) | With DLSS, keeps a margin under the lowest video memory budget of the last 90 seconds, so NVIDIA's code does not refuse an upscaling when Windows' budget flaps. 0 refusals in the last gate runs. | `=0` |
+| `VICTORY_ROOM_GOVERN` | When the card runs short of memory, lowers the budget the game is counted against a little at a time, so textures lose detail instead of the game freezing. Does nothing while there is room. | `=0` |
+| `VICTORY_HEAPS_EARLY`, `VICTORY_LAND_UNWATCH`, `VICTORY_PAGE_REFRESH=2` (since 41d and 40) | Move work off the thread that limits the frame: descriptor rounds ahead of a submission, no write watch on pages a landing wrote, and refreshes only of the pages the game wrote. A few milliseconds of frame. | `=0` each |
+| The fluid mode (DLSS Super Resolution and frame generation, see above), `VICTORY_AMBIENT_GAIN=1.6`, `VICTORY_TEXTURE_TAIL_MB=1024`, `VICTORY_FRAME_BUDGET` | Upscaling and doubled frames; the stand-in indirect light (the picture would be darker without it); a blurred last mip instead of black for a texture that does not fit; and a 5 second cap on how long a frame waits for a shader, after which the draw is skipped. | See the table at the end |
+
+Off by default, and best left alone unless asked: `VICTORY_XMA_CHAIN` (an audio fix that showed no gain), `VICTORY_MOSAIC`
+and `VICTORY_TILE_REST_MS` (cutscene experiments), `VICTORY_DSP_CONVOLVE` (TV and reverb audio, by ear only), the
+ray-tracing structure builder, and most of the 500 other switches in [switches.md](switches.md), which has the default of
+each one.
+
 ## Saves
 
 - The game saves through the console's save service, which this project provides. Saves are files in
@@ -148,7 +178,10 @@ written, tested in CI, not yet pressed in the game by us.
 
 ## Performance
 
-Measured on the RTX 4060 8 GB with the Ryzen 5 5500, in the prologue, warm cache, 1080p:
+Measured on the RTX 4060 8 GB with the Ryzen 5 5500, in the prologue, warm cache, 1080p. The table below is from builds up to
+`integ/validation-37`; the speed work since (the defaults in the next section) took a few milliseconds off the thread that
+limits the frame, and frame generation still shows two frames for each rendered one (factor 1.95 to 2.05 in the last gate
+runs). It has not been re-measured as a whole on 49c: expect the same range, a little better.
 
 - **About 85 to 95 ms a frame in the middle of the range, 115 to 125 ms for the slowest one in a hundred:** 10 to 12 frames a
   second rendered. **With frame generation on, about 20 to 23 shown.** The title bar shows both: `VIctory 11 fps (frame gen 22
@@ -157,40 +190,97 @@ Measured on the RTX 4060 8 GB with the Ryzen 5 5500, in the prologue, warm cache
   CPU core should help; a faster card alone will not.
 - The game caps itself at 30. Reaching that, let alone 60, is the goal and is not close.
 - **The opening loading cutscene is much slower:** about 250 to 310 ms a frame (3 to 4 a second), in every build since
-  `integ/validation-28`.
+  `integ/validation-28`. The texture settings that became defaults in `integ/validation-46f` cut about 7.6 seconds and 68 %
+  of the texture uploads from it; it is still the slowest part of the game (see the known issues).
 - It is smooth enough to look at, not smooth enough to call playable at normal pace in fast scenes. Frame generation helps what
   you see, not how the controls feel.
 - Video memory sits at 6.7 to 7.0 GB of the 7.2 GB an 8 GB card offers. Close other programs that use the GPU.
 
 ## Known issues
 
-From our defect table, newest state first. "Not seen" means not seen on a current build, not proven gone.
+From our defect table and the newest picture comparison against the console video (2026-11-29, builds `integ/validation-46`
+to `-48`). "Not seen" means not seen on a current build, not proven gone. Frequencies are per game start, not per picture.
+"What is being worked on" is the next experiment, not a promise.
 
-- **Slow** (above), and **the loading cutscene slower still.**
-- **The first start is long** (above).
-- **The picture is darker than the console's.** There is no real indirect light (the ray-tracing structures are not built),
-  so a stand-in light is used (`VICTORY_AMBIENT_GAIN`, 1.6 by default). At the start room the walls are still about 1.2 to 1.6
-  times too dark against the console video. Bright rooms can show an orange haze and white floors, and shadows are
-  hard-edged blocks.
+**Picture**
+
+- **A hard-edged dark shape on the left wall of the starting cell** (a head-and-shoulders silhouette, about a tenth of the
+  frame). It is there from the first frame of a start and stays for the whole run, or it is not there at all: about 1 start in
+  4 on 29 November (4 of 15 starts with a picture). Restarting the game is the only cure. Same camera and same lighting in a
+  clean and a blotched start, so it is something the shadow pass leaves behind in some starts. *Being worked on:* a capture of
+  the shadow targets at the same moment in every test start, to see what the blotched start has that the clean one has not.
+- **The warm bounce light is missing.** In the cell the console's walls, window frame and bunk are warm salmon-pink where the
+  sun comes in; ours are cold blue-violet and darker (15 of 15 starts). There is no real indirect light (the ray-tracing
+  structures are not built), so a stand-in light is used (`VICTORY_AMBIENT_GAIN`, 1.6 by default). It fixed the hair, suit and
+  poster colours, not the warmth. Characters seen from behind stay brown-black where the console's suit is still orange.
+  *Being worked on:* a directional warm term from the window side, behind a switch.
+- **The dayroom fog.** In the big room after the gate, an orange fog over the room, white "snow" patches on the floor and
+  near-black silhouettes. It comes and goes inside one run (the same view clear at 10 seconds, fogged at 60, clear again at
+  100 in one test), and was seen in 5 of 5 test starts at some moment. The floor behind the gate bars is blown near white.
+  Corridors and the counsellor's office are clean (better than before). *Being worked on:* a five-way comparison of the
+  ambient-air setting in that room and a measurement of the exposure.
 - **Water:** dark squares on open water and dark slabs along the horizon are expected from the way the water's light
   programs run on a 32-lane card. The fixes are in the build but **off**, and nobody has yet reached the water to see
   (**unverified**).
-- **Intermittent, rare:** blocky hair (not seen since early builds), a hard dark shadow shape of the character on the start
-  room's left wall (about 1 process in 8 until 28 November, none in 19 since), and objects or textures missing when the
-  game creates more views than we allow (a cap of 1,000,000 against the game's 1,245,184).
-- **Audio:** music and sound effects work. **Sound from TVs and phones is silent and reverb returns are dry**, because the
-  convolution that makes them is off (`VICTORY_DSP_CONVOLVE=1` turns it on for a try; its level was set by ear and not
-  measured, so it is off until validated). Whether sound drops out on your PC is unmeasured.
-- **No speech voices** (the game's text-to-speech is silent), **no HDR** (the game runs SDR), the title's own screenshot
-  and text-entry services are simple stand-ins.
+- **Rare:** blocky hair (not seen on a current build) and objects or textures missing when the game creates more views than
+  we allow (a cap of 1,000,000 against the game's 1,245,184).
+
+**The opening cutscene** (the diner, before the cell)
+
+- **It stutters:** 250 to 310 ms a frame, 3 to 4 frames a second, with long hitches, in every build since
+  `integ/validation-28`. The texture settings of `integ/validation-46f` took about 7.6 seconds off it. It is the slowest
+  part of the game, and nobody has yet found a way to shorten it further.
+- **The waitress's face can be a field of random colour noise** (2 of 6 test starts), and the phone close-up can show a torn
+  fan of stretched triangles (1 of 6). The first is a texture that is uploaded wrong in some starts; `VICTORY_MOSAIC=2` is an
+  experimental mitigation (0 noisy faces in 2 starts, too few to call it fixed). Some shots show smearing on the diner
+  walk-in. Frames that are pure white are the scripted fades and the "PROLOGUE" title, not a bug.
+- The very first scene ("NINE MONTHS AGO", the car, the close-up of the face) has no console reference to compare with.
+
+**Sound**
+
+- Music and sound effects work. **Sound from TVs and phones is silent and reverb returns are dry**, because the convolution
+  that makes them is off (`VICTORY_DSP_CONVOLVE=1` turns it on for a try; its level was set by ear and not measured). A
+  possible click at the seams between a voice's pieces is not fixed: the fix for it (`VICTORY_XMA_CHAIN=1`) is off because it
+  saved carries but never resumed one in the test, so it changed nothing audible. Whether sound drops out on your PC is
+  unmeasured. *Being worked on:* checks of the seams and of the reverb level in the next test runs.
+- **No speech voices** (the game's text-to-speech is silent).
+
+**Speed and stability**
+
+- **Slow** (above), and **the cutscene slower still.**
+- **The first start is long** (above).
 - **Latency with frame generation** (above).
 - **A frozen game that exits by itself:** the game has its own watchdog that kills it if its main loop stops for 30 seconds.
-  It happened on stalls (a long compile, video memory full); none in the last gate runs. If it happens, see "VRAM full".
+  It happened on stalls (a long compile, video memory full); none in the last gate runs. A watch in the build now writes a
+  `STUCK` report when the game stops starting frames (see Troubleshooting). If it happens, see "VRAM full".
 - **Past the store: untested.** The first street, driving, night, swamp, seaplane and marina have not been run on a current
   build, nor has the save of a later checkpoint.
+- **No HDR** (the game runs SDR); the title's own screenshot and text-entry services are simple stand-ins.
 - **Only one PC and one card have run it.**
 
 ## Troubleshooting
+
+**Where the logs are.** The game writes **no log file of its own**: what it says goes to the console window it was started
+from (the launcher sets the level to `warn`, which hides most of the useful lines). To keep a log, start it from a console
+with the level raised and the text redirected:
+
+```
+set VICTORY_LOG=info
+Play-VIctory.cmd "D:\Games\MyDump" > run.log 2>&1
+```
+
+A `run.log` of a long session is tens of megabytes: open it with an editor that handles big files, and search it rather than
+loading it whole. The files the game does write are all in `victory-data` beside your game folder (table above):
+`data\<title id>\crashes.log` (crashes), `data\<title id>\screenshots` (F12), and in `logs` the files NVIDIA's own code writes
+(DLSS, frame generation). The window's title bar shows the frame rate and, on a first start, the compile progress.
+
+**The game stands still, with no crash (a hang), and the console says `STUCK`.** A watch in the build looks four times a
+second. When the game has not begun a frame for about 6 seconds, or a `Present` call of ours does not return, it writes
+`STUCK n (why): thread ...` lines to the console, one per thread with its name and its stack as `module+offset`, at most a few reports a stand and a dozen a run. If a `Present` stays stuck for about 8 seconds it also turns frame
+generation off from another thread, which is what a stuck NVIDIA pacer may be waiting for; the game then goes on without the
+doubled frames. A `STUCK` block with the game coming back is a hitch you can mention; one that is followed by the game closing
+is the most useful thing to send (with `VICTORY_LOG=info` to a file, as above). The game's own watchdog closes it after 30
+seconds without a frame regardless. `VICTORY_STUCK_S=0` turns the watch off.
 
 **Black window, or nothing happens for minutes at the start.**
 
@@ -200,6 +290,8 @@ From our defect table, newest state first. "Not seen" means not seen on a curren
 - If the title bar shows a frame rate but the picture stays black or wrong after the compile is done, try, one at a time
   (suggestions, **not tested as fixes**): `VICTORY_DLSS=0`, then `VICTORY_FRAMEGEN=0`, and report what the start printed.
 - If the CPU is idle, nothing moves for 30 minutes and there is no crash, close it and report it with the log (below).
+- The title's start has two prompts with loads between them (a sign-in screen, then a start screen): press Enter (or the pad's
+  A) when each appears. Nothing presses it for you, and a screen left waiting looks like a hang.
 - If it ends at once with a message in the console, read it first: a wrong game folder ("No game .exe in ...") or
   `victory.exe` not next to the launcher are the usual two. When you double-clicked, the window waits for a key.
 
@@ -213,7 +305,9 @@ From our defect table, newest state first. "Not seen" means not seen on a curren
 
 **"VRAM full", slowdown, freezes of many seconds, or the game closing after a freeze.** The card ran out of its memory
 budget. In the log (run with `VICTORY_LOG=info`) this shows as `no card copy for a title buffer ...` repeating, or NVIDIA's
-`out of VRAM` warnings. What to try:
+`out of VRAM` warnings. Two safeguards are on by default and act by themselves: the room governor (`VICTORY_ROOM_GOVERN`)
+takes detail from textures when the card is nearly full, and the DLSS margin (`VICTORY_DLSS_ROOM`) keeps video memory free for
+NVIDIA's upscaler. What to try:
 
 1. Close everything else that uses the GPU: browsers with video, overlays, wallpaper programs, other games.
 2. Turn frame generation off (`VICTORY_FRAMEGEN=0`): it takes video memory of its own (up to about 0.5 GB).
@@ -232,6 +326,14 @@ budget. In the log (run with `VICTORY_LOG=info`) this shows as `no card copy for
   name and what each button does.
 - The keyboard works the whole time: use it to check the game itself responds.
 
+**"DLSS: an upscaling was answered out of VRAM (39)" in the log.** NVIDIA's code refuses to upscale one frame when the
+process is too close to the budget Windows gives it; that frame shows the one before, so you see a repeated or stuttering
+frame. The build widens its margin by 64 MB (up to 256) after each such answer, keeps it for two minutes and the line says the
+numbers (`dlss room` lines, at `info`). In the last gate runs there were none in about 5 minutes after the world in each of 3
+starts; on a card with less than 8 GB, or with a browser or overlay using the GPU, expect them. If they repeat: close what else
+uses the GPU, then try `VICTORY_FRAMEGEN=0`, then `VICTORY_TEXTURE_ROOM_PERCENT=70`. Report a run where they come in a stream
+(a line count per minute is the useful number). `VICTORY_DLSS_ROOM=0` turns the margin off, and is for a comparison only.
+
 **DLSS or frame generation is not on.** Read the `upscaling` and `fluid mode` lines at the start: they name what is missing
 (files, a GeForce RTX, 6,500 MB of video memory, hardware-accelerated GPU scheduling). `Play-VIctory.cmd get-dlss` fetches
 NVIDIA's files. It only shows twice the frames while the window is in front.
@@ -245,8 +347,10 @@ include:
 2. **What the start printed.** Run it from a console and keep the text:
    `set VICTORY_LOG=info` then `Play-VIctory.cmd "D:\Games\MyDump" > run.log 2>&1` (the launcher uses `warn`, which hides
    most of the useful lines).
-3. `crashes.log`, if it crashed (above).
-4. What you did and what you saw, with the title bar's numbers; a screenshot (F12) if the picture is wrong. Note that an
+3. `crashes.log`, if it crashed, and the `STUCK` lines of the log, if it hung (above).
+4. What you did and what you saw, with the title bar's numbers; a screenshot (F12) if the picture is wrong. For the wall
+   blotch and the dayroom fog, say whether a restart changed it and at what time into the run you saw it (they are
+   per-start and per-moment, see the known issues). Note that an
    issue is public: do not post anything you do not want shared, and never post or attach game files.
 5. The files NVIDIA's software wrote, if DLSS misbehaves: `victory-data\logs`.
 
@@ -277,6 +381,11 @@ in the console wins over the built-in default. It lasts only as long as that con
 | `VICTORY_LOG` | How much is logged; `info` for a bug report (the launcher sets `warn`). |
 | `VICTORY_DLSS` | `0` turns DLSS Super Resolution (and the fluid mode with it) off; `1` forces it on. |
 | `VICTORY_FRAMEGEN` | `0` turns the whole fluid mode off (frame generation and its memory settings); `1` asks for plain frame generation. |
+| `VICTORY_STUCK_S` | Seconds without a frame before the `STUCK` report of every thread's stack (6 by default; `0` turns the watch off). |
+| `VICTORY_HEAP_PRIVATE` | `=0` gives the title's descriptor heaps back their old, slower memory (a few ms of frame). |
+| `VICTORY_UPLOAD_LEVELS`, `VICTORY_TEX_ONSCREEN`, `VICTORY_ROOM_PRIO`, `VICTORY_TEX_RECHECK_LATE` | The texture settings that are on by default (the section above); `=0` turns each off. Try them off only to see whether one is behind a texture problem. |
+| `VICTORY_ROOM_GOVERN`, `VICTORY_DLSS_ROOM` | The two safeguards against a full card (the section above); `=0` turns each off. |
+| `VICTORY_MOSAIC` | `2` is an experimental mitigation for the random-colour noise on faces in the cutscene (unproven); off by default. |
 | `VICTORY_HOTKEYS` | `0` turns the Ctrl+Shift+F5 key off. |
 | `VICTORY_FLUID_MIN_VRAM_MB` | The memory budget the fluid mode needs to turn on (6500 by default). |
 | `VICTORY_POOL_COMPACT`, `VICTORY_BETWEEN_FIT`, `VICTORY_TEXTURE_ROOM_PERCENT` | The fluid mode's three memory settings; `=0` puts the first two back, a higher percent (90) gives textures more room. |

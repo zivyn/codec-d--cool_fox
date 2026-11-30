@@ -5870,8 +5870,8 @@ impl HostList {
             args.used += 1;
             let buffer = args.dense[index].clone();
             // (A buffer's first batch of a recording finds it as the recording before left it, common; the later ones
-            // as the batch before them left it.)
-            let state = if at == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+            // as the batch before them left it, even one that took no bytes: the offset does not say.)
+            let state = if args.cursor.fresh() { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
             return Some((buffer, at as u32, state));
         }
         let k = args.used as usize;

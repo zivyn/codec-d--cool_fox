@@ -102,6 +102,10 @@ pub(crate) struct Cursor {
     at: u64,
     /// Whether a batch was put in this recording.
     begun: bool,
+    /// Whether the batch the last [`Cursor::next`] gave a place to is the first of its buffer in this recording (REVIEW52: not
+    /// whether its offset is 0: a batch that got no job takes no bytes, so the one after it is at the same offset in a buffer
+    /// its pass has already left as indirect arguments).
+    fresh: bool,
 }
 
 impl Cursor {
@@ -115,16 +119,20 @@ impl Cursor {
     pub(crate) fn next(&mut self, closed: u32) -> (usize, u64) {
         if self.begun {
             self.at += u64::from(closed.min(JOBS)) * u64::from(SLOT);
+            self.fresh = false;
             if self.at + BATCH_BYTES > BUFFER_BYTES {
                 self.buffer += 1;
                 self.at = 0;
+                self.fresh = true;
             }
         } else {
             *self = Cursor {
                 buffer: 0,
                 at: 0,
                 begun: true,
+                fresh: true,
             };
+            return (self.buffer, self.at);
         }
         (self.buffer, self.at)
     }
@@ -135,6 +143,12 @@ impl Cursor {
         let used = if self.begun { self.buffer + 1 } else { 0 };
         *self = Cursor::default();
         used
+    }
+
+    /// Whether the batch just placed is the first of its buffer in this recording: the buffer is then as the recording
+    /// before left it (common); else as the pass of a batch before it left it (indirect arguments).
+    pub(crate) fn fresh(&self) -> bool {
+        self.fresh
     }
 
     /// Whether a batch was put in this recording.
@@ -202,6 +216,37 @@ mod tests {
         assert_eq!(c.next(100).1, 300 * u64::from(SLOT));
         assert_eq!(c.next(156), (0, 456 * u64::from(SLOT)));
         assert_eq!(c.finish(), 1);
+    }
+
+    /// REVIEW52: the state a buffer is found in follows the batches put in it, not the offset: a batch with no job (its
+    /// table could not place the record that opened it) takes no bytes, and the batch after it is at the same offset in a
+    /// buffer the first one's pass left as indirect arguments.
+    #[test]
+    fn a_batch_after_one_that_got_no_job_finds_the_buffer_as_its_pass_left_it() {
+        let mut c = Cursor::default();
+        assert_eq!(c.next(0), (0, 0));
+        assert!(c.fresh(), "the first batch of a recording finds the buffer common");
+        assert_eq!(c.next(0), (0, 0), "no job: the same place");
+        assert!(!c.fresh(), "but the first one's pass has been through the buffer");
+        // (The second batch held two jobs, the third one.)
+        assert_eq!(c.next(2), (0, 2 * u64::from(SLOT)));
+        assert!(!c.fresh());
+        assert_eq!(c.next(1), (0, 3 * u64::from(SLOT)));
+        assert!(!c.fresh());
+        // A new buffer is common again, the next recording begins afresh.
+        let batch = u64::from(JOBS) * u64::from(SLOT);
+        let mut c = Cursor::default();
+        c.next(0);
+        for _ in 0..3 {
+            c.next(JOBS);
+            assert!(!c.fresh());
+        }
+        assert_eq!(c.next(JOBS), (1, 0));
+        assert!(c.fresh());
+        assert!(batch * 4 == BUFFER_BYTES);
+        c.finish();
+        c.next(0);
+        assert!(c.fresh());
     }
 
     #[test]

@@ -278,7 +278,8 @@ impl Shader {
         // The rest needs the analysis of the code, which is not waited for (a recording thread asks): until it is made
         // the answer is "no" and is not kept, so the dispatches stay alone, as they did before it.
         let Some(f) = self.footprint_ready() else {
-            return self.footprint.get().is_some() && *self.joins.get_or_init(|| false);
+            // (Kept only if the analysis was made and found nothing: one that finished between the two looks is not "no".)
+            return matches!(self.footprint.get(), Some(None)) && *self.joins.get_or_init(|| false);
         };
         *self.joins.get_or_init(|| {
             use victory_shader::footprint::Target;

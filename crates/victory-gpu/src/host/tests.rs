@@ -304,6 +304,28 @@ fn a_lists_batches_take_places_in_order_and_come_back_after_a_recording() {
     assert_eq!(state, D3D12_RESOURCE_STATE_COMMON);
 }
 
+/// REVIEW52: a packed batch that got no job takes no bytes, and the batch after it is at the same offset in a buffer the
+/// first one's pass left as indirect arguments, so it is not found common.
+#[test]
+fn a_packed_batch_after_one_with_no_job_finds_the_buffer_as_the_first_ones_pass_left_it() {
+    let Some(host) = host() else {
+        return;
+    };
+    let Ok(list) = host.new_list() else {
+        return;
+    };
+    let Some((first, at, state)) = list.batch_place_in(Some(true)) else {
+        return;
+    };
+    assert_eq!((at, state), (0, D3D12_RESOURCE_STATE_COMMON));
+    // (No job was counted for it.)
+    let (second, at, state) = list.batch_place_in(None).unwrap();
+    assert_eq!((second.as_raw(), at), (first.as_raw(), 0));
+    assert_eq!(state, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    list.close();
+    list.reset();
+}
+
 /// `VICTORY_TRIM_PLACES`: the batches of a recording are packed in the list's own buffers, each after the jobs of the one
 /// before it; the first batch of a buffer finds it common and the later ones as the batch before left it; a batch that
 /// might not fit goes to the next buffer; and after the recording the same places come again from the first.

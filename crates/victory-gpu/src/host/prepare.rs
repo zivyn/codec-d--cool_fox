@@ -764,7 +764,12 @@ impl Host {
         let mut hand: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
         // The lists' preludes folded into one list ahead of all of them (`VICTORY_PRELUDE_FOLD`): only for a submission sent
         // ahead and not routed to the compute queue (read once: the decision is for the whole submission).
-        let mut fold = (late && route.is_none() && crate::ab::live_flag!("VICTORY_PRELUDE_FOLD"))
+        // The same, placed at as few places as the moves allow (`VICTORY_PRELUDE_STAB`; it wins over the fold).
+        let mut stab = (late && route.is_none() && crate::ab::live_flag!("VICTORY_PRELUDE_STAB"))
+            .then(folded::Stab::<D3D12_RESOURCE_BARRIER>::default);
+        // The places in `lists` kept for the lists of moves of `stab`, recorded after the walk: the run, the place.
+        let mut slots: Vec<(usize, usize)> = Vec::new();
+        let mut fold = (stab.is_none() && late && route.is_none() && crate::ab::live_flag!("VICTORY_PRELUDE_FOLD"))
             .then(folded::Fold::<D3D12_RESOURCE_BARRIER>::default);
         for (n, list) in runs.iter().enumerate() {
             if staged_number.is_none() {
@@ -777,15 +782,28 @@ impl Host {
                 }
             }
             firsts.push(lists.len());
-            let prelude = match fold.as_mut() {
-                Some(fold) => match list.prelude_folding(n, &mut hand, fold) {
+            let mut slot = false;
+            let prelude = match (stab.as_mut(), fold.as_mut()) {
+                (Some(stab), _) => match list.prelude_stabbing(n, &mut hand, stab) {
+                    folded::Stabbed::List(prelude) => Some(prelude),
+                    folded::Stabbed::Slot => {
+                        slot = true;
+                        None
+                    }
+                    folded::Stabbed::Nothing => None,
+                },
+                (None, Some(fold)) => match list.prelude_folding(n, &mut hand, fold) {
                     folded::Pre::List(prelude) => Some(prelude),
                     folded::Pre::Folded | folded::Pre::Nothing => None,
                 },
-                None => list.prelude(&mut hand),
+                (None, None) => list.prelude(&mut hand),
             };
-            if let Some(prelude) = prelude {
-                lists.push(Some(prelude));
+            if prelude.is_some() || slot {
+                if slot {
+                    slots.push((n, lists.len()));
+                }
+                // (A slot is `None` until the walk is over and the moves put into it are known.)
+                lists.push(prelude);
                 #[cfg(feature = "diagnostics")]
                 {
                     kinds.push(spans::lap::PRELUDE);
@@ -803,6 +821,16 @@ impl Host {
             });
             #[cfg(feature = "diagnostics")]
             labels.push(if spans::laps_wanted() { list.with_pipeline_names(spans::label_of) } else { 0 });
+        }
+        // The lists of moves of the places `stab` chose, now that every move that reached back into them is in.
+        if let Some(stab) = stab.as_ref() {
+            for (&(n, at), (place, moves)) in slots.iter().zip(stab.boundaries()) {
+                debug_assert_eq!(n, *place);
+                match runs[n].fold_record(moves) {
+                    Some(prelude) => lists[at] = Some(prelude),
+                    None => fail(format_args!("no host list for a state prelude")),
+                }
+            }
         }
         // The moves the folded preludes made ahead, in the one list that goes first.
         if let Some(fold) = fold.as_ref()

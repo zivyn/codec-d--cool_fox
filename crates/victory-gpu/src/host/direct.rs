@@ -225,11 +225,13 @@ impl Pool {
     }
 
     /// Lets go of spare chunks while the pool holds more than `bytes` in all; the bytes let go.
-    pub(crate) fn trim_to(&self, bytes: u64) -> u64 {
+    pub(crate) fn trim_to(&self, bytes: u64, wait: bool) -> u64 {
         let mut gone = 0;
         let mut freed = Vec::new();
         {
-            let mut spare = self.spare.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(mut spare) = (if wait { Some(self.spare.lock().unwrap_or_else(|e| e.into_inner())) } else { crate::rescue::try_lock(&self.spare) }) else {
+                return 0;
+            };
             while spare.iter().map(|c| c.size).sum::<u64>() > bytes && !spare.is_empty() {
                 let chunk = spare.remove(0);
                 gone += chunk.size;

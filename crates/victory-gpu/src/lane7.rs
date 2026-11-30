@@ -18,14 +18,19 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// The process heap: the system's (in diagnostics builds with its counters, `copystat`), with the thread cache in
 /// front of it. Off until [`lane_sync`] turns it on, so every thread's blocks are the system's own, in the size of
 /// their class, as ever.
+///
+/// OOM1: behind all of it, [`crate::rescue::Rescuing`] answers a refusal of the system (no commit left) by letting go of
+/// what the host keeps for reuse and asking again, for a bounded time, before Rust aborts the process on it
+/// (`VICTORY_COMMIT_RESCUE`, on).
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
-static HEAP: alloc::Cached<crate::copystat::Counting> =
-    alloc::Cached::new(crate::copystat::Counting);
+static HEAP: crate::rescue::Rescuing<alloc::Cached<crate::copystat::Counting>> =
+    crate::rescue::Rescuing::new(alloc::Cached::new(crate::copystat::Counting));
 
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static HEAP: alloc::Cached<std::alloc::System> = alloc::Cached::new(std::alloc::System);
+static HEAP: crate::rescue::Rescuing<alloc::Cached<std::alloc::System>> =
+    crate::rescue::Rescuing::new(alloc::Cached::new(std::alloc::System));
 
 /// The calling thread keeps blocks in a list of its own while `VICTORY_LANE_ALLOC` is on. For the lane and for the
 /// threads it hands work to and takes work from (pools, stage A, the relay).

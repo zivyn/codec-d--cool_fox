@@ -1097,18 +1097,12 @@ impl Tiled {
         for call in plan_gives(&pieces, merge, crate::tilebatch::max_regions()) {
             let heap = &taken[call.members[0]].heap;
             debug_assert_eq!(call.heap, pieces[call.members[0]].heap);
-            let began = std::time::Instant::now();
-            let call_tiles = call.tiles().min(u64::from(u32::MAX)) as u32;
-            // (TILE1: the call is noted while it lasts: the hold on the title's watchdog and the dump of a stuck title read it.)
-            let noted = crate::tilecap::enter(call_tiles, call.ranges.len() as u32);
             // SAFETY (in `issue`): a live reserved texture and a live heap of ours; the regions are the tiles of each
-            // member from its subresource's first tile; the ranges add up to the regions' tiles.
-            issue(queue, texture, Some(heap), &call.regions, &call.ranges, false);
-            drop(noted);
-            let micros = began.elapsed().as_micros() as u64;
+            // member from its subresource's first tile; the ranges add up to the regions' tiles. `issue` notes the call while
+            // it lasts (TILE1: the hold on the title's watchdog and the dump of a stuck title read it) and counts it.
+            let micros = issue(queue, texture, Some(heap), &call.regions, &call.ranges, false);
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(micros, Ordering::Relaxed);
-            crate::tilecap::spent(call_tiles, call.ranges.len() as u32, micros);
             note(Kind::Give, call.regions.len() as u64, call.tiles(), call.ranges.len() as u64, micros);
             for &m in &call.members {
                 let t = &taken[m];
@@ -1423,21 +1417,17 @@ impl Tiled {
                     .find(|run| run.0 == subresource)
                     .and_then(|run| heap_at(run.1))
             });
-            let ranges: Vec<(u32, u32)> = call.regions.clone();
-            let began = std::time::Instant::now();
             let tiles_in_call: u64 = call.regions.iter().map(|r| u64::from(r.1)).sum();
-            // (TILE1: noted while it lasts, not capped: it gives memory back.)
-            let noted = crate::tilecap::enter(tiles_in_call.min(u64::from(u32::MAX)) as u32, ranges.len() as u32);
-            crate::tilebatch::issue(queue, texture, heap.as_ref(), &call.regions, &ranges, true);
-            drop(noted);
-            let micros = began.elapsed().as_micros() as u64;
+            // (TILE1: noted while it lasts and counted by `issue`, not capped: it gives memory back. The ranges are null, so
+            // only their counts are read: the regions' own.)
+            let micros = crate::tilebatch::issue(queue, texture, heap.as_ref(), &call.regions, &call.regions, true);
             crate::tilecap::STATS[crate::tilecap::UNMAPS].fetch_add(1, Ordering::Relaxed);
             STATS[6].fetch_add(1, Ordering::Relaxed);
             crate::tilebatch::note(
                 crate::tilebatch::Kind::Unmap,
                 call.regions.len() as u64,
                 tiles_in_call,
-                ranges.len() as u64,
+                call.regions.len() as u64,
                 micros,
             );
             for &(subresource, tiles) in &call.regions {

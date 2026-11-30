@@ -1844,10 +1844,14 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let g = guards_for(first, last, false);
-    let blocks: Vec<usize> = g.held.range(first..last).collect();
+    // (Held or not: one that an asking took for no placeholder's while its address was free ([`guard`]) is asked about
+    // as well, and no probe of the asking is to note it as a hole again against the runtime's word.)
+    let blocks: Vec<usize> = g.absent.range(first..last).collect();
     for block in blocks {
-        g.held.remove(block);
-        unpublish(block);
+        g.allocated.insert(block);
+        if g.held.remove(block) {
+            unpublish(block);
+        }
     }
 }
 
@@ -2314,6 +2318,10 @@ struct Sets {
     absent: Blocks,
     /// Of those, the ones in placeholders ([`known_holes`]).
     held: Blocks,
+    /// Of the absent blocks, the ones the runtime told as allocated ([`title_memory_allocated`]) while they were holes,
+    /// which are asked about until it tells otherwise: the asking does not note them as holes again, whatever Windows
+    /// shows there. Cleared when a block is noted absent anew.
+    allocated: Blocks,
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: Blocks,
@@ -2329,6 +2337,7 @@ static SETS: Sets = Sets {
     clean: Blocks::new(),
     absent: Blocks::new(),
     held: Blocks::new(),
+    allocated: Blocks::new(),
     foreign: Blocks::new(),
     aliased: Blocks::new(),
 };
@@ -3161,31 +3170,32 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
         SETS.absent.range(first..last).filter(|block| !SETS.held.contains(*block)).collect()
     };
-    let mut came: Vec<(usize, bool)> = Vec::new();
+    // (Each: the block, whether it is a view, and whether it is a placeholder's hole to be noted anew.)
+    let mut came: Vec<(usize, bool, bool)> = Vec::new();
     let mut uncommitted_until = first;
-    // Whether the region that the block is in, which is not committed, is a placeholder.
-    let mut placeholders = false;
+    // Whether the region that the block is in, which is not committed, is a placeholder (asked when a block needs it).
+    let mut placeholders: Option<bool> = None;
     for block in unsure {
         // One question for the blocks of a region.
         if block >= uncommitted_until {
             uncommitted_until = uncommitted_end(block);
-            placeholders = block < uncommitted_until
-                && known_holes()
-                && placeholder(block)
-                && placeholder(uncommitted_until - 1);
+            placeholders = None;
             #[cfg(feature = "diagnostics")]
             tally(9, 1);
         }
         if block >= uncommitted_until {
             // The hole may have been given up, and its address be the
             // title's heap's, or code's, now: not ours to guard.
-            came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
-        } else if placeholders {
+            came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK), false));
+        } else if known_holes() && !SETS.allocated.contains(block) {
             // Noted absent while Windows showed no placeholder there: the address is free for a moment when a view
             // is unmapped from a placeholder or mapped into it, and an asking that meets it takes the block for a
             // hole of the other kind, which is asked about every time and no bit answers. Nothing tells the block
-            // of the runtime again until it is mapped next. Noted anew: it is a placeholder.
-            came.push((block, true));
+            // of the runtime again until it is mapped next. Noted anew if it is a placeholder, unless the runtime
+            // told the block as allocated: its word wins, and the block stays asked about until it tells otherwise.
+            if *placeholders.get_or_insert_with(|| placeholder(block) && placeholder(uncommitted_until - 1)) {
+                came.push((block, true, true));
+            }
         }
     }
     let rest = rest();
@@ -3213,8 +3223,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         let mut g = guards_around(at, upto, true);
         #[cfg(feature = "diagnostics")]
         tally(4, 1);
-        for &(block, view) in &came[next_came..next_came + came_here] {
-            if g.absent.remove(block) && !view {
+        for &(block, view, again) in &came[next_came..next_came + came_here] {
+            if again {
+                // (Looked at again under the lock: the runtime may have told of the block since, as allocated, or of
+                // a mapping, which forgets it; nothing is noted anew against its word.)
+                if g.absent.contains(block) && !g.held.contains(block) && !g.allocated.contains(block) {
+                    g.absent.remove(block);
+                }
+            } else if g.absent.remove(block) && !view {
                 g.foreign.insert(block);
             }
         }
@@ -3585,6 +3601,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         }
         if block < uncommitted_until {
             g.absent.insert(block);
+            g.allocated.remove(block);
             if known_holes() && placeholder(block) {
                 g.held.insert(block);
             }
@@ -7631,6 +7648,68 @@ mod many_askers_tests {
         writes(at, end, true).expect("a view");
         assert!(super::published(at, end), "known whole again");
         assert!(super::guards_for(block, block + 1, false).held.contains(block));
+        super::title_memory_unmapping(at, BLOCKS * PAGE);
+    }
+
+    /// The runtime's word wins over the asking's second look at a hole: a block it told as allocated is asked about,
+    /// though it still is a placeholder, until it tells otherwise, and is not noted a hole again by the asking that
+    /// puts right a block noted absent while its address was free. That one is put right, by the same asking, unless
+    /// the runtime told of it too.
+    #[test]
+    fn a_block_told_as_allocated_stays_asked_about_while_one_noted_while_free_is_put_right() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const BLOCKS: usize = 4;
+        // SAFETY: a placeholder of our own, which stays.
+        let at = unsafe {
+            let _map = super::title_memory_remapping();
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize
+        };
+        let end = at + BLOCKS * PAGE;
+        let first = at / PAGE;
+        // (The block, as an asking that met its address free leaves it.)
+        let left_free = |block: usize| {
+            let g = super::guards_for(block, block + 1, false);
+            assert!(g.held.remove(block) && g.absent.contains(block));
+            super::unpublish(block);
+        };
+        let held = |block: usize| super::guards_for(block, block + 1, false).held.contains(block);
+        writes(at, end, true).expect("a view");
+        assert!(super::published(at, end));
+        // Block 1: told as allocated, there is none. Block 2: left by an asking that met it free. Block 3: both.
+        super::title_memory_allocated(at + PAGE, PAGE);
+        left_free(first + 2);
+        left_free(first + 3);
+        super::title_memory_allocated(at + 3 * PAGE, PAGE);
+        for _ in 0..3 {
+            writes(at, end, true).expect("a view");
+            assert!(held(first), "untouched");
+            assert!(!held(first + 1), "told: asked about");
+            assert!(held(first + 2), "put right");
+            assert!(!held(first + 3), "told after it was left: asked about");
+            assert!(super::published(at, at + PAGE) && !super::published(at + PAGE, at + 2 * PAGE));
+            assert!(super::published(at + 2 * PAGE, at + 3 * PAGE) && !super::published(at + 3 * PAGE, end));
+            // (The look at the holes keeps their word as well.)
+            super::look_at_holes();
+            assert!(!super::published(at + PAGE, at + 2 * PAGE) && !super::published(at + 3 * PAGE, end));
+        }
+        // Told of a mapping and an unmapping there: forgotten, and noted anew at the next asking, which is put right
+        // again if it meets the address free.
+        super::title_memory_remapped(at + PAGE, PAGE);
+        super::title_memory_remapped(at + 3 * PAGE, PAGE);
+        writes(at, end, true).expect("a view");
+        assert!(super::published(at, end), "known whole again");
+        left_free(first + 1);
+        writes(at, end, true).expect("a view");
+        assert!(held(first + 1) && held(first + 3));
+        assert!(super::published(at, end));
         super::title_memory_unmapping(at, BLOCKS * PAGE);
     }
 

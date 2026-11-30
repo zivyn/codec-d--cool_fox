@@ -6372,7 +6372,7 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             if predicated {
-                list.list.SetPredication(&bounded, at + crate::indirect::batch::PREDICATE, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+                list.list.SetPredication(&bounded, at + crate::indirect::batch::PREDICATE, crate::indirect::batch::PREDICATION_OP);
             }
             list.list.ExecuteIndirect(
                 &signature,

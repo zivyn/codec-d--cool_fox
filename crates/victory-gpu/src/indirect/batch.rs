@@ -25,6 +25,11 @@ pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// the commands of a folded run's execution, which fill 52 bytes at most, and 8-byte aligned as predication wants.
 /// `SOURCE` writes it (`PREDICATE`); `VICTORY_INDIRECT_PREDICATE` makes the execution depend on it.
 pub(crate) const PREDICATE: u64 = 56;
+/// The operation `SetPredication` is given for that word. D3D12 enables the predication, which leaves out the commands
+/// under it, when the word matches the operation: `EQUAL_ZERO` leaves them out while the word is 0 (a record that runs no
+/// work), `NOT_EQUAL_ZERO` the other way round (REVIEW53: the execution had `NOT_EQUAL_ZERO` with this word at 1 for "runs
+/// work", so it left out every execution that did something and ran the empty ones).
+pub(crate) const PREDICATION_OP: D3D12_PREDICATION_OP = D3D12_PREDICATION_OP_EQUAL_ZERO;
 /// The bytes of a clamped record's place in the scratch buffer: room for
 /// the record (at most 5 words) and the root arguments a folded execution's
 /// command sets in front of it (`VICTORY_INDIRECT_FOLD`: up to 11 to 13

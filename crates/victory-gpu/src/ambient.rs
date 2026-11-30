@@ -468,6 +468,8 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float lit_w = 0;
     float3 lit_c = 0, lit_d = 0;
     float tl = max(dot(cells[CELLS].rgb, LUMA), 1e-6);
+    // (Only with VICTORY_SUN_BOUNCE: a uniform test, so that the loop is what it was without it.)
+    bool bounce = sun > 0.0;
     for (uint i = 0; i < CELLS; i++) {
         float4 c = cells[CELLS + 1 + i];
         float3 L = cells[i].rgb;
@@ -481,10 +483,12 @@ void gather(uint3 at : SV_DispatchThreadID) {
         red += w * L.r * dir;
         green += w * L.g * dir;
         blue += w * L.b * dir;
-        float s = saturate((dot(L, LUMA) - tl) / (SUN_LIT_SPAN * tl));
-        lit_w += w * s;
-        lit_c += w * s * L;
-        lit_d += w * s * dir;
+        if (bounce) {
+            float s = saturate((dot(L, LUMA) - tl) / (SUN_LIT_SPAN * tl));
+            lit_w += w * s;
+            lit_c += w * s * L;
+            lit_d += w * s * dir;
+        }
     }
     whole = max(whole, 1e-6);
     light /= whole;
@@ -588,8 +592,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
-        sl += w * points[at0 + 3];
-        sd += w * points[at0 + 4].xyz;
+        if (sun > 0.0) {
+            sl += w * points[at0 + 3];
+            sd += w * points[at0 + 4].xyz;
+        }
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
@@ -1375,6 +1381,25 @@ mod tests {
         assert!(SOURCE.contains("#define STRIDE 5
 "));
         assert_eq!(POINT_BYTES, 160 * 90 * 5 * 16);
+    }
+
+    /// With the switch off (the default, and the stand-in runs by default) the passes do what they did before it: the lit
+    /// cells are summed in the gather loop, and their numbers read in the raise pass, only behind a test of the strength.
+    #[test]
+    fn the_sun_bounce_costs_the_passes_nothing_while_it_is_off() {
+        let gather = SOURCE.split("void gather(").nth(1).and_then(|t| t.split("#endif").next()).unwrap();
+        let (outside, inside) = gather.split_once("if (bounce) {").expect("the lit cells are summed behind the test");
+        assert!(gather.contains("bool bounce = sun > 0.0;"));
+        // Nothing of the lit cells is accumulated before the test, and all of it is inside the braces that follow.
+        assert!(!outside.contains("lit_w +=") && !outside.contains("lit_c +=") && !outside.contains("lit_d +="));
+        let block = inside.split("\n        }\n").next().unwrap();
+        for sum in ["lit_w += w * s;", "lit_c += w * s * L;", "lit_d += w * s * dir;"] {
+            assert!(block.contains(sum), "{sum}");
+        }
+        let raise = SOURCE.split("void raise(").nth(1).unwrap();
+        let (before, after) = raise.split_once("if (sun > 0.0) {\n            sl += ").expect("the lit cells' points are read behind the test");
+        assert!(!before.contains("sl += ") && !before.contains("sd += "));
+        assert!(after.starts_with("w * points[at0 + 3];\n            sd += w * points[at0 + 4].xyz;\n        }"));
     }
 
     /// The constants the passes take are the 16 the root signature and the cbuffer have.

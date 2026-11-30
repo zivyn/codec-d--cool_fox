@@ -558,7 +558,9 @@ impl<W: Work> Lane<W> {
                     if state.items.is_empty() {
                         let began = Instant::now();
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
-                        crate::host::waits::idle(crate::host::waits::Wait::IdleTitle, began.elapsed().as_nanos() as u64);
+                        let idle_ns = began.elapsed().as_nanos() as u64;
+                        crate::host::waits::idle(crate::host::waits::Wait::IdleTitle, idle_ns);
+                        super::ahead::idle(idle_ns);
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours (what it stands at is counted: the lists not translated, a fence, a value).
@@ -572,7 +574,9 @@ impl<W: Work> Lane<W> {
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
-                        crate::host::waits::idle(stands, began.elapsed().as_nanos() as u64);
+                        let idle_ns = began.elapsed().as_nanos() as u64;
+                        crate::host::waits::idle(stands, idle_ns);
+                        super::ahead::idle(idle_ns);
                         if out.timed_out() {
                             break;
                         }
@@ -1496,6 +1500,7 @@ impl Work for Job {
                 // (A frame of the lane is over: what it waited for in it goes to the percentiles.)
                 IN_PRESENT.set(false);
                 crate::host::waits::frame_done();
+                super::ahead::frame_over();
                 crate::crit::lane_present(shown.frame, true);
                 QUEUED.fetch_sub(1, Relaxed);
             }
@@ -1870,7 +1875,8 @@ pub(super) fn present(
     let began = Instant::now();
     let waiting_from = crate::crit::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-    LANE.wait_presents(frames_most());
+    // (`VICTORY_SUBMIT_AHEAD`: one more present while the lane has stood idle for the title, `ahead`.)
+    LANE.wait_presents(frames_most() + super::ahead::extra());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     crate::crit::title_present_ret(frame, if waiting_from == 0 { 0 } else { crate::crit::ticks().saturating_sub(waiting_from) });
 }
@@ -1913,6 +1919,7 @@ pub(super) fn line(frames: f64) {
         s[RAMPED] / frames
     );
     crate::host::waits::report(frames, ms(BUSY));
+    super::ahead::line(frames);
     let t: Vec<f64> = STOPS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
         "what ended the joining of parts, per frame (VICTORY_JOIN_PARTS, VICTORY_JOIN_WIDE_MB): a wait for a value not met {:.1}, a wait for a fence          nothing along signals {:.1}, the most parts {:.1}, the most lists {:.1}, a copy or a step of ours in the next part {:.1}, the next part reads          what the parts along write {:.1} (of them {:.1} only because of a range of 4 MiB or more declared writable), a present {:.1}, a call not          translated yet or parts along {:.1}, nothing more in the line {:.1}",

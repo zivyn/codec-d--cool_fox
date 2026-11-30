@@ -645,6 +645,7 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    crate::sharecensus::remap(at, len);
     {
         let mut v = views_mut();
         insert_view(&mut v, at, len, section, offset);
@@ -677,6 +678,9 @@ pub fn title_memory_views(views: &[(usize, usize, usize, u64)]) {
     if views.is_empty() {
         return;
     }
+    for &(at, len, _, _) in views {
+        crate::sharecensus::remap(at, len);
+    }
     {
         let mut v = views_mut();
         for &(at, len, section, offset) in views {
@@ -695,6 +699,7 @@ pub fn title_memory_views(views: &[(usize, usize, usize, u64)]) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    crate::sharecensus::remap(at, len);
     // `VICTORY_MAP_TELL`: most calls find nothing there (the pages the runtime maps were unmapped before), and the
     // write lock that finds that out waits for every reader of the views (each write fault of the title reads them)
     // and keeps the next ones behind it. A look under the shared lock says the same. Only the runtime changes the
@@ -787,6 +792,18 @@ pub(crate) fn census() -> (usize, usize, usize, Vec<usize>) {
         by[slot] += 1;
     }
     (v.views.len(), v.pages.len(), v.pages_twice, by)
+}
+
+/// Where the title's views put each of the title ranges `(start, len)`, as one run of a section or not (the SHARE census,
+/// `VICTORY_SHARE=census`): one look at the views for all of them.
+pub(crate) fn physical_runs(spans: &[(u64, u64)]) -> Vec<crate::sharecensus::Run> {
+    let v = views();
+    let view_at = |address: u64| {
+        let at = address as usize;
+        let (&base, &(bytes, section, offset)) = v.views.range(..=at).next_back()?;
+        (at - base < bytes).then_some((base as u64, bytes as u64, section, offset))
+    };
+    spans.iter().map(|&(start, len)| crate::sharecensus::run_of(start, len, view_at)).collect()
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that

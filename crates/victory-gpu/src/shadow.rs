@@ -25,6 +25,7 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 pub(crate) mod cut;
+mod census;
 mod current;
 use current::Current;
 mod overlap;
@@ -44,6 +45,7 @@ mod refresh1_tests;
 mod stale43_tests;
 #[cfg(test)]
 mod upload1_tests;
+pub(crate) use census::census_copies;
 pub(crate) use overlap::{OverlapIndex, overlap_index, overlap_index_if};
 pub(crate) use promote::heat_pass;
 pub(crate) use own::{CLASSES, OwnClass};
@@ -7265,6 +7267,8 @@ impl Shadow {
                 counted.fetch_add(n, Ordering::Relaxed);
             }
         }
+        // (`VICTORY_SHARE=census`: the pages by the class of the copy, which counts them and changes nothing.)
+        crate::sharecensus::taken(self.id, &cause);
         if cause[1] > 0 {
             self.learn_landed();
         }

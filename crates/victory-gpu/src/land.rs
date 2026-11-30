@@ -266,6 +266,7 @@ pub(crate) fn spent(which: usize, from: std::time::Instant) -> std::time::Instan
 
 /// For the frame-rate line: where landing went, per frame.
 pub(crate) fn log(frames: f64) {
+    crate::sharecensus::line(frames);
     if crate::propcount::on() {
         let peek: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
         crate::propcount::line(frames, &peek);

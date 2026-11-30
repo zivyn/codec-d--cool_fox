@@ -29,6 +29,7 @@ mod early;
 pub(crate) use early::{mode as fence_early_mode, named as fence_early_named};
 mod prepare;
 mod sweep_slice;
+mod sweep_aside;
 mod card_sync;
 #[cfg(test)]
 mod tests;

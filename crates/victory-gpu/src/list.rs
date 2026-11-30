@@ -316,8 +316,16 @@ pub(crate) fn idle_now() -> (usize, u64) {
 /// milliseconds did not need. How many went.
 #[cfg(windows)]
 pub(crate) fn trim_idle(now: u64, idle: u64, keep: usize) -> usize {
+    trim_idle_with(now, idle, keep, true)
+}
+
+/// [`trim_idle`], taking the lock only if it is free when `wait` is false (the commit rescue).
+#[cfg(windows)]
+pub(crate) fn trim_idle_with(now: u64, idle: u64, keep: usize, wait: bool) -> usize {
     let gone: Vec<Idle> = {
-        let mut pool = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut pool) = (if wait { Some(IDLE.lock().unwrap_or_else(|e| e.into_inner())) } else { crate::rescue::try_lock(&IDLE) }) else {
+            return 0;
+        };
         let n = crate::host::pools::stale_prefix(pool.0.len(), |i| pool.0[i].3, now, idle, keep);
         let gone: Vec<Idle> = pool.0.drain(..n).collect();
         pool.1 = pool.1.saturating_sub(gone.iter().map(|i| i.1).sum::<u64>());

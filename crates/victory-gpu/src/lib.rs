@@ -91,6 +91,7 @@ mod wide;
 mod pool;
 #[cfg(windows)]
 mod ram;
+pub mod rescue;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]

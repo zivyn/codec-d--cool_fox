@@ -140,13 +140,24 @@ pub(crate) fn set_send_cap(bytes: u64) {
 
 /// Lets go of kept memory past `bytes` (the biggest go first, as [`give_back`] does); the bytes let go.
 pub(crate) fn trim_send_to(bytes: u64) -> u64 {
+    trim_send(bytes, true)
+}
+
+/// [`trim_send_to`] that takes its locks only if they are free (the commit rescue).
+pub(crate) fn trim_send_nowait(bytes: u64) -> u64 {
+    trim_send(bytes, false)
+}
+
+fn trim_send(bytes: u64, wait: bool) -> u64 {
     if bytes == u64::MAX {
         return 0;
     }
     let mut gone = 0;
     let mut freed = Vec::new();
     {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut spare) = (if wait { Some(SPARE.lock().unwrap_or_else(|e| e.into_inner())) } else { crate::rescue::try_lock(&SPARE) }) else {
+            return 0;
+        };
         while spare.iter().map(|m| m.size).sum::<u64>() > bytes && !spare.is_empty() {
             let memory = spare.remove(0);
             gone += memory.size;
@@ -155,7 +166,7 @@ pub(crate) fn trim_send_to(bytes: u64) -> u64 {
     }
     // Freed outside the lock.
     drop(freed);
-    gone + direct::pool().trim_to(bytes)
+    gone + direct::pool().trim_to(bytes, wait)
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

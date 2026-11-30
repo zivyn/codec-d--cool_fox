@@ -2274,11 +2274,22 @@ pub(crate) fn set_spare_cap(bytes: u64) {
 
 /// Lets go of kept scratch chunks until at most `bytes` are kept (the newest stay); the bytes let go.
 pub(crate) fn trim_spare_to(bytes: u64) -> u64 {
+    trim_spare(bytes, true)
+}
+
+/// [`trim_spare_to`] that takes the lock only if it is free (the commit rescue: the thread that asks may hold it).
+pub(crate) fn trim_spare_nowait(bytes: u64) -> u64 {
+    trim_spare(bytes, false)
+}
+
+fn trim_spare(bytes: u64, wait: bool) -> u64 {
     if bytes == u64::MAX {
         return 0;
     }
     let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut spare) = (if wait { Some(SPARE.lock().unwrap_or_else(|e| e.into_inner())) } else { crate::rescue::try_lock(&SPARE) }) else {
+            return 0;
+        };
         let mut out = Vec::new();
         // The oldest go first: `take` takes the one given last.
         while spare.bytes > bytes && !spare.kept.is_empty() {
@@ -2301,7 +2312,7 @@ pub(crate) fn trim_spare_to(bytes: u64) -> u64 {
     size
 }
 
-pub(crate) use send::{set_send_cap, trim_send_to};
+pub(crate) use send::{set_send_cap, trim_send_nowait, trim_send_to};
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {

@@ -303,6 +303,31 @@ pub(crate) fn tick(now: u64) {
     }
 }
 
+/// The commit rescue's second tier ([`crate::rescue`]): lets go of the prelude pairs and the host lists that ran that nobody
+/// leased, whatever the pool's trim time and with a lock taken only if it is free, keeping `KEEP_PAIRS` and `KEEP_LISTS`
+/// (the floor the pools run on). The bytes are not known (the driver frees the command memory): the number of things times
+/// what a pair or a list is counted at.
+pub(crate) fn let_go_lists() -> u64 {
+    const PAIR_BYTES: u64 = 640 << 10;
+    const LIST_BYTES: u64 = 256 << 10;
+    let now = super::now_ms();
+    let finished = super::submissions().1;
+    let gone: Vec<Prelude> = {
+        let Some(mut pool) = crate::rescue::try_lock(&PRELUDES) else {
+            return crate::list::trim_idle_with(now, 0, KEEP_LISTS, false) as u64 * LIST_BYTES;
+        };
+        let mut gone = pool[0].trim(finished, now, 0, KEEP_PAIRS);
+        gone.extend(pool[1].trim(finished, now, 0, KEEP_PAIRS));
+        gone
+    };
+    TRIMMED.fetch_add(gone.len() as u64, Relaxed);
+    let pairs = gone.len() as u64;
+    drop(gone);
+    let lists = crate::list::trim_idle_with(now, 0, KEEP_LISTS, false);
+    LISTS_TRIMMED.fetch_add(lists as u64, Relaxed);
+    pairs * PAIR_BYTES + lists as u64 * LIST_BYTES
+}
+
 /// The memory line: what the pools hold.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn line() -> String {

@@ -464,8 +464,10 @@ pub(crate) fn admit_buffer(bytes: u64, speculative: bool, baking: bool) -> bool 
 /// later starts it too).
 pub(crate) fn ensure_started() {
     static STARTED: AtomicBool = AtomicBool::new(false);
+    // (OOM1: the switch is read here, on a thread that may allocate, and never on the heap's own failure path.)
+    crate::rescue::init();
     if STARTED.load(Relaxed)
-        || !(on() || idle_on() || flush_mib() > 0 || crate::host::pools::wants_tick())
+        || !(on() || idle_on() || flush_mib() > 0 || crate::host::pools::wants_tick() || crate::rescue::enabled())
         || STARTED.swap(true, Relaxed)
     {
         return;
@@ -508,6 +510,9 @@ fn run() {
     let mut idle = false;
     let mut idle_trim = 0u64;
     let mut flush = Flush::default();
+    // OOM1: the level the commit rescue watches while the governor is off, and what it keeps from one look to the next.
+    let mut watch = crate::rescue::Watch::default();
+    let mut watched = Level::Plenty;
     loop {
         // While the system says low memory its event stays signaled, and a wait on it would return at once: it is
         // waited on only while it is not, so that the first signal is met when it comes.
@@ -540,7 +545,21 @@ fn run() {
                 level = Level::Plenty;
                 LEVEL.store(0, Relaxed);
             }
-            applied = apply(wanted(level, idle), applied);
+            // OOM1 (`VICTORY_COMMIT_RESCUE`): the PC's memory level is read all the same, and what the host keeps is let go
+            // of in advance, and the title's watchdog held, while it is at tight or worse.
+            if crate::rescue::enabled()
+                && let Some((avail, commit, _)) = crate::residency::read_memory()
+            {
+                let low = low || handle.is_some_and(signaled);
+                watched = level_of(watched, avail, commit, low, the_bounds());
+                LEVEL.store(watched as u8, Relaxed);
+                watch.look(now, watched as u8, false);
+            } else if watched != Level::Plenty {
+                watched = Level::Plenty;
+                LEVEL.store(0, Relaxed);
+                watch.look(now, 0, false);
+            }
+            applied = apply(wanted(watched, idle), applied);
             idle_step(idle, was_idle, now, &mut idle_trim);
             continue;
         }
@@ -572,6 +591,8 @@ fn run() {
                 "host memory level changed"
             );
         }
+        // OOM1: the title's watchdog is held while the level is tight or worse (the governor trims by itself).
+        watch.look(now, level as u8, true);
         // The pressure state the old code keeps (and its log lines) follows at this pace too.
         crate::residency::refresh();
         applied = apply(wanted(level, idle), applied);
@@ -607,6 +628,19 @@ fn apply(now: Caps, was: Caps) -> Caps {
         crate::host::set_send_cap(now.send);
     }
     now
+}
+
+/// The commit rescue's first tier ([`crate::rescue`]): everything kept for reuse that a lock that is free lets go of: scratch
+/// chunks no list holds, memory the submissions send up with and the empty blocks of staging. The bytes.
+pub(crate) fn let_go_pools() -> u64 {
+    crate::host::trim_spare_nowait(0) + crate::host::trim_send_nowait(0) + crate::pool::trim_staging(0)
+}
+
+/// The commit rescue's last tier: the staging pieces textures keep as the reference of an unchanged texture, and the blocks
+/// that empties. A texture that is sampled again is detiled and uploaded once more.
+pub(crate) fn let_go_caches() -> u64 {
+    let pieces = crate::texture::let_go_stagings_for_rescue();
+    pieces + crate::pool::trim_staging(0)
 }
 
 /// Lets go of what is kept past the caps now.
@@ -650,6 +684,12 @@ pub(crate) fn line() -> String {
         TRIMMED.load(Relaxed) >> 20,
         if lowest == u64::MAX { 0 } else { lowest >> 20 },
     )
+}
+
+/// For the memory line (OOM1): what the commit rescue did.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line_rescue() -> String {
+    crate::rescue::line()
 }
 
 /// For the memory line (RAM3): what the two switches let go, and what the staging is now: blocks alive against the bytes of

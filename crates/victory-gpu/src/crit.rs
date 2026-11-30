@@ -119,13 +119,13 @@ pub(crate) fn now() -> u64 {
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unused_unsafe)]
-fn tsc() -> u64 {
+pub(crate) fn tsc() -> u64 {
     // SAFETY: reads the time-stamp counter.
     unsafe { std::arch::x86_64::_rdtsc() }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn tsc() -> u64 {
+pub(crate) fn tsc() -> u64 {
     0
 }
 
@@ -151,7 +151,7 @@ unsafe extern "system" {
     fn QueryProcessCycleTime(process: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
 }
 
-fn thread_cycles() -> u64 {
+pub(crate) fn thread_cycles() -> u64 {
     let mut c = 0u64;
     // SAFETY: the calling thread's pseudo handle and a valid out pointer.
     unsafe {

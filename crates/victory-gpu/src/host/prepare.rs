@@ -452,6 +452,8 @@ impl Host {
             )
         };
         let mut submitted = if late { admit() } else { front::lock_quiet(admit) };
+        // The census of a pipelined lane (`VICTORY_PIPE=census`: diagnostics only, nothing here changes).
+        let mut census = pipe::Scope::begin(late);
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
         for run in runs {
@@ -530,6 +532,7 @@ impl Host {
         // are planned here.
         let planned = staged.as_mut().and_then(front::Front::take_plan);
         phase.next(crate::crit::p::PLAN_STEPS);
+        census.mark(pipe::PLAN0);
         let own = match planned {
             Some((taken, generation)) => {
                 plan::check(generation);
@@ -539,6 +542,7 @@ impl Host {
             None => None,
         };
         phase.next(crate::crit::p::PLAN);
+        census.mark(pipe::PLAN1);
         if let (Some(route), Some(own)) = (route.as_mut(), own.as_ref()) {
             route.add_list(own.list());
         }
@@ -598,6 +602,8 @@ impl Host {
         } else {
             crate::descriptor::begin_sync_heaps()
         };
+        // The title's own lists, for the census (the plan's list comes in front of them below).
+        let census_runs: &[&HostList] = runs;
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
         let runs = match &own {
@@ -654,6 +660,7 @@ impl Host {
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         phase.next(crate::crit::p::GATHER);
+        census.mark(pipe::GATHER);
         let this_submission = match staged_number {
             Some(number) => number,
             None => STARTED.fetch_add(1, Ordering::AcqRel) + 1,
@@ -736,6 +743,7 @@ impl Host {
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             phase.next(crate::crit::p::ASK);
+            census.mark(pipe::ASK);
             match aside.take() {
                 Some(offered) => {
                     // The asking made beside the planning is over (a drop of the holder waits for it).
@@ -758,6 +766,7 @@ impl Host {
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             phase.next(crate::crit::p::STALE);
+            census.mark(pipe::STALE);
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
@@ -769,6 +778,7 @@ impl Host {
                 }
             }
             let stale = if behind { stale_of(runs, pass.as_deref_mut()) } else { Vec::new() };
+            census.stale(&stale);
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, stale, &ranges, &mut asking, pass.as_deref_mut());
@@ -785,6 +795,7 @@ impl Host {
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
         phase.next(crate::crit::p::AHEAD);
+        census.mark(pipe::WALK);
         // (The records of the pass go with what is ahead by number of copy: they are used together or not at all.)
         // (Not with stage A: its thread does the front refreshes.)
         // (`VICTORY_REFRESH_CHECK` looks at the steps by address, so it takes the front without the pass; with the lane deciding by copy
@@ -802,6 +813,7 @@ impl Host {
         }
         stage.next("submit: the lists' steps");
         phase.next(crate::crit::p::STEPS);
+        census.x_begins(runs, census_runs);
         // Steps that run closures of ours may call the host queue or write what the send before reads: after its tail.
         if submitted.handing() && submitlock::steps_run(runs) {
             submitted.order();
@@ -912,6 +924,7 @@ impl Host {
         split.part(2);
         stage.next("submit: snapshots");
         phase.next(crate::crit::p::SNAP);
+        census.poll();
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -1002,6 +1015,7 @@ impl Host {
         // a submission sent ahead on the host's queue.
         let sync_fold = late && route.is_none() && ecl::sync_fold();
         phase.next(crate::crit::p::CARD_BEFORE);
+        census.poll();
         // The take, the card's sync list and the number come after the tail of the submission before it (the order lock).
         submitted.order();
         let mut card = self.card_before(&declared, &picked, flown, sync_fold, &mut route, &mut |taken| {
@@ -1067,6 +1081,7 @@ impl Host {
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
         phase.next(crate::crit::p::HEAPS);
+        census.poll();
         // A submission sent ahead may leave the wait to the card's queue (`VICTORY_HEAP_FENCE`): the records have to be made
         // before its lists run, not before this thread goes on. The sync submission waits here, as it always did.
         let heaps_gate = if late && crate::descriptor::fence_on() {
@@ -1248,6 +1263,7 @@ impl Host {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
+            census.ends(&back, &texture_back_ranges);
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]

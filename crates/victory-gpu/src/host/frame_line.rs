@@ -51,6 +51,7 @@ pub(super) fn log_blame(frames: f64) {
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 pub(super) fn late_line(frames: f64) {
+    pipe::report(frames);
     if !late() {
         return;
     }

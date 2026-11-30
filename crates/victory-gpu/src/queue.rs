@@ -579,6 +579,20 @@ pub(crate) fn take_ahead() -> Option<Vec<usize>> {
     behind::take_ahead()
 }
 
+/// The number plus one of the entry our thread does now, 0 if none or not on our thread (the census of `VICTORY_PIPE=census`).
+#[cfg(windows)]
+pub(crate) fn census_number() -> u64 {
+    behind::census_number()
+}
+
+/// What the line holds after the entry being done now (nothing is taken or marked): the number plus one of its oldest
+/// submission (0: none), whether that is ready (2), not translated yet (1) or there is none (0), and how many entries that
+/// are no submission stand before it (the census of `VICTORY_PIPE=census`).
+#[cfg(windows)]
+pub(crate) fn census_look() -> (u64, u8, u8) {
+    behind::census_look()
+}
+
 /// Puts back what [`take_ahead`] took.
 #[cfg(windows)]
 pub(crate) fn restore_ahead(ahead: Option<Vec<usize>>) {

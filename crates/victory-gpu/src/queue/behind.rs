@@ -239,6 +239,11 @@ thread_local! {
 }
 
 thread_local! {
+    /// On our thread, while it does an entry: its number plus one (0: none), for the census of `VICTORY_PIPE=census`.
+    static NUMBER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
     /// On our thread, while it does an entry (a thread of the title that submits by itself is not the thread of the line).
     static DOING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -424,6 +429,18 @@ pub(super) fn round() -> u64 {
 /// The stamp ([`Work::stamp`]) of what our thread does now, 0 if none, or if not on our thread.
 pub(super) fn stamp() -> u64 {
     STAMP.get()
+}
+
+/// The number plus one of the entry our thread does now, 0 if none or not on our thread (the census of `VICTORY_PIPE=census`).
+pub(super) fn census_number() -> u64 {
+    NUMBER.get()
+}
+
+/// What the line holds after the entry being done now, for the census of `VICTORY_PIPE=census` (nothing is taken, named or
+/// marked): the number plus one of the oldest submission in it (0: none), whether it is ready (2), a recording not translated
+/// yet (1) or there is none (0), and how many entries that are no submission stand before it (a present, a signal, a wait).
+pub(super) fn census_look() -> (u64, u8, u8) {
+    LANE.census_look()
 }
 
 /// Whether a round of the heaps' records is asked for as a submission comes
@@ -1170,6 +1187,33 @@ impl<W: Work> Lane<W> {
         next.what.peek().map(|lists| (next.number, lists))
     }
 
+    /// [`census_look`].
+    pub(super) fn census_look(&self) -> (u64, u8, u8) {
+        let (number, ask, before) = {
+            let state = self.lock();
+            let mut before = 0u8;
+            let mut found = None;
+            for entry in state.items.iter() {
+                if entry.what.runs() {
+                    // (A recording that stands for submissions: whether it is translated is asked after the lane's lock is let go.)
+                    let ask = if entry.what.folded() { Some(entry.what.ask()) } else { None };
+                    found = Some((entry.number + 1, ask));
+                    break;
+                }
+                before = before.saturating_add(1);
+            }
+            match found {
+                Some((number, ask)) => (number, ask, before),
+                None => return (0, 0, before),
+            }
+        };
+        let ready = match ask {
+            Some(ask) => ask.is_none_or(|ask| W::met(&ask)),
+            None => true,
+        };
+        (number, if ready { 2 } else { 1 }, before)
+    }
+
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this (two with the compute lane: one for each [`Role`]).
     fn step(&self, limit: u64) -> bool {
@@ -1433,6 +1477,7 @@ impl<W: Work> Lane<W> {
         }
         ROUND.set(entry.round);
         STAMP.set(entry.stamp);
+        NUMBER.set(entry.number + 1);
         let ahead = if pipeline_prepare() {
             // (Its place does not change before our thread is done with this
             // one; only titles' threads add to the end.)
@@ -1459,6 +1504,7 @@ impl<W: Work> Lane<W> {
         AHEAD.with(|a| a.borrow_mut().take());
         ROUND.set(0);
         STAMP.set(0);
+        NUMBER.set(0);
         {
             let mut state = self.lock();
             Self::not_running(&mut state, role);
@@ -2500,6 +2546,8 @@ mod tests {
         /// A submission that takes the host's gate and order lock the way `Host::submit` does (`VICTORY_PIPE=split`): it prepares
         /// (milliseconds), hands the gate over, and sends (milliseconds, then the next number).
         Held(&'static str, Log, Arc<Rig>, u64, u64),
+        /// A submission that logs the number the census says the lane does it under.
+        Numbered(Log),
     }
 
     /// The locks and the number of the split submission lock, for [`T::Held`].
@@ -2531,7 +2579,7 @@ mod tests {
             }
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Round(..) | T::Peek(..) | T::Stamped(..) | T::Writes(..) | T::Unknown(..) | T::Held(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Round(..) | T::Peek(..) | T::Stamped(..) | T::Writes(..) | T::Unknown(..) | T::Held(..) | T::Numbered(..))
         }
         fn waits(&self) -> bool {
             matches!(self, T::Wait(..))
@@ -2659,6 +2707,7 @@ mod tests {
                 }
                 T::Round(name, _, log) => log.lock().unwrap().push(format!("{name} round {}", round())),
                 T::Stamped(name, log, _) => log.lock().unwrap().push(format!("{name} stamp {}", stamp())),
+                T::Numbered(log) => log.lock().unwrap().push(format!("number {}", census_number())),
                 T::Peek(name, log) => {
                     let next = take_ahead();
                     log.lock().unwrap().push(format!("{name} saw {next:?}"));
@@ -2796,6 +2845,28 @@ mod tests {
             look_bits(&lane, bits);
             assert_eq!(*log.lock().unwrap(), expected, "bits {bits}");
         }
+    }
+
+    /// The census (`VICTORY_PIPE=census`) looks at the line without taking anything: it names the oldest submission (not
+    /// the entries before it that are none), counts what stands before it, says none when there is none, and the entry being
+    /// done knows its own number, which is 0 off the lane.
+    #[test]
+    fn the_census_looks_at_the_oldest_submission_and_takes_nothing() {
+        let log = Log::default();
+        let lane = Lane::new();
+        assert_eq!(lane.census_look(), (0, 0, 0), "an empty line");
+        lane.push(1, [T::Present("shown", log.clone())]);
+        assert_eq!(lane.census_look(), (0, 0, 1), "a present is no submission");
+        lane.push(1, [T::Signal(fence(), 1, log.clone()), T::Run("a", log.clone()), T::Run("b", log.clone())]);
+        // Entries are numbered from the first one pushed: present 0, signal 1, "a" 2 (plus one).
+        assert_eq!(lane.census_look(), (3, 2, 2), "the oldest submission is ready, a present and a signal stand before it");
+        assert_eq!(lane.census_look(), (3, 2, 2), "looking takes nothing");
+        assert_eq!(lane.lock().items.len(), 4);
+        assert_eq!(census_number(), 0, "off the lane");
+        lane.push(2, [T::Numbered(log.clone())]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["shown", "signal 1", "a", "b", "number 5"]);
+        assert_eq!(census_number(), 0, "and not after it");
     }
 
     /// A queue's order is kept, a wait for another queue's signal holds only

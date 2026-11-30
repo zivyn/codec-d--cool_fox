@@ -4094,6 +4094,56 @@ fn join_refusal_with<'a>(
         _ => Some(NoJoin::Written),
     }
 }
+/// The title memory `runs` write, for the compute lane's gate (`VICTORY_COMPUTE_LANE`): what their shaders may write as
+/// declared, what their lists write for sure when they are done (values, read-backs), and the destinations of the title
+/// buffer copies their steps do; `None` if a step of ours may write anywhere.
+pub(crate) fn clane_written(runs: &[&HostList]) -> Option<Vec<(usize, usize)>> {
+    let mut out: Vec<(usize, usize)> = declared_writes(runs).into_iter().flat_map(|(_, ranges)| ranges).collect();
+    for list in runs {
+        let deferred = list.deferred();
+        out.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+        out.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        for step in &deferred.copies {
+            match step {
+                Step::Run(_) => return None,
+                &Step::Copy(dst, _, len) => out.push((dst, dst + len)),
+                Step::Placed(p) => out.push((p.dst, p.dst + p.len)),
+                _ => {}
+            }
+        }
+    }
+    let mut merged = Vec::new();
+    join_ranges(&mut merged, out);
+    Some(merged)
+}
+
+/// The title memory the steps of `runs` read (the ranges of copies they refresh, what their buffer copies, fills, textures
+/// and planes take, and what shaders may write, which they may read as well), for the compute lane's gate; `None` if a step
+/// of ours may read anywhere.
+pub(crate) fn clane_read(runs: &[&HostList]) -> Option<Vec<(usize, usize)>> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for list in runs {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
+            match step {
+                Step::Run(_) => return None,
+                &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => out.push((src, src + len)),
+                Step::Refresh(_, at, len) | Step::GpuWrite(_, at, len) => out.push((*at, *at + *len)),
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    out.push((at, at + len));
+                }
+                &Step::Plane((at, len), _) => out.push((at, at.saturating_add(len))),
+                Step::Host(_, (from, to), _) => out.push((*from, *to)),
+                Step::Placed(p) => out.push((p.src, p.src + p.len)),
+            }
+        }
+    }
+    let mut merged = Vec::new();
+    join_ranges(&mut merged, out);
+    Some(merged)
+}
+
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
 pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool {
     let (address, bytes) = wait.place();

@@ -338,6 +338,7 @@ Every other `VICTORY_*` name the translator's code holds is in the key by the te
 
 ## Not converted, and why
 
+- `VICTORY_COMPUTE_LANE` (perf/clane1): the compute queue's entries are kept by one of two threads for the whole process (`Lane::split`, the thread `victory-clane`, the first-come lock around a submission): a flip would leave entries in the line that the other thread does not look at, or two threads in one `step` of a line meant for one. Process pairs (`CLANE1-P1/P2`), as `VICTORY_ASYNC_COMPUTE=2`. The model tests (`two_lanes_keep_the_queues_order_the_waits_the_presents_and_the_gate_whatever_the_interleaving`) run both lanes over random lines.
 - (`VICTORY_ALIAS_FAST`, `VICTORY_REMAP_BATCH`, `VICTORY_MAP_FRESH` and `VICTORY_MAPPING_STRIPES` were here: live since perf/map1, section below.)
 - `VICTORY_SECTION_MB`: the sections are made when the title asks for its physical pages (6.1 GiB in a few calls at the start), and
   a page's bytes live in its section: a call that maps from a flipped switch cannot move a page to another section. A flip would

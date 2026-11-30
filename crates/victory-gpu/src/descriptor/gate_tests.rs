@@ -8,6 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// How long a thread of the model may go without anything moving before the model is called hung. Not a speed bound: the
+/// model's threads give each other the processor all the time, and on a runner with 16 busy processes beside it a seed
+/// takes minutes (the lane of one took more than the 20 s it was once given, in 5 of 13 runs beside 6 or 16 busy processes, and the order the test is for
+/// was never broken).
+const STALL: Duration = Duration::from_secs(120);
+
 /// A small generator, so that a failing order can be run again by its seed.
 struct Rng(u64);
 
@@ -176,13 +182,13 @@ fn model(seed: u64, submissions: u64) -> (u64, u64) {
             let mut rng = Rng(seed.rotate_left(17) | 1);
             for _ in 0..submissions {
                 let (mine, written, waits) = from_lane
-                    .recv_timeout(Duration::from_secs(20))
+                    .recv_timeout(STALL)
                     .expect("the lane sent every submission");
                 let began = Instant::now();
                 if waits {
                     while shared.fence.load(SeqCst) < mine {
                         assert!(
-                            began.elapsed() < Duration::from_secs(20),
+                            began.elapsed() < STALL,
                             "the card waits for a round that never ends (ask {mine})"
                         );
                         std::thread::yield_now();
@@ -199,7 +205,6 @@ fn model(seed: u64, submissions: u64) -> (u64, u64) {
     };
     // The lane: it never waits, and it takes the lock only to ask and to look.
     let mut rng = Rng(seed | 1);
-    let lane = Instant::now();
     for _ in 0..submissions {
         rng.dawdle();
         // The title writes some records, and then calls.
@@ -220,12 +225,12 @@ fn model(seed: u64, submissions: u64) -> (u64, u64) {
         drop(r);
         to_card.send((mine, written, waits)).unwrap();
     }
-    let lane_took = lane.elapsed();
+    // (The lane never waits for a round, by what it does above: it asks and looks under the lock and sends. A lane held up by
+    // the rounds would leave the card without its submissions, which the card above says.)
     card.join().unwrap();
     shared.stop.store(true, SeqCst);
     shared.wake.notify_all();
     sync.join().unwrap();
-    assert!(lane_took < Duration::from_secs(20));
     (submissions, shared.rounds_with_asks.load(SeqCst))
 }
 

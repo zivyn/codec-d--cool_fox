@@ -769,6 +769,12 @@ mod tests {
         // The order of the promotions in a pass is the hottest per MiB first: the first pass puts the hottest of all first.
         let mut first = pilot_model();
         let budget_first = first.counted(7100 * MB);
+        let best = first
+            .items
+            .iter()
+            .filter(|i| !i.written && !i.on_card)
+            .map(Item::score)
+            .fold(0.0, f64::max);
         first.now += 500;
         let done = pass(&mut first, budget_first, 2000 * MB as i64, 0);
         let scores: Vec<f64> = done
@@ -778,12 +784,6 @@ mod tests {
             .collect();
         assert!(!scores.is_empty());
         assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
-        let best = first
-            .items
-            .iter()
-            .filter(|i| !i.written && !i.on_card)
-            .map(Item::score)
-            .fold(0.0, f64::max);
         assert!(
             (scores[0] - best).abs() < 1e-9,
             "the hottest is first: {scores:?} of {best}"

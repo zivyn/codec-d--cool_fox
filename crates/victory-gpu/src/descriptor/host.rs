@@ -4208,6 +4208,10 @@ impl HostHeap {
         let Some(copy) = host_copy(resource) else {
             return (plain(), false);
         };
+        // (A texture whose memory is on its way is shown to no slot before it is there: `crate::resource::host_resident`.)
+        if !crate::resource::host_resident(resource) {
+            return (None, false);
+        }
         let level = |texture: crate::object::This| if copy.tiled.is_some() { first_shown(texture).unwrap_or(u32::MAX - 1) } else { u32::MAX };
         let first = level(resource);
         let hit = {
@@ -5201,6 +5205,10 @@ fn make_twinned(
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
+                // (As in `make_slot`: no slot shows memory the system has not made resident.)
+                if !crate::resource::host_resident(resource) {
+                    return None;
+                }
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
@@ -5288,6 +5296,9 @@ fn make_twinned(
                     _ => None,
                 };
             };
+            if !crate::resource::host_resident(resource) {
+                return None;
+            }
             // The first such views of depth textures are logged as the
             // title describes them (format, dimension, then mip, slices and
             // plane): they say which planes shaders write, and as what.

@@ -1252,6 +1252,10 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Its memory was asked for without waiting for the system (`VICTORY_TEX_RESIDENT_ASYNC`, RESID1) and the answer
+    /// may not be in: lists sent after it was made wait for it on every queue, but no slot of a descriptor heap shows
+    /// the texture until [`crate::host::Ticket::done`] ([`host_waits`], [`host_resident`]).
+    pub(crate) pending: Option<crate::host::Ticket>,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1617,7 +1621,133 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && match &*r.host.made.lock().unwrap_or_else(|e| e.into_inner()) {
+            None => true,
+            // Made, but its memory is on its way (`VICTORY_TEX_RESIDENT_ASYNC`): a slot written now waits for it.
+            Some((host, _)) => host.pending.as_ref().is_some_and(|ticket| !ticket.done()),
+        }
+}
+
+/// Textures whose memory was asked for without waiting (RESID1) and whose answer is not known to be in: the title's
+/// resource (its address), the ticket, the bytes.
+#[cfg(windows)]
+static PENDING: std::sync::Mutex<Vec<(usize, crate::host::Ticket, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// The bytes of the textures in [`PENDING`]: the card's use counts them while the system's own figure does not yet
+/// ([`card_use`]).
+#[cfg(windows)]
+static PENDING_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a texture was ever asked for that way (so that [`host_resident`] costs nothing before the first).
+#[cfg(windows)]
+static PENDING_EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Textures asked for without waiting, those whose answer was in before their slots were made, those settled later
+/// (their waiting slots made), the slot makers that had to wait for the answer (a draw reading the slot of a texture
+/// made a moment ago), the microseconds they waited, the longest, and those that ran out of the bound.
+#[cfg(windows)]
+static ASYNC_TEXTURES: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// A texture `this` was made with its memory on its way: its waiting slots are made when the answer is in.
+#[cfg(windows)]
+fn note_pending(this: usize, ticket: crate::host::Ticket, bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if ticket.done() {
+        // (The system was quicker than the thread.)
+        ASYNC_TEXTURES[1].fetch_add(1, Relaxed);
+        crate::descriptor::texture_made(this);
+    } else {
+        PENDING_EVER.store(true, Relaxed);
+        PENDING_BYTES.fetch_add(bytes, Relaxed);
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((this, ticket, bytes));
+    }
+    let n = ASYNC_TEXTURES[0].fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(500) {
+        let waited = ASYNC_TEXTURES[3].load(Relaxed);
+        tracing::info!(
+            "textures made resident without a thread waiting for them (VICTORY_TEX_RESIDENT_ASYNC=1), since the start: {n}, \
+             {} of them with the answer in before their slots were made; slots made before the answer was in: {waited} times, {:.1} ms, \
+             the longest {:.1} ms, {} ran out of the bound; {} outstanding, {} MB",
+            ASYNC_TEXTURES[1].load(Relaxed),
+            ASYNC_TEXTURES[4].load(Relaxed) as f64 / 1000.0,
+            ASYNC_TEXTURES[5].load(Relaxed) as f64 / 1000.0,
+            ASYNC_TEXTURES[6].load(Relaxed),
+            PENDING.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            PENDING_BYTES.load(Relaxed) >> 20,
+        );
+    }
+}
+
+/// Makes the slots of the textures whose memory is there now (`crate::descriptor::make_waiting`, before a submission
+/// runs: the slots that waited for them are made by it). Never waits for the lock.
+#[cfg(windows)]
+pub(crate) fn settle_pending() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !PENDING_EVER.load(Relaxed) {
+        return;
+    }
+    let done: Vec<usize> = {
+        let Ok(mut pending) = PENDING.try_lock() else {
+            return;
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let mut done = Vec::new();
+        pending.retain(|(this, ticket, bytes)| {
+            if !ticket.done() {
+                return true;
+            }
+            PENDING_BYTES.fetch_sub(*bytes, Relaxed);
+            done.push(*this);
+            false
+        });
+        done
+    };
+    ASYNC_TEXTURES[2].fetch_add(done.len() as u64, Relaxed);
+    for this in done {
+        crate::descriptor::texture_made(this);
+    }
+}
+
+/// The bytes of textures whose memory the system has been asked for and has not answered.
+#[cfg(windows)]
+fn pending_bytes() -> u64 {
+    PENDING_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the memory of the host copy of title texture `this` is resident, for a thread that is about to make a slot
+/// of a descriptor heap show it (lists already in the air read those slots by index: a slot that shows memory the
+/// system has not made resident is a page fault for them, which is what lost the device in runs n08, n11 and n15). True
+/// at once for every texture but one asked for without waiting (`VICTORY_TEX_RESIDENT_ASYNC`) whose answer is not in
+/// yet; for that one the thread waits for the system, at most the room bound (500 ms), and says `false` if that ran out:
+/// the slot is not made. A texture no draw reads through a slot is never waited for by any thread.
+#[cfg(windows)]
+pub(crate) fn host_resident(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !PENDING_EVER.load(Relaxed) {
+        return true;
+    }
+    let Some(copy) = made_copy(this) else {
+        return true;
+    };
+    let Some(ticket) = &copy.pending else {
+        return true;
+    };
+    if ticket.done() {
+        return true;
+    }
+    let began = std::time::Instant::now();
+    let bound = crate::degrade::bound(crate::degrade::Site::Resident).unwrap_or(std::time::Duration::from_millis(500));
+    let there = ticket.wait(bound);
+    let us = began.elapsed().as_micros() as u64;
+    ASYNC_TEXTURES[3].fetch_add(1, Relaxed);
+    ASYNC_TEXTURES[4].fetch_add(us, Relaxed);
+    ASYNC_TEXTURES[5].fetch_max(us, Relaxed);
+    if !there {
+        ASYNC_TEXTURES[6].fetch_add(1, Relaxed);
+    }
+    there
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1677,7 +1807,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                     || !crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true).map(|(t, _)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1704,10 +1834,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let texture = match texture {
-            Some(texture) => Some(texture),
+            Some(texture) => Some((texture, None)),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
-        let Some(texture) = texture else {
+        let Some((texture, ticket)) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1729,6 +1859,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.base = base;
+        host.pending = ticket;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -1745,10 +1876,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        let asked = host.pending.clone().map(|ticket| (ticket, host.bytes));
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
-        // are made before the next submission runs.
-        crate::descriptor::texture_made(this as usize);
+        // are made before the next submission runs; those of a texture whose memory is on its way, once it is there
+        // (`settle_pending`, which `make_waiting` runs first).
+        match asked {
+            None => crate::descriptor::texture_made(this as usize),
+            Some((ticket, bytes)) => note_pending(this as usize, ticket, bytes),
+        }
     }
     let now = crate::host::moment();
     if r.host.used.load(Relaxed) != now {
@@ -1814,6 +1950,9 @@ fn card_use(used: u64) -> u64 {
     used.saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::spare()))
         + crate::shadow::card_room_kept()
         + targets_room_kept()
+        // (Textures the system is still making resident: its figure of the use may not hold them yet, and a thread
+        // that decides on the figure must not take the room a hundred times over: RESID1.)
+        + pending_bytes()
 }
 
 /// The bytes of host copies of textures that may still be made before
@@ -3333,6 +3472,7 @@ impl HostTexture {
             levels: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            pending: None,
         }
     }
 
@@ -3359,6 +3499,7 @@ impl HostTexture {
             levels: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            pending: None,
         }
     }
 }
@@ -3452,7 +3593,7 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::host::Ticket>)> {
     host_texture_as(desc, state, clear, false)
 }
 
@@ -3464,7 +3605,7 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::host::Ticket>)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -3542,7 +3683,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Some((t, None));
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -3581,13 +3722,22 @@ fn host_texture_as(
         crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
-    if !reserved
-        && made.is_ok()
-        && let Some(t) = &texture
-        && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
-    {
-        tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
-        texture = None;
+    let mut ticket = None;
+    if !reserved && made.is_ok() && let Some(t) = &texture {
+        // Asked for without waiting for the system (`VICTORY_TEX_RESIDENT_ASYNC`: the texture is shown to no slot
+        // until the answer is in), or made resident and mapped here, as it always was.
+        let ready = match crate::host::resident_texture(&host.device, t) {
+            Ok(Some(asked)) => {
+                ticket = Some(asked);
+                Ok(())
+            }
+            Ok(None) => crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device)),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = ready {
+            tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
+            texture = None;
+        }
     }
     if let Some(t) = &texture {
         crate::host::name(t, || {
@@ -3604,7 +3754,7 @@ fn host_texture_as(
             crate::vram::prioritize_resource(&host.device, t, class);
         }
     }
-    texture
+    texture.map(|t| (t, ticket))
 }
 
 /// The host copy of title texture `this` if it is made and was made

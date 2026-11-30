@@ -529,7 +529,10 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let _time = crate::opcost::time(crate::opcost::Op::Resident);
     let started = std::time::Instant::now();
     // (`VICTORY_LIST_OPS`: which line of the code asked, and where the memory is.)
-    let site = crate::opcost::sites_on().then(|| (std::panic::Location::caller(), resident_home(object)));
+    // (The caller is read here: in the closure `Location::caller()` is the closure's own line, which is what every
+    // row of `new memory made resident by the line that asked` said, `host.rs:530`, in the cutscene's rows.)
+    let caller = std::panic::Location::caller();
+    let site = crate::opcost::sites_on().then(|| (caller, resident_home(object)));
     let object: ID3D12Pageable = object.cast()?;
     let made = if batch_residency() {
         // One call for everything asked while another runs (`combine`): the
@@ -595,6 +598,32 @@ pub(crate) fn resident_buffer(device: &ID3D12Device, object: &impl Interface) ->
         }
     }
     resident(device, object).map(|()| false)
+}
+
+pub(crate) use resq::Ticket;
+
+/// Whether textures are made resident without a thread waiting for the system (`VICTORY_TEX_RESIDENT_ASYNC=1`, which
+/// needs `VICTORY_RESIDENT_ASYNC=1`: the engine and the queues it tells are the buffers'). May change while the title
+/// runs (`VICTORY_AB`): a texture asked for by one way is waited for by that way.
+pub(crate) fn tex_async() -> bool {
+    resq::on() && wait_resident() && crate::ab::live_flag!("VICTORY_TEX_RESIDENT_ASYNC")
+}
+
+/// [`resident`] and [`mapped`] for a texture (RESID1), when [`tex_async`]: the system is asked without waiting for it
+/// and every queue that runs our lists waits for the answer, so a list sent after this returns runs after the memory
+/// is resident. `Ok(Some(ticket))`: on its way; **no slot of a descriptor heap may show the texture, and no thread may
+/// wait for the texture's memory by reading it, before `ticket.done()`**: lists already in the air read the slots by
+/// index and a queue wait cannot protect them (runs n08, n11 and n15 were that), which is why the textures kept the old
+/// way when the buffers did not. `Ok(None)`: not taken (the switch is off, back pressure, the breaker, the system
+/// refused the ask, `VICTORY_RESIDENT_ASYNC_DENY` and the card over its budget): the caller makes it resident and mapped
+/// the old way. The mapping round trip is not made: the fence is signalled after it, as for the buffers.
+pub(crate) fn resident_texture(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<Option<Ticket>> {
+    if !tex_async() {
+        return Ok(None);
+    }
+    let _time = crate::opcost::time(crate::opcost::Op::Resident);
+    let object: ID3D12Pageable = object.cast()?;
+    resq::resident_ticket(device, object)
 }
 
 /// A queue that runs our lists, made: it waits for the memory `VICTORY_RESIDENT_ASYNC=1` asks for (`resq`).

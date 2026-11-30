@@ -3801,7 +3801,8 @@ impl<'a> Lower<'a> {
         // `VICTORY_BVH_COHERENT_GLC=1` only in the programs that ask for it,
         // `past_wave_cache`). (With `VICTORY_STORE_READS_UAV`, so are the `glc` loads and stores of
         // any program.)
-        let coherent = if (crate::spill::is_spilled(self.x.native) && !self.plain_views) || self.glc_coherent() { 0x4000 } else { 0 };
+        let builder_coherent = crate::spill::is_spilled(self.x.native) && !self.plain_views;
+        let coherent = if builder_coherent || self.glc_coherent() { 0x4000 } else { 0 };
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);

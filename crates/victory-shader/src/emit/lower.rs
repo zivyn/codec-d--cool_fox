@@ -404,6 +404,9 @@ struct Lower<'a> {
     /// they are globally coherent; a load in a loop that only waits would
     /// be made once otherwise.
     coherent: HashSet<(usize, u32)>,
+    /// With `VICTORY_BVH_COHERENT_GLC=1` (and the builder on): this program has no load or store
+    /// past its wave's cache ([`past_wave_cache`]), so its views of title memory are plain.
+    plain_views: bool,
     /// In the instruction being lowered: the host copy its root view's bytes
     /// are in ([`Lower::root_memory`]).
     root_copy: Option<V>,
@@ -1192,6 +1195,24 @@ pub fn host_settings() -> [u32; 6] {
 }
 
 thread_local! {
+    /// The loop limit of its own `VICTORY_SHADER_LOOP_LIMIT_OF` names for the program this thread
+    /// translates ([`set_program_tag`]).
+    static PROGRAM_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The loop limit of its own the program this thread translates has, if any.
+pub(super) fn program_loop_limit() -> Option<u32> {
+    PROGRAM_LOOP_LIMIT.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's `VICTORY_SHADER_LOOP_LIMIT_OF` (parsed), for its thread only.
+    pub(super) static TEST_LOOP_LIMIT_OF: std::cell::RefCell<Option<Vec<(String, u32)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
     /// The note a translation's meeting waits leave when they give up ([`Lower::pair_wait`]):
     /// the top bits mark it, the rest are the first 28 bits of the container's hash, which the
     /// host's log names programs by (`PAIR_NOTE`).
@@ -1217,6 +1238,24 @@ pub const PEEK_NOTE: u32 = 0xD000_0000;
 /// First place of the faults buffer the peek notes use.
 pub const PEEK_PLACE: u32 = 4000;
 
+/// Whether `p` loads or stores past its wave's cache: `glc` or `dlc` on a buffer or memory load
+/// or store (on an atomic, `glc` asks for the value from before instead). The console's compiler
+/// sets them where other groups of the dispatch write what the program reads, or read what it
+/// writes (`globallycoherent` in the source). (After VIctory-NVIDIA #3063, re-implemented.)
+fn past_wave_cache(p: &Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let n = i.name();
+        let access = ["buffer_", "tbuffer_", "global_", "flat_"]
+            .iter()
+            .any(|k| n.strip_prefix(k).is_some_and(|r| r.starts_with("load") || r.starts_with("store")));
+        let cache = match &i.fields {
+            Fields::Buffer { cache, .. } | Fields::Flat { cache, .. } => Some(cache),
+            _ => None,
+        };
+        access && cache.is_some_and(|c| c.glc || c.dlc)
+    })
+}
+
 thread_local! {
     /// The code offsets to peek at in the program this thread translates ([`PEEK_NOTE`]).
     static PEEK: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1232,6 +1271,7 @@ pub fn set_program_tag(container: &[u8]) {
     let hash = blake3::hash(container);
     let first = u32::from_be_bytes(hash.as_bytes()[..4].try_into().expect("4 bytes"));
     PROGRAM_TAG.set(PAIR_NOTE | first >> 4);
+    PROGRAM_LOOP_LIMIT.set(super::program_loop_limit_of(&hash));
     let offsets = std::env::var("VICTORY_PEEK")
         .ok()
         .and_then(|v| {
@@ -2036,6 +2076,7 @@ impl<'a> Lower<'a> {
             read_phis: HashSet::new(),
             stale: HashSet::new(),
             coherent: HashSet::new(),
+            plain_views: super::builder_coherent_glc() && !past_wave_cache(p),
             root_copy: None,
             page_there: None,
             ordered: if x.native.stage == HwStage::Ps {
@@ -3742,8 +3783,10 @@ impl<'a> Lower<'a> {
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        // refit climbs from children to parents): globally coherent (with
+        // `VICTORY_BVH_COHERENT_GLC=1` only in the programs that ask for it,
+        // `past_wave_cache`).
+        let coherent = if crate::spill::is_spilled(self.x.native) && !self.plain_views { 0x4000 } else { 0 };
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);

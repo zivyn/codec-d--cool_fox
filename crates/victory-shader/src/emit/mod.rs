@@ -395,11 +395,92 @@ fn loop_limits() -> &'static LoopLimits {
 pub(super) fn loop_limit_for(stage: LoopStage, tag: u32, number: impl FnOnce() -> u32) -> u32 {
     #[cfg(test)]
     if let Some(table) = lower::TEST_LOOP_LIMITS.with_borrow(Clone::clone) {
-        return table.limit(stage, tag, number()).or(loop_limit_named()).unwrap_or(stage.default_limit());
+        return table
+            .limit(stage, tag, number())
+            .or(lower::program_loop_limit())
+            .or(loop_limit_named())
+            .unwrap_or(stage.default_limit());
     }
     let table = loop_limits();
     let from_table = if table.is_empty() { None } else { table.limit(stage, tag, number()) };
-    from_table.or(loop_limit_named()).unwrap_or(stage.default_limit())
+    from_table.or(lower::program_loop_limit()).or(loop_limit_named()).unwrap_or(stage.default_limit())
+}
+
+/// `VICTORY_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`: the limit of every loop of the programs
+/// named (off unless set; the keyed form of the loop limits for runs with the structure builder,
+/// `VICTORY_BVH_BUILDER=1`, whose rehydration programs go round a node's children as many times
+/// as the top byte of its header says, and the lanes past a structure's last node read that byte
+/// from whatever lies after it: up to 255 rounds of a loop with a few thousand instructions, where
+/// a real node has at most 4 children). `<hash>` is 8 to 16 hex digits of the program's hash as
+/// the logs and the listing name it (the start of the BLAKE3 of its container), the longest named
+/// wins; `<limit>` is decimal or `0x` hex with an optional `k` (times 1024), 1 to 2^20. Programs
+/// are named only by this variable, never in the source: the ids live in the pilot's environment.
+/// It beats the stage's limit and `VICTORY_SHADER_LOOP_LIMIT`, and not an entry of
+/// `VICTORY_LOOP_LIMITS`. Part of the translation: the shader cache keys on the text. (After
+/// VIctory-NVIDIA #3063, re-implemented: their form names 16 digits only and keys the named
+/// programs apart, this one is in the fingerprint of every translation when set.)
+pub(super) fn program_loop_limits() -> &'static [(String, u32)] {
+    static LIMITS: std::sync::OnceLock<Vec<(String, u32)>> = std::sync::OnceLock::new();
+    LIMITS.get_or_init(|| parse_program_loop_limits(std::env::var("VICTORY_SHADER_LOOP_LIMIT_OF").ok().as_deref()))
+}
+
+/// [`program_loop_limits`]' value: entries that are not 8 to 16 hex digits, a colon and a limit
+/// of at least 1 are left out. Pure, for testing.
+pub(super) fn parse_program_loop_limits(value: Option<&str>) -> Vec<(String, u32)> {
+    value
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|entry| {
+            let (hash, limit) = entry.split_once(':')?;
+            let hash = hash.trim().to_ascii_lowercase();
+            let limit = parse_limit_k(limit)?.min(LOOP_LIMITS_MAX);
+            ((8..=16).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some((hash, limit))
+        })
+        .collect()
+}
+
+/// The limit `limits` names for the program whose hash is `hex` (its 64 digits): the entry with
+/// the most digits that starts it, the last written among equals. Pure, for testing.
+pub(super) fn program_loop_limit_in(limits: &[(String, u32)], hex: &str) -> Option<u32> {
+    limits
+        .iter()
+        .enumerate()
+        .filter(|(_, (digits, _))| hex.starts_with(digits.as_str()))
+        .max_by_key(|&(i, (digits, _))| (digits.len(), i))
+        .map(|(_, &(_, limit))| limit)
+}
+
+/// The limit of its own `VICTORY_SHADER_LOOP_LIMIT_OF` names for the program with this hash
+/// ([`lower::set_program_tag`] asks once for a program).
+pub(super) fn program_loop_limit_of(hash: &blake3::Hash) -> Option<u32> {
+    #[cfg(test)]
+    if let Some(table) = lower::TEST_LOOP_LIMIT_OF.with_borrow(Clone::clone) {
+        return program_loop_limit_in(&table, hash.to_hex().as_str());
+    }
+    let limits = program_loop_limits();
+    if limits.is_empty() {
+        return None;
+    }
+    program_loop_limit_in(limits, hash.to_hex().as_str())
+}
+
+/// Whether the structure builder runs (`VICTORY_BVH_BUILDER=1`): the switches of its correctness
+/// pack (`VICTORY_BVH_INVERTED_MISS`, `VICTORY_BVH_FAULT_READS`, `VICTORY_BVH_COHERENT_GLC`) act
+/// only then.
+pub(crate) fn builder_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// Whether the structure builder's views of title memory are globally coherent only in the
+/// programs that load or store past their wave's cache (`VICTORY_BVH_COHERENT_GLC=1` with the
+/// builder on; otherwise all of them are, as before). Of the builder's 52 programs 3 on the
+/// console set `glc` or `dlc` (the refits that read what other groups wrote); a coherent view is
+/// not kept in the card's first-level cache. Part of the translation: the shader cache keys on
+/// the variable. (After VIctory-NVIDIA #3063, re-implemented.)
+pub fn builder_coherent_glc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| builder_on() && std::env::var_os("VICTORY_BVH_COHERENT_GLC").is_some_and(|v| v == "1"))
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first

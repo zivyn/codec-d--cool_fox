@@ -688,3 +688,23 @@ fn small_floats_widen_as_halves() {
     // A 16-bit float is a half already, sign included.
     assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
 }
+
+#[test]
+fn a_load_or_store_past_the_wave_cache_is_found_and_an_atomic_return_is_not() {
+    use super::past_wave_cache;
+    // buffer_load_dword, buffer_store_dword or buffer_atomic_add v17, v20, s[8:11], 0 offen
+    // offset:48, with and without glc (bit 14 of the first word) or dlc (bit 15)
+    let past = |w0: u32| {
+        let code: Vec<u8> = [w0, 0x8002_1114, S_ENDPGM].iter().flat_map(|w| w.to_le_bytes()).collect();
+        past_wave_cache(&ir::build(&code, false, 32).expect("ir::build"))
+    };
+    assert!(!past(0xE030_1030), "a plain load");
+    assert!(past(0xE030_5030), "a glc load");
+    assert!(past(0xE030_9030), "a dlc load");
+    assert!(!past(0xE070_1030), "a plain store");
+    assert!(past(0xE070_5030), "a glc store");
+    assert!(!past(0xE0C8_5030), "an atomic's glc asks for the value from before");
+    // and a program of no memory access at all
+    let code: Vec<u8> = [S_ENDPGM].iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(!past_wave_cache(&ir::build(&code, false, 32).expect("ir::build")));
+}

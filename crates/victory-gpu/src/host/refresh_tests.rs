@@ -851,12 +851,9 @@ fn at_once_with(patch: bool, acting: bool, stage3: bool) {
     });
     // The dense index of the lane driven by the pages written (`VICTORY_DIRTY_LANE`, shadow, always on in the tests) never
     // said "nothing is to be taken" where the walk took pages, nor where the journal says a copy is stale.
-    // (Only where the page mode is constant, as in the game: a test that runs in the old walk (mode 0, the default of the library's tests) and
-    // forces the driven mode for some of its rounds leaves the ledgers settled by some refreshes and not by others, which the shadow's check
-    // reports as misses. LANE10 found it when it raised the cap of the list of ids in the tests (the first 256 ids, from the other tests, hid
-    // it): with the mode 1 and 2 jobs of the suite, and with the lane acting (the mode forced to 2 for every submission), the list holds none of this
-    // test's copies. Not found by reading why mode 0 plus the forced rounds disagree: if the rows of the game show would-be misses, start there.)
-    if acting || crate::pagedrive::mode() > 0 {
+    // (LANE11: in the old walk, mode 0, nothing drained the queue of notes before the shadow read the record, and the rounds that
+    // force the driven mode settle the ledgers: `dirtylane::entry` drains now, and this holds in every mode.)
+    {
         let ids: Vec<u64> = carded.iter().map(|c| c.shadow.ledger().id()).chain(plains.iter().map(|p| p.0.ledger().id())).collect();
         let missed = crate::dirtylane::missed_ids();
         assert!(ids.iter().all(|id| !missed.contains(id)), "the dense index disagreed with the walk: {missed:?}");

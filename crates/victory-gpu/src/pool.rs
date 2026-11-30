@@ -1068,6 +1068,13 @@ fn make_shared_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
     heap
 }
 
+/// Whether the `n`th piece cut (from 1) is one to say how many were cut: the first, and every 512th. The line of a
+/// block made says the count at that moment only, which with `VICTORY_SHARED_POOL_AHEAD` is always 0 (the blocks are
+/// made before the first piece is cut), so a row that reads whether the pool works reads this line.
+fn piece_line_due(n: u64) -> bool {
+    n == 1 || n.is_multiple_of(512)
+}
+
 /// Asks that found no block with room and were made as allocations of their own meanwhile.
 static SHARED_BEHIND: AtomicU64 = AtomicU64::new(0);
 
@@ -1215,7 +1222,16 @@ fn shared_piece(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, 
         return None;
     }
     let data = data.cast::<u8>();
-    SHARED_COUNT[0].fetch_add(1, Ordering::Relaxed);
+    let cut = SHARED_COUNT[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if piece_line_due(cut) {
+        tracing::info!(
+            "memory for the PC's side of the copies of title buffers (VICTORY_SHARED_POOL): {cut} pieces cut so far ({} cut again after a rest), {} MB held, {} blocks made, {} asks found no block standing",
+            SHARED_COUNT[2].load(Ordering::Relaxed),
+            SHARED_HELD.load(Ordering::Relaxed) >> 20,
+            SHARED_COUNT[1].load(Ordering::Relaxed),
+            SHARED_BEHIND.load(Ordering::Relaxed)
+        );
+    }
     if again {
         // A buffer of its own begins as zeros.
         SHARED_COUNT[2].fetch_add(1, Ordering::Relaxed);
@@ -1569,6 +1585,14 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    /// The count of pieces cut is said at the first piece and at every 512th, so a pool that cuts thousands of
+    /// pieces after its blocks were made ahead says so (the line of a block made says 0 then).
+    #[test]
+    fn the_count_of_pieces_cut_is_said_at_the_first_and_every_512th() {
+        let said: Vec<u64> = (1..=1536).filter(|&n| piece_line_due(n)).collect();
+        assert_eq!(said, [1, 512, 1024, 1536]);
     }
 
     /// The ask never makes a block: with none standing it gets nothing (an allocation of its own) and the maker is

@@ -46,24 +46,27 @@ pub(super) fn eligible<'a>(
     title_first: Option<u32>,
 ) -> Option<Eligible<'a>> {
     let mode = crate::descriptor::persist::runs_mode();
-    if mode == 0
-        || n > store::MAX_N
-        || title_first.is_some()
-        || !selected.is_empty()
-        || !group.indexed.is_empty()
-        || !skip.is_empty()
-        || crate::descriptor::persist::mode() == 0
-        || !crate::descriptor::host::list_views()
-        || remake_named() != 0
-        || (group.sparse && sparse::on())
-    {
+    if mode == 0 || crate::descriptor::persist::mode() == 0 || !crate::descriptor::host::list_views() {
+        return None;
+    }
+    // (Counted by why a table is left plain: the share of each is what a next stage may go after.)
+    if title_first.is_some() {
+        store::count(store::WITHIN, 1);
+        return None;
+    }
+    if n > store::MAX_N {
+        store::count(store::LONG, 1);
+        return None;
+    }
+    if !selected.is_empty() || !group.indexed.is_empty() || !skip.is_empty() || remake_named() != 0 || (group.sparse && sparse::on()) {
+        store::count(store::OTHER, 1);
         return None;
     }
     let mut cbvs = Vec::new();
     if group.has_cbv {
         // The translated shader reads an entry of a 32-bit mask at the delta's slot: only for a program that has the words.
         if mode < 3 || !group.overlay || !group.by_descriptor.last().is_some_and(|d| d.0 < 32) {
-            store::count(store::PASSED, 1);
+            store::count(store::NO_WORDS, 1);
             return None;
         }
         cbvs = cbvs_of(group);

@@ -7522,8 +7522,14 @@ pub(crate) fn run_parts(recording: u64, table: u64, n: u32, delta: &[u32], compa
             parts.push(match super::record_at(table + u64::from(k) * 32) {
                 None => RunPart::Null,
                 Some(words) => {
-                    let made = &views.made.get(&words)?.made;
+                    let Some(listed) = views.made.get(&words) else {
+                        // (A constant buffer, a placed texture or a view that was not made.)
+                        super::runs::count(super::runs::MISSING, 1);
+                        return None;
+                    };
+                    let made = &listed.made;
                     if matches!(made.valid, Valid::Local) || made.at == u32::MAX || made.window.is_some() {
+                        super::runs::count(super::runs::LOCAL, 1);
                         return None;
                     }
                     RunPart::View {

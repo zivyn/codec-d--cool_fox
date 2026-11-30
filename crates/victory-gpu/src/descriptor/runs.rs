@@ -46,9 +46,8 @@ const EVICT_BATCH: usize = 64;
 
 /// Since the last frame line: runs found and holding, found stale, made, made but kept by no one for the table (an entry
 /// not of the store), made with no room in the arena, dropped for room, swept, entries walked by the checks of a run found,
-/// runs compared with views made again and differing, the delta tables made (stage 4), tables the run left to a plain table
-/// for a reason (see `State::tables`).
-pub(crate) static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// runs compared with views made again and differing, the delta tables made (stage 4), and the tables left plain, by why.
+pub(crate) static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 pub(crate) const HIT: usize = 0;
 pub(crate) const STALE: usize = 1;
 pub(crate) const BUILT: usize = 2;
@@ -60,7 +59,17 @@ pub(crate) const WALKED: usize = 7;
 pub(crate) const COMPARED: usize = 8;
 pub(crate) const DIFFERING: usize = 9;
 pub(crate) const DELTAS: usize = 10;
-pub(crate) const PASSED: usize = 11;
+/// Tables left plain because they lie in the host's own slots (their texture bookkeeping is the title slots'), have a
+/// constant buffer and a program with no overlay words (or `VICTORY_BINDLESS_RUNS` below 3), are longer than [`MAX_N`], or are
+/// read by an index, through windows or made sparse.
+pub(crate) const WITHIN: usize = 11;
+pub(crate) const NO_WORDS: usize = 12;
+pub(crate) const LONG: usize = 13;
+pub(crate) const OTHER: usize = 14;
+/// Why a run made was kept for its list only: an entry no view of the store (none of the recording's: a constant buffer, a
+/// placed texture, a view not made), or one made in the thread's own slot or with a window.
+pub(crate) const MISSING: usize = 15;
+pub(crate) const LOCAL: usize = 16;
 
 pub(crate) fn count(which: usize, n: u64) {
     COUNTS[which].fetch_add(n, Relaxed);
@@ -377,9 +386,9 @@ pub(crate) fn line(frames: f64, held: u32, size: u32) {
     let asked = c[HIT] + c[STALE] + c[BUILT] + c[UNKEPT] + c[NO_ROOM];
     tracing::info!(
         "persistent runs per frame (VICTORY_BINDLESS_RUNS={}): {:.0} found and holding ({:.0}% of the {:.0} asked for), {:.0} found stale, \
-         {:.0} made and kept, {:.0} made for the list only (an entry not of the store), {:.0} with no room in the arena, {:.1} dropped for \
+         {:.0} made and kept, {:.0} made for the list only ({:.0} had an entry that is no view of the store, {:.0} one made in a thread's own slot or with a window), {:.0} with no room in the arena, {:.1} dropped for \
          room, {:.1} swept, {:.0} entries looked at in the runs found, {:.0} runs compared with views made again ({:.0} differing), \
-         {:.0} delta tables, {:.0} tables left plain; the arena holds {held} of {size} slots",
+         {:.0} delta tables; tables left plain: {:.0} in the host's own slots, {:.0} with constant buffers and no overlay words,          {:.0} longer than {MAX_N}, {:.0} read by index or through windows; the arena holds {held} of {size} slots",
         super::persist::runs_mode(),
         c[HIT] / frames,
         if asked > 0.0 { 100.0 * c[HIT] / asked } else { 0.0 },
@@ -387,6 +396,8 @@ pub(crate) fn line(frames: f64, held: u32, size: u32) {
         c[STALE] / frames,
         c[BUILT] / frames,
         c[UNKEPT] / frames,
+        c[MISSING] / frames,
+        c[LOCAL] / frames,
         c[NO_ROOM] / frames,
         c[EVICTED] / frames,
         c[SWEPT] / frames,
@@ -394,7 +405,10 @@ pub(crate) fn line(frames: f64, held: u32, size: u32) {
         c[COMPARED] / frames,
         c[DIFFERING] / frames,
         c[DELTAS] / frames,
-        c[PASSED] / frames
+        c[WITHIN] / frames,
+        c[NO_WORDS] / frames,
+        c[LONG] / frames,
+        c[OTHER] / frames
     );
 }
 

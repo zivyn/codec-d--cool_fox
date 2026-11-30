@@ -1357,14 +1357,19 @@ mod tests {
             .push_back(Item::List(names, held));
     }
 
-    /// A piece cut from a block as `pool::shared_piece` does (the block made under the pool's lock, resident when it
-    /// stands), with the checks that nothing is cut that another buffer holds or that rests.
+    /// A piece cut from a block that stands as `pool::shared_piece` does (it never makes one: with none that has
+    /// room it is `None`, and the caller makes an allocation of its own), with the checks that no piece comes from a
+    /// block before it is resident and mapped and that nothing is cut that another buffer holds or that rests.
     fn piece_cut(world: &Arc<World>, dice: &mut Dice, id: u64) -> Option<Arc<Held>> {
         let size = 65536 * (1 + dice.below(16));
-        let cut = world.pool.take(size, world.now(), || {
-            std::thread::sleep(Duration::from_micros(200))
-        })?;
+        let cut = world.pool.take(size, world.now())?;
         let now = world.now();
+        if !cut.resident {
+            world.violate(format!(
+                "block {}: a piece was cut before it was resident and mapped",
+                cut.block
+            ));
+        }
         {
             let mut live = locked(&world.live);
             if live.iter().any(|l| {
@@ -1437,6 +1442,19 @@ mod tests {
                                 vec![held.clone()],
                             );
                         }
+                    } else {
+                        // No block with room stood: an allocation of its own, made resident the async way.
+                        let id = 2_000_000 + (round * 4 + t) * 10_000 + i;
+                        made_resident(rig.engine, rig.gpu, id);
+                        for _ in 0..lists {
+                            sent(
+                                rig.gpu,
+                                rig.queues,
+                                &mut dice,
+                                vec![Named::Buffer(id)],
+                                Vec::new(),
+                            );
+                        }
                     }
                 }
                 3 => {
@@ -1485,8 +1503,8 @@ mod tests {
         }
     }
 
-    /// RESIDENT_ASYNC, SHARED_POOL and LOCK_ASIDE together: four threads cut pieces from the real pool (a block made
-    /// resident under its lock, as the pool does), ask for buffers and make windows aside, a queue is made meanwhile,
+    /// RESIDENT_ASYNC, SHARED_POOL and LOCK_ASIDE together: four threads cut pieces from the real pool (blocks made
+    /// resident by a maker thread with no lock held; an ask with no room is an allocation of its own), ask for buffers and make windows aside, a queue is made meanwhile,
     /// the system answers late and in any order (not at all for the first 3 s of the model's clock), and the card runs
     /// the queues. No list runs before its buffer is resident; no piece is cut while a buffer holds it or before it
     /// rested, though lists stand behind waits for longer than a piece rests; and every ask is let go in the end.
@@ -1529,6 +1547,19 @@ mod tests {
                     std::thread::yield_now();
                 }
             });
+            // The block maker: woken by the asks, it makes blocks with no lock of the pool held (the residency call
+            // takes a while) while the threads of the title go on cutting from the others.
+            let maker = outer.spawn(|| {
+                while !stop.load(SeqCst) {
+                    if world.pool.wanted() {
+                        world
+                            .pool
+                            .make_round(|| std::thread::sleep(Duration::from_micros(300)));
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            });
             let rig = Rig {
                 world: &world,
                 engine: &engine,
@@ -1554,6 +1585,7 @@ mod tests {
                 world.clock.fetch_add(3000, SeqCst);
             }
             stop.store(true, SeqCst);
+            maker.join().unwrap();
             card.join().unwrap();
         });
         let violations = locked(&world.violations).clone();
@@ -1570,5 +1602,10 @@ mod tests {
         );
         assert!(engine.counts[count::ASKED].load(SeqCst) > 0);
         assert!(world.pool.blocks() >= 1);
+        eprintln!(
+            "{} blocks made; {} asks found none with room and were allocations of their own",
+            world.pool.blocks(),
+            world.pool.behind()
+        );
     }
 }

@@ -355,18 +355,7 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = self.find(len, align, ripe);
-        if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| Some((b.as_ref().filter(|b| b.draining == 0)?.made, i)))
-                .collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
-        }
+        let found = self.find_ripe_or_oldest(len, align, ripe);
         // A failed 64 MiB block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
         let (i, start) = match found {
@@ -379,12 +368,7 @@ impl<B: Clone> Pool<B> {
             }
         };
         if ripe.ahead > 0 {
-            if !ripe.is(self.blocks[i].as_ref()?) {
-                let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
-                if n.is_power_of_two() {
-                    tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
-                }
-            }
+            self.note_unripe(i, ripe);
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
             if empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
@@ -394,6 +378,66 @@ impl<B: Clone> Pool<B> {
             }
         }
         self.cut(i, start, len)
+    }
+
+    /// A place in a block that is ripe if one has room; else, with blocks made ahead, in the one that has been there the
+    /// longest.
+    fn find_ripe_or_oldest(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
+        let mut found = self.find(len, align, ripe);
+        if found.is_none() && ripe.ahead > 0 {
+            // The one that has been there the longest.
+            let mut unripe: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| Some((b.as_ref().filter(|b| b.draining == 0)?.made, i)))
+                .collect();
+            unripe.sort_unstable();
+            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        }
+        found
+    }
+
+    /// Says (at each power of two) that a texture was cut from a block that is not ripe.
+    fn note_unripe(&self, i: usize, ripe: Ripe) {
+        if let Some(block) = self.blocks[i].as_ref()
+            && !ripe.is(block)
+        {
+            let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
+            }
+        }
+    }
+
+    /// [`Pool::take_ripe`] without making a block (the caller makes them with no lock held, [`take_aside`]): a piece
+    /// from a block that stands, or `None`.
+    fn take_ripe_standing(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<(Piece, B, bool)> {
+        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+            return None;
+        }
+        self.rested(now);
+        let (i, start) = self.find_ripe_or_oldest(len, align, ripe)?;
+        if ripe.ahead > 0 {
+            self.note_unripe(i, ripe);
+        }
+        self.cut(i, start, len)
+    }
+
+    /// Whether a block is to be made ahead (fewer empty ones stand than `ripe` asks) and the pool may grow now.
+    fn wants_ahead(&self, now: u64, ripe: Ripe) -> bool {
+        ripe.ahead > 0 && now >= self.retry_growth_at && self.empty() < ripe.ahead
+    }
+
+    /// A block made with no lock held is added (or its making failed: the pool does not try again for a while).
+    fn grown(&mut self, memory: Option<B>, now: u64, started: u64) {
+        match memory {
+            Some(memory) => {
+                self.grown_at = now;
+                self.add(memory, started);
+            }
+            None => self.retry_growth_at = now.saturating_add(500),
+        }
     }
 
     /// Where a piece of `len` bytes is cut from a block that stands and is ripe, if one has room.
@@ -703,6 +747,61 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+
+/// The texture blocks being made ([`take_aside`]): one at a time, the key is the pool's.
+static BLOCK_MAKING: crate::claims::Claims = crate::claims::Claims::new();
+
+/// [`Pool::take_ripe`] with the lock of the pool let go while a block is made (`VICTORY_LOCK_ASIDE`): a piece from a
+/// block that stands, cut under the lock; when none has room one thread makes a block (the others wait for it, with the
+/// pool free for whoever finds room), adds it and the asks look again; a block made ahead (`ripe.ahead`) is made by the
+/// asker that found few empty ones, if no other is making one. `None` after a few turns without a piece (or while the
+/// pool does not grow after a failure): the caller makes the texture on its own, as it does when the pool is not on.
+#[allow(clippy::too_many_arguments)]
+fn take_aside<B: Clone>(
+    pool: &Mutex<Pool<B>>,
+    making: &crate::claims::Claims,
+    len: u64,
+    align: u64,
+    now: impl Fn() -> u64,
+    ripe: impl Fn() -> Ripe,
+    best: impl Fn() -> bool,
+    mut make: impl FnMut() -> Option<B>,
+) -> Option<(Piece, B, bool)> {
+    const KEY: (u64, u64) = (0, 0);
+    for _ in 0..4 {
+        let r = ripe();
+        let mut guard = locked(pool);
+        guard.best = best();
+        if let Some(got) = guard.take_ripe_standing(len, align, now(), r) {
+            let ahead = guard.wants_ahead(now(), r);
+            drop(guard);
+            if ahead && let Some(_claim) = making.try_claim(KEY) {
+                // (Made beside the asker that cut the piece, and not waited for by the others.)
+                if locked(pool).wants_ahead(now(), r) {
+                    let memory = make();
+                    locked(pool).grown(memory, now(), r.started);
+                }
+            }
+            return Some(got);
+        }
+        if now() < guard.retry_growth_at {
+            return None;
+        }
+        let mut held = Some(guard);
+        let Some(_claim) = making.claim(KEY, || drop(held.take())) else {
+            // (The maker is done: look again.)
+            continue;
+        };
+        drop(held);
+        // (A block made while this one asked for the claim may hold the piece: another is not made for it.)
+        if let Some(got) = locked(pool).take_ripe_standing(len, align, now(), r) {
+            return Some(got);
+        }
+        let memory = make();
+        locked(pool).grown(memory, now(), r.started);
+    }
+    None
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1414,13 +1513,8 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = {
-        let mut pool = lock(&TEXTURES);
-        pool.best = fit_best();
-        pool
-    }
-    .take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    // A block of texture memory: a heap of 64 MiB, resident and mapped when this returns.
+    let mut make = || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1444,7 +1538,30 @@ pub(crate) unsafe fn texture(
             crate::vram::prioritize(device, h, BLOCK, crate::vram::Class::High);
         }
         heap
-    })?;
+    };
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (piece, heap, again) = if crate::claims::aside() {
+        // The block is made with the pool's lock let go (`VICTORY_LOCK_ASIDE`): a CreateHeap and a synchronous
+        // MakeResident of 64 MiB, a hundred milliseconds with the card at its budget, held every other thread that
+        // made a texture, and every texture let go of, at this lock.
+        take_aside(
+            &TEXTURES,
+            &BLOCK_MAKING,
+            info.SizeInBytes,
+            info.Alignment.max(1),
+            now,
+            Ripe::now,
+            fit_best,
+            &mut make,
+        )?
+    } else {
+        {
+            let mut pool = lock(&TEXTURES);
+            pool.best = fit_best();
+            pool
+        }
+        .take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), &mut make)?
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -1617,6 +1734,92 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    /// The texture pool with `VICTORY_LOCK_ASIDE` (`take_aside`): a block is made with the pool's lock let go, by one
+    /// thread (the others wait for it and cut from it); while it is made a piece is cut from a block that stands, and a
+    /// piece given back, at once; a refused block leaves the pool as it was and is not asked again for a while.
+    #[test]
+    fn a_texture_block_is_made_aside_once_and_the_pool_stays_free_meanwhile() {
+        use std::sync::atomic::AtomicUsize;
+        static CLAIMS: crate::claims::Claims = crate::claims::Claims::new();
+        static MAKING: AtomicUsize = AtomicUsize::new(0);
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let pool: Mutex<Pool<u32>> = Mutex::new(Pool::new(SPARE_KEPT));
+        let ripe = || Ripe::ALL;
+        let make = || {
+            MADE.fetch_add(1, Ordering::SeqCst);
+            MAKING.store(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            MAKING.store(0, Ordering::SeqCst);
+            Some(7u32)
+        };
+        // A first block stands, a piece of it is out (so the pool has something to give back meanwhile).
+        let first = take_aside(&pool, &CLAIMS, 4096, 4096, || 0, ripe, || false, || Some(1u32)).expect("a block");
+        assert_eq!(first.1, 1);
+        // Fill that block so that the next asks find no room in it.
+        let rest = take_aside(&pool, &CLAIMS, BLOCK / 2, 4096, || 0, ripe, || false, || panic!("made a block for room there is"))
+            .expect("half of the block");
+        let rest2 = take_aside(&pool, &CLAIMS, BLOCK / 2 - 4096, 4096, || 0, ripe, || false, || panic!("made a block for room there is"))
+            .expect("the rest of the block");
+        let pool_ref = &pool;
+        std::thread::scope(|s| {
+            let askers: Vec<_> = (0..4)
+                .map(|_| s.spawn(move || take_aside(pool_ref, &CLAIMS, 8192, 4096, || 0, ripe, || false, make).map(|c| c.1)))
+                .collect();
+            while MAKING.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            // While the block is made the pool answers: a piece given back is cut again, in a few milliseconds.
+            let began = std::time::Instant::now();
+            locked(&pool).give(rest2.0, 0);
+            let got = take_aside(&pool, &CLAIMS, 4096, 4096, || REST, ripe, || false, || panic!("made a block for room there is"));
+            assert!(got.is_some(), "a piece given back could not be cut while a block was made");
+            assert!(began.elapsed() < std::time::Duration::from_millis(150), "the pool was held while a block was made");
+            assert_eq!(MAKING.load(Ordering::SeqCst), 1, "answered only after the block was made");
+            for a in askers {
+                // (From the new block, or from the room the piece given back made in the first, which they look at again.)
+                assert!(matches!(a.join().unwrap(), Some(1 | 7)));
+            }
+        });
+        assert_eq!(MADE.load(Ordering::SeqCst), 1, "one block, whoever asked");
+        drop(rest);
+        // A refused block: nothing added, no second call while the pool waits to grow again.
+        let pool: Mutex<Pool<u32>> = Mutex::new(Pool::new(SPARE_KEPT));
+        let calls = AtomicUsize::new(0);
+        let refuse = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            None
+        };
+        for _ in 0..3 {
+            assert!(take_aside(&pool, &CLAIMS, 4096, 4096, || 10, ripe, || false, refuse).is_none());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(locked(&pool).blocks(), 0);
+        assert!(take_aside(&pool, &CLAIMS, 4096, 4096, || 700, ripe, || false, || Some(2u32)).is_some());
+    }
+
+    /// With blocks made ahead (`Ripe::ahead`) the asker that cuts and finds few empty blocks makes the next one aside,
+    /// and none is made while another is being made.
+    #[test]
+    fn a_texture_block_is_made_ahead_by_an_asker_that_finds_few_empty() {
+        static CLAIMS: crate::claims::Claims = crate::claims::Claims::new();
+        let pool: Mutex<Pool<u32>> = Mutex::new(Pool::new(SPARE_KEPT));
+        let ripe = || Ripe { started: 0, finished: 0, ahead: 2 };
+        let next = std::cell::Cell::new(0u32);
+        let make = || {
+            next.set(next.get() + 1);
+            Some(next.get())
+        };
+        let got = take_aside(&pool, &CLAIMS, 4096, 4096, || 0, ripe, || false, make).expect("a piece");
+        assert_eq!(got.1, 1);
+        // The block it was cut from, one with a piece out, and one made ahead.
+        assert_eq!(locked(&pool).blocks(), 2);
+        // A claim held by another maker: no block is made ahead, the ask still gets its piece.
+        let held = CLAIMS.try_claim((0, 0)).expect("free");
+        let again = take_aside(&pool, &CLAIMS, 4096, 4096, || 0, ripe, || false, || panic!("made while another makes")).expect("a piece");
+        assert_eq!(again.1, 1);
+        drop(held);
     }
 
     /// The ask never makes a block: with none standing it gets nothing (an allocation of its own) and the maker is

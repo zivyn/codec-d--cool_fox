@@ -362,6 +362,8 @@ pub fn run(
     // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
     // the FidelityFX interposer, which only looks at its own DLL.
     let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    // And the title's builder library's exports are counted when VICTORY_BVH_CALLS asks for it.
+    let with_dlls = victory_hle::modules::bvhwatch::BuilderWatch { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",

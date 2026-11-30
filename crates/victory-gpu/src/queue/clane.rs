@@ -276,7 +276,7 @@ pub(super) fn turn() -> Option<Held<'static>> {
 }
 
 /// Since the last frame-rate line.
-static S: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 18];
+static S: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 /// Submissions the thread of the compute queue sent / signals, waits it did / microseconds it worked.
 const RUNS: usize = 0;
 const SIGNALS: usize = 1;

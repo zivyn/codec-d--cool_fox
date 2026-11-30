@@ -293,6 +293,14 @@ impl Shadow {
                     differing_streak(map, at, same, || Self::written_after(at, now), now)
                 };
                 if stale {
+                    // (Where the 256 bytes first differ and what each side holds there: the heads alone say nothing when the first 16 match.)
+                    let first_diff = copy
+                        .iter()
+                        .zip(&title[..n])
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    let there = first_diff & !7..(first_diff & !7) + 8;
+                    let there = there.start..there.end.min(n);
                     let decision = self.decision_at(at, bound, (from, to));
                     let said = SAID.fetch_add(1, Relaxed) + 1;
                     let loud = said <= 64 || said.is_power_of_two();
@@ -312,6 +320,9 @@ impl Shadow {
                                 on_the_card = self.card.is_some(),
                                 title_head = format_args!("{:02x?}", &title[..n.min(16)]),
                                 copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
+                                first_diff,
+                                title_there = format_args!("{:02x?}", &title[there.clone()]),
+                                copy_there = format_args!("{:02x?}", &copy[there.clone()]),
                                 decision = %decision.text(self),
                                 detail = %self.stale_detail(at),
                                 "a span that a lever of the refresh path left out holds a block that is not title memory, under three askings in a row, and the journal says the copy was stale when the lever decided (a page written after the copy took it, by an asking up to the decision's): the lever was wrong (VICTORY_REFRESH_CHECK=1)"
@@ -333,6 +344,9 @@ impl Shadow {
                                 on_the_card = self.card.is_some(),
                                 title_head = format_args!("{:02x?}", &title[..n.min(16)]),
                                 copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
+                                first_diff,
+                                title_there = format_args!("{:02x?}", &title[there.clone()]),
+                                copy_there = format_args!("{:02x?}", &copy[there.clone()]),
                                 decision = %decision.text(self),
                                 detail = %self.stale_detail(at),
                                 "a block of a span that a lever of the refresh path left out differs from title memory under three askings in a row, and the journal says the copy was current when the lever decided: not the lever's (a refresh without it takes the pages the journal says were written, and none here); a write nothing noted, or bytes of the copy that are not title memory's (VICTORY_REFRESH_CHECK=1)"

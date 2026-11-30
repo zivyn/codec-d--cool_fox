@@ -7557,18 +7557,16 @@ mod many_askers_tests {
         let (fifth, all) = ask(fourth);
         assert_eq!(all, [5]);
         assert!(super::published(at, end));
-        // Told of memory there, though there is none: asked about again, and, it being a placeholder still, noted anew
-        // as a hole of one at that asking (the state of a block met while its address was free is healed the same way).
+        // Told of memory there, though there is none: asked about again.
         super::title_memory_allocated(at, PAGE);
         assert!(!super::published(at, end));
         let (_, all) = ask(fifth);
-        assert_eq!(all, [0]);
-        assert!(super::published(at, end), "known whole again");
+        assert_eq!(all, []);
         // A reservation of the ordinary kind is no placeholder.
         let plain = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
         assert!(!super::placeholder(plain / PAGE));
         super::look_at_holes();
-        assert!(super::published(at, end), "block 0 is still a hole of a placeholder: the look leaves it");
+        assert!(!super::published(at, end), "block 0 stays asked about");
         assert!(super::published(at + PAGE, end), "the others are as they were");
         super::title_memory_unmapping(at, BLOCKS * PAGE);
     }

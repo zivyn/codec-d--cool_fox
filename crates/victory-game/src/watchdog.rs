@@ -438,6 +438,11 @@ pub unsafe fn arm(base: usize, code: &[(u32, u32)], data: &[(u32, u32)]) -> bool
     KEEPER.set(keeper).is_ok()
 }
 
+/// Whether [`arm`] found the title's watchdog: before it did, a [`hold`] is empty (holds nothing).
+pub fn armed() -> bool {
+    KEEPER.get().is_some()
+}
+
 /// A hold on the title's watchdog (see the module): around a stall of ours
 /// that keeps a title thread, so that it is not taken for the title's hang.
 /// Nothing if [`arm`] found nothing or it is off.

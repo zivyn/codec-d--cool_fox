@@ -35,6 +35,7 @@ mod promote;
 mod rearm;
 mod small;
 mod snap;
+mod whole;
 pub(crate) mod zero;
 #[cfg(test)]
 mod refresh1_tests;
@@ -6075,6 +6076,8 @@ impl Shadow {
             return 0;
         }
         self.probe(from, to);
+        // (`VICTORY_REFRESH_WHOLE`: the whole pages the range touches; the split around the ranges shaders write is of that.)
+        let (from, to) = self.widened(from, to);
         let mut busy: Vec<(usize, usize)> = self
             .pending
             .lock()
@@ -7001,6 +7004,9 @@ impl Shadow {
             self.learn_landed();
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        if crate::refresh4::stats_on() {
+            crate::refresh4::taken((start, end), (from, to), &runs);
+        }
         let bytes = self.take_all(runs);
         crate::dirtylane::took(self.ledger.id(), self.ledger.slot(), (from, to), index, &cause, journal_says);
         // (A piece of a span cut for the threads, `VICTORY_REFRESH_PIECES`, leaves it to the note of its span: `cut`.)

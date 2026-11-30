@@ -51,19 +51,21 @@ pub(super) fn stamp(fence: usize, value: u64) -> Told {
 /// own tests.
 const UNSET: u8 = if cfg!(test) { 0 } else { 1 };
 
-/// [`mode`] of the variable's text (`None`: not set): `0` is off, `1` and `2` the modes; any other text reads as not set.
+/// [`mode`] of the variable's text (`None`: not set): `0` is off, `1`, `2` and `3` the modes; any other text reads as not set.
 fn of(text: Option<&str>) -> u8 {
     match text.map(str::trim) {
         Some("0") => 0,
         Some("1") => 1,
         Some("2") => 2,
+        Some("3") => 3,
         _ => UNSET,
     }
 }
 
 /// The switch: 0 off, 1 the thread that lands takes only up to the first signal when flights with work stand behind it
-/// (the default since integ51; `=0` turns it off), 2 up to the first signal always. Live in the A/B (the A phase is the
-/// variable not set, the B phase `=0` or `=2`).
+/// (the default since integ51; `=0` turns it off), 2 up to the first signal always, 3 as 1 but only when the signal has
+/// waited long enough or enough flights stand behind it, with the signals that are near each other in one landing
+/// ([`adaptive`]). Live in the A/B (the A phase is the variable not set, the B phase `=0`, `=2` or `=3`).
 pub(crate) fn mode() -> u8 {
     crate::ab::live_value!("VICTORY_FENCE_EARLY", u8, of)
 }
@@ -97,6 +99,9 @@ pub(super) fn cut(ready: &[Late], mode: u8) -> usize {
     if mode == 0 {
         return ready.len();
     }
+    if mode == 3 {
+        return adaptive(ready, crate::syncshim::micros(), knobs());
+    }
     let Some(first) = ready.iter().position(|l| matches!(l, Late::Signal(..))) else {
         return ready.len();
     };
@@ -115,6 +120,95 @@ pub(super) fn cut(ready: &[Late], mode: u8) -> usize {
     } else {
         ready.len()
     }
+}
+
+/// What `VICTORY_FENCE_EARLY=3` weighs ([`adaptive`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Knobs {
+    /// A cut is made when a signal of the first run has stood in the line this long (µs): the title may be waiting for it.
+    pub(super) min_us: u64,
+    /// Or when this many flights with something to land stand behind the run: the landing they would add is long.
+    pub(super) min_flights: usize,
+    /// The next run of signals goes in the same landing when no more than this many flights with something to land stand
+    /// between the two runs.
+    pub(super) join: usize,
+}
+
+impl Knobs {
+    /// Read once: `VICTORY_FENCE_EARLY_MIN_US` (5000), `VICTORY_FENCE_EARLY_MIN_FLIGHTS` (4), `VICTORY_FENCE_EARLY_JOIN` (1).
+    pub(super) fn of(text: impl Fn(&str) -> Option<String>) -> Self {
+        let number = |name: &str, or: u64| {
+            text(name)
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(or)
+        };
+        Self {
+            min_us: number("VICTORY_FENCE_EARLY_MIN_US", 5_000),
+            min_flights: number("VICTORY_FENCE_EARLY_MIN_FLIGHTS", 4) as usize,
+            join: number("VICTORY_FENCE_EARLY_JOIN", 1) as usize,
+        }
+    }
+}
+
+fn knobs() -> Knobs {
+    static KNOBS: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
+    *KNOBS.get_or_init(|| Knobs::of(|name| std::env::var(name).ok()))
+}
+
+/// Flights with something to land among `items`.
+fn work_in(items: &[Late]) -> usize {
+    items
+        .iter()
+        .filter(|l| matches!(l, Late::Run(f) if is_work(f)))
+        .count()
+}
+
+/// `VICTORY_FENCE_EARLY=3`: `=1` cuts after the first run of signals whenever a flight with work stands behind it, which in
+/// the dayroom is nearly always (1.06 flights a landing against 1.78, and a fixed price of about 2.2 ms for each landing).
+/// The cut earns the landing of the flights behind the signal, so it is made only when that is worth a landing of its own:
+/// when a signal of the first run has stood in the line for `min_us` (the title may well be waiting for it: a young signal
+/// is set before the title looks), or when `min_flights` flights with work stand behind the run (a landing of that many is
+/// long, as in the cutscene where tens stand behind a signal). Otherwise the thread takes all it may. When it cuts, the next
+/// run of signals goes in the same landing if at most `join` flights with work stand between the two runs (the earlier
+/// signal then waits for those flights, and a landing is saved); and the cut is not made at all if nothing with work
+/// would stand behind the last run taken (all of it is taken, as in `=1`). A prefix of the line in any case, so the rules
+/// of the landing hold as for `=1`.
+///
+/// `now` is the shim's clock (µs), the one of the signals' stamps (`Told::line`; 0: not known, the signal counts as young).
+pub(super) fn adaptive(ready: &[Late], now: u64, knobs: Knobs) -> usize {
+    let signal = |l: &Late| matches!(l, Late::Signal(..));
+    let Some(first) = ready.iter().position(signal) else {
+        return ready.len();
+    };
+    let run_end = |from: usize| from + ready[from..].iter().take_while(|l| signal(*l)).count();
+    let mut end = run_end(first);
+    if work_in(&ready[end..]) == 0 {
+        return ready.len();
+    }
+    let waited = ready[first..end]
+        .iter()
+        .filter_map(|l| match l {
+            Late::Signal(_, _, told) if told.line != 0 => Some(now.saturating_sub(told.line)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    if waited < knobs.min_us && work_in(&ready[end..]) < knobs.min_flights {
+        return ready.len();
+    }
+    // The next runs of signals that are near this one.
+    while let Some(next) = ready[end..].iter().position(signal).map(|k| end + k) {
+        if work_in(&ready[end..next]) > knobs.join {
+            break;
+        }
+        let after = run_end(next);
+        if work_in(&ready[after..]) == 0 {
+            // Nothing with work behind it: this run and all that is behind it go in the one landing.
+            return ready.len();
+        }
+        end = after;
+    }
+    end
 }
 
 /// The end of the last landing, and when the items of the landing under way were taken (µs).
@@ -164,7 +258,10 @@ mod tests {
     /// `=0` turns the switch off whatever it is when nothing sets it (1 in the executable, 0 in this crate's tests).
     #[test]
     fn the_variable_says_the_mode_and_zero_is_off() {
-        assert_eq!([Some("0"), Some("1"), Some(" 2 ")].map(of), [0, 1, 2]);
+        assert_eq!(
+            [Some("0"), Some("1"), Some(" 2 "), Some("3")].map(of),
+            [0, 1, 2, 3]
+        );
         assert_eq!([None, Some(""), Some("yes")].map(of), [UNSET; 3]);
     }
 
@@ -262,6 +359,24 @@ mod tests {
         assert_eq!(parts(told, 0, 100, 50), [300, 0, 0, 0]);
     }
 
+    /// The cut of a mode in the models: `=3` with a signal that is never old (the model has no clock) and two flights
+    /// behind it as enough.
+    fn cut_model(ready: &[Late], mode: u8) -> usize {
+        if mode == 3 {
+            adaptive(ready, 0, model_knobs())
+        } else {
+            cut(ready, mode)
+        }
+    }
+
+    fn model_knobs() -> Knobs {
+        Knobs {
+            min_us: 1_000,
+            min_flights: 2,
+            join: 1,
+        }
+    }
+
     /// The model of the landing: the line as the title's calls make it (flights of two queues with the bytes each writes,
     /// writes, signals of fences), a card that runs flights in order and at its own pace, and a thread that lands what
     /// the card has run, as `relay_worker` takes it (`landable`, `cut`) and `relay_land` does it (the flights' bytes into
@@ -282,7 +397,7 @@ mod tests {
                 (self.0 >> 11) as usize % n.max(1)
             }
         }
-        for mode in [0u8, 1, 2] {
+        for mode in [0u8, 1, 2, 3] {
             let mut early_seen = false;
             for seed in 1..=60u64 {
                 let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -331,7 +446,7 @@ mod tests {
                             if n == 0 {
                                 continue;
                             }
-                            let n = cut(&line[..n], mode);
+                            let n = cut_model(&line[..n], mode);
                             let items: Vec<Late> = line.drain(..n).collect();
                             let behind: Vec<u64> = line
                                 .iter()
@@ -375,7 +490,7 @@ mod tests {
                             _ => None,
                         })
                         .collect();
-                    let n = cut(&line[..landable(&fences, completed)], mode);
+                    let n = cut_model(&line[..landable(&fences, completed)], mode);
                     assert!(n > 0, "the line does not move");
                     for item in line.drain(..n) {
                         match item {
@@ -597,5 +712,128 @@ mod tests {
         let ready = landable(&fences, 2);
         assert_eq!(ready, 3);
         assert_eq!(cut(&line[..ready], 1), 3);
+    }
+
+    fn signal_at(fence: usize, value: u64, line: u64) -> Late {
+        Late::Signal(fence, value, Told { call: 0, line })
+    }
+
+    /// `=3`: a signal that has not waited and has few flights behind it goes with them (`=1` would cut); one that has waited
+    /// for the threshold, or has enough flights behind it, is cut as in `=1`; a signal whose stamp is not known is young;
+    /// nothing with work behind it, or no signal: all of it.
+    #[test]
+    fn the_adaptive_cut_is_made_for_a_signal_that_has_waited_or_has_many_flights_behind_it() {
+        let knobs = Knobs {
+            min_us: 5_000,
+            min_flights: 4,
+            join: 1,
+        };
+        let young = [work(1), signal_at(1, 5, 9_000), work(2)];
+        assert_eq!(cut(&young, 1), 2);
+        assert_eq!(adaptive(&young, 10_000, knobs), 3);
+        // The same signal after 6 ms in the line.
+        assert_eq!(adaptive(&young, 15_000, knobs), 2);
+        // Not known when it went into the line: young.
+        let unknown = [work(1), signal(1, 5), work(2)];
+        assert_eq!(adaptive(&unknown, 1_000_000, knobs), 3);
+        // Four flights with work behind it: cut whatever its age; three: not.
+        let mut many = vec![work(1), signal_at(1, 5, 9_000)];
+        many.extend((2..=5).map(work));
+        assert_eq!(adaptive(&many, 9_100, knobs), 2);
+        assert_eq!(adaptive(&many[..5], 9_100, knobs), 5);
+        // Flights with nothing to land behind it are not flights behind it.
+        let none = [work(1), signal_at(1, 5, 1), bare(2), write()];
+        assert_eq!(adaptive(&none, 1_000_000, knobs), 4);
+        // No signal; nothing.
+        assert_eq!(adaptive(&[work(1), work(2)], 1_000_000, knobs), 2);
+        assert_eq!(adaptive(&[], 0, knobs), 0);
+        // The oldest signal of the run is the one that counts.
+        let run = [
+            work(1),
+            signal_at(1, 5, 1),
+            signal_at(2, 3, 99_000),
+            work(2),
+        ];
+        assert_eq!(adaptive(&run, 100_000, knobs), 3);
+    }
+
+    /// `=3`: the runs of signals that stand near each other (at most `join` flights with work between them) are told in one
+    /// landing, and the landing ends at the last of them that has work behind it.
+    #[test]
+    fn signals_that_stand_near_each_other_are_told_in_one_landing() {
+        let knobs = |join| Knobs {
+            min_us: 5_000,
+            min_flights: 4,
+            join,
+        };
+        let now = 100_000;
+        let line = [
+            work(1),
+            signal_at(1, 1, 1),
+            work(2),
+            signal_at(1, 2, 1),
+            work(3),
+            signal_at(1, 3, 1),
+            work(4),
+        ];
+        assert_eq!(adaptive(&line, now, knobs(1)), 6);
+        assert_eq!(adaptive(&line, now, knobs(0)), 2);
+        assert_eq!(adaptive(&line, now, knobs(2)), 6);
+        // Two flights with work between the runs: not joined with `join` 1.
+        let apart = [
+            work(1),
+            signal_at(1, 1, 1),
+            work(2),
+            work(3),
+            signal_at(1, 2, 1),
+            work(4),
+        ];
+        assert_eq!(adaptive(&apart, now, knobs(1)), 2);
+        assert_eq!(adaptive(&apart, now, knobs(2)), 5);
+        // Flights without work between them do not count; a run with nothing with work behind it takes all of it.
+        let last = [
+            work(1),
+            signal_at(1, 1, 1),
+            work(2),
+            signal_at(1, 2, 1),
+            bare(3),
+            write(),
+        ];
+        assert_eq!(adaptive(&last, now, knobs(1)), 6);
+        let loose = [
+            work(1),
+            signal_at(1, 1, 1),
+            bare(2),
+            bare(3),
+            signal_at(1, 2, 1),
+            work(4),
+        ];
+        assert_eq!(adaptive(&loose, now, knobs(0)), 5);
+    }
+
+    #[test]
+    fn the_knobs_are_numbers_and_anything_else_is_the_default() {
+        let set = |name: &str| match name {
+            "VICTORY_FENCE_EARLY_MIN_US" => Some(" 2500 ".to_string()),
+            "VICTORY_FENCE_EARLY_JOIN" => Some("many".to_string()),
+            "VICTORY_FENCE_EARLY_MIN_FLIGHTS" => Some("8".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            Knobs::of(set),
+            Knobs {
+                min_us: 2_500,
+                min_flights: 8,
+                join: 1
+            }
+        );
+        assert_eq!(
+            Knobs::of(|_| None),
+            Knobs {
+                min_us: 5_000,
+                min_flights: 4,
+                join: 1
+            }
+        );
     }
 }

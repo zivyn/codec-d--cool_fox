@@ -4349,7 +4349,7 @@ pub fn title_memory_reading_of(at: usize, len: usize) -> Reading {
 }
 
 /// What finishes the host's unmapping of views the title took away that a worker has not done yet (`VICTORY_UNMAP_LATER`),
-/// for the bytes `[at, at + len)` (`len` 0: all of them): see [`set_unmap_finisher`].
+/// for the bytes `[at, at + len)` (`len` 0: all from `at` on): see [`set_unmap_finisher`].
 static UNMAP_FINISHER: std::sync::OnceLock<fn(usize, usize)> = std::sync::OnceLock::new();
 
 /// The runtime tells how to finish the unmappings it handed to a worker (`xmem/later.rs`). A change of mapping the title
@@ -4362,10 +4362,13 @@ pub fn set_unmap_finisher(finish: fn(usize, usize)) {
 }
 
 /// A reader holds its lock now: the unmappings handed to a worker that lie in its bytes are done before it looks at the
-/// memory. No change of mapping can hand one more while the lock is held.
+/// memory. No change of mapping can hand one more while the lock is held. (A reader of no bytes in particular is not
+/// made to wait for all of them: the one in the code, `put_beside`, writes through our own view of a page, which the
+/// unmapping of the title's view does not take away.)
 fn finish_unmaps(range: Option<(usize, usize)>) {
-    if let Some(finish) = UNMAP_FINISHER.get() {
-        let (at, len) = range.unwrap_or((0, 0));
+    if let (Some(finish), Some((at, len))) = (UNMAP_FINISHER.get(), range)
+        && len != 0
+    {
         finish(at, len);
     }
 }

@@ -599,7 +599,6 @@ pub(crate) fn open_batch(
     let c = batch_clamp()?;
     let budget = list.budget()?;
     let (jobs, at) = list.scratch(batch::MEMORY)?;
-    let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
@@ -617,6 +616,9 @@ pub(crate) fn open_batch(
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }
+    // (The place is taken last, once nothing that can refuse is left: a place given to a pass that is then not recorded would
+    // leave the state the next batch finds its buffer in wrong, `VICTORY_TRIM_PLACES`.)
+    let (dst, base, before) = list.batch_place()?;
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     #[cfg(feature = "diagnostics")]

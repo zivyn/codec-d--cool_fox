@@ -320,6 +320,14 @@ impl<B: Clone> Pool<B> {
         self.owners.contains_key(&raw) && self.pinned.insert(raw)
     }
 
+    /// With `VICTORY_TRIM_PIN` off (the A/B flips it at any instant) the pins found while it was on are forgotten: a block
+    /// that held a texture that could not move is then chosen and timed out as it was before the switch.
+    fn keep_pins(&mut self, on: bool) {
+        if !on && !self.pinned.is_empty() {
+            self.pinned.clear();
+        }
+    }
+
     /// The blocks that hold a pinned owner ([`Pool::pin`]).
     fn pinned_blocks(&self) -> BTreeSet<usize> {
         self.pinned.iter().filter_map(|raw| self.owners.get(raw)).map(|&(block, _)| block).collect()
@@ -758,6 +766,7 @@ pub(crate) fn compact_step(now: u64) -> Option<BTreeSet<usize>> {
         return None;
     }
     let mut pool = lock(&TEXTURES);
+    pool.keep_pins(crate::host::trim::pin());
     pool.plan_drain(now, slack(), DRAIN_AT_ONCE);
     let victims = pool.victims();
     (!victims.is_empty()).then_some(victims)
@@ -2292,6 +2301,28 @@ mod tests {
         assert_eq!(plain.plan_drain(T0, 0, 1), 1);
         assert_eq!(plain.plan_drain(T0 + 1, 0, 1), 1);
         assert_eq!(plain.draining_blocks(), BTreeSet::from([0]), "the same block until it times out");
+    }
+
+    /// REVIEW52 S2: the switch turned off while pins stood (a live A/B flip) leaves none behind.
+    #[test]
+    fn pins_found_while_the_switch_was_on_are_forgotten_when_it_goes_off() {
+        let live = [8 * MB; 4];
+        let mut pool = pool_with(&live);
+        for (i, &bytes) in live.iter().enumerate() {
+            pool.owners.insert(0x1000 + i, (i, bytes));
+        }
+        assert_eq!(pool.plan_drain(T0, 0, 1), 1);
+        assert!(pool.pin(0x1000));
+        // Still on: the pin stands.
+        pool.keep_pins(true);
+        assert_eq!(pool.pinned_blocks(), BTreeSet::from([0]));
+        // Off: forgotten, so the block being emptied is kept at it until it times out, as with the switch never on.
+        pool.keep_pins(false);
+        assert!(pool.pinned.is_empty() && pool.pinned_blocks().is_empty());
+        assert_eq!(pool.plan_drain(T0 + 1, 0, 1), 1);
+        assert_eq!(pool.draining_blocks(), BTreeSet::from([0]), "not given up at once");
+        // And a pin found later (switch on again) is found again from the compaction.
+        assert!(pool.pin(0x1000));
     }
 
     #[test]

@@ -104,6 +104,7 @@ fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
     crate::watch::ask_once(&asked);
+    let front = FRONT.with(|f| f.get());
     let mut batch = Batch::default();
     if crate::dirtylane::acting() {
         // With the lane driven by the pages written acting (`VICTORY_DIRTY_LANE=2`, on this thread): the front flush of the
@@ -117,12 +118,39 @@ fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
         batch.front_go(spans, Vec::new(), None, false);
     }
     for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
+        if front {
+            // (As the lane's: the refreshes in front of the steps, the prune across the kept threads and the lines ahead.)
+            let spans = part.iter().map(|(shadow, at, len)| (shadow.clone(), *at, *at + *len)).collect();
+            Batch::new(true).front_go(spans, Vec::new(), None, false);
+            continue;
+        }
         for (shadow, at, len) in part {
             batch.add(shadow, *at, *len);
         }
         batch.flush();
     }
     crate::watch::ask_once_end();
+}
+
+thread_local! {
+    /// Whether this thread's [`submission`]s refresh in front, by `Batch::front_go`, as the lane does, with the prune across
+    /// threads from two spans on and the lines of the spans ahead asked for (`VICTORY_REFRESH_PRUNE`, `VICTORY_REFRESH_PREFETCH`).
+    static FRONT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `test` with the submissions of this thread refreshing as in [`FRONT`] says, whichever way it ends.
+fn in_front(test: impl FnOnce()) {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            FRONT.with(|f| f.set(false));
+            crate::refresh3::force(None, false);
+        }
+    }
+    let _back = Back;
+    FRONT.with(|f| f.set(true));
+    crate::refresh3::force(Some(2), true);
+    test();
 }
 
 /// Whatever is written where, by the title or by us, and whichever
@@ -496,6 +524,21 @@ fn landings_title_writes_and_patching_refreshes_at_once() {
 #[test]
 fn landings_title_writes_and_patching_refreshes_at_once_when_the_lane_acts() {
     at_once(true, true);
+}
+
+/// The first of the two, the refreshes of each submission done in front of its steps, as the lane does them, the prune of the spans
+/// across the kept threads (from two spans) with the lines of the copies asked for ahead (`VICTORY_REFRESH_PRUNE`,
+/// `VICTORY_REFRESH_PREFETCH`): what the copies hold at the end is what title memory holds, with the writers, the
+/// landings and the flights going.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_front_pruned_across_threads() {
+    in_front(|| at_once(false, false));
+}
+
+/// The second of the two, the same way.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_with_the_front_pruned_across_threads() {
+    in_front(|| at_once(true, false));
 }
 
 fn at_once(patch: bool, acting: bool) {

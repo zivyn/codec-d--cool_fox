@@ -133,6 +133,8 @@ mod dirtylane;
 #[cfg(windows)]
 mod refresh1;
 #[cfg(windows)]
+mod refresh3;
+#[cfg(windows)]
 mod placedcache;
 #[cfg(windows)]
 mod propcount;

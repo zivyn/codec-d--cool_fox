@@ -275,6 +275,7 @@ impl Lines {
         crate::dirtylane::line(frames);
         crate::refresh1::line(frames);
         super::pieces::line(frames);
+        crate::refresh3::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         #[cfg(feature = "diagnostics")]

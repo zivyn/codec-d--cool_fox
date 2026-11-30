@@ -1408,13 +1408,17 @@ mod tests {
             assert!(!code.contains(".footprint()"), "{name} asks for the analysis and waits for it");
         }
         assert!(access.contains("footprint_ready()"));
-        // A program that does not even translate says "no" at once, keeps the answer, and asks for no analysis.
+        // A program with no code to go through says "no" at once, whether the analysis is made or not; the answer is kept
+        // only once the analysis is there.
         let shader = shader("compute", b"not a container, the analysis finds nothing in it");
         assert!(!shader.joins_runs());
-        assert_eq!(shader.joins.get(), Some(&false));
+        let began = std::time::Instant::now();
+        while shader.footprint.get().is_none() && shader.footprint_asked.load(std::sync::atomic::Ordering::Relaxed) {
+            assert!(began.elapsed() < std::time::Duration::from_secs(60), "the background thread made nothing");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(!shader.joins_runs());
-        assert!(!shader.footprint_asked.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(shader.footprint.get().is_none());
+        assert_eq!(shader.joins.get(), Some(&false));
     }
 
     #[test]

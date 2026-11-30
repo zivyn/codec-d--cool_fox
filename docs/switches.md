@@ -940,6 +940,7 @@ translation of shaders.
 | `VICTORY_PROFILE_SECS` | 15 | number |  |  | diag | Seconds between the writes of the files of the rate profiler (at least 1; one more at exit). |
 | `VICTORY_PROFILE_START_FILE` | off | path |  |  | diag | The rate profiler begins when this file exists (the driver of a run makes it when the world is reached: `pilot2-prof.ps1`), instead of at `VICTORY_PROFILE_FROM`. |
 | `VICTORY_PROFILE_TO` | off | number |  |  | diag | Seconds after the title starts at which the rate profiler writes its files and ends (later than `VICTORY_PROFILE_FROM`). |
+| `VICTORY_PROFILE_TIDS` | off | flag |  |  | diag | The rate profiler adds the thread id to the title threads' second part in the folded files (`start#tid`), so the stacks of one thread (the title's job worker at TIME_CRITICAL, 18152 in the TITLE6-D1 run) can be read apart from the others that start at the same address. |
 | `VICTORY_QUEUE_WAIT` | on (=0 turns off) | flag |  |  |  | Queues wait for fences. |
 | `VICTORY_QUICK_FIND` | on (=0 turns off) | flag |  | live |  | Keep the table of found buffers. |
 | `VICTORY_QUICK_MIRROR` | on (=0 turns off) | flag |  |  |  | Skip the mirror step in descriptor copies. |

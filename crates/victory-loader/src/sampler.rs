@@ -125,6 +125,9 @@ pub(crate) struct Config {
     /// thread costs it itself some tens of thousands of cycles, so that one that waits would look busy
     /// to the next round if any change counted).
     pub min_cycles: u64,
+    /// The title's threads carry their thread id in the folded stacks (`start#tid`), so one thread's stacks can be
+    /// told from the others that start at the same address (`VICTORY_PROFILE_TIDS=1`).
+    pub tids: bool,
 }
 
 impl Config {
@@ -186,6 +189,7 @@ impl Config {
                 .filter(|l| !l.is_zero()),
             min_cycles: (number("VICTORY_PROFILE_MIN_KC").unwrap_or(300.0).max(0.0) * 1000.0)
                 as u64,
+            tids: number("VICTORY_PROFILE_TIDS").is_some_and(|n| n != 0.0),
         })
     }
 }
@@ -1309,7 +1313,11 @@ impl State {
                 cycles.push_str(&t.group.replace(';', ","));
                 if t.kind == Kind::Title {
                     let who = if t.name.is_empty() { &t.start } else { &t.name };
-                    let part = format!(";{}", who.replace(';', ","));
+                    let part = if self.cfg.tids {
+                        format!(";{}#{}", who.replace(';', ","), t.tid)
+                    } else {
+                        format!(";{}", who.replace(';', ","))
+                    };
                     folded.push_str(&part);
                     cycles.push_str(&part);
                 }

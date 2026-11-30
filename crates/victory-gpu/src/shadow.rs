@@ -5174,6 +5174,17 @@ impl Shadow {
         if len == 0 {
             return;
         }
+        // A range so big that nearly all of it is never written: only the pieces found written are declared
+        // (`crate::wide`, `VICTORY_WIDE_PIECES`).
+        if len as usize >= crate::wide::least() && self.card.is_some() && crate::wide::on() && list.defer_wide_writes(self, address as usize, len as usize) {
+            self.written.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.shader_writes_runs(list, address, len);
+    }
+
+    /// [`Shadow::shader_writes`] for the range as it is declared (a run of what `crate::wide` narrowed it to, or all).
+    pub(crate) fn shader_writes_runs(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         if gpu_ro_skip()
             && let Some(ranges) = writable_subranges(address, len)
         {

@@ -39,6 +39,8 @@ mod late_tests;
 #[cfg(test)]
 mod wide_refresh_tests;
 #[cfg(test)]
+mod wide_tests;
+#[cfg(test)]
 mod written_spans_tests;
 #[cfg(test)]
 mod trail;
@@ -2600,6 +2602,9 @@ struct CardRange {
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
+    /// Looked at by `crate::wide` (`picked` too): a part of a narrowed range that was not declared; what is found
+    /// changed there is noted, and declared from then on.
+    wide: bool,
 }
 
 /// What a submission does for copies in the card's memory.
@@ -2688,6 +2693,12 @@ struct Deferred {
     gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     /// What those ranges would be by the code of the shaders ([`precise`], `VICTORY_PRECISE_LOOK`).
     precise: precise::Side,
+    /// Big ranges shaders may write that were declared as the runs of pieces found written (`crate::wide`): the copy,
+    /// the range and what the declaration was made of ([`crate::wide::generation`]), since the list last wrote title
+    /// memory.
+    wide_seen: std::collections::HashSet<(usize, usize, usize, u64), std::hash::BuildHasherDefault<AddressHash>>,
+    /// With `VICTORY_WIDE_PIECES_CHECK=1`: what those declarations left out of the ranges (copy, title address, bytes).
+    wide_rest: Vec<crate::picked::Range>,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
@@ -2746,6 +2757,7 @@ impl Deferred {
     fn title_written(&mut self) {
         self.refreshed.clear();
         self.gpu_written.clear();
+        self.wide_seen.clear();
         self.filled.clear();
     }
 }
@@ -5475,6 +5487,35 @@ impl HostList {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
             precise::whole(&mut deferred.precise, address, len);
         }
+    }
+
+    /// Shaders of the list may write `[address, address + len)` of `shadow`, a range so big that nearly all of it is
+    /// never written: if `crate::wide` knows which pieces of it were found written, only the runs of them are declared
+    /// (as shaders' writes, [`crate::shadow::Shadow::shader_writes_runs`]) and this says so; `false` where the range is
+    /// declared whole (the copy is still being learned). Once a declaration is made it is not made again until a piece is
+    /// noted, or the list writes title memory.
+    pub(crate) fn defer_wide_writes(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len, crate::wide::generation());
+        if self.deferred().wide_seen.contains(&key) {
+            return true;
+        }
+        let Some(runs) = crate::wide::narrow(shadow, address, len) else {
+            return false;
+        };
+        for &(from, to) in runs.iter() {
+            shadow.shader_writes_runs(self, from as u64, (to - from) as u64);
+        }
+        let mut deferred = self.deferred();
+        if crate::wide::check() {
+            deferred.wide_rest.extend(crate::wide::left_out(address, len, &runs).into_iter().map(|(a, b)| (shadow.clone(), a, b - a)));
+        }
+        deferred.wide_seen.insert(key);
+        true
+    }
+
+    /// With `VICTORY_WIDE_PIECES_CHECK=1`: what the declarations of the lists of `runs` left out of narrowed ranges.
+    pub(crate) fn wide_rest_of(runs: &[&HostList]) -> Vec<crate::picked::Range> {
+        runs.iter().flat_map(|list| list.deferred().wide_rest.clone()).collect()
     }
 
     /// The title's `BeginQuery` on an occlusion heap of ours, recorded where

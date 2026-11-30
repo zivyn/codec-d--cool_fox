@@ -167,6 +167,15 @@ pub fn is_memory_error(code: Option<i32>) -> bool {
     matches!(code, Some(8 | 14 | 1450 | 1453 | 1455))
 }
 
+/// [`is_memory_error`] for a request that had an address range to fit in (the title's 32-bit memory, below 4 GiB): with no
+/// free run of that range the system answers `ERROR_NOT_ENOUGH_MEMORY` (8) too, and that is a lack of ADDRESS SPACE, which
+/// letting go of what the host holds does not mend (the guards of `low_guards` make way for it afterwards) and which is no
+/// stall of the PC's commit: it must not wait out the rescue's budget (REVIEW51). The commit limit (1455) and the others
+/// stay.
+pub fn is_commit_refusal(code: Option<i32>, address_bound: bool) -> bool {
+    is_memory_error(code) && !(address_bound && code == Some(8))
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The real world.
 
@@ -769,6 +778,21 @@ mod tests {
         }
         for code in [Some(0), Some(5), Some(87), Some(487), None] {
             assert!(!is_memory_error(code), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_with_no_room_in_its_address_range_is_not_a_refusal_of_commit() {
+        // Below 4 GiB, "not enough memory" says the range has no free run (the guards make way for it, `xmem::low_guards`).
+        assert!(!is_commit_refusal(Some(8), true));
+        // Anywhere else it is the system having no memory, and so are the other answers, with or without a range.
+        assert!(is_commit_refusal(Some(8), false));
+        for code in [14, 1450, 1453, 1455] {
+            assert!(is_commit_refusal(Some(code), true), "{code}");
+            assert!(is_commit_refusal(Some(code), false), "{code}");
+        }
+        for code in [Some(0), Some(5), Some(87), Some(487), None] {
+            assert!(!is_commit_refusal(code, true) && !is_commit_refusal(code, false), "{code:?}");
         }
     }
 

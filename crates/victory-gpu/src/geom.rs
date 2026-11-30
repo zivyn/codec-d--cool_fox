@@ -36,6 +36,8 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use crate::host::precise::{Access, Span};
+
 /// What is counted. The order is the order of [`COUNTS`].
 #[derive(Clone, Copy)]
 pub(crate) enum C {
@@ -117,7 +119,15 @@ pub(crate) fn hold() -> bool {
 
 /// Whether the draws and dispatches are followed at all.
 pub(crate) fn active() -> bool {
-    look() || barrier_on() || hold()
+    look() || barrier_on() || hold() || race()
+}
+
+/// Whether `VICTORY_GEOM_RACE=1` (read once, GEOM3): every draw and mesh dispatch is checked against the bytes the
+/// dispatches of its list may have written with no wait of the title between (the read and write sets of
+/// `State::access`), and counted. Nothing drawn changes.
+pub(crate) fn race() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GEOM_RACE"))
 }
 
 /// What `VICTORY_GEOM_HOLD` does about one geometry view of a draw.
@@ -242,6 +252,10 @@ pub(crate) struct Pending {
     /// A wait (the title's, or ours) came after the last dispatch of the list: shader writes before it are waited
     /// for. False at the start of a list (what earlier lists wrote is not).
     covered: bool,
+    /// `VICTORY_GEOM_RACE`: the bytes the dispatches since the title last waited may have written, with the program of
+    /// each, and whether one of them wrote somewhere unknown (not bounded by the analysis, or an indirect dispatch).
+    writes: Vec<(Span, usize)>,
+    writes_any: bool,
 }
 
 impl Pending {
@@ -283,6 +297,54 @@ impl Pending {
         }
     }
 
+    /// `VICTORY_GEOM_RACE`: the dispatch of the program `by` may write `spans` (`None`: anywhere).
+    pub(crate) fn race_write(&mut self, spans: Option<&[Span]>, by: usize) {
+        match spans {
+            None => self.writes_any = true,
+            Some(spans) => {
+                for &s in spans {
+                    if self.writes.len() >= RACE_SPANS {
+                        self.writes_any = true;
+                        break;
+                    }
+                    self.writes.push((s, by));
+                }
+            }
+        }
+    }
+
+    /// `VICTORY_GEOM_RACE`: a draw (`mesh`: a mesh dispatch) that reads `access.reads` is about to be recorded. Counted:
+    /// the draws, those with a dispatch's unwaited writes pending, of them the ones whose reads overlap those writes
+    /// (`hazard`) and the ones that cannot be told (`unknown`: reads or writes anywhere), and the draws that read
+    /// anywhere. The first of each pair of (dispatch, draw) programs with an overlap is named in the log.
+    pub(crate) fn race_read(&mut self, access: &Access, mesh: bool, draw: usize) {
+        let k = usize::from(mesh);
+        race_add(k, R::Draws, 1);
+        if access.reads.is_none() {
+            race_add(k, R::ReadsAnywhere, 1);
+        }
+        if self.writes.is_empty() && !self.writes_any {
+            return;
+        }
+        race_add(k, R::Pending, 1);
+        let (bytes, by) = overlap(&self.writes, access.reads.as_deref());
+        if bytes > 0 {
+            race_add(k, R::Hazard, 1);
+            race_add(k, R::HazardBytes, bytes);
+            if new_pair(by, draw) {
+                tracing::info!(
+                    dispatch = %name(by),
+                    draw = %name(draw),
+                    mesh,
+                    bytes,
+                    "geometry: a draw reads bytes a dispatch of its list wrote with no wait of the title between (VICTORY_GEOM_RACE)"
+                );
+            }
+        } else if self.writes_any || access.reads.is_none() {
+            race_add(k, R::Unknown, 1);
+        }
+    }
+
     /// The program of the last dispatch.
     pub(crate) fn by(&self) -> usize {
         self.by
@@ -310,6 +372,78 @@ impl Pending {
             Verdict::Again { wait: put }
         }
     }
+}
+
+/// The most spans of unwaited writes a [`Pending`] keeps before it says "somewhere".
+const RACE_SPANS: usize = 512;
+
+/// What `VICTORY_GEOM_RACE` counts, for vertex-pipeline draws (kind 0) and mesh dispatches (kind 1) apart.
+#[derive(Clone, Copy)]
+pub(crate) enum R {
+    Draws,
+    /// Draws with unwaited dispatch writes pending in the list.
+    Pending,
+    /// Of those: the reads overlap the writes (bytes in `HazardBytes`).
+    Hazard,
+    HazardBytes,
+    /// Of those: no overlap proved, but not excluded either (reads or writes anywhere).
+    Unknown,
+    /// Draws whose reads are not bounded (title memory by address, a view picked by a computed index).
+    ReadsAnywhere,
+}
+
+const RACES: usize = 6;
+static RACE_COUNTS: [[AtomicU64; RACES]; 2] = [const { [const { AtomicU64::new(0) }; RACES] }; 2];
+static RACE_DISPATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn race_add(kind: usize, r: R, n: u64) {
+    RACE_COUNTS[kind][r as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// A dispatch was recorded: with spans of its writes, or (`anywhere`) writing somewhere unknown.
+pub(crate) fn race_dispatch(anywhere: bool) {
+    RACE_DISPATCHES[usize::from(anywhere)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The bytes of `reads` that lie in `writes` (spans of one key), and the program of the first writer that overlaps.
+fn overlap(writes: &[(Span, usize)], reads: Option<&[Span]>) -> (u64, usize) {
+    let mut bytes = 0;
+    let mut by = 0;
+    for r in reads.unwrap_or_default() {
+        for (w, who) in writes {
+            if r.0 == w.0 && r.1 < w.2 && w.1 < r.2 {
+                if bytes == 0 {
+                    by = *who;
+                }
+                bytes += r.2.min(w.2) - r.1.max(w.1);
+            }
+        }
+    }
+    (bytes, by)
+}
+
+fn race_text(frames: f64) -> String {
+    let take =
+        |k: usize, r: R| RACE_COUNTS[k][r as usize].swap(0, Ordering::Relaxed) as f64 / frames;
+    let d0 = RACE_DISPATCHES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+    let d1 = RACE_DISPATCHES[1].swap(0, Ordering::Relaxed) as f64 / frames;
+    let kind = |k: usize| {
+        let draws = take(k, R::Draws);
+        let pending = take(k, R::Pending);
+        let hazard = take(k, R::Hazard);
+        let bytes = take(k, R::HazardBytes) / 1e6;
+        let unknown = take(k, R::Unknown);
+        let anywhere = take(k, R::ReadsAnywhere);
+        format!(
+            "{draws:.1} drawn, {pending:.1} with a dispatch's writes unwaited in the list, {hazard:.1} of them reading what it \
+             wrote ({bytes:.2} MB), {unknown:.1} not excluded (reads or writes anywhere); {anywhere:.1} read anywhere"
+        )
+    };
+    let (ia, mesh) = (kind(0), kind(1));
+    format!(
+        "geometry races per frame (VICTORY_GEOM_RACE=1): dispatches {d0:.1} with spans of their writes, {d1:.1} writing \
+         anywhere; vertex-pipeline draws: {ia}; mesh dispatches: {mesh}"
+    )
 }
 
 /// The pairs of (dispatch program, draw program) named in the log so far.
@@ -395,12 +529,54 @@ pub(crate) fn line(frames: f64) {
     }
     let now: [u64; KINDS] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let total: [u64; KINDS] = std::array::from_fn(|i| TOTALS[i].load(Ordering::Relaxed));
-    tracing::info!("{}", text(&now, &total, frames.max(1.0)));
+    if look() || barrier_on() || hold() {
+        tracing::info!("{}", text(&now, &total, frames.max(1.0)));
+    }
+    if race() {
+        tracing::info!("{}", race_text(frames.max(1.0)));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_that_lies_in_an_unwaited_write_is_counted_by_its_bytes() {
+        let writes = [((0, 100, 200), 7usize), ((0, 400, 500), 8)];
+        assert_eq!(
+            overlap(&writes, Some(&[(0, 0, 100)])),
+            (0, 0),
+            "touching is not overlapping"
+        );
+        assert_eq!(
+            overlap(&writes, Some(&[(0, 150, 450)])),
+            (100, 7),
+            "50 + 50, the first writer is named"
+        );
+        assert_eq!(
+            overlap(&writes, Some(&[(1, 150, 450)])),
+            (0, 0),
+            "another resource"
+        );
+        assert_eq!(overlap(&writes, None), (0, 0));
+    }
+
+    #[test]
+    fn the_race_keeps_the_writes_until_the_title_waits() {
+        let mut p = Pending::default();
+        p.race_write(Some(&[(0, 0, 64)]), 3);
+        assert!(!p.writes.is_empty());
+        p.race_write(None, 4);
+        assert!(p.writes_any);
+        p.waited();
+        assert!(p.writes.is_empty() && !p.writes_any);
+        let many: Vec<Span> = (0..RACE_SPANS as u64 + 5)
+            .map(|i| (0, i * 64, i * 64 + 32))
+            .collect();
+        p.race_write(Some(&many), 5);
+        assert!(p.writes_any && p.writes.len() == RACE_SPANS);
+    }
 
     #[test]
     fn a_draw_with_no_dispatch_before_it_is_ordered() {

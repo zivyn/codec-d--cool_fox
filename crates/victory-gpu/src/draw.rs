@@ -2223,6 +2223,10 @@ impl State {
             return false;
         }
         self.geom_draw(list);
+        if crate::geom::race() {
+            let access = self.access(p, false);
+            self.geom.race_read(&access, mesh, self.pipeline);
+        }
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -4604,6 +4608,7 @@ impl State {
         }
         // The title's waits that are held (`VICTORY_PRECISE_BARRIERS`): one goes in front of this
         // dispatch if it reads or writes what something before the wait wrote.
+        let race_access = crate::geom::race().then(|| self.access(p, true));
         let mut wait = false;
         if self.lazy.is_some() {
             let access = self.access(p, true);
@@ -4626,6 +4631,10 @@ impl State {
             list.drew();
         }
         self.dispatched(p);
+        if let Some(access) = &race_access {
+            self.geom.race_write(access.writes.as_deref(), self.pipeline);
+            crate::geom::race_dispatch(access.writes.is_none());
+        }
         // What it wrote, scanned for NaN and infinities (`VICTORY_BUFFER_NAN`); that replaces the
         // list's compute root signature and pipeline.
         #[cfg(feature = "diagnostics")]
@@ -5950,6 +5959,15 @@ impl State {
         self.batch = None;
     }
 
+    /// `VICTORY_GEOM_RACE`: an indirect dispatch of `p` was recorded: if its shaders can store, it may have written anywhere
+    /// (its groups are the card's to read, so the footprint's ranges are not known).
+    fn race_indirect(&mut self, p: &HostPipeline) {
+        if crate::geom::race() && p.stages.iter().any(|stage| stage.translated().stores) {
+            self.geom.race_write(None, self.pipeline);
+            crate::geom::race_dispatch(true);
+        }
+    }
+
     /// The title itself waits for earlier work (a barrier, a barrier group, a pipeline sync or a wait of the list):
     /// [`State::synced`], and the dispatches before it are no longer waiting for a wait ([`crate::geom`]).
     pub(crate) fn title_synced(&mut self) {
@@ -6348,6 +6366,11 @@ impl State {
                 why("prepare failed");
                 return false;
             }
+            if kind == DISPATCH && crate::geom::race() {
+                // (A folded dispatch is not told to `dispatched`; its writes are pending all the same.)
+                self.geom.dispatched(self.pipeline);
+                self.race_indirect(p);
+            }
             #[cfg(feature = "diagnostics")]
             list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -6400,6 +6423,7 @@ impl State {
         }
         if kind == DISPATCH {
             self.dispatched(p);
+            self.race_indirect(p);
         } else {
             self.drew(Some(p));
         }

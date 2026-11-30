@@ -1337,7 +1337,8 @@ fn pick_timed(mut found: Vec<(u8, u64, u32, u64)>, clock: u64, budget: usize) ->
     let left = found.len().saturating_sub(budget);
     let mut oldest = 0;
     if left > 0 {
-        found.select_nth_unstable_by_key(budget.saturating_sub(1).min(found.len() - 1), |t| (t.0, t.1));
+        let nth = budget.saturating_sub(1).min(found.len() - 1);
+        found.select_nth_unstable_by_key(nth, |t| (t.0, t.1));
         oldest = found[budget..].iter().map(|t| clock.saturating_sub(t.1)).max().unwrap_or(0);
         found.truncate(budget);
     }

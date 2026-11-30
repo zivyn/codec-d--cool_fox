@@ -21,7 +21,7 @@
 
 use std::collections::HashSet;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// `VICTORY_RECHECK_MS=1`: the looks are also due by time ([`gap_ms`]). Live in the A/B.
 pub(crate) fn clock_on() -> bool {
@@ -48,7 +48,10 @@ pub(crate) fn alias_on() -> bool {
 
 /// A test sets a switch for the process (the variables are read once): 0 as the environment says, 1 on, 2 off.
 #[cfg(test)]
-pub(crate) static TEST_FORCE: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
+pub(crate) static TEST_FORCE: [std::sync::atomic::AtomicU8; 2] = [
+    std::sync::atomic::AtomicU8::new(0),
+    std::sync::atomic::AtomicU8::new(0),
+];
 
 /// Milliseconds since each upload for the looks, by default: 0.25, 0.75, 2, 4, 8, 14, 22, 32 and 60 s. The first five are
 /// where the frame schedule has looks too (4, 16, 56, 176, 576 frames: at 80 ms a frame 0.3, 1.3, 4.5, 14, 46 s); the rest

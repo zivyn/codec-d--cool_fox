@@ -129,6 +129,8 @@ mod sizes;
 #[cfg(windows)]
 pub mod bvhcalls;
 #[cfg(windows)]
+mod geoready;
+#[cfg(windows)]
 mod bvhres;
 #[cfg(windows)]
 mod pagedrive;

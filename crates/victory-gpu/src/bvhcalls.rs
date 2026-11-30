@@ -15,6 +15,11 @@
 //! No log said it. It works with the builder off (the title makes the calls either way; with the builder off the
 //! dispatches they record are the ones that are dropped).
 //!
+//! The same wrappers carry the second job (`VICTORY_BVH_GEOMETRY_READY`, `crate::geoready`): with the builder on,
+//! the unpack and the batched build name the index, vertex and transform buffers of their triangle geometries,
+//! which no root argument of the builder's dispatches names, so that the host makes their pages ready at the next
+//! dispatch. Without the builder the wrappers are not bound for it.
+//!
 //! The layouts are the D3D12 ray-tracing API's own (public: `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC`,
 //! `D3D12_RAYTRACING_GEOMETRY_DESC`); the console's batched form is an array of 80-byte elements that start with the
 //! standard desc. The idea of wrapping these exports, and the three symbols, are VIctory-NVIDIA's (`dxr.rs`,
@@ -67,6 +72,9 @@ fn dword(bytes: &[u8], at: usize) -> Option<u32> {
 fn qword(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
 }
+
+/// `DXGI_FORMAT_R16_UINT`: the other index format is 32 bits.
+const INDEX_16: u32 = 57;
 
 /// A build desc's fields that the census reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +129,11 @@ struct Geometry {
     indices: u32,
     vertices: u32,
     stride: u64,
+    /// The `DXGI_FORMAT` of the indices, and the addresses of the transform, the indices and the vertices (0: none).
+    index_format: u32,
+    transform: u64,
+    index_buffer: u64,
+    vertex_buffer: u64,
 }
 
 impl Geometry {
@@ -131,14 +144,43 @@ impl Geometry {
                 indices: dword(bytes, 24)?,
                 vertices: dword(bytes, 28)?,
                 stride: qword(bytes, 48)?,
+                index_format: dword(bytes, 16)?,
+                transform: qword(bytes, 8)?,
+                index_buffer: qword(bytes, 32)?,
+                vertex_buffer: qword(bytes, 40)?,
             }),
             1 => Some(Self {
                 triangles: false,
                 indices: 0,
                 vertices: 0,
                 stride: 0,
+                index_format: 0,
+                transform: 0,
+                index_buffer: 0,
+                vertex_buffer: 0,
             }),
             _ => None,
+        }
+    }
+
+    /// The buffers a triangle geometry reads, as (address, bytes): the transform (48 bytes), the indices
+    /// (`indices` of their size) and the vertices (the larger of `vertices` and `indices`, of the stride), the
+    /// last two with 64 KiB to spare, each at most 16 MiB. Procedural geometries name nothing.
+    fn ranges(&self, out: &mut Vec<(u64, u64)>) {
+        use crate::geoready::{TRANSFORM, run};
+        if !self.triangles {
+            return;
+        }
+        if self.transform != 0 {
+            out.push((self.transform, TRANSFORM));
+        }
+        if self.indices > 0 && self.index_buffer != 0 {
+            let size = if self.index_format == INDEX_16 { 2 } else { 4 };
+            out.push((self.index_buffer, run(u64::from(self.indices), size)));
+        }
+        if self.vertex_buffer != 0 {
+            let count = u64::from(self.vertices.max(self.indices));
+            out.push((self.vertex_buffer, run(count, self.stride)));
         }
     }
 
@@ -175,6 +217,25 @@ fn geometries(read: Read, desc: &Desc) -> Option<Vec<Geometry>> {
             .map(Geometry::parse)
             .collect()
     }
+}
+
+/// The buffers named by the triangle geometries of the bottom-level descs of a call of `n` elements of `stride`
+/// bytes at `descs`, as (address, bytes). What cannot be read or is not a desc names nothing.
+fn geometry_ranges(read: Read, n: u32, descs: u64, stride: usize) -> Vec<(u64, u64)> {
+    let n = (n as usize).min(MOST);
+    let Some(all) = read(descs, stride * n) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for bytes in all.chunks_exact(stride) {
+        let Some(desc) = Desc::parse(bytes) else {
+            continue;
+        };
+        if let Some(all) = geometries(read, &desc) {
+            all.iter().for_each(|g| g.ranges(&mut out));
+        }
+    }
+    out
 }
 
 /// What the calls of one kind asked for in a window.
@@ -371,19 +432,34 @@ const BATCHED: usize = 0;
 const REHYDRATE: usize = 1;
 const PREBUILD: usize = 2;
 
-extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void) {
-    note(|s| {
-        let State {
-            batched,
-            seen,
-            built,
-            ..
-        } = s;
-        let mut here = HashSet::new();
-        batched.call(&title_bytes, n, descs as u64, ELEMENT, true, &mut here);
-        built.extend(here.iter().copied());
-        seen.extend(here);
+/// Names the buffers of the geometries of a call to the host (`crate::geoready`), when that is asked for. A
+/// fault inside is a lost sample, never the title's.
+fn name_geometry(n: u32, descs: *const c_void, stride: usize) {
+    if !crate::geoready::on() {
+        return;
+    }
+    let descs = descs as u64;
+    let _ = std::panic::catch_unwind(|| {
+        crate::geoready::name(&geometry_ranges(&title_bytes, n, descs, stride));
     });
+}
+
+extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void) {
+    if asked() {
+        note(|s| {
+            let State {
+                batched,
+                seen,
+                built,
+                ..
+            } = s;
+            let mut here = HashSet::new();
+            batched.call(&title_bytes, n, descs as u64, ELEMENT, true, &mut here);
+            built.extend(here.iter().copied());
+            seen.extend(here);
+        });
+    }
+    name_geometry(n, descs, ELEMENT);
     let real = REAL[BATCHED].load(Relaxed);
     if real != 0 {
         // SAFETY: the method the title imported, with the title's arguments.
@@ -400,12 +476,15 @@ extern "system" fn rehydrate(
     descs: *const c_void,
     sizes: *const u64,
 ) -> i32 {
-    note(|s| {
-        let State {
-            rehydrate, seen, ..
-        } = s;
-        rehydrate.call(&title_bytes, n, descs as u64, DESC, false, seen);
-    });
+    if asked() {
+        note(|s| {
+            let State {
+                rehydrate, seen, ..
+            } = s;
+            rehydrate.call(&title_bytes, n, descs as u64, DESC, false, seen);
+        });
+    }
+    name_geometry(n, descs, DESC);
     let real = REAL[REHYDRATE].load(Relaxed);
     if real == 0 {
         return 0;
@@ -435,22 +514,31 @@ extern "system" fn prebuild(
     }
 }
 
-/// What the title's import of `symbol` from the builder library, which is at `real`, is bound to: the wrapper that
-/// counts, when `VICTORY_BVH_CALLS=1` and the symbol is one of the three; else `None` (bound as before).
+/// Whether export `which` is bound to a wrapper: the census (`VICTORY_BVH_CALLS=1`) counts all three, the naming of
+/// geometry buffers (`geometry`: `VICTORY_BVH_GEOMETRY_READY` with the builder on) needs the two that take descs.
+fn binds(census: bool, geometry: bool, which: usize) -> bool {
+    census || (geometry && which != PREBUILD)
+}
+
+/// What the title's import of `symbol` from the builder library, which is at `real`, is bound to: the wrapper, when
+/// `VICTORY_BVH_CALLS=1` asks for the census or the builder is on with the geometry naming (the default then) and the
+/// symbol is one of those it needs; else `None` (bound as before).
 pub fn hook(symbol: &str, real: usize) -> Option<usize> {
-    if !asked() {
-        return None;
-    }
     let (which, wrapper) = match symbol {
         BATCHED_SYMBOL => (BATCHED, batched as *const () as usize),
         REHYDRATE_SYMBOL => (REHYDRATE, rehydrate as *const () as usize),
         PREBUILD_SYMBOL => (PREBUILD, prebuild as *const () as usize),
         _ => return None,
     };
+    if !binds(asked(), crate::geoready::on(), which) {
+        return None;
+    }
     REAL[which].store(real, Relaxed);
     tracing::info!(
         which,
-        "structure builder calls: an import of the title's builder goes through the counter (VICTORY_BVH_CALLS=1)"
+        census = asked(),
+        geometry = crate::geoready::on(),
+        "structure builder calls: an import of the title's builder goes through a wrapper (VICTORY_BVH_CALLS, VICTORY_BVH_GEOMETRY_READY)"
     );
     Some(wrapper)
 }
@@ -500,6 +588,21 @@ mod tests {
         put(&mut g, 24, u64::from(indices), 4);
         put(&mut g, 28, u64::from(vertices), 4);
         put(&mut g, 48, stride, 8);
+        g
+    }
+
+    /// A triangle geometry with its buffers: transform, index format and buffer, vertex buffer.
+    fn with_buffers(
+        mut g: Vec<u8>,
+        transform: u64,
+        format: u32,
+        indices_at: u64,
+        vertices_at: u64,
+    ) -> Vec<u8> {
+        put(&mut g, 8, transform, 8);
+        put(&mut g, 16, u64::from(format), 4);
+        put(&mut g, 32, indices_at, 8);
+        put(&mut g, 40, vertices_at, 8);
         g
     }
 
@@ -670,5 +773,101 @@ mod tests {
         assert_eq!(all.iter().collect::<HashSet<_>>().len(), 3);
         // Without the switch nothing is bound (the test environment does not set it).
         assert_eq!(hook(BATCHED_SYMBOL, 1), None);
+    }
+
+    const T: u64 = 0x5_0000_0000;
+    const I: u64 = 0x5_1000_0000;
+    const V: u64 = 0x5_2000_0000;
+
+    #[test]
+    fn a_triangle_geometry_names_its_transform_indices_and_vertices() {
+        use crate::geoready::{CAP, SLACK, TRANSFORM};
+        // 32-bit indices, the layout's 56-byte geometry.
+        let g = Geometry::parse(&with_buffers(triangles(300, 120, 12), T, 42, I, V)).unwrap();
+        let mut out = Vec::new();
+        g.ranges(&mut out);
+        // More indices than vertices: the vertex run is as long as the indices.
+        assert_eq!(
+            out,
+            [(T, TRANSFORM), (I, 300 * 4 + SLACK), (V, 300 * 12 + SLACK)]
+        );
+        // 16-bit indices, more vertices than indices, no transform.
+        let g = Geometry::parse(&with_buffers(triangles(30, 500, 16), 0, INDEX_16, I, V)).unwrap();
+        out.clear();
+        g.ranges(&mut out);
+        assert_eq!(out, [(I, 30 * 2 + SLACK), (V, 500 * 16 + SLACK)]);
+        // No indices: vertices alone, whatever the index buffer says.
+        let g = Geometry::parse(&with_buffers(triangles(0, 90, 12), 0, 0, I, V)).unwrap();
+        out.clear();
+        g.ranges(&mut out);
+        assert_eq!(out, [(V, 90 * 12 + SLACK)]);
+        // Each run is capped at 16 MiB.
+        let g = Geometry::parse(&with_buffers(
+            triangles(u32::MAX, u32::MAX, 64),
+            T,
+            42,
+            I,
+            V,
+        ))
+        .unwrap();
+        out.clear();
+        g.ranges(&mut out);
+        assert_eq!(out, [(T, TRANSFORM), (I, CAP), (V, CAP)]);
+        // A procedural geometry names nothing.
+        let mut aabbs = vec![0u8; GEOMETRY];
+        put(&mut aabbs, 0, 1, 4);
+        out.clear();
+        Geometry::parse(&aabbs).unwrap().ranges(&mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn the_ranges_of_a_call_come_from_its_bottom_levels_only() {
+        use crate::geoready::{SLACK, TRANSFORM};
+        let geometry = with_buffers(triangles(60, 20, 12), T, 42, I, V);
+        let bottom = desc_bytes(0xd_0000_0100, false, 0, 1, false, 0x7_0000_0000, 0);
+        let top = desc_bytes(0xd_0000_0400, true, 0, 5, false, 0x6_0000_0000, 0);
+        let junk = desc_bytes(0xd_0000_0101, false, 0, 1, false, 0x7_0000_0000, 0);
+        let memory = Memory(vec![
+            (0x7_0000_0000, geometry),
+            (
+                0x9_0000_0000,
+                [element(&bottom, 0), element(&top, 0), element(&junk, 0)].concat(),
+            ),
+        ]);
+        let read = |a: u64, n: usize| memory.read(a, n);
+        assert_eq!(
+            geometry_ranges(&read, 3, 0x9_0000_0000, ELEMENT),
+            [(T, TRANSFORM), (I, 60 * 4 + SLACK), (V, 60 * 12 + SLACK)]
+        );
+        // The unpack's elements are the plain 48-byte descs.
+        let memory = Memory(vec![
+            (0x7_0000_0000, memory.0[0].1.clone()),
+            (0x9_0000_0000, [bottom.clone(), bottom].concat()),
+        ]);
+        let read = |a: u64, n: usize| memory.read(a, n);
+        assert_eq!(geometry_ranges(&read, 2, 0x9_0000_0000, DESC).len(), 6);
+        // Nothing readable, nothing named.
+        let none = |_: u64, _: usize| -> Option<Vec<u8>> { None };
+        assert!(geometry_ranges(&none, 2, 0x9_0000_0000, DESC).is_empty());
+    }
+
+    #[test]
+    fn the_wrappers_are_bound_for_the_census_or_for_the_geometry_with_the_builder() {
+        use crate::geoready::from_parts;
+        // The census binds all three.
+        for which in [BATCHED, REHYDRATE, PREBUILD] {
+            assert!(!binds(false, false, which));
+            assert!(binds(true, false, which));
+        }
+        // The geometry naming needs the two that take descs, not the size question.
+        assert!(binds(false, true, BATCHED));
+        assert!(binds(false, true, REHYDRATE));
+        assert!(!binds(false, true, PREBUILD));
+        // With the builder off the naming is off, whatever the switch says; with it on it is the default.
+        assert!(!binds(false, from_parts(false, None), BATCHED));
+        assert!(!binds(false, from_parts(false, Some("1")), REHYDRATE));
+        assert!(binds(false, from_parts(true, None), BATCHED));
+        assert!(!binds(false, from_parts(true, Some("0")), BATCHED));
     }
 }

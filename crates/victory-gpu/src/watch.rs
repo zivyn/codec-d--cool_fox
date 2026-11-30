@@ -7519,6 +7519,13 @@ mod many_askers_tests {
                     }
                 });
             }
+            let looking = &stop;
+            s.spawn(move || {
+                while !looking.load(Ordering::Relaxed) {
+                    super::look_at_holes();
+                    std::thread::yield_now();
+                }
+            });
             let failed = mappers.into_iter().map(|m| m.join()).filter(Result::is_err).count();
             stop.store(true, Ordering::Relaxed);
             assert_eq!(failed, 0);

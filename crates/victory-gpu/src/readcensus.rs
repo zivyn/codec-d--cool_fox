@@ -1013,7 +1013,14 @@ mod tests {
         let at = memory(4);
         // SAFETY: inside the allocation.
         unsafe { ((at + 2 * PAGE + 9) as *mut u8).write(0x5a) };
-        landed_with(&EVERY_PIECE, 0, at, &[(0, 4 * PAGE)], 4 * PAGE as u64, 100);
+        landed_with(
+            &EVERY_PIECE,
+            0,
+            at,
+            &[(0, 4 * PAGE)],
+            4 * PAGE as u64,
+            crate::frame::current(),
+        );
         let armed = guarded(at, 4);
         assert_eq!(armed.len(), 1, "one page of the piece");
         assert_eq!(bytes_of(0, READ), 0);

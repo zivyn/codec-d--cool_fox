@@ -2900,6 +2900,59 @@ pub(crate) fn under_gated() -> [u64; 2] {
 
 #[cfg(test)]
 thread_local! {
+    /// [`UNDER_GATED`] as this thread counted it (tests): spans, ranges.
+    static GATED_HERE: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// One more of what [`UNDER_GATED`] counts (0: spans, 1: ranges). In the tests the thread's own count is kept too.
+#[inline]
+fn count_gated(which: usize) {
+    UNDER_GATED[which].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    GATED_HERE.with(|c| {
+        let mut all = c.get();
+        all[which] += 1;
+        c.set(all);
+    });
+}
+
+/// What this thread counted for [`UNDER_GATED`] since its last call, taken (tests: the process-wide count is moved by every
+/// test that gates and taken by the frame line and by other tests, so a test that asserts on it reads this one; the copies
+/// are refreshed and merged on the calling thread).
+#[cfg(test)]
+pub(crate) fn under_gated_here() -> [u64; 2] {
+    GATED_HERE.with(|c| c.take())
+}
+
+#[cfg(test)]
+mod gated_tests {
+    use super::*;
+
+    /// FLAKE4: what another thread counts into `UNDER_GATED`, and what it takes of it (the frame line and the tests that print the
+    /// process's count do), does not move or lose this thread's count.
+    #[test]
+    fn the_gated_count_of_a_thread_is_its_own() {
+        let _ = under_gated_here();
+        count_gated(1);
+        count_gated(1);
+        count_gated(0);
+        std::thread::spawn(|| {
+            count_gated(1);
+            count_gated(0);
+            count_gated(0);
+            let _ = under_gated();
+            assert_eq!(under_gated_here(), [2, 1], "the other thread's own count");
+        })
+        .join()
+        .unwrap();
+        // (The process's count was taken by the other thread, and may be moved by any test: it says nothing here.)
+        assert_eq!(under_gated_here(), [1, 2], "the count of this thread is what this thread counted");
+        assert_eq!(under_gated_here(), [0, 0], "and it is taken");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
     /// What a test makes [`under_gate`] say on its thread (0: the switch, 1: on, 2: off).
     static GATE_TEST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
@@ -5834,7 +5887,7 @@ impl Shadow {
     pub(crate) fn under_quiet_span(&self, from: usize, to: usize) -> bool {
         let quiet = self.under_quiet(from, to);
         if quiet {
-            UNDER_GATED[0].fetch_add(1, Ordering::Relaxed);
+            count_gated(0);
         }
         quiet
     }
@@ -5943,7 +5996,7 @@ impl Shadow {
             if gate && self.under_quiet(a, e) {
                 UNDER[0].fetch_add(1, Ordering::Relaxed);
                 UNDER[1].fetch_add((e - a) as u64, Ordering::Relaxed);
-                UNDER_GATED[1].fetch_add(1, Ordering::Relaxed);
+                count_gated(1);
                 continue;
             }
             // What is owed there is landed before the lock is taken alone.

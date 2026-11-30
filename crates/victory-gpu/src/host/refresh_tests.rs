@@ -1181,7 +1181,7 @@ fn the_gate_under_flights_leaves_alone_only_what_the_title_did_not_write() {
         crate::watch::ask_once(&asked);
         assert_eq!(c.shadow.merge_under_writes_with(c.start, c.len, &mut runs, Locks::Wait), Merged::Done);
         crate::watch::ask_once_end();
-        let _ = crate::shadow::under_gated();
+        let _ = crate::shadow::under_gated_here();
         let mut last = 0u32;
         for round in 0..8u32 {
             // The title writes a dword in the odd rounds and nothing in the others.
@@ -1205,7 +1205,8 @@ fn the_gate_under_flights_leaves_alone_only_what_the_title_did_not_write() {
             assert_eq!(word(c.data), last, "gate {gate}, round {round}: the copy holds the title's last word");
             held_by_gate[which].push(word(c.data));
         }
-        let [_, ranges] = crate::shadow::under_gated();
+        // (This thread's own count: `under_gated()` is the process's, moved and taken by other tests and the frame line.)
+        let [_, ranges] = crate::shadow::under_gated_here();
         if gate && driven {
             assert!(ranges >= 4, "the rounds in which nothing was written were left alone ({ranges})");
         } else {

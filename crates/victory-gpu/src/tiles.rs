@@ -50,7 +50,7 @@
 //! `VICTORY_LEVELS_ON_DEMAND=1`.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -157,6 +157,9 @@ struct Heap {
     /// With every tile free and kept: when that began (ms) and the
     /// submissions begun then, for [`trim`].
     idle: Option<(u64, u64)>,
+    /// What its tiles are (`VICTORY_VRAM_RELIEF`): the packed tails and small levels, or the large levels; set when a take finds
+    /// the heap with every tile free.
+    class: crate::relief::Class,
 }
 
 // SAFETY: a heap of the device, named only in queue and device calls, which
@@ -173,18 +176,43 @@ impl Heap {
 /// the card (a texture names its heaps by place).
 static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 
+/// The place of the heap being emptied (`VICTORY_VRAM_RELIEF`, [`evacuate`]): nothing is taken from it; `usize::MAX`: none.
+static DRAINING: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 /// `count` tiles of one heap, in as many runs as it takes, the lowest free
 /// tiles first (single free tiles are used up before a long run is cut):
 /// the heap, its place in the pool and the runs (first tile, tiles). A new
 /// heap is made when no heap has that many free.
-fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+fn take(device: &ID3D12Device, count: u32, class: crate::relief::Class) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
     // MOSAIC1: tiles held back (`VICTORY_TILE_REST_MS`) whose rest and submissions are over go back first.
     drain_rest();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let found = if crate::pool::fit_best() {
+    // (`VICTORY_VRAM_RELIEF`: the heaps by the class of their tiles, and none that is being emptied.)
+    let relief = crate::relief::on();
+    let draining = DRAINING.load(Ordering::Relaxed);
+    let by_class = |pool: &Vec<Option<Heap>>, across: bool| {
+        crate::relief::choose_heap(
+            pool.iter().enumerate().map(|(place, h)| {
+                h.as_ref().map(|h| crate::relief::HeapView {
+                    free: h.free_tiles(),
+                    class: h.class,
+                    draining: place == draining,
+                })
+            }),
+            count,
+            class,
+            HEAP_TILES,
+            across,
+        )
+    };
+    // (A card at the system's budget fills the holes of the other class before it makes a heap: the memory matters more than
+    // the order then.)
+    let found = if relief {
+        by_class(&pool, crate::relief::pressed_now())
+    } else if crate::pool::fit_best() {
         // The fullest heap with room: the others empty as their levels go,
         // and a heap with no tile left goes back to the card ([`trim`]).
         fullest_with(pool.iter().map(|h| h.as_ref().map(Heap::free_tiles)), count)
@@ -193,7 +221,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     };
     let index = match found {
         Some(index) => index,
-        None => {
+        None => 'made: {
             // A new heap is not made past the layer's lowered budget (`crate::room`): those levels stay empty, the
             // texture keeps what it has (the tail of its chain), until room comes back.
             if crate::room::distressed()
@@ -203,6 +231,10 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                     crate::room::Kind::TileHeap,
                 )
             {
+                // (With the relief a heap of the other class that has room is better than none.)
+                if relief && let Some(index) = by_class(&pool, true) {
+                    break 'made index;
+                }
                 return None;
             }
             let desc = D3D12_HEAP_DESC {
@@ -218,6 +250,9 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
             // SAFETY: plain creation; the out pointer is ours.
             if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
                 tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
+                if relief && let Some(index) = by_class(&pool, true) {
+                    break 'made index;
+                }
                 return None;
             }
             let made = made?;
@@ -228,6 +263,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                 heap: made,
                 free: vec![(0, HEAP_TILES)],
                 idle: None,
+                class,
             };
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
             let place = match pool.iter().position(Option::is_none) {
@@ -244,10 +280,19 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                 crate::tilerest::with(|ledger, _| ledger.forget_heap(place));
             }
             place
-        }
+        },
     };
     let h = pool[index].as_mut()?;
     h.idle = None;
+    if relief {
+        let stats = &crate::relief::STATS;
+        stats[crate::relief::TAKES].fetch_add(1, Ordering::Relaxed);
+        if h.free_tiles() == HEAP_TILES {
+            h.class = class;
+        } else if h.class != class {
+            stats[crate::relief::CROSSED].fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let mut runs = Vec::new();
     let mut left = count;
     while left > 0 {
@@ -955,7 +1000,8 @@ impl Tiled {
             wanted.push((first_packed, self.packed, None));
         }
         for (subresource, tiles, level) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles) else {
+            let class = crate::relief::class_for(tiles, level.is_none(), (crate::priority::KEEP_BYTES / TILE) as u32);
+            let Some((heap, index, runs)) = take(device, tiles, class) else {
                 continue;
             };
             let at = D3D12_TILED_RESOURCE_COORDINATE {
@@ -1092,6 +1138,45 @@ impl Tiled {
         } else {
             (now.saturating_sub(self.touched.load(Ordering::Relaxed)), false)
         }
+    }
+
+    /// `VICTORY_VRAM_RELIEF`: what this texture's tiles are in each heap of the pool (its place), at `now` (a stamp): the
+    /// heap's place, the levels in it that can be taken back (a bit each) and the tiles by what they are
+    /// ([`crate::relief::classify`]). A level is movable when it is large, was not written by the card, is not on its way back
+    /// already, and the texture is settled: something said it was looked at once, it has been silent for
+    /// [`crate::relief::SETTLED_IDLE_MS`] and was given its tiles [`crate::relief::SETTLED_GIVEN_MS`] ago. A texture nothing ever
+    /// said anything about may be on screen, picked by index: its tiles stay.
+    fn heap_holdings(&self, now: u64) -> Vec<(usize, u32, crate::relief::HeapTally)> {
+        use crate::relief::{Held, SETTLED_GIVEN_MS, SETTLED_IDLE_MS, classify};
+        let card = self.card.load(Ordering::Relaxed);
+        let retiring = self.retiring.load(Ordering::Relaxed);
+        let (idle, known) = self.quiet_ms(now);
+        let given_ago = now.saturating_sub(self.given_at.load(Ordering::Relaxed));
+        let settled = known && idle >= SETTLED_IDLE_MS && given_ago >= SETTLED_GIVEN_MS;
+        let first_packed = self.standard.len() as u32;
+        let keep = (crate::priority::KEEP_BYTES / TILE) as u32;
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<(usize, u32, crate::relief::HeapTally)> = Vec::new();
+        for &(sub, place, _first, count) in &given.runs {
+            let level_tiles = if sub < first_packed { self.standard[sub as usize] } else { self.packed };
+            let at = match out.iter().position(|entry| entry.0 == place) {
+                Some(at) => at,
+                None => {
+                    out.push((place, 0, crate::relief::HeapTally::default()));
+                    out.len() - 1
+                }
+            };
+            let entry = &mut out[at];
+            match classify(sub, first_packed, level_tiles, keep, card, retiring, settled) {
+                Held::Movable => {
+                    entry.1 |= 1u32 << sub.min(31);
+                    entry.2.movable += count;
+                }
+                Held::Pinned => entry.2.pinned += count,
+                Held::Leaving => entry.2.leaving += count,
+            }
+        }
+        out
     }
 
     /// How many held levels have no tiles (the packed ones count once), and the bytes of tiles the smallest of the
@@ -1521,6 +1606,7 @@ pub(crate) fn pass(headroom: i64) {
     }
     finish_retired();
     trim();
+    evacuate();
     let room_prio = crate::roomprio::acting();
     if room_prio {
         note_seen_by_feedback();
@@ -1722,6 +1808,122 @@ fn begin_retire(start: u64, texture: &std::sync::Arc<HostTexture>, levels: u32, 
         mask,
     ));
     mask
+}
+
+/// The heap being emptied and what came before (`VICTORY_VRAM_RELIEF`).
+static EVAC: Mutex<crate::relief::Evac> = Mutex::new(crate::relief::Evac::new());
+
+/// The free bytes of the pool's heaps: in heaps with every tile free (they go back to the card by the trim) and in heaps
+/// that hold tiles (the relief's line).
+pub(crate) fn free_split() -> (u64, u64) {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.iter().flatten().fold((0u64, 0u64), |(whole, part), h| {
+        let free = h.free_tiles();
+        let bytes = u64::from(free) * TILE;
+        if free == HEAP_TILES { (whole + bytes, part) } else { (whole, part + bytes) }
+    })
+}
+
+/// `VICTORY_VRAM_RELIEF`, once a second from [`pass`] while the card is pressed ([`crate::relief::pressed_now`]): empties
+/// one heap of tiles at a time, so that the trim gives it back to the card. 560 MB of free tiles lay in 19 heaps of a dayroom
+/// run after its step, none of them wholly free: the packed tail of every texture (64 KiB for as long as the texture lives)
+/// lay among the large levels. The heaps are kept by class now ([`take`]), so some hold no tail; of those with nothing that
+/// cannot move in them ([`crate::relief::classify`]) the one with the fewest large levels to take back is chosen
+/// ([`crate::relief::pick_heap`]), nothing more is taken from it ([`DRAINING`]), and the large levels of the textures in it
+/// that were looked at once and have been silent for a while are taken back as `VICTORY_ROOM_PRIO`'s reclaim takes them
+/// ([`begin_retire`]: not shown from then on, the tiles go when the submissions that may read them have finished, the texture
+/// asks for them again when the card has room, in another heap), at most [`crate::priority::RECLAIM_PASS_BYTES`] a second.
+/// A heap that does not empty in a minute, or that gets a tile that cannot move, is left alone for two.
+fn evacuate() {
+    use crate::relief::{self, Step};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if !relief::on() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 1000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let pressed = relief::pressed_now();
+    if !pressed && DRAINING.load(Ordering::Relaxed) == usize::MAX {
+        return;
+    }
+    let textures: Vec<(u64, std::sync::Arc<HostTexture>)> = {
+        let track = TRACK.lock().unwrap_or_else(|e| e.into_inner());
+        track.iter().filter_map(|(&start, weak)| Some((start, weak.upgrade()?))).collect()
+    };
+    let mut tallies: Vec<Option<relief::HeapTally>> = {
+        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter()
+            .map(|h| {
+                h.as_ref().map(|h| relief::HeapTally {
+                    free: h.free_tiles(),
+                    ..Default::default()
+                })
+            })
+            .collect()
+    };
+    let stamp = stamp_now();
+    // The levels that can be taken back: the heap's place, the texture's start and the texture, the levels, their tiles.
+    let mut movable: Vec<(usize, u64, std::sync::Arc<HostTexture>, u32, u32)> = Vec::new();
+    for (start, texture) in &textures {
+        let Some(tiled) = texture.tiled.as_ref() else {
+            continue;
+        };
+        for (place, mask, held) in tiled.heap_holdings(stamp) {
+            let Some(Some(t)) = tallies.get_mut(place) else {
+                continue;
+            };
+            t.movable += held.movable;
+            t.pinned += held.pinned;
+            t.leaving += held.leaving;
+            if mask != 0 {
+                movable.push((place, *start, texture.clone(), mask, held.movable));
+            }
+        }
+    }
+    let step = EVAC.lock().unwrap_or_else(|e| e.into_inner()).step(now, pressed, &tallies);
+    let stats = &relief::STATS;
+    let heap = match step {
+        Step::Idle => return,
+        Step::Begin(h) => {
+            DRAINING.store(h, Ordering::Relaxed);
+            stats[relief::EVAC_BEGUN].fetch_add(1, Ordering::Relaxed);
+            h
+        }
+        Step::Continue(h) => h,
+        Step::Done(_) => {
+            DRAINING.store(usize::MAX, Ordering::Relaxed);
+            stats[relief::EVAC_EMPTIED].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Step::GiveUp(_) => {
+            DRAINING.store(usize::MAX, Ordering::Relaxed);
+            stats[relief::EVAC_GAVE_UP].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Step::StandDown(_) => {
+            DRAINING.store(usize::MAX, Ordering::Relaxed);
+            return;
+        }
+    };
+    let mut left = crate::priority::RECLAIM_PASS_BYTES / TILE;
+    for (place, start, texture, mask, tiles) in movable {
+        if left == 0 {
+            break;
+        }
+        if place != heap {
+            continue;
+        }
+        // (Behind every submission begun or queued by now: `begin_retire`'s last argument.)
+        let begun = begin_retire(start, &texture, mask, true, true);
+        if begun != 0 {
+            left = left.saturating_sub(u64::from(tiles));
+            stats[relief::EVAC_LEVELS].fetch_add(u64::from(begun.count_ones()), Ordering::Relaxed);
+            stats[relief::EVAC_TILES].fetch_add(u64::from(tiles), Ordering::Relaxed);
+        }
+    }
 }
 
 /// Takes the tiles of the levels [`begin_retire`] began with, once the
@@ -2516,7 +2718,7 @@ void look() {
         rig.step = "step 4, a level on several ranges of the heap";
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
-        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
+        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1, crate::relief::Class::Keep).expect("a tile")).collect();
         give_back(singles[0].1, &singles[0].2);
         give_back(singles[2].1, &singles[2].2);
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
@@ -2818,6 +3020,48 @@ void look() {
             given.packed = true;
         }
         tiled
+    }
+
+    /// VGROW2: a texture's tiles by heap, and by what can be taken back to empty a heap: a large level of a texture that was
+    /// looked at once and has been silent since. The packed tail, the small levels, a level the card wrote and a texture nothing ever
+    /// said anything about stay.
+    #[test]
+    fn a_textures_tiles_are_told_by_heap_and_by_what_can_be_taken_back() {
+        let tiled = four_levels_given();
+        {
+            let mut given = tiled.given.lock().unwrap();
+            // (subresource, heap's place, first tile, tiles): levels 0 and 1 in heap 3; level 2, 3 and the packed tail in heap 5.
+            given.runs = vec![(0, 3, 0, 64), (1, 3, 64, 16), (2, 5, 0, 4), (3, 5, 4, 1), (4, 5, 5, 1)];
+        }
+        fn of(by: &[(usize, u32, crate::relief::HeapTally)], place: usize) -> (usize, u32, crate::relief::HeapTally) {
+            by.iter().find(|e| e.0 == place).copied().unwrap()
+        }
+        // Nothing ever said anything about it: it may be on screen, picked by index; all its tiles stay.
+        let by = tiled.heap_holdings(100_000);
+        assert_eq!(of(&by, 3).2.pinned, 80);
+        assert_eq!((of(&by, 3).1, of(&by, 3).2.movable), (0, 0));
+        // Looked at once, long ago, its tiles given long ago: the two large levels can go; the small ones and the tail stay.
+        tiled.sampled.store(1, Ordering::Relaxed);
+        let by = tiled.heap_holdings(100_000);
+        let (mask, held) = (of(&by, 3).1, of(&by, 3).2);
+        assert_eq!((mask, held.movable, held.pinned, held.leaving), (0b11, 80, 0, 0));
+        let held = of(&by, 5).2;
+        assert_eq!((of(&by, 5).1, held.movable, held.pinned), (0, 0, 6));
+        // Looked at a moment ago, or given its tiles a moment ago: not yet.
+        tiled.sampled.store(95_000, Ordering::Relaxed);
+        assert_eq!(of(&tiled.heap_holdings(100_000), 3).2.movable, 0);
+        tiled.sampled.store(1, Ordering::Relaxed);
+        tiled.given_at.store(95_000, Ordering::Relaxed);
+        assert_eq!(of(&tiled.heap_holdings(100_000), 3).2.movable, 0);
+        tiled.given_at.store(0, Ordering::Relaxed);
+        // The card wrote level 1: it stays. Level 0 on its way back already: leaving, not to be begun again.
+        tiled.card.store(0b10, Ordering::Relaxed);
+        let by = tiled.heap_holdings(100_000);
+        assert_eq!((of(&by, 3).1, of(&by, 3).2.movable, of(&by, 3).2.pinned), (0b1, 64, 16));
+        tiled.retiring.store(0b1, Ordering::Relaxed);
+        let by = tiled.heap_holdings(100_000);
+        let held = of(&by, 3).2;
+        assert_eq!((of(&by, 3).1, held.movable, held.pinned, held.leaving), (0, 0, 16, 64));
     }
 
     #[test]

@@ -317,6 +317,8 @@ pub(crate) fn trim_on() -> bool {
             || crate::pool::compact_on()
             || std::env::var_os("VICTORY_TILE_TRIM").is_some_and(|v| v == "1")
     }) || crate::room::distressed()
+        // (VGROW2: a card at the system's budget gives its empty heaps back too.)
+        || crate::relief::pressed_now()
 }
 
 /// Total moves seen and the last reading.
@@ -435,6 +437,20 @@ pub(crate) fn log() {
     );
     census::log(parts.used);
     tracing::info!("{}", crate::room::line());
+    let (blocks_whole, blocks_partial) = crate::pool::free_split();
+    let (heaps_whole, heaps_partial) = crate::tiles::free_split();
+    tracing::info!(
+        "{}",
+        crate::relief::line(
+            parts.used,
+            crate::relief::Slack {
+                blocks_whole,
+                blocks_partial,
+                heaps_whole,
+                heaps_partial,
+            },
+        )
+    );
     crate::streamline::budget_line(parts.budget);
     os::start(host);
     os::log(

@@ -3092,7 +3092,8 @@ pub(crate) fn compact_pool() {
     let Some(victims) = crate::pool::compact_step(crate::host::now_ms()) else {
         return;
     };
-    let mut left = crate::pool::compact_bytes();
+    // (`VICTORY_VRAM_RELIEF`: three times the bytes a second while the card is pressed.)
+    let mut left = crate::relief::boosted(crate::pool::compact_bytes());
     let (mut moved, mut bytes) = (0u64, 0u64);
     let all = textures();
     for &at in all.iter() {

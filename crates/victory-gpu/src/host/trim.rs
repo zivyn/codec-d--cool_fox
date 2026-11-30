@@ -228,9 +228,10 @@ mod tests {
         assert!(c.fresh(), "the first batch of a recording finds the buffer common");
         assert_eq!(c.next(0), (0, 0), "no job: the same place");
         assert!(!c.fresh(), "but the first one's pass has been through the buffer");
-        assert_eq!(c.next(2), (0, 0));
+        // (The second batch held two jobs, the third one.)
+        assert_eq!(c.next(2), (0, 2 * u64::from(SLOT)));
         assert!(!c.fresh());
-        assert_eq!(c.next(1), (0, 2 * u64::from(SLOT)));
+        assert_eq!(c.next(1), (0, 3 * u64::from(SLOT)));
         assert!(!c.fresh());
         // A new buffer is common again, the next recording begins afresh.
         let batch = u64::from(JOBS) * u64::from(SLOT);

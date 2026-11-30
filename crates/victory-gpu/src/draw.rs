@@ -1367,6 +1367,7 @@ pub(crate) mod bufnan;
 pub(crate) mod changed;
 pub(crate) mod fold;
 pub(crate) mod fuse;
+pub(crate) mod known;
 pub(crate) mod ready;
 pub(crate) mod overlay;
 pub(crate) mod sparse;
@@ -4345,7 +4346,7 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z} g {}x{}x{}", groups[0], groups[1], groups[2]), true));
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_builder(self.pipeline as This) {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
@@ -5870,6 +5871,10 @@ impl State {
             },
             None => None,
         };
+        #[cfg(feature = "diagnostics")]
+        if known::on() {
+            known::note(kind, max == 1 && count.is_none(), arguments, len, &args);
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()

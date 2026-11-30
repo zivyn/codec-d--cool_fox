@@ -4832,6 +4832,12 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
     Some(out)
 }
 
+/// Whether `[start, start + len)` lies wholly in title memory the page protection forbids the card to write
+/// ([`title_memory_gpu_readonly`]): neither a shader nor a card copy can change it.
+pub(crate) fn wholly_gpu_readonly(start: u64, len: u64) -> bool {
+    writable_subranges(start, len).is_some_and(|rest| rest.is_empty())
+}
+
 // SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
 // written only on the submitting thread.
 unsafe impl Send for Shadow {}

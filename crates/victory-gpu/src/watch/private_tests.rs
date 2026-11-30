@@ -181,6 +181,33 @@ fn a_range_of_views_and_a_private_run_is_asked_about_in_segments() {
     title_memory_unprivate(l.at + 2 * PAGE, 3 * PAGE);
 }
 
+/// `VICTORY_LANE_LEAN`: a private run cut out of a range is asked about as it is, not cut out again: what is told is what the
+/// other way tells, whichever of the two a thread is in (the ask of one layout alternates them).
+#[test]
+fn the_lean_asking_of_a_private_run_tells_what_the_old_one_tells() {
+    let l = layout(2, 3, 2);
+    let (mut last, _) = l.ask(0);
+    for round in 0..40usize {
+        crate::lane14::force(round % 2 == 0);
+        let block = round * 5 % 7;
+        l.write(block, round % PARTS);
+        l.write((block + 3) % 7, (round + 5) % PARTS);
+        let (now, blocks) = l.ask(last);
+        let mut want = vec![block, (block + 3) % 7];
+        want.sort_unstable();
+        assert_eq!(blocks, want, "round {round}");
+        last = now;
+        let (now, again) = l.ask(last);
+        assert!(again.is_empty(), "round {round}: {again:?}");
+        last = now;
+    }
+    crate::lane14::force(false);
+    // (The segments of a range are the same ones whole: one private run is one segment.)
+    assert_eq!(private::segments(l.block(2), l.block(5)), [(true, l.block(2), l.block(5))]);
+    assert_eq!(private::segments(l.block(1), l.block(6)), [(false, l.block(1), l.block(2)), (true, l.block(2), l.block(5)), (false, l.block(5), l.block(6))]);
+    title_memory_unprivate(l.at + 2 * PAGE, 3 * PAGE);
+}
+
 /// What a kernel that refuses (the memory is not watched) is answered with is every page written: never a missed write.
 #[test]
 fn a_run_the_kernel_refuses_is_told_whole() {

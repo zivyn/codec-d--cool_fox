@@ -1442,6 +1442,27 @@ mod tests {
                 declared(declared_writes_summarized(&lists)),
                 "trial {trial}: what is declared"
             );
+            // (`VICTORY_LANE_LEAN`: the ranges alone, flat, are the ranges of the copies as a set, by either way of reading.)
+            let ranges = |all: Vec<crate::host::Declared>| {
+                let mut flat: Vec<(usize, usize)> = all.into_iter().flat_map(|(_, ranges)| ranges).collect();
+                flat.sort_unstable();
+                flat.dedup();
+                flat
+            };
+            for flat_of in [declared_flat_steps::<Vec<Step>>, declared_flat_summarized::<Vec<Step>>] {
+                let mut flat = Vec::new();
+                flat_of(&lists, &mut flat);
+                let met = flat.len();
+                flat.sort_unstable();
+                flat.dedup();
+                assert_eq!(met, flat.len(), "trial {trial}: each range once");
+                assert_eq!(flat, ranges(declared_writes_steps(&lists)), "trial {trial}: the declared ranges, flat");
+                // (And what the join test makes of them is the same: joined.)
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                join_ranges(&mut a, flat);
+                join_ranges(&mut b, ranges(declared_writes_steps(&lists)));
+                assert_eq!(a, b, "trial {trial}");
+            }
             for list in &lists {
                 assert_eq!(
                     list.summary().has_copy_or_run(),

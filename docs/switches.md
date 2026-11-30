@@ -268,6 +268,7 @@ switch is read.
 | `VICTORY_LANE_ALLOC` | off | yes | (perf/lane7) A thread cache in front of the process heap for the lane and its helper threads: a block under 4 KiB that one lets go of is the next of its size it asks for (the heap was 10 % of the lane's CPU). Blocks of every thread are made in the size of their class whether it is on or not. |
 | `VICTORY_LANE_CORE` | off | yes | Pins the lane thread to one logical processor of one core and moves others off it. |
 | `VICTORY_LANE_HIGH` | off | yes | Gives the lane thread the highest priority of the process. |
+| `VICTORY_LANE_LEAN` | off | yes | (perf/lane14) The lane's small CPU costs done with fewer allocations and lock round-trips, same result: the journal's notes applied to the copies' ledgers with the views read once for the batch, a private run asked about once, the join test collecting the declared ranges flat. |
 | `VICTORY_LAZY_LIST` | off | yes | PRELUDE1: a title list whose host side a submission took gets no closed one in its place; it gets one when the title resets it (the title keeps ~2,000 lists, a frame uses ~200). Off by default (perf/prelude1). |
 | `VICTORY_LEAN_CARD` | on (=0 turns off) | yes | Finds copies whose CPU side changed through a queue instead of looking at all of them. |
 | `VICTORY_LEAN_STEPS` | on (=0 turns off) | yes | Holds each buffer once for all steps of a table instead of once per step. |
@@ -817,6 +818,7 @@ translation of shaders.
 | `VICTORY_LANE_ALLOC` | off | flag |  | live |  | (perf/lane7) A thread cache in front of the process heap for the lane and its helper threads: a block under 4 KiB that one lets go of is the next of its size it asks for. |
 | `VICTORY_LANE_CORE` | off | flag |  | live |  | Pins the lane thread to one logical processor of one core and moves others off it. |
 | `VICTORY_LANE_HIGH` | off | flag |  | live |  | Gives the lane thread the highest priority of the process. |
+| `VICTORY_LANE_LEAN` | off | flag |  | live |  | (perf/lane14) The lane's small CPU costs (notes drained with the views read once, private runs asked once, joins by flat ranges), same result. |
 | `VICTORY_LAZY_LIST` | off | flag |  | live |  | PRELUDE1: a title list whose host side a submission took gets no closed one in its place; it gets one when the title resets it (the title keeps ~2,000 lists, a frame uses ~200). Off by default (perf/prelude1). |
 | `VICTORY_LATE_WAIT` | on, 3 | number |  |  |  | Late-wait stage 0 to 3: when to settle flights; 1 and 2 are earlier stages, 3 is on top. |
 | `VICTORY_LATE_WAITS` | off | flag |  |  |  | Makes timed waits sleep to the next tick, as before. |

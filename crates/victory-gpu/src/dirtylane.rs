@@ -1,5 +1,7 @@
 //! LANE9: the lane driven by the pages the title wrote. Stage 1: SHADOW (`VICTORY_DIRTY_LANE=1`, off by default). Stage 2:
-//! ACTING (`VICTORY_DIRTY_LANE=2`, or `=1` with `VICTORY_DIRTY_LANE_ACT` turned on in the A/B), see [`Act`].
+//! ACTING (`VICTORY_DIRTY_LANE=2`, or `=1` with `VICTORY_DIRTY_LANE_ACT` turned on in the A/B), see [`Act`]. Stage 3 (LANE10):
+//! the decision by copy number before the spans are built (`VICTORY_DIRTY_LANE=3`, or `=1` with `VICTORY_DIRTY_LANE_ACT3`; needs
+//! `VICTORY_ONE_PASS`), see [`Lane3`].
 //!
 //! What a submission's refresh walk spends its time on is deciding, for each of the ~19,000 refresh steps a frame (4,500
 //! copies), that a copy holds nothing new. The facts that decide it are all known when the submission's asking ends:
@@ -44,6 +46,18 @@
 //! - the safety net: every `VICTORY_DIRTY_LANE_AUDIT`th flush (64; 0: never) does not leave anything out and the walk's own
 //!   takes are checked as in the shadow (`took`): a take where the record said `Skip` is a would-be miss, which WARNs and
 //!   puts the process back to the shadow (`=1`) for the rest of its life.
+//!
+//! STAGE 3 (LANE10, `Pass::front_spans` in `host/onepass.rs`, with `VICTORY_ONE_PASS`): stage 2 decides after the spans are built,
+//! and the building of ~5,400 spans a frame (the walk over the ~19,000 records, the counting sort by copy, the sorts and joins,
+//! the `Arc` clones, the ahead table) is what the `ahead` phase costs. Here the decision is made BY COPY NUMBER while the
+//! records of the lists are gone through, from what the dense records say, with no look at the copy (its slot is kept with
+//! the list's summary): a copy whose record is clean (no ledger page, no flight, known watched), that no list gives to shaders,
+//! and each of whose refreshes lies in a range it took whole, is covered by the asking runs (or the guards, for views) and is
+//! not written by a title copy of the submission, is LEFT OUT whole: none of its records is sorted, joined or made a span, and
+//! what is ahead for it is one range, the hull of its refreshes (`Pass::skipped`). Every obligation of stage 2 is kept (coverage from
+//! the one table of the asking runs, the title copies, `Open` always walked, the audit) and the audit is stronger: in an audited
+//! flush the copies that would have been left out are marked ([`WOULD`]) and a take of pages the ledger did not hold by any of
+//! them (a page written since the copy took it) is a would-be miss whatever the span it was taken in.
 
 use std::sync::Mutex;
 use std::sync::atomic::{
@@ -67,20 +81,21 @@ pub(crate) const FLIGHT: u32 = 2;
 /// The copy is not known to be write-watched (new, `rearm`, or no answer from the write watch).
 pub(crate) const UNWATCHED: u32 = 4;
 
-/// The mode the variable asks for: 0 off, 1 shadow, 2 acting.
+/// The mode the variable asks for: 0 off, 1 shadow, 2 acting, 3 acting by copy number (needs `VICTORY_ONE_PASS`).
 fn env_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_DIRTY_LANE") {
         Ok(v) => match v.trim() {
             "" | "0" => 0,
             "2" => 2,
+            "3" => 3,
             _ => 1,
         },
         Err(_) => 0,
     })
 }
 
-/// Whether the records are kept (`VICTORY_DIRTY_LANE=1` or `2`; always in the library's tests).
+/// Whether the records are kept (`VICTORY_DIRTY_LANE=1`, `2` or `3`; always in the library's tests).
 pub(crate) fn on() -> bool {
     cfg!(test) || env_mode() > 0
 }
@@ -95,10 +110,24 @@ thread_local! {
     static TEST: std::cell::Cell<(bool, Option<u64>, bool)> = const { std::cell::Cell::new((false, None, false)) };
 }
 
-/// A test's acting mode for its thread only: `Some(every)` acts with the audit on every `every`th flush (0: never).
+#[cfg(test)]
+thread_local! {
+    /// A test's own: whether the acting lane decides by copy number (stage 3, through the pass).
+    static TEST3: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A test's acting mode for its thread only: `Some(every)` acts with the audit on every `every`th flush (0: never). Stage 3 is
+/// off again ([`force_stage3`] turns it on after).
 #[cfg(test)]
 pub(crate) fn force_acting(every: Option<u64>) {
     TEST.with(|t| t.set((every.is_some(), every, false)));
+    TEST3.with(|t| t.set(false));
+}
+
+/// A test's stage 3 for its thread only (the lane must be acting: [`force_acting`] first).
+#[cfg(test)]
+pub(crate) fn force_stage3() {
+    TEST3.with(|t| t.set(true));
 }
 
 /// Whether the lane acts on the records (stage 2): `VICTORY_DIRTY_LANE=2`, or `=1` with `VICTORY_DIRTY_LANE_ACT` on (live
@@ -113,7 +142,39 @@ pub(crate) fn acting() -> bool {
         let mode = env_mode();
         mode > 0
             && !FELL.load(Relaxed)
-            && (mode == 2 || crate::ab::live_flag!("VICTORY_DIRTY_LANE_ACT"))
+            && (mode >= 2
+                || crate::ab::live_flag!("VICTORY_DIRTY_LANE_ACT")
+                || crate::ab::live_flag!("VICTORY_DIRTY_LANE_ACT3"))
+    }
+}
+
+/// Whether the acting lane decides by copy number before the spans are built (stage 3: `VICTORY_DIRTY_LANE=3`, or `=1` with
+/// `VICTORY_DIRTY_LANE_ACT3` on in the A/B). It is used where the submission has a pass over its steps (`VICTORY_ONE_PASS`);
+/// elsewhere the lane acts as stage 2.
+pub(crate) fn stage3() -> bool {
+    #[cfg(test)]
+    {
+        TEST3.with(|t| t.get()) && acting()
+    }
+    #[cfg(not(test))]
+    {
+        acting()
+            && match env_mode() {
+                3 => true,
+                1 => crate::ab::live_flag!("VICTORY_DIRTY_LANE_ACT3"),
+                _ => false,
+            }
+    }
+}
+
+/// `VICTORY_DIRTY_LANE=3` asked for and the submission has no pass over its steps (`VICTORY_ONE_PASS` off, or
+/// `VICTORY_LEAN_STEPS` off): the lane acts as stage 2 there; says so once.
+pub(crate) fn no_pass() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if stage3() && !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            "dirty lane: VICTORY_DIRTY_LANE=3 needs VICTORY_ONE_PASS=1 (with VICTORY_LEAN_STEPS): a submission without a pass over its steps acts as stage 2"
+        );
     }
 }
 
@@ -387,7 +448,20 @@ const AUDITS: usize = 43;
 const AUDIT_SKIPS: usize = 44;
 const FALLBACKS: usize = 45;
 const ACT_RUNS: usize = 46;
-const N: usize = 47;
+// (Stage 3.)
+/// Copies the refreshes of the lists named, that stage 3 decided on.
+const S3_COPIES: usize = 47;
+/// Copies left out whole, and the refreshes (records) of them.
+const S3_LEFT: usize = 48;
+const S3_REFS: usize = 49;
+/// 8 slots: the copies kept, by the first reason ([`Rej`]).
+const S3_REJ: usize = 50;
+/// Copies an audited flush would have left out.
+const S3_WOULD: usize = 58;
+/// `VICTORY_REFRESH_CHECK`: refs of left out copies looked at, and found written since the copy took them.
+const S3_CHECKED: usize = 59;
+const S3_STALE: usize = 60;
+const N: usize = 61;
 
 static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -412,7 +486,9 @@ static MISSED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 fn missed(id: u64, what: &str, from: usize, to: usize, why: Why, cause: &[u64; 4]) {
     {
         let mut ids = MISSED.lock().unwrap_or_else(|e| e.into_inner());
-        if ids.len() < 256 {
+        // (A test that asks "my copies are not among them" is vacuous once the list is full: its cap is far out of reach.)
+        let cap = if cfg!(test) { 1_000_000 } else { 256 };
+        if ids.len() < cap {
             ids.push(id);
         }
     }
@@ -570,9 +646,83 @@ pub(crate) fn took(
                     cause,
                 );
             }
+        } else if pages > 0
+            && why == Why::Uncovered
+            && cause[1] + cause[2] + cause[3] > 0
+            && would_has(slot)
+        {
+            // (Stage 3's audit: a copy it would have left out whole, whose record does not hold the whole span the walk took (the
+            // gap between its refreshes), and the walk took pages written since the copy took them: the ledger lost them.
+            // Not for `Dirty`/`Flight`/`Unwatched`, which a note made since the decision explains, nor `Open`, a title write of a
+            // view since.)
+            count(MISS_STALE, 1);
+            missed(
+                id,
+                "the audited flush would have left this copy out whole and the walk took pages written since the copy took them",
+                range.0,
+                range.1,
+                why,
+                cause,
+            );
         }
     }
     count(TAKE_NS, began.elapsed().as_nanos() as u64);
+}
+
+/// The copies an audited flush of stage 3 would have left out whole, by record (a bit each).
+static WOULD: [AtomicU64; WORDS] = [const { AtomicU64::new(0) }; WORDS];
+
+fn would_set(slot: u32) {
+    if (slot as usize) < CAP {
+        WOULD[slot as usize / 64].fetch_or(1 << (slot % 64), Relaxed);
+    }
+}
+
+fn would_has(slot: u32) -> bool {
+    (slot as usize) < CAP && WOULD[slot as usize / 64].load(Relaxed) & (1 << (slot % 64)) != 0
+}
+
+fn would_clear() {
+    for word in &WOULD {
+        word.store(0, Relaxed);
+    }
+}
+
+/// Why stage 3 kept a copy (index into `S3_REJ`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Rej {
+    /// The submission gives the copy to shaders (a `GpuWrite` in a list).
+    Given = 0,
+    /// The copy has no record.
+    NoSlot = 1,
+    Unwatched = 2,
+    Flight = 3,
+    Dirty = 4,
+    /// A refresh of the copy lies outside what the record says it took whole.
+    NotHeld = 5,
+    /// A refresh of the copy shares a page with what a title copy of the submission writes.
+    Written = 6,
+    /// A refresh of the copy is not covered by the asking runs or the guards.
+    Open = 7,
+}
+
+/// What the decision by copy number asks of the lane (stage 3, `Pass::front_spans`): for each copy the lists' refreshes name,
+/// whether it is a candidate (its record's bits), for each of its refreshes whether the record holds it, covered and not
+/// written, and at the end whether the copy is left out whole. The pass knows the copy by its record's slot, kept with the list's
+/// summary: no look at the copy itself.
+pub(crate) trait Lane3 {
+    /// The first refresh of a copy is met. `given`: a list of the submission gives the copy to shaders. `false`: all of the copy's
+    /// refreshes are built into spans, as without the lane.
+    fn candidate(&mut self, slot: u32, given: bool) -> bool;
+    /// A refresh `[from, to)` (not empty) of a candidate: held by what the record says it took whole, not written by a title copy
+    /// of the submission, covered. `false`: the copy is a candidate no more.
+    fn holds(&mut self, slot: u32, from: usize, to: usize) -> bool;
+    /// All `refs` refreshes of the candidate hold: is it left out? (`false` in an audited flush, which leaves nothing out.)
+    fn leave_out(&mut self, slot: u32, refs: usize) -> bool;
+    /// Whether the refreshes of the copies left out are wanted by the caller (`VICTORY_REFRESH_CHECK`).
+    fn wants_refs(&self) -> bool {
+        false
+    }
 }
 
 /// The title memory a submission's steps write (`Step::Copy`, a copy at its place), as page ranges, sorted and joined: a span
@@ -623,6 +773,12 @@ pub(crate) struct Act {
     ns: u64,
     /// The caller has left the skipped spans out already (`Batch::refresh_front_pass`, before it held the copies).
     pub(crate) filtered: bool,
+    /// Stage 3: the flush decides by copy number ([`Lane3`]).
+    stage3: bool,
+    /// `VICTORY_REFRESH_CHECK`: the refs of the copies left out are looked at after the flush.
+    checking: bool,
+    /// Copies decided, copies left out, their refs, the audit's would-be, the kept by [`Rej`].
+    s3: [u64; 12],
 }
 
 impl Act {
@@ -664,7 +820,25 @@ impl Act {
             skipped: 0,
             ns: began.elapsed().as_nanos() as u64,
             filtered: false,
+            stage3: stage3(),
+            checking: false,
+            s3: [0; 12],
         })
+    }
+
+    /// Whether this flush decides by copy number (stage 3).
+    pub(crate) fn stage3(&self) -> bool {
+        self.stage3
+    }
+
+    /// The refs of the copies left out are wanted (`VICTORY_REFRESH_CHECK`).
+    pub(crate) fn check_refs(&mut self, on: bool) {
+        self.checking = on;
+    }
+
+    fn keep(&mut self, why: Rej) -> bool {
+        self.s3[4 + why as usize] += 1;
+        false
     }
 
     /// Whether the flush leaves out the span `[from, to)` of the copy whose record is `slot`: the record says nothing is to be
@@ -713,8 +887,74 @@ impl Act {
     }
 }
 
+impl Lane3 for Act {
+    fn candidate(&mut self, slot: u32, given: bool) -> bool {
+        self.s3[0] += 1;
+        if given {
+            return self.keep(Rej::Given);
+        }
+        let Some(rec) = RECS.get(slot as usize) else {
+            return self.keep(Rej::NoSlot);
+        };
+        let flags = rec.flags.load(SeqCst);
+        if flags & UNWATCHED != 0 {
+            return self.keep(Rej::Unwatched);
+        }
+        if flags & FLIGHT != 0 {
+            return self.keep(Rej::Flight);
+        }
+        if flags & DIRTY != 0 {
+            return self.keep(Rej::Dirty);
+        }
+        if !crate::watch::light() {
+            return self.keep(Rej::NotHeld);
+        }
+        true
+    }
+
+    fn holds(&mut self, slot: u32, from: usize, to: usize) -> bool {
+        let Some(rec) = RECS.get(slot as usize) else {
+            return self.keep(Rej::NoSlot);
+        };
+        if covers(rec, from, to) != Some(true) {
+            return self.keep(Rej::NotHeld);
+        }
+        if self.written.overlaps(from, to) {
+            return self.keep(Rej::Written);
+        }
+        if !self.cover.covers(from, to) {
+            return self.keep(Rej::Open);
+        }
+        true
+    }
+
+    fn leave_out(&mut self, slot: u32, refs: usize) -> bool {
+        if self.audit {
+            self.s3[3] += 1;
+            would_set(slot);
+            return false;
+        }
+        self.s3[1] += 1;
+        self.s3[2] += refs as u64;
+        true
+    }
+
+    fn wants_refs(&self) -> bool {
+        self.checking
+    }
+}
+
 impl Drop for Act {
     fn drop(&mut self) {
+        if self.stage3 {
+            count(S3_COPIES, self.s3[0]);
+            count(S3_LEFT, self.s3[1]);
+            count(S3_REFS, self.s3[2]);
+            count(S3_WOULD, self.s3[3]);
+            for (i, n) in self.s3[4..].iter().enumerate() {
+                count(S3_REJ + i, *n);
+            }
+        }
         count(ACT_FLUSHES, 1);
         count(ACT_SPANS, self.spans);
         count(ACT_NS, self.ns);
@@ -725,18 +965,62 @@ impl Drop for Act {
         if self.audit {
             count(AUDITS, 1);
             count(AUDIT_SKIPS, self.skipped);
-            AUDITING.fetch_sub(1, SeqCst);
+            if AUDITING.fetch_sub(1, SeqCst) == 1 {
+                would_clear();
+            }
         } else {
             count(ACT_SKIPPED, self.skipped);
         }
     }
 }
 
-/// What the acting lane did since the start (tests): spans left out, audited flushes, spans kept because a title copy writes
-/// them.
+/// `VICTORY_REFRESH_CHECK` with stage 3: each refresh `(copy number, from, to)` of a copy the lane left out whole is looked at by
+/// what the journal says (`Shadow::stale_in`: whole pages of it written since the copy took them, under the asking that stands):
+/// it must be none. A copy the journal calls stale where the record said clean is a would-be miss (WARN, back to the shadow).
+pub(crate) fn check_left_out(
+    copies: &[std::sync::Arc<crate::shadow::Shadow>],
+    refs: &[(u32, usize, usize)],
+) {
+    let (mut looked, mut stale) = (0u64, 0u64);
+    for &(number, from, to) in refs {
+        let Some(shadow) = copies.get(number as usize) else {
+            continue;
+        };
+        if let Some((_, s)) = shadow.stale_in(from, to) {
+            looked += 1;
+            if s > 0 {
+                stale += 1;
+                count(MISS_JOURNAL, 1);
+                missed(
+                    shadow.ledger().id(),
+                    "REFRESH_CHECK: a refresh of a copy the lane left out holds pages the journal says were written since the copy took them",
+                    from,
+                    to,
+                    Why::Skip,
+                    &[0, 0, s as u64, 0],
+                );
+            }
+        }
+    }
+    count(S3_CHECKED, looked);
+    count(S3_STALE, stale);
+}
+
+/// What the acting lane did since the start (tests): spans left out (and copies left out whole by stage 3), audited flushes,
+/// spans kept because a title copy writes them.
 #[cfg(test)]
 pub(crate) fn acted_totals() -> (u64, u64, u64) {
-    (total(ACT_SKIPPED), total(AUDITS), total(ACT_WRITTEN))
+    (
+        total(ACT_SKIPPED) + total(S3_LEFT),
+        total(AUDITS),
+        total(ACT_WRITTEN),
+    )
+}
+
+/// Copies stage 3 has left out whole since the start, and those an audited flush would have (tests).
+#[cfg(test)]
+pub(crate) fn stage3_totals() -> (u64, u64) {
+    (total(S3_LEFT), total(S3_WOULD))
 }
 
 /// What the shadow has found since the start: (stale, first touch, by the journal). All three must stay 0.
@@ -777,6 +1061,39 @@ fn act_line(frames: f64) {
         runs as f64 / flushes as f64,
         per(ns) / 1e6,
         if acting() { "no" } else { "YES" },
+    );
+    stage3_line(frames);
+}
+
+/// The frame line of stage 3: what the decision by copy number left out and why it kept the others.
+fn stage3_line(frames: f64) {
+    let copies = take(S3_COPIES);
+    if copies == 0 {
+        return;
+    }
+    let per = |n: u64| n as f64 / frames;
+    let (left, refs, would) = (take(S3_LEFT), take(S3_REFS), take(S3_WOULD));
+    let rej = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| per(take(S3_REJ + i)));
+    let (checked, stale) = (take(S3_CHECKED), take(S3_STALE));
+    tracing::info!(
+        "dirty lane, stage 3 (VICTORY_DIRTY_LANE=3, by copy number before the spans are built), per frame: {:.0} copies decided: left out whole {:.0} ({:.0} %, their {:.0} refreshes never made spans); an audited flush would have left out {:.0}; kept: given to shaders {:.0}, no record {:.0}, unwatched {:.0}, flight {:.0}, dirty {:.0}, a refresh not held {:.0}, written by a title copy {:.0}, open (no asking or guard covers it) {:.0}; REFRESH_CHECK of the refreshes left out: {checked} looked at, {stale} stale (must be 0)",
+        per(copies),
+        per(left),
+        if copies > 0 {
+            left as f64 / copies as f64 * 100.0
+        } else {
+            0.0
+        },
+        per(refs),
+        per(would),
+        rej[0],
+        rej[1],
+        rej[2],
+        rej[3],
+        rej[4],
+        rej[5],
+        rej[6],
+        rej[7],
     );
 }
 

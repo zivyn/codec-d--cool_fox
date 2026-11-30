@@ -154,7 +154,17 @@ fn submission_with(
         .collect();
     crate::watch::ask_once(&asked);
     let mut batch = super::Batch::default();
-    if crate::dirtylane::acting() {
+    let mut pass = None;
+    if crate::dirtylane::acting() && crate::dirtylane::stage3() {
+        // The front flush as the pass over the steps makes it, the lane deciding by copy number: the title copy of the steps is
+        // among what the submission writes (`Pass::written`), and a copy left out whole has what is ahead as the hull of its
+        // refreshes, which the steps below find by the copy's number.
+        pass = Some(super::front_by_pass(
+            &mut batch,
+            ranges,
+            copy.map(|(dst, bytes)| (dst, bytes.len())),
+        ));
+    } else if crate::dirtylane::acting() {
         // The front flush of the submission, as `refresh_front_skipping` makes it: everything the steps refresh is put among
         // what is ahead, the lane leaves out the spans its records say hold nothing new, and the title copy of the steps
         // is among what the submission writes.
@@ -179,7 +189,7 @@ fn submission_with(
     }
     for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
         for (shadow, at, len) in part {
-            batch.add(shadow, *at, *len);
+            super::add_step(&mut batch, pass.as_ref(), shadow, *at, *len);
         }
         batch.flush();
     }
@@ -503,12 +513,25 @@ fn schedules_of_the_steps_of_a_flight_hold_title_memory_when_the_lane_acts() {
     );
 }
 
+/// The same with the lane deciding by copy number (stage 3), the front flush made from the pass over the steps.
+#[test]
+fn schedules_of_the_steps_of_a_flight_hold_title_memory_when_the_lane_acts_by_copy_number() {
+    alone(
+        "schedules_of_the_steps_of_a_flight_hold_title_memory_when_the_lane_acts_by_copy_number",
+        schedules_acting3_body,
+    );
+}
+
 fn schedules_body() {
-    schedules_with(false);
+    schedules_with(false, false);
 }
 
 fn schedules_acting_body() {
-    schedules_with(true);
+    schedules_with(true, false);
+}
+
+fn schedules_acting3_body() {
+    schedules_with(true, true);
 }
 
 /// The lane acts on this thread (no audit: the audit is tested on its own), in the driven page mode and with the refreshes
@@ -516,8 +539,11 @@ fn schedules_acting_body() {
 struct Acting;
 
 impl Acting {
-    fn on() -> Acting {
+    fn on(stage3: bool) -> Acting {
         crate::dirtylane::force_acting(Some(0));
+        if stage3 {
+            crate::dirtylane::force_stage3();
+        }
         crate::pagedrive::force_mode(Some(2));
         crate::refresh1::force_inline(Some(u64::MAX));
         Acting
@@ -532,9 +558,9 @@ impl Drop for Acting {
     }
 }
 
-fn schedules_with(acting: bool) {
+fn schedules_with(acting: bool, stage3: bool) {
     assert!(crate::safecopy::on());
-    let _acting = acting.then(Acting::on);
+    let _acting = acting.then(|| Acting::on(stage3));
     let left_out_before = crate::dirtylane::acted_totals().0;
     let (seeds, steps, base) = (
         env_number("VICTORY_ALIAS_SEEDS", 6),
@@ -676,17 +702,30 @@ fn alias_writers_landings_and_refreshes_never_lose_a_write_when_the_lane_acts() 
     );
 }
 
+/// The same with the lane deciding by copy number (stage 3), the front flush made from the pass over the steps.
+#[test]
+fn alias_writers_landings_and_refreshes_never_lose_a_write_when_the_lane_acts_by_copy_number() {
+    alone(
+        "alias_writers_landings_and_refreshes_never_lose_a_write_when_the_lane_acts_by_copy_number",
+        writers_acting3_body,
+    );
+}
+
 fn writers_body() {
-    writers_with(false);
+    writers_with(false, false);
 }
 
 fn writers_acting_body() {
-    writers_with(true);
+    writers_with(true, false);
 }
 
-fn writers_with(acting: bool) {
+fn writers_acting3_body() {
+    writers_with(true, true);
+}
+
+fn writers_with(acting: bool, stage3: bool) {
     assert!(crate::safecopy::on());
-    let _acting = acting.then(Acting::on);
+    let _acting = acting.then(|| Acting::on(stage3));
     let (rounds, base) = (
         env_number("VICTORY_TEST_ROUNDS", 150) as usize,
         env_number("VICTORY_ALIAS_BASE", 0),

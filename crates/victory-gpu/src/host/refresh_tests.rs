@@ -106,16 +106,24 @@ fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
     crate::watch::ask_once(&asked);
     let front = FRONT.with(|f| f.get());
     let mut batch = Batch::default();
+    let mut pass = None;
     if crate::dirtylane::acting() {
-        // With the lane driven by the pages written acting (`VICTORY_DIRTY_LANE=2`, on this thread): the front flush of the
-        // submission, whose spans a copy's record says clean are left out of it and not refreshed by the steps below, which
-        // find them among what is ahead.
-        let spans: Vec<_> = ranges.iter().map(|(shadow, at, len)| (shadow.clone(), *at, *at + *len)).collect();
-        for (shadow, from, to) in &spans {
-            batch.put_ahead(Arc::as_ptr(shadow) as usize, *from, *to);
+        if crate::dirtylane::stage3() {
+            // With the lane deciding by copy number (`VICTORY_DIRTY_LANE=3`, on this thread): the front flush of the submission as the
+            // pass over its steps makes it; the copies the lane leaves out whole have no span and what is ahead for each is the hull
+            // of its refreshes, which the steps below find by the copy's number.
+            pass = Some(front_by_pass(&mut batch, ranges, None));
+        } else {
+            // With the lane driven by the pages written acting (`VICTORY_DIRTY_LANE=2`, on this thread): the front flush of the
+            // submission, whose spans a copy's record says clean are left out of it and not refreshed by the steps below, which
+            // find them among what is ahead.
+            let spans: Vec<_> = ranges.iter().map(|(shadow, at, len)| (shadow.clone(), *at, *at + *len)).collect();
+            for (shadow, from, to) in &spans {
+                batch.put_ahead(Arc::as_ptr(shadow) as usize, *from, *to);
+            }
+            batch.front = true;
+            batch.front_go(spans, Vec::new(), None, false);
         }
-        batch.front = true;
-        batch.front_go(spans, Vec::new(), None, false);
     }
     for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
         if front {
@@ -125,11 +133,40 @@ fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
             continue;
         }
         for (shadow, at, len) in part {
-            batch.add(shadow, *at, *len);
+            add_step(&mut batch, pass.as_ref(), shadow, *at, *len);
         }
         batch.flush();
     }
     crate::watch::ask_once_end();
+}
+
+/// The front flush of a submission whose steps are `ranges` (refreshes of a copy: address, length) and, if `copy`, a title copy of
+/// that many bytes to that address, as `Batch::refresh_front_pass` makes it from the pass over the lists (`VICTORY_ONE_PASS`).
+/// The pass is given back: the steps that follow ask what is ahead by the copy's number in it ([`add_step`]).
+fn front_by_pass(
+    batch: &mut Batch,
+    ranges: &[(Arc<Shadow>, usize, usize)],
+    copy: Option<(usize, usize)>,
+) -> super::onepass::Pass {
+    let mut steps: Vec<super::Step> = ranges
+        .iter()
+        .map(|(shadow, at, len)| super::Step::Refresh(shadow.clone(), *at, *len))
+        .collect();
+    if let Some((dst, len)) = copy {
+        steps.push(super::Step::Copy(dst, 0x1000, len));
+    }
+    let mut pass = super::onepass::Pass::default();
+    pass.add(&[steps]);
+    batch.refresh_front_pass(&mut pass, &[]);
+    pass
+}
+
+/// A step that refreshes `[at, at + len)` of `shadow`: by the copy's number in the pass if the front flush was made by one.
+fn add_step(batch: &mut Batch, pass: Option<&super::onepass::Pass>, shadow: &Arc<Shadow>, at: usize, len: usize) {
+    match pass.and_then(|pass| pass.copies.iter().position(|c| Arc::ptr_eq(c, shadow))) {
+        Some(number) => batch.add_at(number, shadow, at, len),
+        None => batch.add(shadow, at, len),
+    }
 }
 
 thread_local! {
@@ -526,6 +563,19 @@ fn landings_title_writes_and_patching_refreshes_at_once_when_the_lane_acts() {
     at_once(true, true);
 }
 
+/// The same with the lane deciding by copy number (`VICTORY_DIRTY_LANE=3`, with the pass over the steps `VICTORY_ONE_PASS`): each
+/// submission's front flush is made from the pass, and a copy whose record says it holds nothing new is left out whole.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_when_the_lane_acts_by_copy_number() {
+    at_once_with(false, true, true);
+}
+
+/// The patching variant with the lane deciding by copy number.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_when_the_lane_acts_by_copy_number() {
+    at_once_with(true, true, true);
+}
+
 /// The first of the two, the refreshes of each submission done in front of its steps, as the lane does them, the prune of the spans
 /// across the kept threads (from two spans) with the lines of the copies asked for ahead (`VICTORY_REFRESH_PRUNE`,
 /// `VICTORY_REFRESH_PREFETCH`): what the copies hold at the end is what title memory holds, with the writers, the
@@ -542,6 +592,11 @@ fn landings_title_writes_and_patching_refreshes_at_once_with_the_front_pruned_ac
 }
 
 fn at_once(patch: bool, acting: bool) {
+    at_once_with(patch, acting, false);
+}
+
+/// [`at_once`]; with `stage3` (and `acting`) the lane decides by copy number, through the pass over the steps.
+fn at_once_with(patch: bool, acting: bool, stage3: bool) {
     use super::merge_under_try_first;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     assert!(crate::safecopy::on());
@@ -555,6 +610,9 @@ fn at_once(patch: bool, acting: bool) {
     }
     let _acts = acting.then(|| {
         crate::dirtylane::force_acting(Some(5));
+        if stage3 {
+            crate::dirtylane::force_stage3();
+        }
         crate::refresh1::force_inline(Some(u64::MAX));
         Acts
     });

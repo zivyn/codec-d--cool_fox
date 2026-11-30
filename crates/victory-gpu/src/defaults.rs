@@ -47,6 +47,19 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
 ];
 
+/// A switch that is on unless its variable is `0`, `off` or `false`.
+pub fn on_unless_off(text: Option<&str>) -> bool {
+    !text.is_some_and(|t| matches!(t.trim(), "0" | "off" | "false"))
+}
+
+/// Whether `VICTORY_XMA_CHAIN` is on (it is unless the variable says `0`, `off` or `false`): the XMA contexts of a
+/// voice go on from each other's overlap. Read once; the audio module asks, and the start-up line of defaults
+/// (`room::start`) says it as read.
+pub fn xma_chain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off(std::env::var("VICTORY_XMA_CHAIN").ok().as_deref()))
+}
+
 /// Settings that are defaults only for this run, because of what the start
 /// found out (the fluid mode: `streamline::fluid`). Set once, before the
 /// switches are read; the environment still wins over them.
@@ -204,5 +217,15 @@ mod tests {
             default_of("VICTORY_CARD_STEPS").unwrap().parse::<u32>(),
             Ok(2)
         );
+    }
+
+    #[test]
+    fn the_xma_chain_reads_on_unless_the_text_turns_it_off() {
+        assert!(on_unless_off(None));
+        assert!(on_unless_off(Some("1")));
+        assert!(on_unless_off(Some("")));
+        assert!(!on_unless_off(Some("0")));
+        assert!(!on_unless_off(Some(" off ")));
+        assert!(!on_unless_off(Some("false")));
     }
 }

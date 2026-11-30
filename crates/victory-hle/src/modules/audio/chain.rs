@@ -25,15 +25,12 @@ use std::time::Instant;
 
 use victory_formats::xma;
 
-/// A switch that is on unless its variable is `0`, `off` or `false`.
-pub fn on_unless_off(text: Option<&str>) -> bool {
-    !text.is_some_and(|t| matches!(t.trim(), "0" | "off" | "false"))
-}
+pub use victory_gpu::defaults::on_unless_off;
 
-/// Whether contexts chain through their overlap buffers.
+/// Whether contexts chain through their overlap buffers (read in `victory_gpu::defaults`, which the start-up line of
+/// defaults reads too).
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on_unless_off(std::env::var("VICTORY_XMA_CHAIN").ok().as_deref()))
+    victory_gpu::defaults::xma_chain()
 }
 
 /// Whether a ring that is no longer the block it was enabled on is left alone.

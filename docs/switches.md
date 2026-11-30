@@ -333,6 +333,7 @@ switch is read.
 | `VICTORY_STEP_VIEWS` | off | no | The threads that make the descriptor slots of the card's steps retire the buffers the slots gave up in batches of 32, not one lock of the line of retired objects for each slot (perf/steps1). |
 | `VICTORY_STORE_BESIDE` | off | no | Writes title stores to a second place beside the title memory. |
 | `VICTORY_SUBMIT_FRAMES` | 1 | yes | How many presents may be in the line when a present returns. |
+| `VICTORY_SUN_BOUNCE` | off (0) | no | The strength of the warm lobe of the stand-in's estimate for surfaces that face a large lit area (A: off, B: the value; BOUNCE2). |
 | `VICTORY_SWEEP_SLICE` (`VICTORY_SWEEP_SLICE_US`, 1500) | off | yes | The sweep that lets go of idle host objects is made in slices, a bit at each submission with flights in the air (about 1.5 ms of the lane a frame), and no submission settles every flight for it (perf/sweep1).
 | `VICTORY_SYNC_FOLD` | off | yes | The list that brings the copies in the card's memory up to date goes first in the call of `ExecuteCommandLists` of the submission's own lists, not in a call of its own: one entry fewer a submission (`host::landing::ON_QUEUE` keeps the count of sends on the queue that a fetch is told) (perf/upload1). |
 | `VICTORY_TABLE_READY` | off | yes | A list does not bring a shader view of a table entry up to date again for the same record while nothing in the list changed (the entries of the title's tables are ~80 % the records of the call before). |
@@ -1051,6 +1052,7 @@ translation of shaders.
 | `VICTORY_STRICT_JOINS` | off | flag | yes |  |  | Marks joins read through other joins strictly when lowering, instead of the shortcut. |
 | `VICTORY_SUBMIT_DEPTH` | 64 | number |  |  |  | How many submissions may be in the line when a submit call returns. |
 | `VICTORY_SUBMIT_FRAMES` | 1 | number |  | live |  | How many presents may be in the line when a present returns. |
+| `VICTORY_SUN_BOUNCE` | off (0) | number |  | live |  | Strength of the warm sun-bounce lobe the stand-in adds to the estimate of surfaces that face a large lit area: `strength x share of the surroundings the lit cells cover x (0.5 + 0.5 cos to them) x their light`, in the colour of the lit cells; 0 to 4; unset or 0 adds nothing. Zero while the lit cells cover less than 8 % of the surroundings (a lit gate or lamp in a dark hall), at most 0.75 of the estimate. Live in the A/B (`VICTORY_AB=12,VICTORY_SUN_BOUNCE=1`). Changes no translation (BOUNCE2). |
 | `VICTORY_SWEEP_SLICE` | off | flag |  | live |  | The sweep is made in slices (steps: memory, pool, library, shadow, texture, resource, compaction; a part of each table a call, paced by a bucket of `VICTORY_SWEEP_SLICE_US` microseconds a frame, 1500, at least 100, grown up to four times as a round ages), with flights in the air and no settle; staging buffers go through `retire` (perf/sweep1).
 | `VICTORY_SWEEP_SLICE_US` | 1500 | number |  |  |  | Microseconds of the sweep's work a frame with `VICTORY_SWEEP_SLICE` (not live; at least 100).
 | `VICTORY_SWEEP` | on (=0 turns off) | flag |  |  |  | Once a second lets go of host objects that nothing names any more. |

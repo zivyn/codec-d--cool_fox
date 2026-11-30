@@ -176,6 +176,7 @@ pub(crate) fn alias_served(index: u32, uploaded: bool) {
 }
 
 /// Which late findings the instrument describes: the first 24, then one in 256.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn late_log_gate() -> bool {
     let n = LATE_SEEN[0].fetch_add(1, Relaxed);
     n < 24 || n.is_multiple_of(256)
@@ -183,6 +184,7 @@ pub(crate) fn late_log_gate() -> bool {
 
 /// The addresses of the pages a late finding's texture shows at other addresses too, as the log says them: up to four
 /// pages with up to four other addresses each.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn describe(shown: &[(usize, Vec<usize>)]) -> String {
     let mut text = String::new();
     for (page, others) in shown.iter().take(4) {

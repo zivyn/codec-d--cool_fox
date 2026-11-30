@@ -990,17 +990,15 @@ static WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// same pages. Called with the runtime's own locks held, as [`remapped`] is: it locks one mutex of its own more, and calls
 /// nothing else.
 pub(crate) fn written(at: usize, len: usize) {
-    use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
     const MOST: usize = 1 << 15;
     remapped(at, len);
     if !crate::mosaic4::alias_on() {
         return;
     }
+    // (Not only what lies among the placed textures: it is the pages that matter, and they may be shown there at
+    // another address than the one written.)
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
-        return;
-    }
     let mut ranges = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(last) = ranges.last_mut()
         && last.1 == start
@@ -2438,7 +2436,7 @@ impl HostHeap {
         self.texture_slots_page_written(frame);
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         let mut written = std::mem::take(&mut *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
-        if ranges.is_empty() {
+        if ranges.is_empty() && written.is_empty() {
             return 0;
         }
         join(&mut ranges);

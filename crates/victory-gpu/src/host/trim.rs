@@ -103,7 +103,7 @@ pub(crate) fn budget_shared() -> bool {
 
 /// Where the next batch of a recording goes in the list's own buffers, packed ([`places`]). The list keeps the buffers
 /// from recording to recording; the cursor starts again at the first buffer with each.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Cursor {
     /// The buffer the last batch was put in (an index into the list's buffers).
     buffer: usize,
@@ -225,6 +225,34 @@ mod tests {
         assert_eq!(c.next(100).1, 300 * u64::from(SLOT));
         assert_eq!(c.next(156), (0, 456 * u64::from(SLOT)));
         assert_eq!(c.finish(), 1);
+    }
+
+    /// REVIEW53: a place that could not be given (no buffer could be made for it) is given back: the cursor put back as it was
+    /// gives the same place, and the same state, to the batch that asks again.
+    #[test]
+    fn a_cursor_put_back_gives_the_place_that_was_refused_again() {
+        let mut c = Cursor::default();
+        c.next(0);
+        let batch = u64::from(JOBS) * u64::from(SLOT);
+        for _ in 0..3 {
+            c.next(JOBS);
+        }
+        // The next place is the start of a second buffer, which could not be made.
+        let before = c.clone();
+        assert_eq!(c.next(JOBS), (1, 0));
+        assert!(c.fresh());
+        c = before;
+        assert_eq!(c.next(JOBS), (1, 0), "the same place");
+        assert!(c.fresh(), "a buffer nobody has been through is common");
+        assert!(batch * 4 == BUFFER_BYTES);
+        // Not begun: the same.
+        let mut c = Cursor::default();
+        let before = c.clone();
+        assert_eq!(c.next(0), (0, 0));
+        c = before;
+        assert!(!c.begun());
+        assert_eq!(c.next(0), (0, 0));
+        assert!(c.fresh());
     }
 
     /// REVIEW52: the state a buffer is found in follows the batches put in it, not the offset: a batch with no job (its

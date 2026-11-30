@@ -830,7 +830,8 @@ fn end_range(at: usize, len: usize, outcome: usize) {
     if ARMED_NOW.load(Ordering::Relaxed) <= 0 || len == 0 {
         return;
     }
-    let (first, last) = (at / PAGE, (at + len - 1) / PAGE);
+    // (The length is the title's, a send or a write that may be as long as a size times a count saturated: no overflow.)
+    let (first, last) = (at / PAGE, at.saturating_add(len - 1) / PAGE);
     if last - first > 2048 {
         for slot in table() {
             let key = slot.key.load(Ordering::Relaxed);

@@ -135,6 +135,16 @@ pub fn enabled() -> bool {
     STATE.load(Relaxed) != 2
 }
 
+/// The state of `VICTORY_COMMIT_RESCUE` as the process reads it: what `init` kept, or, before it ran, what it will keep
+/// (the startup line of the defaults asks).
+pub(crate) fn as_read() -> bool {
+    match STATE.load(Relaxed) {
+        1 => true,
+        2 => false,
+        _ => crate::defaults::on_unless_off(std::env::var("VICTORY_COMMIT_RESCUE").ok().as_deref()),
+    }
+}
+
 /// Reads `VICTORY_COMMIT_RESCUE` and `VICTORY_COMMIT_RESCUE_MS`, once; called when the process's memory watch starts.
 /// (The environment is read here and nowhere on a failure path, which cannot allocate.)
 pub(crate) fn init() {

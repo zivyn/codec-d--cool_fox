@@ -537,6 +537,7 @@ fn defaults_line() -> String {
         dlss_room: crate::lowbudget::on(),
         xma_chain: crate::defaults::xma_chain(),
         cold_workers: crate::pipeline::cold_workers_on(),
+        commit_rescue: crate::rescue::as_read(),
     })
 }
 
@@ -561,12 +562,15 @@ struct Defaults {
     /// Since integ50c: the extra pipeline workers of a cold start (`VICTORY_COLD_WORKERS`; they act only on a machine with
     /// 32 GB or less, and rest on any once the title stops stalling on pipelines).
     cold_workers: bool,
+    /// Since integ50g: the commit rescue (`VICTORY_COMMIT_RESCUE`; on unless `=0`): a refused commit is asked again after the
+    /// host lets go of what it keeps for reuse.
+    commit_rescue: bool,
 }
 
 /// [`defaults_line`]'s text for the given states. Grep: `switches on by default in this build`.
 fn defaults_text(d: &Defaults) -> String {
     format!(
-        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={}, VICTORY_HEAP_PRIVATE={}, VICTORY_UPLOAD_LEVELS={}, VICTORY_TEX_ONSCREEN={}, VICTORY_ROOM_PRIO={}, VICTORY_TEX_RECHECK_LATE={}, VICTORY_DLSS_ROOM={}, VICTORY_COLD_WORKERS={} (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN); off by default, =1 turns on: VICTORY_XMA_CHAIN={}",
+        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={}, VICTORY_HEAP_PRIVATE={}, VICTORY_UPLOAD_LEVELS={}, VICTORY_TEX_ONSCREEN={}, VICTORY_ROOM_PRIO={}, VICTORY_TEX_RECHECK_LATE={}, VICTORY_DLSS_ROOM={}, VICTORY_COLD_WORKERS={}, VICTORY_COMMIT_RESCUE={} (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN); off by default, =1 turns on: VICTORY_XMA_CHAIN={}",
         u8::from(d.heaps_early),
         u8::from(d.land_unwatch),
         d.page_refresh,
@@ -578,6 +582,7 @@ fn defaults_text(d: &Defaults) -> String {
         d.recheck_late,
         u8::from(d.dlss_room),
         u8::from(d.cold_workers),
+        u8::from(d.commit_rescue),
         u8::from(d.xma_chain)
     )
 }
@@ -858,10 +863,11 @@ mod tests {
             dlss_room: true,
             xma_chain: true,
             cold_workers: true,
+            commit_rescue: true,
         };
         assert_eq!(
             defaults_text(&on),
-            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1, VICTORY_HEAP_PRIVATE=1, VICTORY_UPLOAD_LEVELS=1, VICTORY_TEX_ONSCREEN=1, VICTORY_ROOM_PRIO=1, VICTORY_TEX_RECHECK_LATE=120, VICTORY_DLSS_ROOM=1, VICTORY_COLD_WORKERS=1 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN); off by default, =1 turns on: VICTORY_XMA_CHAIN=1"
+            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1, VICTORY_HEAP_PRIVATE=1, VICTORY_UPLOAD_LEVELS=1, VICTORY_TEX_ONSCREEN=1, VICTORY_ROOM_PRIO=1, VICTORY_TEX_RECHECK_LATE=120, VICTORY_DLSS_ROOM=1, VICTORY_COLD_WORKERS=1, VICTORY_COMMIT_RESCUE=1 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN); off by default, =1 turns on: VICTORY_XMA_CHAIN=1"
         );
         let off = Defaults {
             heaps_early: false,
@@ -875,9 +881,10 @@ mod tests {
             dlss_room: false,
             xma_chain: false,
             cold_workers: false,
+            commit_rescue: false,
             ..on
         };
-        assert!(defaults_text(&off).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0, VICTORY_HEAP_PRIVATE=0, VICTORY_UPLOAD_LEVELS=0, VICTORY_TEX_ONSCREEN=0, VICTORY_ROOM_PRIO=0, VICTORY_TEX_RECHECK_LATE=0, VICTORY_DLSS_ROOM=0, VICTORY_COLD_WORKERS=0 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN); off by default, =1 turns on: VICTORY_XMA_CHAIN=0"));
+        assert!(defaults_text(&off).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0, VICTORY_HEAP_PRIVATE=0, VICTORY_UPLOAD_LEVELS=0, VICTORY_TEX_ONSCREEN=0, VICTORY_ROOM_PRIO=0, VICTORY_TEX_RECHECK_LATE=0, VICTORY_DLSS_ROOM=0, VICTORY_COLD_WORKERS=0, VICTORY_COMMIT_RESCUE=0 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN); off by default, =1 turns on: VICTORY_XMA_CHAIN=0"));
     }
 
     #[test]

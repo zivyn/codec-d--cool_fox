@@ -468,6 +468,7 @@ translation of shaders.
 | `VICTORY_BINDLESS_BUFFERS` | off | flag | yes |  |  | A program reads the SRV of a descriptor table as raw dwords through the host's window of its heap slot when there is one (`VICTORY_BINDLESS_HOST`), else through its view. |
 | `VICTORY_BVH_BOUNDS` | on (=0 turns off) | flag | yes |  |  | Keeps the ray-structure builder's view accesses near their views and ignores impossible header sizes. |
 | `VICTORY_BVH_BUILDER` | off | flag |  |  |  | Runs the title's ray-tracing structure builder on the host; otherwise its dispatches are dropped. |
+| `VICTORY_BVH_CALLS` | off | flag |  |  |  | Counts the title's calls to its structure builder library (`bvhcalls.rs`): builds, refits, unpackings, geometries, triangles, instances, distinct structures, every 10 s in the log. The title's imports of three exports go through a wrapper that calls the library unchanged; nothing is bound without it. Works with the builder off. |
 | `VICTORY_BVH_FENCES` | on (=0 turns off) | flag | yes |  |  | Puts the structure builder's buffer atomics between two fences. |
 | `VICTORY_BVH_MISS` | off | flag | yes |  |  | Every ray-tracing node test misses without reading the node, while the structure builder is off; the programs that walk structures then read no title memory. |
 | `VICTORY_BVH_CARD_MB` | 640 (128 to 4096) | number |  |  |  | With `VICTORY_BVH_LEAN`: the card's share for the builder's arenas, in megabytes. A hard limit: the pages past it are in the PC's memory. |

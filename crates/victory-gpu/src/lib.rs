@@ -125,6 +125,8 @@ mod memory;
 #[cfg(windows)]
 mod sizes;
 #[cfg(windows)]
+pub mod bvhcalls;
+#[cfg(windows)]
 mod bvhres;
 #[cfg(windows)]
 mod pagedrive;

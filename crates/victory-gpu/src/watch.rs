@@ -1896,6 +1896,8 @@ fn forget_filled(block: usize) -> bool {
         return false;
     }
     g.held.remove(block);
+    #[cfg(test)]
+    odd(block, || "look at holes: held forgotten".to_string());
     unpublish(block);
     true
 }
@@ -3544,9 +3546,82 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
             g.absent.insert(block);
             if known_holes() && placeholder(block) {
                 g.held.insert(block);
+            } else {
+                #[cfg(test)]
+                odd(block, || format!("absent, not held (until {uncommitted_until}); {}", describe_block(block)));
             }
         }
     }
+}
+
+/// What happened to blocks, for the failure of a test that finds one known wrongly: (block, number, what), in the
+/// order of a global counter. Tests only.
+#[cfg(test)]
+pub(crate) static ODD: Mutex<Vec<(usize, u64, String)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn odd(block: usize, what: impl FnOnce() -> String) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let at = START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64;
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let who = std::thread::current();
+    let text = format!("#{n} +{at}us {:?}: {}", who.id(), what());
+    let mut v = ODD.lock().unwrap_or_else(|e| e.into_inner());
+    if v.len() < 200_000 {
+        v.push((block, n, text));
+    }
+}
+
+/// How Windows describes `block`, as the two questions about holes see it. Tests only.
+#[cfg(test)]
+fn describe_block(block: usize) -> String {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    #[repr(C)]
+    #[derive(Default)]
+    struct Region {
+        allocation_base: usize,
+        allocation_protect: u32,
+        region_type: u32,
+        region_size: usize,
+        commit_size: usize,
+        partition_id: usize,
+        node_preference: usize,
+    }
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQueryVirtualMemory(
+            process: *mut std::ffi::c_void,
+            at: *const std::ffi::c_void,
+            class: u32,
+            out: *mut std::ffi::c_void,
+            len: usize,
+            returned: *mut usize,
+        ) -> i32;
+    }
+    // SAFETY: plain data filled in by the queries.
+    let (info, status, region) = unsafe {
+        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        let n = VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info));
+        let mut region = Region::default();
+        let status = NtQueryVirtualMemory(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            (block * BLOCK) as *const _,
+            7,
+            (&raw mut region).cast(),
+            size_of::<Region>(),
+            std::ptr::null_mut(),
+        );
+        (if n == 0 { None } else { Some(info) }, status, region)
+    };
+    format!(
+        "VirtualQuery {:?}; NtQuery status {status:#x} type {:#x} base {:#x} size {:#x}; placeholder() now {}",
+        info.map(|i| (i.State, i.Type, i.Protect, i.AllocationBase as usize, i.BaseAddress as usize, i.RegionSize)),
+        region.region_type,
+        region.allocation_base,
+        region.region_size,
+        placeholder(block)
+    )
 }
 
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
@@ -4610,7 +4685,10 @@ fn title_memory_changed(at: usize, len: usize) -> Guards {
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
-        if g.held.remove(block) {
+        let held = g.held.remove(block);
+        #[cfg(test)]
+        odd(block, || format!("told: absent forgotten, held {held}"));
+        if held {
             unpublish(block);
         }
     }
@@ -7546,6 +7624,7 @@ mod many_askers_tests {
                             let block = t * 3 + round % 3;
                             let to = at + block * PAGE;
                             let (before, _) = writes(at, end, true).expect("a view");
+                            super::odd(at / PAGE + block, || format!("round {round}: map"));
                             unsafe {
                                 let view = MapViewOfFile3(
                                     section as _,
@@ -7559,7 +7638,9 @@ mod many_askers_tests {
                                     0,
                                 );
                                 assert_eq!(view.Value as usize, to);
+                                super::odd(at / PAGE + block, || format!("round {round}: mapped"));
                                 super::title_memory_remapped(to, PAGE);
+                                super::odd(at / PAGE + block, || format!("round {round}: remapped told"));
                                 (to as *mut u8).write_volatile(round as u8);
                             }
                             let (mapped, written) = writes(at, end, true).expect("a view");
@@ -7568,10 +7649,12 @@ mod many_askers_tests {
                             let (again, written) = writes(to, to + PAGE, true).expect("a view");
                             assert!(number(&written, block) > mapped, "written again: not told");
                             super::title_memory_unmapping(to, PAGE);
+                            super::odd(at / PAGE + block, || format!("round {round}: unmapping told"));
                             unsafe {
                                 let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: to as *mut _ };
                                 assert_ne!(UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER), 0);
                             }
+                            super::odd(at / PAGE + block, || format!("round {round}: unmapped"));
                             let _ = again;
                         }
                     })
@@ -7622,8 +7705,20 @@ mod many_askers_tests {
             let state = |from: usize| (0..BLOCKS).map(|i| known(from / PAGE + i)).collect::<Vec<_>>().join(" ");
             let first = state(at);
             writes(at, end, true).expect("a view");
+            // What happened to the blocks not known whole, in order.
+            let mut story = String::new();
+            for b in (at / PAGE..at / PAGE + BLOCKS).filter(|&b| !super::PUBLISHED.all(b, b + 1)) {
+                let v = super::ODD.lock().unwrap_or_else(|e| e.into_inner());
+                let mine: Vec<&String> = v.iter().filter(|e| e.0 == b).map(|e| &e.2).collect();
+                story.push_str(&format!("
+BLOCK {} (index {}), last events of {}:", b, b - at / PAGE, mine.len()));
+                for line in mine.iter().skip(mine.len().saturating_sub(14)) {
+                    story.push_str(&format!("
+  {line}"));
+                }
+            }
             panic!(
-                "all unmapped and asked about, not known whole: {first} ; after another asking ({}): {}",
+                "all unmapped and asked about, not known whole: {first} ; after another asking ({}): {}{story}",
                 super::published(at, end),
                 state(at)
             );

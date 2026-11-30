@@ -450,6 +450,7 @@ jobs:
             code=$?
             [ $code -eq 0 ] && continue
             fails=$((fails + 1))
+            grep -h -A30 'not known whole' "$RUNNER_TEMP/suite.log" | cut -c1-700 | head -45 >> "$RUNNER_TEMP/story.txt"
             if ! grep -q 'FAILED\|panicked at' "$RUNNER_TEMP/suite.log"; then
               # The program died (an access violation, an abort) with no test failed: the tests that had not finished
               # when it did are the ones it ran meanwhile.
@@ -466,6 +467,8 @@ jobs:
             echo '```'
             echo "SUITE-RESULT filter='${{ matrix.filter }}' threads=${{ matrix.threads }} runs=${runs:-0} failed_runs=$fails"
             sort "$RUNNER_TEMP/failed.txt" | uniq -c
+            echo '--- story of the failures'
+            head -150 "$RUNNER_TEMP/story.txt" 2>/dev/null || true
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 

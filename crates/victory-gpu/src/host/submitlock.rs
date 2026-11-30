@@ -503,9 +503,9 @@ mod tests {
         let served = Arc::new(Mutex::new(Vec::new()));
         let mut threads = Vec::new();
         for i in 0..6u64 {
-            let (gate, served) = (gate.clone(), served.clone());
+            let (own, served) = (gate.clone(), served.clone());
             threads.push(std::thread::spawn(move || {
-                let _turn = gate.enter();
+                let _turn = own.enter();
                 served.lock().unwrap().push(i);
             }));
             // (Each is queued before the next is begun.)

@@ -426,8 +426,8 @@ impl Host {
         // (With `VICTORY_PIPE=split` the lock is two, the gate for the preparing and the order lock for the number, the send and
         // the flight's registration, and the gate is handed over at the end of the take: `submitlock`. What needs the tail of the
         // submission before it to be over asks for the order lock, and that is every use of `submitted` as a number below.)
-        let split = submitlock::eligible(late);
-        let admit = || submitlock::Hold::admit(&submitlock::LOCKS, &self.submitted, split);
+        let halved = submitlock::eligible(late);
+        let admit = || submitlock::Hold::admit(&submitlock::LOCKS, &self.submitted, halved);
         let mut submitted = if late { admit() } else { front::lock_quiet(admit) };
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
@@ -936,7 +936,7 @@ impl Host {
         // What it declares written is in the line before the card is given
         // anything of it (`VICTORY_PENDING_FLIGHT=1`).
         phase.next(crate::crit::p::CARD_PENDING);
-        let pending = (late && (split || pending_flights())).then(|| {
+        let pending = (late && (halved || pending_flights())).then(|| {
             let back = crate::picked::with(declared.clone(), &picked.written);
             let mut ranges: Vec<(usize, usize)> = back.iter().flat_map(|(_, ranges)| ranges.iter().copied()).collect();
             for list in runs {

@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn threads_that_make_and_drop_views_never_share_a_slot_and_leak_none() {
-        let table = Arc::new(Table::new(4, 16));
+        let table = Arc::new(Table::<Entry>::new(4, 16));
         let live = Arc::new(Mutex::new(HashMap::new()));
         let handles: Vec<_> = (0..4u64)
             .map(|t| {

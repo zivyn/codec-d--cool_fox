@@ -2377,6 +2377,12 @@ pub(crate) fn set_entry_backlog(backlog: bool) {
     ENTRY_BACKLOG.store(backlog, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the texture queue has a backlog now ([`set_entry_backlog`]), for `VICTORY_COMPACT_QUIET`.
+#[cfg(windows)]
+pub(crate) fn entry_backlog() -> bool {
+    ENTRY_BACKLOG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// For the card accounting line ([`card_accounting`]): the title texture
 /// made for a view of memory at `address` with the resource description
 /// `desc`, if there is one ([`texture_at`] makes it; this does not).
@@ -3089,6 +3095,13 @@ fn dead_round(now: u64, idle: &dyn Fn(usize, u64) -> bool) {
 #[cfg(windows)]
 pub(crate) fn compact_pool() {
     use std::sync::atomic::Ordering::Relaxed;
+    // `VICTORY_COMPACT_QUIET`: worked out and counted with the switch off too (what it would have held back).
+    let verdict = if crate::pool::compact_on() { crate::compactquiet::look() } else { crate::compactquiet::Verdict::Run };
+    if verdict == crate::compactquiet::Verdict::Defer && crate::compactquiet::on() {
+        // The burst of a scene's entry: nothing is chosen or moved, and the blocks being emptied keep their clocks.
+        crate::pool::hold_drains(crate::host::now_ms());
+        return;
+    }
     let Some(victims) = crate::pool::compact_step(crate::host::now_ms()) else {
         return;
     };
@@ -3115,6 +3128,7 @@ pub(crate) fn compact_pool() {
     }
     drop(all);
     if moved > 0 {
+        crate::compactquiet::moved(verdict, moved, bytes);
         crate::pool::COMPACTED[1].fetch_add(moved, Relaxed);
         crate::pool::COMPACTED[4].fetch_add(bytes, Relaxed);
         crate::host::trail(|| format!("pool compaction: {moved} host copies of textures ({} KiB) made again out of blocks being emptied", bytes >> 10));

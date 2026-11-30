@@ -95,6 +95,8 @@ mod wide;
 #[cfg(windows)]
 mod pool;
 #[cfg(windows)]
+mod compactquiet;
+#[cfg(windows)]
 mod ram;
 pub mod rescue;
 #[cfg(all(windows, feature = "diagnostics"))]

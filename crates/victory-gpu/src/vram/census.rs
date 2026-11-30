@@ -331,6 +331,31 @@ pub(crate) fn log(used: u64) {
         biggest.join("; "),
         rest / MB,
     );
+    // COMPACT1: what the gate of `VICTORY_COMPACT_QUIET` found and what the compaction did in the looks it would have closed.
+    {
+        use crate::compactquiet as q;
+        let s = q::STATS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let lim = q::limits();
+        tracing::info!(
+            "vram census, compaction quiet (VICTORY_COMPACT_QUIET={}, frames of {} ms or more, the card at {} %, at most {} s): {} looks, {} with slow frames, {} with a backlog;              the gate closed {} times, for {} looks ({} let through: card pressed, {} let through: past the limit);              the compaction made {} textures again ({} MB) in the looks the gate closed ({}) and {} ({} MB) in those it let through",
+            u8::from(q::on()),
+            lim.slow_ms,
+            lim.percent,
+            lim.limit_ms / 1000,
+            s[q::LOOKS],
+            s[q::SLOW],
+            s[q::BACKLOG],
+            s[q::CLOSINGS],
+            s[q::CLOSED],
+            s[q::PRESSED],
+            s[q::LIMIT],
+            s[q::MOVED_CLOSED],
+            s[q::BYTES_CLOSED] / MB,
+            if q::on() { "held back" } else { "not held back: the switch is off" },
+            s[q::MOVED_LET],
+            s[q::BYTES_LET] / MB,
+        );
+    }
     // VRAM3B: what `VICTORY_VRAM_TRIM` did (always on: the counters are the cuts' own).
     {
         let t = crate::host::trim::STATS.each_ref().map(|c| c.load(Ordering::Relaxed));

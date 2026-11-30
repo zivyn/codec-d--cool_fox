@@ -728,6 +728,16 @@ impl<B: Clone> Pool<B> {
         out
     }
 
+    /// `VICTORY_COMPACT_QUIET` (COMPACT1): the compaction is held for now, so the blocks it is emptying keep their clocks: their
+    /// time (a minute) and the time their bytes in use have not fallen ([`crate::relief::STALL_MS`]) count from `now`, and none
+    /// is given up, nor fails, for a wait it did not choose. Nothing is chosen or moved while it is held.
+    fn hold_drains_at(&mut self, now: u64) {
+        for b in self.blocks.iter_mut().flatten().filter(|b| b.draining != 0) {
+            b.draining = now.max(1);
+            b.drain_moved_at = now.max(1);
+        }
+    }
+
     /// The blocks being emptied now ([`Pool::plan_drain`]).
     fn draining_blocks(&self) -> BTreeSet<usize> {
         self.blocks
@@ -925,6 +935,14 @@ fn slack() -> u64 {
 pub(crate) fn compact_bytes() -> u64 {
     static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MB.get_or_init(|| std::env::var("VICTORY_POOL_COMPACT_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(48)) << 20
+}
+
+/// While the compaction is held ([`crate::compactquiet`]): the blocks of textures being emptied keep their clocks
+/// ([`Pool::hold_drains_at`]).
+pub(crate) fn hold_drains(now: u64) {
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.hold_drains_at(now);
+    }
 }
 
 /// The most blocks being emptied at once.
@@ -2657,6 +2675,38 @@ mod tests {
         assert_eq!(plain.draining_blocks(), BTreeSet::from([0]));
         assert_eq!(plain.plan_drain_with(T0 + DRAIN_MS, 0, 1, false), 1);
         assert_eq!(plain.draining_blocks(), BTreeSet::from([1]));
+    }
+
+    /// COMPACT1: a compaction held for a long wait (the cutscene's burst) gives no block up and counts no failure; without the
+    /// hold the same wait gives the block up at 15 s.
+    #[test]
+    fn a_held_compaction_keeps_its_blocks_from_timing_out() {
+        let stall = crate::relief::STALL_MS;
+        let mut held = pool_with(&[8 * MB; 4]);
+        assert_eq!(held.plan_drain_with(T0, 0, 1, true), 1);
+        assert_eq!(held.draining_blocks(), BTreeSet::from([0]));
+        let mut now = T0;
+        while now < T0 + 4 * stall {
+            now += 1000;
+            held.hold_drains_at(now);
+        }
+        assert_eq!(held.plan_drain_with(now, 0, 1, true), 1);
+        assert_eq!(held.draining_blocks(), BTreeSet::from([0]), "still the same block");
+        assert_eq!(held.blocks[0].as_ref().unwrap().fails, 0, "no failure for the wait");
+        // It is given up only when it stands still for the stall after the hold ends.
+        assert_eq!(held.plan_drain_with(now + stall - 1, 0, 1, true), 1);
+        assert_eq!(held.blocks[0].as_ref().unwrap().fails, 0);
+        held.plan_drain_with(now + stall, 0, 1, true);
+        assert_eq!(held.blocks[0].as_ref().unwrap().fails, 1);
+        // Not held: the wait alone gives it up.
+        let mut plain = pool_with(&[8 * MB; 4]);
+        assert_eq!(plain.plan_drain_with(T0, 0, 1, true), 1);
+        plain.plan_drain_with(T0 + 4 * stall, 0, 1, true);
+        assert_eq!(plain.blocks[0].as_ref().unwrap().fails, 1);
+        // Holding with nothing being emptied changes nothing.
+        let mut idle = pool_with(&[8 * MB; 4]);
+        idle.hold_drains_at(T0);
+        assert!(idle.draining_blocks().is_empty());
     }
 
     #[test]

@@ -67,6 +67,16 @@
 //! sees through the gate). Only the air's reference changes (a second slow mean kept next to the first); the estimate of the
 //! surfaces' light is untouched. Live in the A/B like the multiple.
 //!
+//! `VICTORY_AMBIENT_AIR_ROBUST=<k>` (0, off) and `VICTORY_AMBIENT_AIR_REACH=<K>` (0, off) are the other two ways to the same end
+//! (DAYROOM4). The fixed clip above does not know the room: 2 is a few times what a dim room sends out (about 0.04 on a wall) and
+//! five hundred times too small a cap for a lit one. `_ROBUST` clips each cell at `k` times the MEDIAN cell (a log histogram of the
+//! 2,304 cells, one dispatch), so a gate that fills 5 % of the picture is a few times the room and no more, however bright it is,
+//! and a bright room (a median of its own) keeps its light. The air's bound also follows the light of the surface a ray ends on
+//! (`lerp(reference, surface, depth fraction)`: that is how the air toward a window may be as bright as the sky), and a sunlit
+//! floor or gate that the title lights up lends the air in front of it all of that light; `_REACH` caps that surface term at
+//! `K` times the reference, so the air toward the lit gate is at most `K x` what the room's own light makes it. Both read the
+//! second slow mean, both are live in the A/B, and with neither set the picture is what it was.
+//!
 //! `VICTORY_AMBIENT_DIRECTION=<k>` (1.2) is the weight of the directional term of the estimate (the
 //! first-order harmonics: a surface faces the brighter side of what is seen). 0 leaves the mean alone,
 //! which is the way to tell, in one process (`VICTORY_AB`), how much of a wall's light the direction
@@ -304,6 +314,34 @@ fn air_clip() -> f32 {
     crate::ab::live_value!("VICTORY_AMBIENT_AIR_CLIP", f32, parse_air_clip)
 }
 
+/// `VICTORY_AMBIENT_AIR_ROBUST=<k>` (DAYROOM4): the air's reference mean counts no cell for more than `k` times the median cell's
+/// luma (and never more than `VICTORY_AMBIENT_AIR_CLIP`), so a lit gate or a lamp in a dark room is a few times what the room is
+/// and not twenty (or five hundred) times. 0.5 up to 64; unset, 0 or anything else is off (the fixed clip alone).
+const AIR_ROBUST: f32 = 0.0;
+
+fn parse_air_robust(text: Option<&str>) -> f32 {
+    text.and_then(|t| t.trim().parse().ok()).filter(|v: &f32| v.is_finite() && (0.5..=64.0).contains(v)).unwrap_or(AIR_ROBUST)
+}
+
+/// The multiple now (live in the A/B, read at each dispatch of the programs that use it).
+fn air_robust() -> f32 {
+    crate::ab::live_value!("VICTORY_AMBIENT_AIR_ROBUST", f32, parse_air_robust)
+}
+
+/// `VICTORY_AMBIENT_AIR_REACH=<K>` (DAYROOM4): the surface a ray of the air ends on lends the air's bound at most `K` times the
+/// room's reference (the second slow mean, so it is as robust as `VICTORY_AMBIENT_AIR_ROBUST` and the clip make it). 0.5 up to
+/// 64; unset, 0 or anything else is off (the bound follows the light of the surface seen, whatever it is).
+const AIR_REACH: f32 = 0.0;
+
+fn parse_air_reach(text: Option<&str>) -> f32 {
+    text.and_then(|t| t.trim().parse().ok()).filter(|v: &f32| v.is_finite() && (0.5..=64.0).contains(v)).unwrap_or(AIR_REACH)
+}
+
+/// The multiple now (live in the A/B, read at each dispatch of the air's program).
+fn air_reach() -> f32 {
+    crate::ab::live_value!("VICTORY_AMBIENT_AIR_REACH", f32, parse_air_reach)
+}
+
 /// Whether the stand-in also runs while the structure builder lights, as a floor under the title's own traced light.
 /// With the builder (`VICTORY_BVH_BUILDER=1`) it does unless `VICTORY_AMBIENT_RT=0`; without the builder the question does
 /// not arise and the answer is no (the title's light is then the stand-in's own and `VICTORY_AMBIENT_TRUST` rules it).
@@ -393,7 +431,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -405,11 +443,18 @@ const SOURCE: &str = r#"
 #define SUN_SHARE_TO 0.25
 #define SUN_CAP 0.75
 #define SUN_LIT_SPAN 1.5
+// The median of the cells by a histogram of their luma: BINS_PER_OCTAVE bins an octave from 2^-ROBUST_LOW up; the floor is
+// the least the air's robust clip is.
+#define BINS 64
+#define BINS_PER_OCTAVE 3.5
+#define ROBUST_LOW 13.0
+#define ROBUST_FLOOR 0.02
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float base; float air_max; float direction;
     float air_clip; float sun;
+    float air_robust; float air_reach;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -448,11 +493,29 @@ void keep(uint3 at : SV_DispatchThreadID) {
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0, sum2 = 0;
+    // The most one cell counts for in the air's reference: the fixed clip, or (VICTORY_AMBIENT_AIR_ROBUST) a multiple of
+    // the median cell, so a gate or a lamp in a dark room counts for a few times what the room is and no more.
+    float clip = air_clip;
+    if (air_robust > 0.0) {
+        uint hist[BINS];
+        for (uint b = 0; b < BINS; b++) hist[b] = 0;
+        [loop] for (uint j = 0; j < CELLS; j++) {
+            float l = max(dot(cells[j].rgb, LUMA), exp2(-ROBUST_LOW));
+            hist[clamp(int((log2(l) + ROBUST_LOW) * BINS_PER_OCTAVE), 0, BINS - 1)]++;
+        }
+        uint below = 0, at_median = 0;
+        [loop] for (uint m = 0; m < BINS; m++) {
+            below += hist[m];
+            if (below * 2 >= CELLS) { at_median = m; break; }
+        }
+        float median = exp2((float(at_median) + 0.5) / BINS_PER_OCTAVE - ROBUST_LOW);
+        clip = min(clip, max(air_robust * median, ROBUST_FLOOR));
+    }
     for (uint i = 0; i < CELLS; i++) {
         float3 c = cells[i].rgb;
         sum += c;
-        // The air's reference: the same cells, none counting for more than air_clip.
-        sum2 += c / max(1.0, dot(c, LUMA) / air_clip);
+        // The air's reference: the same cells, none counting for more than the clip.
+        sum2 += c / max(1.0, dot(c, LUMA) / clip);
     }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
@@ -536,7 +599,12 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint at0 = (q.y * PX + q.x) * STRIDE;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
-    float cap = min(air * lerp(dot(cells[2 * CELLS + 1].rgb, LUMA), dot(seen_there, LUMA), far), air_max);
+    float room = dot(cells[2 * CELLS + 1].rgb, LUMA);
+    float there = dot(seen_there, LUMA);
+    // (VICTORY_AMBIENT_AIR_REACH) the surface the ray ends on may not lend the air more than this many times the room's
+    // reference: the sunlit floor or gate behind it is not what lights the air in between.
+    if (air_reach > 0.0) there = min(there, air_reach * room);
+    float cap = min(air * lerp(room, there, far), air_max);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -764,7 +832,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 16];
+    let mut words = [0u32; 18];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -780,6 +848,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
     let sun = sun_bounce();
     note_sun_bounce(sun);
     words[15] = sun.to_bits();
+    words[16] = air_robust().to_bits();
+    words[17] = air_reach().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -787,7 +857,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 18, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1103,6 +1173,9 @@ pub(crate) fn watch_sample(frame: u64) {
                 cells_top5_share = format_args!("{:.3}", shape.top5_share),
                 air_ref_luma = format_args!("{:.4}", shape.air_ref),
                 air_clip = air_clip(),
+                air_robust = air_robust(),
+                air_reach = air_reach(),
+                air_ref_over_median = format_args!("{:.2}", if shape.median > 0.0 { shape.air_ref / shape.median } else { 0.0 }),
                 air_bound_by_mean = format_args!("{:.4}", multiple * luma_of(slow)),
                 air_bound_by_ref = format_args!("{:.4}", multiple * shape.air_ref),
                 air_bound_if_median = format_args!("{:.4}", multiple * shape.median),
@@ -1207,6 +1280,105 @@ mod tests {
         assert!((mean - 0.5).abs() < 1e-6 && least == 0.0 && (most - 1.0).abs() < 1e-6);
         assert_eq!(black, CELLS as u32 / 2);
         assert_eq!(slow, [0.25, 0.5, 0.75]);
+    }
+
+    /// The shader's median by histogram and the robust clip built on it (`mean`), as a CPU model.
+    fn robust_clip(lumas: &[f32], k: f32, clip: f32) -> f32 {
+        const BINS: usize = 64;
+        const PER_OCTAVE: f32 = 3.5;
+        const LOW: f32 = 13.0;
+        const FLOOR: f32 = 0.02;
+        let mut hist = [0u32; BINS];
+        for l in lumas {
+            let l = l.max((-LOW).exp2());
+            hist[(((l.log2() + LOW) * PER_OCTAVE) as i32).clamp(0, BINS as i32 - 1) as usize] += 1;
+        }
+        let (mut below, mut at) = (0u32, 0usize);
+        for (m, h) in hist.iter().enumerate() {
+            below += h;
+            if u64::from(below) * 2 >= lumas.len() as u64 {
+                at = m;
+                break;
+            }
+        }
+        let median = ((at as f32 + 0.5) / PER_OCTAVE - LOW).exp2();
+        clip.min((k * median).max(FLOOR))
+    }
+
+    /// The air's reference: the mean of the cells, none counting for more than `clip`.
+    fn reference(lumas: &[f32], clip: f32) -> f32 {
+        lumas.iter().map(|l| l / (l / clip).max(1.0)).sum::<f32>() / lumas.len() as f32
+    }
+
+    /// The bound of the air in a slice of the froxel volume, as `clear_air` works it out.
+    fn air_cap(air: f32, room: f32, there: f32, far: f32, reach: f32, most: f32) -> f32 {
+        let there = if reach > 0.0 { there.min(reach * room) } else { there };
+        (air * (room + (there - room) * far)).min(most)
+    }
+
+    #[test]
+    fn the_robust_clip_keeps_a_lit_gate_from_carrying_the_room() {
+        let cells = CELLS as usize;
+        // A dim room (0.04, what a wall sends out) with a sunlit gate over 5 % of the picture (the cells' own clip, 20).
+        let room: Vec<f32> = (0..cells).map(|i| if i < cells / 20 { 20.0 } else { 0.04 }).collect();
+        let fixed = reference(&room, 20.0);
+        assert!(fixed > 1.0, "{fixed}");
+        let clip = robust_clip(&room, 4.0, 20.0);
+        // The median bin holds 0.04 within a bin's width (a factor of 1.22); the clip is 4 times it.
+        assert!((0.12..=0.22).contains(&clip), "{clip}");
+        let robust = reference(&room, clip);
+        assert!(robust < 0.06 && robust > 0.04, "{robust}");
+        // The same gate over a quarter of the picture (a window) is not a dim room: the median is still 0.04 and the gate is
+        // still bounded, which is the point (that room's light comes from the surfaces, not from the air).
+        let window: Vec<f32> = (0..cells).map(|i| if i < cells / 4 { 20.0 } else { 0.04 }).collect();
+        assert!(reference(&window, robust_clip(&window, 4.0, 20.0)) < 0.2);
+        // A room that is bright everywhere keeps its light, and a black one is not clipped below the floor.
+        let bright = vec![8.0f32; cells];
+        assert_eq!(robust_clip(&bright, 4.0, 20.0), 20.0);
+        assert!((reference(&bright, robust_clip(&bright, 4.0, 20.0)) - 8.0).abs() < 1e-4);
+        let dark = vec![0.001f32; cells];
+        assert_eq!(robust_clip(&dark, 4.0, 20.0), 0.02);
+        // The fixed clip is the ceiling: a huge multiple does not lift it.
+        assert_eq!(robust_clip(&bright, 64.0, 2.0), 2.0);
+    }
+
+    #[test]
+    fn the_reach_caps_what_the_surface_seen_lends_the_air() {
+        // Nothing set: toward the gate the bound is the gate's light times the multiple, at the far end of the volume.
+        assert!((air_cap(1.5, 0.05, 20.0, 1.0, 0.0, f32::MAX) - 30.0).abs() < 1e-3);
+        // A reach of 3 times the room: 1.5 x 0.15 at the far end, and no change where the surface seen is dim.
+        assert!((air_cap(1.5, 0.05, 20.0, 1.0, 3.0, f32::MAX) - 0.225).abs() < 1e-6);
+        assert!((air_cap(1.5, 0.05, 0.08, 1.0, 3.0, f32::MAX) - 0.12).abs() < 1e-6);
+        // At the near end the bound is the room's reference alone, with or without the reach.
+        assert_eq!(air_cap(1.5, 0.05, 20.0, 0.0, 3.0, f32::MAX), air_cap(1.5, 0.05, 20.0, 0.0, 0.0, f32::MAX));
+        // The cap of the title's `max:` still applies.
+        assert_eq!(air_cap(1.5, 0.05, 20.0, 1.0, 0.0, 2.0), 2.0);
+    }
+
+    /// The model above is the shader's: its constants and its lines.
+    #[test]
+    fn the_robust_clip_and_the_reach_are_in_the_shader_as_modelled() {
+        for text in ["#define BINS 64", "#define BINS_PER_OCTAVE 3.5", "#define ROBUST_LOW 13.0", "#define ROBUST_FLOOR 0.02"] {
+            assert!(SOURCE.contains(text), "{text}");
+        }
+        assert!(SOURCE.contains("clip = min(clip, max(air_robust * median, ROBUST_FLOOR));"));
+        assert!(SOURCE.contains("sum2 += c / max(1.0, dot(c, LUMA) / clip);"));
+        assert!(SOURCE.contains("if (air_reach > 0.0) there = min(there, air_reach * room);"));
+        assert!(SOURCE.contains("float cap = min(air * lerp(room, there, far), air_max);"));
+        // Both are off unless asked for (and the default clip is the cells' own).
+        assert_eq!((parse_air_robust(None), parse_air_reach(None)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_robust_multiple_and_the_reach_are_numbers_from_half_to_sixty_four() {
+        for parse in [parse_air_robust, parse_air_reach] {
+            assert_eq!(parse(Some("4")), 4.0);
+            assert_eq!(parse(Some(" 0.5 ")), 0.5);
+            assert_eq!(parse(Some("64")), 64.0);
+            for odd in ["", "0", "0.4", "-1", "65", "nan", "inf", "x"] {
+                assert_eq!(parse(Some(odd)), 0.0, "{odd:?}");
+            }
+        }
     }
 
     #[cfg(feature = "diagnostics")]
@@ -1434,12 +1606,12 @@ mod tests {
         assert!(after.starts_with("w * points[at0 + 3];\n            sd += w * points[at0 + 4].xyz;\n        }"));
     }
 
-    /// The constants the passes take are the 16 the root signature and the cbuffer have.
+    /// The constants the passes take are the 18 the root signature and the cbuffer have.
     #[test]
     fn the_constants_of_the_passes_are_as_many_as_the_shader_has() {
-        assert!(SOURCE.contains("num32BitConstants=16"));
+        assert!(SOURCE.contains("num32BitConstants=18"));
         let fields = SOURCE.split("cbuffer Set : register(b0) {").nth(1).and_then(|t| t.split("};").next()).unwrap();
-        assert_eq!(fields.matches(';').count(), 16);
+        assert_eq!(fields.matches(';').count(), 18);
     }
 
     /// What the executable alone is set to (`crate::defaults`) reads as the launcher's text did.

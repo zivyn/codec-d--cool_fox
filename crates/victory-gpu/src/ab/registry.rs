@@ -38,6 +38,8 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_ALIAS_SLICE", Kind::Flag),
     ("VICTORY_AMBIENT_AIR", Kind::Float),
     ("VICTORY_AMBIENT_AIR_CLIP", Kind::Float),
+    ("VICTORY_AMBIENT_AIR_REACH", Kind::Float),
+    ("VICTORY_AMBIENT_AIR_ROBUST", Kind::Float),
     ("VICTORY_AMBIENT_DIRECTION", Kind::Float),
     ("VICTORY_AMBIENT_GAIN", Kind::Float),
     ("VICTORY_AMBIENT_RT", Kind::OnByDefault),

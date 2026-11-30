@@ -563,6 +563,9 @@ impl<W: Work> Lane<W> {
                 while state.asked == state.served {
                     if state.items.is_empty() {
                         let began = Instant::now();
+                        // (Waiting for a job is not spun at: `VICTORY_PARK_SPIN_US`.)
+                        #[cfg(feature = "diagnostics")]
+                        let _idle = crate::parks::idle();
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                         let idle_ns = began.elapsed().as_nanos() as u64;
                         crate::host::waits::idle(crate::host::waits::Wait::IdleTitle, idle_ns);
@@ -577,6 +580,8 @@ impl<W: Work> Lane<W> {
                             }
                         }
                         let began = Instant::now();
+                        #[cfg(feature = "diagnostics")]
+                        let _idle = crate::parks::idle();
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
@@ -592,6 +597,8 @@ impl<W: Work> Lane<W> {
             };
             crate::sched::lane_sync();
             crate::lane7::lane_sync();
+            #[cfg(feature = "diagnostics")]
+            crate::parks::lane_sync();
             self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);

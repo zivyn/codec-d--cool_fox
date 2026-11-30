@@ -34,7 +34,8 @@ macro_rules! wrapped {
                     // (or the module the title imports it from).
                     let real: unsafe extern "system" fn($($type),*) $(-> $result)? =
                         unsafe { std::mem::transmute(TABLE[$index].1.load(Ordering::Relaxed)) };
-                    if !on() {
+                    // (The lane's waits are also timed for the park census, `crate::parks`, with no timeline.)
+                    if !on() && !(parkable($index) && crate::parks::armed() && crate::parks::lane()) {
                         // SAFETY: the caller's own call.
                         return unsafe { real($($arg),*) };
                     }
@@ -51,10 +52,13 @@ macro_rules! wrapped {
 /// [`GetLastError`]: windows_sys::Win32::Foundation::GetLastError
 fn wait<T>(name: &'static str, object: u64, call: impl FnOnce() -> T) -> T {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    if !on() {
+        return crate::parks::parked(name, call);
+    }
     let t0 = ticks();
     let result = {
         let _standing = standing(object);
-        call()
+        crate::parks::parked(name, call)
     };
     // SAFETY: plain queries of this thread's own.
     unsafe {
@@ -102,6 +106,11 @@ fn released(name: &'static str, object: Handle) {
     if stood_at(object as u64) {
         woken(name, object as u64);
     }
+}
+
+/// The wrappers of the functions the lane parks in (the census of `crate::parks` times them): the waits.
+const fn parkable(index: usize) -> bool {
+    matches!(index, 0 | 1 | 2 | 3 | 7 | 9 | 11 | 13 | 16 | 17 | 20 | 27)
 }
 
 wrapped! {
@@ -152,7 +161,8 @@ wrapped! {
         unsafe { real(lock) }
     };
     13 WaitOnAddress(at: Handle, compare: Handle, size: usize, ms: u32) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, usize, u32) -> i32| {
-        wait("WaitOnAddress", at as u64, || unsafe { real(at, compare, size, ms) })
+        // (The lane looks at the word for a while first if `VICTORY_PARK_SPIN_US` says so.)
+        wait("WaitOnAddress", at as u64, || crate::parks::spun(at, compare, size, ms, || unsafe { real(at, compare, size, ms) }))
     };
     14 WakeByAddressSingle(at: Handle) => |real: unsafe extern "system" fn(Handle)| {
         released("WakeByAddressSingle", at);
@@ -219,11 +229,18 @@ const ONLY_REAL: usize = 29;
 /// at the wrappers: once, if a timeline is wanted.
 fn arm() -> bool {
     static ONCE: Once = Once::new();
-    if !super::record::wanted() {
+    let timeline = super::record::wanted();
+    // (The park census and the spin of `crate::parks` need the wrappers of our own table, not the title's.)
+    if !timeline && !crate::parks::wanted() {
         return false;
     }
     ONCE.call_once(wrap_own);
-    true
+    timeline
+}
+
+/// The lane begins: the wrappers are put in if the park census or its spin was asked for.
+pub(super) fn arm_for_parks() {
+    arm();
 }
 
 /// See [`arm`].
@@ -231,7 +248,10 @@ pub(super) fn wrap_own() {
     find_real();
     // SAFETY: our own module's mapped image.
     let changed = unsafe { wrap_imports() };
-    tracing::info!(changed, "the timeline's wrappers are in (VICTORY_TIMELINE)");
+    if changed > 0 && crate::parks::wanted() {
+        crate::parks::set_armed();
+    }
+    tracing::info!(changed, "the timeline's wrappers are in (VICTORY_TIMELINE, VICTORY_PARKS)");
 }
 
 fn find_real() {

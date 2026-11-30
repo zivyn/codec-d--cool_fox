@@ -29,6 +29,12 @@ mod report;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use hooks::import;
+
+/// The lane begins: the wrappers of our own import table go in if the park census (`crate::parks`) asked for them.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn arm_for_parks() {
+    hooks::arm_for_parks();
+}
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]

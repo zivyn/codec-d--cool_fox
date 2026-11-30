@@ -68,6 +68,50 @@ fn bvh_miss() -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The tests' way to turn [`inverted_miss`] on or off for the programs this thread lowers.
+    pub(in crate::emit) static TEST_INVERTED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_BVH_INVERTED_MISS=1` (off by default): a child whose box is inverted on an axis (its
+/// minimum above its maximum) is missed, as [`bvh::inverted_miss`] says; the box test below then
+/// adds three compares and a mask per child. Part of the translation: the shader cache keys on the
+/// variable.
+fn inverted_miss() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INVERTED.get() {
+        return on;
+    }
+    bvh::inverted_miss()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' way to turn [`bvh_fault_reads`] on or off for the programs this thread lowers.
+    pub(in crate::emit) static TEST_FAULT_READS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_BVH_FAULT_READS=1` (off by default, and only with the structure builder on,
+/// `VICTORY_BVH_BUILDER=1`): a node test notes the page of its node in the faults list (so that
+/// the host makes it ready) only in the lanes that read it. An instance or a procedural node
+/// (kinds 6 and 7) is answered without reading anything, and its pointer is not an address of
+/// title memory a page lies at; without the switch its page is noted all the same, and the host
+/// provisions 64 KiB for a read that never happens. Part of the translation: the shader cache keys
+/// on the variable. (After VIctory-NVIDIA #2108, re-implemented.)
+fn bvh_fault_reads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FAULT_READS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::emit::builder_on() && std::env::var_os("VICTORY_BVH_FAULT_READS").is_some_and(|v| v == "1")
+    })
+}
+
 /// `VICTORY_BVH_PROBE=1` (off by default): a directory entry that carries
 /// [`super::shader::MEMORY_PROBE`] is read as any entry, and an access through it notes the page in the
 /// faults list as an access to a page without a copy does. The host's reference bit for the pages of the
@@ -228,8 +272,18 @@ impl<'a> Lower<'a> {
                 let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
-                // 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
+                // 64 KiB page whatever its kind. With `VICTORY_BVH_FAULT_READS`
+                // only the lanes of triangles and boxes (kinds 0-5) can ask the host
+                // to fetch it: the others read nothing.
+                let noting = if bvh_fault_reads() {
+                    let (k6, k7) = (self.s.m.i32(6), self.s.m.i32(7));
+                    let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+                    let reads_node = self.s.m.cmp(c, pred::IULT, kind, k6);
+                    Some(guard.map_or(reads_node, |active| self.s.m.bin(c, Bin::And, active, reads_node)))
+                } else {
+                    guard
+                };
+                let (handle, byte, mapped) = self.bvh_memory(low, high, noting);
                 NodeAt::Memory {
                     handle,
                     byte,
@@ -504,6 +558,21 @@ impl<'a> Lower<'a> {
             let on = self.s.m.bin(c, Bin::Xor, off, on);
             let hit = self.s.m.bin(c, Bin::And, through, before);
             let hit = self.s.m.bin(c, Bin::And, hit, on);
+            // An inverted box is missed when asked (`VICTORY_BVH_INVERTED_MISS`): ordered
+            // compares, as the reference's, so a NaN bound is not "inverted" (the switched-off
+            // box is missed above).
+            let hit = if inverted_miss() {
+                let mut inverted = self.s.m.cmp(c, pred::OGT, bx[0], bx[3]);
+                for a in 1..3 {
+                    let past = self.s.m.cmp(c, pred::OGT, bx[a], bx[3 + a]);
+                    inverted = self.s.m.bin(c, Bin::Or, inverted, past);
+                }
+                let yes = self.s.m.bool(true);
+                let ordered = self.s.m.bin(c, Bin::Xor, inverted, yes);
+                self.s.m.bin(c, Bin::And, hit, ordered)
+            } else {
+                hit
+            };
             let child = self.s.m.cmp(c, pred::NE, children[n], none);
             let hit = self.s.m.bin(c, Bin::And, hit, child);
             let hit = match there {

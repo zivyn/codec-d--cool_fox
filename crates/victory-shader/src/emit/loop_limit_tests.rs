@@ -131,6 +131,109 @@ fn a_loop_of_more_iterations_than_its_stage_allows_completes_when_the_table_allo
     );
 }
 
+/// The program lowered with `VICTORY_SHADER_LOOP_LIMIT_OF=spec` (and no `VICTORY_LOOP_LIMITS`).
+fn shader_of(spec: &str) -> HostShader {
+    let native = native_of(&LONG, false, 32);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    lower::TEST_LOOP_LIMIT_OF.with_borrow_mut(|t| *t = Some(super::parse_program_loop_limits(Some(spec))));
+    // (the program's own limit is looked up when its tag is set)
+    lower::set_program_tag(b"a program");
+    let result = lowered(&native, &p, &HashSet::new());
+    lower::TEST_LOOP_LIMIT_OF.with_borrow_mut(|t| *t = None);
+    lower::set_program_tag(b"a program");
+    let shader = result.expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    shader
+}
+
+/// `VICTORY_SHADER_LOOP_LIMIT_OF`: the program is found by the start of the hash of its container
+/// (8 to 16 hex digits, the longest named wins, the last among equals), entries that make no
+/// sense are left out, and a program that is not named has its stage's limit.
+#[test]
+fn a_program_named_by_its_hash_has_the_limit_of_its_own() {
+    use super::{parse_program_loop_limits, program_loop_limit_in};
+    let hex = blake3::hash(b"a program").to_hex();
+    let hex = hex.as_str();
+    let (a, b) = (&hex[..16], &hex[..10]);
+    let limits = parse_program_loop_limits(Some(&format!(" {}:32, {b}:0x40,00000000:5,", a.to_uppercase())));
+    assert_eq!(limits, [(a.to_string(), 32), (b.to_string(), 64), ("00000000".to_string(), 5)]);
+    assert_eq!(program_loop_limit_in(&limits, hex), Some(32), "the longest digits win");
+    assert_eq!(program_loop_limit_in(&limits[1..2], hex), Some(64));
+    assert_eq!(program_loop_limit_in(&limits, blake3::hash(b"not named").to_hex().as_str()), None);
+    assert_eq!(program_loop_limit_in(&[], hex), None, "unset, nothing is named");
+    assert_eq!(
+        program_loop_limit_in(&parse_program_loop_limits(Some(&format!("{b}:7,{b}:9"))), hex),
+        Some(9),
+        "the last entry among equals"
+    );
+    // 7 digits, 17 digits, not hex, no limit, a limit of 0, no colon: left out; k and the cap
+    for bad in [
+        format!("{}:32", &hex[..7]),
+        format!("{a}0:32"),
+        format!("{}z:32", &hex[..9]),
+        format!("{a}:"),
+        format!("{a}:0"),
+        a.to_string(),
+    ] {
+        assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
+    }
+    assert_eq!(parse_program_loop_limits(Some(&format!("{a}:2k"))), [(a.to_string(), 2048)]);
+    assert_eq!(parse_program_loop_limits(Some(&format!("{a}:0x7fffffff"))), [(a.to_string(), 1 << 20)]);
+    assert_eq!(parse_program_loop_limits(None), []);
+}
+
+/// The limit a program is named with is the one in its translation, in place of its stage's: the
+/// same code as the limit of its program in `VICTORY_LOOP_LIMITS`, and only for that program.
+#[test]
+fn the_limit_a_program_is_named_with_is_the_one_in_its_translation() {
+    let default = shader("").dxil;
+    let hex = blake3::hash(b"a program").to_hex();
+    let mine = hex.as_str()[..16].to_string();
+    let other = {
+        let mut d = mine.clone().into_bytes();
+        d[0] = if d[0] == b'0' { b'1' } else { b'0' };
+        String::from_utf8(d).expect("hex")
+    };
+    assert_eq!(default, shader_of("").dxil, "nothing named");
+    assert_eq!(default, shader_of(&format!("{other}:9000")).dxil, "another program");
+    assert_eq!(default, shader_of(&format!("{}:9000", &mine[..7])).dxil, "too few digits to name one");
+    assert_eq!(default, shader_of(&format!("{mine}:4096")).dxil, "the stage's own number named");
+    let raised = shader_of(&format!("{mine}:9000")).dxil;
+    assert_ne!(default, raised);
+    assert_eq!(raised, shader("cs=9000").dxil, "the code is the stage's limit raised");
+    assert_eq!(raised, shader(&format!("{}=9000", &mine[..7])).dxil, "and the program's in the table");
+    assert_eq!(raised, shader_of(&format!("{}:9000", &mine[..8])).dxil, "by 8 digits");
+    assert_eq!(raised, shader_of(&format!("{other}:100,{mine}:9000")).dxil, "among others");
+    let lowered = shader_of(&format!("{mine}:100")).dxil;
+    assert_ne!(default, lowered, "it may lower a limit as well");
+    assert_eq!(lowered, shader("cs=100").dxil);
+}
+
+/// On the card: the loop of 6000 rounds is cut at 4096 by default, completes when the program is
+/// named with more and is cut again when it is named with less.
+#[test]
+fn a_loop_of_a_named_program_is_cut_where_the_name_says_on_the_card() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mine = hash_digits(16);
+    let Some(got) = on_the_card(&shader_of(&format!("{mine}:8192")), [0, 0]) else {
+        return;
+    };
+    assert_eq!(got, ROUNDS, "named with 8192 the loop of 6000 completes");
+    let Some(got) = on_the_card(&shader_of(&format!("{mine}:32")), [0, 0]) else {
+        return;
+    };
+    assert_ne!(got, ROUNDS, "named with 32 it is cut");
+    let Some(got) = on_the_card(&shader_of(""), [0, 0]) else {
+        return;
+    };
+    assert_ne!(got, ROUNDS, "not named it is cut at its stage's 4096");
+}
+
 /// A console wave64 waterfall loop whose two halves are done at different rounds. Each lane
 /// holds its half's number in v1 (lanes 0..31: 0, lanes 32..63: 1), the loop serves the lanes
 /// that hold the first live lane's value in each round (`v_readfirstlane`, `v_cmpx_eq_u32`,

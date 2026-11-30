@@ -35,6 +35,8 @@ const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+/// The same with `VICTORY_STAGING_PACK`: 256 MiB.
+const PACK_KEPT: usize = 4;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -91,6 +93,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = STAGING.try_lock() {
         // (`VICTORY_STAGING_SPARE`, `VICTORY_RAM_LEAN`: fewer.)
         pool.most = crate::lean::staging_spare(STAGING_KEPT);
+        if pack_level() >= 1 {
+            // (`VICTORY_STAGING_PACK`: empty blocks are given back promptly.)
+            pool.most = pool.most.min(PACK_KEPT);
+        }
         let critical = crate::residency::critical_commit();
         pool.hold = staging_hold_ms(critical || pressure);
         let staging_limit = if critical {
@@ -208,9 +214,31 @@ impl Ranges {
         self.place(len, align).is_some()
     }
 
+    /// The place for `len` bytes at a multiple of `align` in the smallest free range that holds it (the lowest of
+    /// equals): what [`Ranges::take_best`] would take, without taking it. Big ranges stay whole for the big pieces.
+    fn place_best(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        self.map
+            .iter()
+            .filter_map(|(&start, &size)| {
+                let at = start.next_multiple_of(align);
+                (at + len <= start + size).then_some((start, size, at))
+            })
+            .min_by_key(|&(start, size, at)| (start + size - at, start))
+    }
+
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.place(len, align)?;
+        let found = self.place(len, align)?;
+        Some(self.carve(found, len))
+    }
+
+    /// The same in the smallest range that holds it ([`Ranges::place_best`]).
+    fn take_best(&mut self, len: u64, align: u64) -> Option<u64> {
+        let found = self.place_best(len, align)?;
+        Some(self.carve(found, len))
+    }
+
+    fn carve(&mut self, (start, size, at): (u64, u64, u64), len: u64) -> u64 {
         self.map.remove(&start);
         if at > start {
             self.map.insert(start, at - start);
@@ -219,7 +247,7 @@ impl Ranges {
             self.map.insert(at + len, start + size - at - len);
         }
         self.free -= len;
-        Some(at)
+        at
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -283,6 +311,9 @@ struct Block<B> {
     drain_moved_at: u64,
     /// How many times in a row it was given up (`VICTORY_VRAM_RELIEF`); 0 once it was emptied.
     fails: u32,
+    /// The size class of the pieces it was filled with ([`class_of`]; with [`Pool::classes`]): set when a piece is
+    /// cut from it while it is empty.
+    class: u8,
 }
 
 struct Pool<B> {
@@ -310,6 +341,30 @@ struct Pool<B> {
     /// The owners that cannot be made again and so keep the block they lie in from ever being emptied
     /// (`VICTORY_TRIM_PIN`, [`Pool::pin`]); none with the switch off.
     pinned: BTreeSet<usize>,
+    /// `VICTORY_STAGING_MAX_BLOCKS`: no block is made while this many stand (0: no limit). Set by the caller under the
+    /// pool's lock, per ask (a bake is not held to it).
+    ceiling: usize,
+    /// Set by [`Pool::grow`] when the ceiling refused a block; the caller takes it ([`Pool::take_capped`]).
+    capped: bool,
+    /// The ceiling's refusals: when the first of the run began, and when the last was (ms).
+    refusing_since: u64,
+    refused_at: u64,
+    /// `VICTORY_STAGING_PACK`: a piece goes in the smallest free range that holds it ([`Ranges::take_best`]).
+    tight: bool,
+    /// `VICTORY_STAGING_PACK=2`: a piece goes first to a block that holds pieces of its size class ([`class_of`]).
+    classes: bool,
+}
+
+/// The size class of a piece: under 512 KiB, under 4 MiB, more. Blocks are filled with one class at a time so that the
+/// long-lived small pieces do not pin the blocks the big ones come and go in.
+fn class_of(len: u64) -> u8 {
+    if len < 512 << 10 {
+        0
+    } else if len < 4 << 20 {
+        1
+    } else {
+        2
+    }
 }
 
 impl<B: Clone> Pool<B> {
@@ -325,6 +380,12 @@ impl<B: Clone> Pool<B> {
             grown_at: 0,
             owners: BTreeMap::new(),
             pinned: BTreeSet::new(),
+            ceiling: 0,
+            capped: false,
+            refusing_since: 0,
+            refused_at: 0,
+            tight: false,
+            classes: false,
         }
     }
 
@@ -457,6 +518,7 @@ impl<B: Clone> Pool<B> {
     /// Where a piece of `len` bytes is cut from a block that stands and is ripe, if one has room.
     fn find(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
         let mut found = None;
+        let (tight, classes, class) = (self.tight, self.classes, class_of(len));
         if self.best {
             // The block with the least free that still has room: blocks fill
             // up one after the other, and those with a few pieces left in
@@ -467,10 +529,23 @@ impl<B: Clone> Pool<B> {
                 .enumerate()
                 .filter_map(|(i, b)| Some((i, b.as_ref()?)))
                 .filter(|(_, b)| b.draining == 0 && ripe.is(b) && b.free.fits(len, align))
-                .min_by_key(|(i, b)| (b.free.free(), *i))
+                // (With the classes: a block of this class that holds pieces, then an empty one, then a block of another
+                // class. Without: the fullest, an empty block being the emptiest.)
+                .min_by_key(|(i, b)| {
+                    let rank = match (classes, b.free.whole(BLOCK), b.class == class) {
+                        (false, ..) | (true, false, true) => 0u8,
+                        (true, true, _) => 1,
+                        (true, false, false) => 2,
+                    };
+                    (rank, b.free.free(), *i)
+                })
                 .map(|(i, _)| i);
             if let Some(i) = fullest {
-                found = self.blocks[i].as_mut().and_then(|b| b.free.take(len, align)).map(|start| (i, start));
+                found = self
+                    .blocks[i]
+                    .as_mut()
+                    .and_then(|b| if tight { b.free.take_best(len, align) } else { b.free.take(len, align) })
+                    .map(|start| (i, start));
             }
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
@@ -490,6 +565,10 @@ impl<B: Clone> Pool<B> {
     /// The piece of `len` bytes at `start` of block `i` (the place is taken from its free ranges already).
     fn cut(&mut self, i: usize, start: u64, len: u64) -> Option<(Piece, B, bool)> {
         let block = self.blocks[i].as_mut()?;
+        if block.free.free() + len == BLOCK {
+            // It was empty before this piece.
+            block.class = class_of(len);
+        }
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         block.empty_at = 0;
@@ -515,11 +594,51 @@ impl<B: Clone> Pool<B> {
         if now < self.retry_growth_at {
             return None;
         }
+        if self.ceiling > 0 && self.blocks() >= self.ceiling && !self.patience_over(now) {
+            self.capped = true;
+            return None;
+        }
         let block = make();
         if block.is_none() {
             self.retry_growth_at = now.saturating_add(500);
         }
         block
+    }
+
+    /// A block is wanted and the ceiling stands: counts the refusal and the time the ceiling held (a run of refusals less than
+    /// [`CAP_RUN_MS`] apart), and says whether the run has lasted [`CAP_PATIENCE_MS`]: then one block is made past the
+    /// ceiling (every piece may be held by a texture that is sampled, and the ceiling would hold the textures behind it
+    /// for as long), and the run begins again.
+    fn patience_over(&mut self, now: u64) -> bool {
+        if self.refused_at == 0 || now.saturating_sub(self.refused_at) > CAP_RUN_MS {
+            self.refusing_since = now;
+        } else {
+            CAP_STATS[1].fetch_add(now.saturating_sub(self.refused_at), Ordering::Relaxed);
+        }
+        self.refused_at = now;
+        if now.saturating_sub(self.refusing_since) >= CAP_PATIENCE_MS {
+            self.refusing_since = now;
+            CAP_STATS[2].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        CAP_STATS[0].fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
+    /// [`Pool::take`] under `ceiling` blocks (0: none), and whether the ceiling is why nothing was taken.
+    fn take_capped(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ceiling: usize,
+        make: impl FnMut() -> Option<B>,
+    ) -> (Option<(Piece, B, bool)>, bool) {
+        self.ceiling = ceiling;
+        self.capped = false;
+        let taken = self.take(len, align, now, make);
+        self.ceiling = 0;
+        (taken, std::mem::take(&mut self.capped))
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
@@ -543,6 +662,7 @@ impl<B: Clone> Pool<B> {
                 drain_used: 0,
                 drain_moved_at: 0,
                 fails: 0,
+                class: 0,
             });
         i
     }
@@ -1066,6 +1186,35 @@ pub(crate) fn staging_empty() -> [u64; 2] {
     [pool.blocks() as u64, empty as u64]
 }
 
+/// For the memory line (RAM5): the staging blocks against what is in them, and what the cap did.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line_staging() -> String {
+    let (blocks, free, resting) = {
+        let pool = lock(&STAGING);
+        let free: u64 = pool.blocks.iter().flatten().map(|b| b.free.free()).sum();
+        let resting: u64 = pool.resting.iter().map(|(_, p)| p.len).sum();
+        (pool.blocks() as u64, free, resting)
+    };
+    let all = blocks * BLOCK;
+    let live = all.saturating_sub(free + resting);
+    let pct = |n: u64| if all == 0 { 0.0 } else { n as f64 * 100.0 / all as f64 };
+    format!(
+        "memory, staging blocks (VICTORY_STAGING_MAX_BLOCKS={}, VICTORY_STAGING_PACK={}): {} blocks {} MB, {:.0} % of it          in pieces in use ({} MB) and {:.0} % resting after they were given back ({} MB); cap: {} blocks refused (the textures          deferred), {} ms held, {} blocks let through after {} ms of refusals",
+        staging_cap(),
+        pack_level(),
+        blocks,
+        all >> 20,
+        pct(live),
+        live >> 20,
+        pct(resting),
+        resting >> 20,
+        CAP_STATS[0].load(Ordering::Relaxed),
+        CAP_STATS[1].load(Ordering::Relaxed),
+        CAP_STATS[2].load(Ordering::Relaxed),
+        CAP_PATIENCE_MS,
+    )
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
@@ -1088,31 +1237,89 @@ impl Drop for StagingPiece {
     }
 }
 
+/// The most blocks of staging that stand (`VICTORY_STAGING_MAX_BLOCKS`, blocks of 64 MiB; 0 or unset: no limit; under
+/// 4 it is 4: the pieces of a texture are up to 32 MiB). Read once.
+pub(crate) fn staging_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        match std::env::var("VICTORY_STAGING_MAX_BLOCKS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(0) | None => 0,
+            Some(n) => n.max(4),
+        }
+    })
+}
+
+/// How the staging blocks are packed (`VICTORY_STAGING_PACK`, read once): 0, as before (the first block with room, the
+/// lowest place); 1, a piece goes to the fullest block with room for it and in it to the smallest free range that holds
+/// it, and 4 empty blocks at most are kept; 2, also by size class ([`class_of`]). With `VICTORY_STAGING_MAX_BLOCKS` set
+/// and no value here, 2.
+pub(crate) fn pack_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("VICTORY_STAGING_PACK").ok().and_then(|v| v.trim().parse::<u8>().ok()) {
+        Some(n) => n.min(2),
+        None if staging_cap() > 0 => 2,
+        None => 0,
+    })
+}
+
+/// Blocks of staging refused by the cap, milliseconds the cap held (the time between refusals of a run), and blocks
+/// made past it after [`CAP_PATIENCE_MS`] of a run.
+pub(crate) static CAP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Refusals less than this apart are one run.
+const CAP_RUN_MS: u64 = 1000;
+/// A run of refusals this long lets one block through (every piece may be held by a texture that is sampled).
+const CAP_PATIENCE_MS: u64 = 3000;
+
+/// Why [`staging`] gave no piece.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Unstaged {
+    /// Not pooled (the pool is off, the piece is too big, or no block could be made): the caller may make a buffer of its own.
+    NotPooled,
+    /// `VICTORY_STAGING_MAX_BLOCKS` is reached and no block has room: the caller defers the texture to its next turn
+    /// (the pieces given back rest 2.5 s, and the textures that are let go give theirs).
+    Capped,
+}
+
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
-/// that buffer, and its mapping. `None`: not pooled.
-pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+/// that buffer, and its mapping. `Err`: not pooled, or held back by the cap.
+pub(crate) fn staging(
+    host: &crate::host::Host,
+    bytes: u64,
+) -> Result<(StagingPiece, ID3D12Resource, u64, *mut u8), Unstaged> {
     if !on() {
-        return None;
+        return Err(Unstaged::NotPooled);
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     // `VICTORY_RAM_GOVERN`: the blocks alive, to say whether the PC has room for one more ([`crate::ram`]).
     let alive = if crate::ram::on() { lock(&STAGING).blocks() as u64 } else { 0 };
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
-        // Only gate speculative bindless prefetch on staging-pool growth
-        // headroom; table-bound textures and decoration bakes are sampled
-        // immediately and would otherwise read uninitialized/reused VRAM.
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
-        }
-        if !crate::ram::admit_growth(alive, BLOCK, speculative, crate::texture::BAKING.get()) {
-            return None;
-        }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
-    })?;
+    // The cap holds the textures; a bake samples its inputs at once and is not held.
+    let cap = if crate::texture::BAKING.get() { 0 } else { staging_cap() };
+    let (taken, capped) = {
+        let mut pool = lock(&STAGING);
+        let level = pack_level();
+        pool.best = level >= 1;
+        pool.tight = level >= 1;
+        pool.classes = level >= 2;
+        pool.take_capped(bytes, 512, now(), cap, || {
+            // Only gate speculative bindless prefetch on staging-pool growth
+            // headroom; table-bound textures and decoration bakes are sampled
+            // immediately and would otherwise read uninitialized/reused VRAM.
+            let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+            if speculative && !crate::residency::allow_staging_growth(false) {
+                return None;
+            }
+            if !crate::ram::admit_growth(alive, BLOCK, speculative, crate::texture::BAKING.get()) {
+                return None;
+            }
+            let (buffer, data) = host.upload_buffer(BLOCK)?;
+            crate::host::name(&buffer, || "staging of textures (a block)".into());
+            Some(Upload(buffer, data))
+        })
+    };
+    let Some((piece, memory, again)) = taken else {
+        return Err(if capped { Unstaged::Capped } else { Unstaged::NotPooled });
+    };
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
@@ -1122,7 +1329,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // SAFETY: the piece is ours alone.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
-    Some((owned, memory.0, piece.start, data))
+    Ok((owned, memory.0, piece.start, data))
 }
 
 /// Blocks made ahead when `VICTORY_SHARED_POOL_AHEAD` is not set: 28 (1.8 GB of the PC's memory; the cutscene bundle's
@@ -2789,5 +2996,110 @@ mod tests {
         assert_eq!(r.free, 5 * BLOCK - (8 + 24 + 40 + 60) * MB);
         assert_eq!(r.longest, BLOCK);
         assert_eq!(r.draining, 0);
+    }
+    /// RAM5: a piece goes in the smallest free range that holds it, so the big range stays for the big piece.
+    #[test]
+    fn the_best_fit_takes_the_smallest_range_that_holds_the_piece() {
+        let mut ranges = Ranges { map: BTreeMap::from([(0, 1 << 20), (2 << 20, 512 << 10)]), free: (1 << 20) + (512 << 10) };
+        let mut first_fit = Ranges { map: ranges.map.clone(), free: ranges.free };
+        assert_eq!(first_fit.take(400 << 10, 512), Some(0), "the lowest place");
+        assert_eq!(ranges.take_best(400 << 10, 512), Some(2 << 20), "the range that wastes least");
+        assert_eq!(ranges.free(), (1 << 20) + (112 << 10));
+        // Too big for the small range: the big one.
+        assert_eq!(ranges.take_best(600 << 10, 512), Some(0));
+        assert_eq!(ranges.take_best(600 << 10, 512), None, "no range holds it");
+        // Aligned: the place is the first multiple inside the range.
+        let mut odd = Ranges { map: BTreeMap::from([(100, 4096)]), free: 4096 };
+        assert_eq!(odd.take_best(1024, 512), Some(512));
+    }
+
+    /// RAM5: with a ceiling no block is made past it; the textures wait until pieces come back (they rest 2.5 s), and a
+    /// run of refusals that lasts lets one block through.
+    #[test]
+    fn the_ceiling_holds_the_blocks_until_pieces_come_back_or_the_wait_is_long() {
+        let mut pool: Pool<u32> = Pool::new(8);
+        pool.best = true;
+        pool.tight = true;
+        let made = std::cell::Cell::new(0u32);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let mut held = Vec::new();
+        // Three pieces of 20 MB fit in a block of 64.
+        for _ in 0..6 {
+            let (taken, capped) = pool.take_capped(20 * MB, 512, 0, 2, make);
+            assert!(!capped);
+            held.push(taken.unwrap().0);
+        }
+        assert_eq!((made.get(), pool.blocks()), (2, 2));
+        let (none, capped) = pool.take_capped(20 * MB, 512, 10, 2, make);
+        assert!(none.is_none() && capped, "the third block is refused");
+        assert_eq!(made.get(), 2, "and not made");
+        // Without a ceiling (a bake), it is made.
+        for _ in 0..3 {
+            let (bake, capped) = pool.take_capped(20 * MB, 512, 20, 0, make);
+            assert!(bake.is_some() && !capped);
+        }
+        assert_eq!(made.get(), 3);
+        // A piece given back is free after REST, and is cut again without a new block.
+        let gave = held[1];
+        pool.give(gave, 100);
+        let (none, capped) = pool.take_capped(20 * MB, 512, 100 + REST - 1, 3, make);
+        assert!(none.is_none() && capped, "it has not rested");
+        let (again, capped) = pool.take_capped(20 * MB, 512, 100 + REST, 3, make);
+        assert!(!capped);
+        assert_eq!(again.unwrap().0.start, gave.start);
+        assert_eq!(made.get(), 3);
+        // Refusals less than a second apart for 3 s let one block through, then the run begins again.
+        let mut tried = 0;
+        let mut at = 5_000;
+        let through = loop {
+            at += 500;
+            tried += 1;
+            assert!(tried < 20, "never let through");
+            let (taken, capped) = pool.take_capped(30 * MB, 512, at, 3, make);
+            if let Some(taken) = taken {
+                assert!(!capped);
+                break taken;
+            }
+            assert!(capped);
+        };
+        assert!((6..=8).contains(&tried), "after {tried} tries: 3 s of refusals");
+        assert_eq!(made.get(), 4);
+        assert_eq!(through.1, 4);
+        let (second, capped) = pool.take_capped(30 * MB, 512, at + 500, 3, make);
+        assert!(second.is_some() && !capped, "the new block has room for another");
+        let (none, capped) = pool.take_capped(30 * MB, 512, at + 600, 3, make);
+        assert!(none.is_none() && capped, "the next is held again");
+    }
+
+    /// RAM5: with the classes a big piece goes to the block of big pieces before the one of small ones that is fuller,
+    /// and without them to the fullest; neither makes a block while one has room.
+    #[test]
+    fn the_size_classes_keep_small_pieces_out_of_the_blocks_of_big_ones() {
+        fn run(classes: bool) -> usize {
+            let mut pool: Pool<u32> = Pool::new(8);
+            pool.best = true;
+            pool.tight = true;
+            pool.classes = classes;
+            let made = std::cell::Cell::new(0u32);
+            let make = || {
+                made.set(made.get() + 1);
+                Some(made.get())
+            };
+            // Block 0: small pieces, then 32 MB (fits beside them); the next 32 MB does not fit: block 1 (class big).
+            for _ in 0..8 {
+                pool.take(100 << 10, 512, 0, make).unwrap();
+            }
+            assert_eq!(pool.take(32 * MB, 512, 0, make).unwrap().0.block, 0);
+            assert_eq!(pool.take(32 * MB, 512, 0, make).unwrap().0.block, 1);
+            assert_eq!(made.get(), 2);
+            let big = pool.take(6 * MB, 512, 0, make).unwrap().0;
+            assert_eq!(made.get(), 2, "it fits where it goes: no new block");
+            big.block
+        }
+        assert_eq!(run(false), 0, "the fullest block that has room");
+        assert_eq!(run(true), 1, "the block of big pieces");
     }
 }

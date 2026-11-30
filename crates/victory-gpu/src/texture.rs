@@ -2502,8 +2502,14 @@ fn make_staging(
         );
     }
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
-        Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
-        None => {
+        Ok((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
+        Err(crate::pool::Unstaged::Capped) => {
+            // `VICTORY_STAGING_MAX_BLOCKS`: the blocks are as many as allowed and none has room; no buffer of its own
+            // either. The texture is asked again at its next turn (the pieces given back come free, 2.5 s).
+            crate::residency::note_staging_deferred();
+            return None;
+        }
+        Err(crate::pool::Unstaged::NotPooled) => {
             let speculative = PICKING.get().is_some() && !BAKING.get();
             if crate::residency::upload_refused()
                 || (speculative && !crate::residency::allow_staging_growth(false))

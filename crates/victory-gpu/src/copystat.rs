@@ -1270,6 +1270,7 @@ fn log_memory() {
     // RAM2: the governor's level, what it refused and let go.
     tracing::info!("{}", crate::ram::line());
     tracing::info!("{}", crate::ram::line_ram3());
+    tracing::info!("{}", crate::pool::line_staging());
     tracing::info!("{}", crate::ram::line_rescue());
     // Round 4: which lines of code hold the PC's memory the card reaches,
     // and what is kept for reuse (what `VICTORY_RAM_LEAN` caps).

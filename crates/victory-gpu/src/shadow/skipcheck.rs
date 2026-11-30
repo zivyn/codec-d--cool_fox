@@ -43,16 +43,20 @@ impl Skip {
     }
 }
 
-/// The counters of a lever: spans looked at, blocks looked at, blocks that differ, blocks stale for the third time, spans the
-/// asking did not number (looked at by the guards' bits alone).
+/// The counters of a lever: spans looked at, blocks looked at, blocks that differ, blocks stale for the third time (the lever's
+/// fault: the journal says the copy was stale at the decision), spans the asking did not number (looked at by the guards' bits
+/// alone), and blocks that differ for the third time with the journal saying the copy was current at the decision (not the
+/// lever's: WARN1).
 const SPANS: usize = 0;
 const LOOKED: usize = 1;
 const DIFFER: usize = 2;
 const STALE: usize = 3;
 const UNASKED: usize = 4;
+const UNBACKED: usize = 5;
+const COUNTERS: usize = 6;
 
 #[cfg(not(test))]
-static COUNTS: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+static COUNTS: [[AtomicU64; COUNTERS]; 3] = [const { [const { AtomicU64::new(0) }; COUNTERS] }; 3];
 
 /// The gate's: ranges looked at, ranges the journal says hold a page the title wrote since the copy took it, ranges the asking
 /// did not answer for.
@@ -64,7 +68,7 @@ static GATE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 // refreshes.)
 #[cfg(test)]
 thread_local! {
-    static COUNTS: std::cell::Cell<[[u64; 5]; 3]> = const { std::cell::Cell::new([[0; 5]; 3]) };
+    static COUNTS: std::cell::Cell<[[u64; COUNTERS]; 3]> = const { std::cell::Cell::new([[0; COUNTERS]; 3]) };
     static GATE: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
@@ -162,7 +166,7 @@ pub(crate) fn broken_gate() -> bool {
 
 /// The counters of `lever` of this thread (tests: never taken, read as they are).
 #[cfg(test)]
-pub(crate) fn totals(lever: Skip) -> [u64; 5] {
+pub(crate) fn totals(lever: Skip) -> [u64; COUNTERS] {
     COUNTS.with(|c| c.get()[lever as usize])
 }
 
@@ -179,7 +183,7 @@ pub(crate) fn line(_frames: f64) {}
 /// The frame line of the checks: what they looked at and found, by lever. Nothing is printed while no check ran.
 #[cfg(not(test))]
 pub(crate) fn line(frames: f64) {
-    let taken: Vec<[u64; 5]> = (0..3)
+    let taken: Vec<[u64; COUNTERS]> = (0..3)
         .map(|l| std::array::from_fn(|i| COUNTS[l][i].swap(0, Relaxed)))
         .collect();
     let gate: [u64; 3] = std::array::from_fn(|i| GATE[i].swap(0, Relaxed));
@@ -187,13 +191,14 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let per = |n: u64| n as f64 / frames;
-    let one = |t: &[u64; 5]| {
+    let one = |t: &[u64; COUNTERS]| {
         format!(
-            "{:.0} spans, {:.0} blocks looked at, {:.0} differ now, {} STALE (must be 0), {:.0} of them with no asking standing over them (looked at by the guards' bits)",
+            "{:.0} spans, {:.0} blocks looked at, {:.0} differ now, {} STALE (must be 0: the journal says the copy was stale at the decision), {} differ under three askings with the journal saying the copy current at the decision (not the lever's: a refresh without the lever takes nothing there either), {:.0} of them with no asking standing over them (looked at by the guards' bits)",
             per(t[SPANS]),
             per(t[LOOKED]),
             per(t[DIFFER]),
             t[STALE],
+            t[UNBACKED],
             per(t[UNASKED]),
         )
     };
@@ -208,11 +213,48 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+/// What the journal says of a block at the decision a lever made ([`Shadow::decision_at`]).
+pub(crate) struct Decision {
+    page: usize,
+    copied: u64,
+    ranged: u64,
+    write: u64,
+    since: u64,
+    bound: u64,
+    /// The journal says the copy was stale when the lever decided.
+    pub(crate) stale: bool,
+}
+
+impl Decision {
+    /// For the log: the numbers the rule was made of, and what else the copy is (WARN1).
+    fn text(&self, copy: &Shadow) -> String {
+        format!(
+            "the copy's stamp {}, a range that holds the block taken whole under asking {}, the journal's last write {}, the ledger exists since {}, decided as of asking {}: {}; keeps stores {}, ledger holds {:?}",
+            self.copied,
+            self.ranged,
+            self.write,
+            self.since,
+            self.bound,
+            if self.stale {
+                "STALE by the journal"
+            } else {
+                "current by the journal"
+            },
+            copy.keeps_stores(),
+            copy.ledger.noted(self.page),
+        )
+    }
+}
+
 impl Shadow {
     /// A span `[from, to)` of this copy that `lever` left out of a front flush, looked at before the asking stands no more: the
     /// first 256 bytes of every 64 KiB block of it, in title memory and in the copy. Counted by the lever; a block that
-    /// differs under three askings in a row, with no write of the title's numbered above them, is said in a WARN.
-    pub(crate) fn look_skipped(&self, from: usize, to: usize, lever: Skip) {
+    /// differs under three askings in a row, with no write of the title's numbered above them, is looked at once more by the
+    /// journal's rule as of the decision (`bound`, WARN1): if the journal says the copy was stale then, the lever was wrong
+    /// (STALE, a WARN); if it says the copy was current, the lever did what a refresh without it does too (that one takes the
+    /// pages the journal says were written after the copy took them, and none here), so the difference is not the lever's
+    /// (counted apart, said in an INFO).
+    pub(crate) fn look_skipped(&self, from: usize, to: usize, lever: Skip, bound: u64) {
         const SAMPLE: usize = 256;
         let start = self.start as usize;
         let (from, to) = (from.max(start), to.min((self.start + self.len) as usize));
@@ -251,29 +293,89 @@ impl Shadow {
                     differing_streak(map, at, same, || Self::written_after(at, now), now)
                 };
                 if stale {
-                    bump(lever, STALE);
+                    let decision = self.decision_at(at, bound);
                     let said = SAID.fetch_add(1, Relaxed) + 1;
-                    if said <= 64 || said.is_power_of_two() {
-                        tracing::warn!(
-                            said,
-                            lever = lever.name(),
-                            copy = self.id,
-                            copy_start = format_args!("{start:#x}"),
-                            copy_bytes = self.len,
-                            address = format_args!("{at:#x}"),
-                            left_out = format_args!("{from:#x}..{to:#x}"),
-                            asking = now,
-                            on_the_card = self.card.is_some(),
-                            title_head = format_args!("{:02x?}", &title[..n.min(16)]),
-                            copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
-                            detail = %self.stale_detail(at),
-                            "a span that a lever of the refresh path left out holds a block that is not title memory, under three askings in a row, with no write of the title's noted after the asking: the lever was wrong, or the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
-                        );
+                    let loud = said <= 64 || said.is_power_of_two();
+                    if decision.stale {
+                        bump(lever, STALE);
+                        if loud {
+                            tracing::warn!(
+                                said,
+                                lever = lever.name(),
+                                copy = self.id,
+                                copy_start = format_args!("{start:#x}"),
+                                copy_bytes = self.len,
+                                address = format_args!("{at:#x}"),
+                                left_out = format_args!("{from:#x}..{to:#x}"),
+                                asking = now,
+                                bound,
+                                on_the_card = self.card.is_some(),
+                                title_head = format_args!("{:02x?}", &title[..n.min(16)]),
+                                copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
+                                decision = %decision.text(self),
+                                detail = %self.stale_detail(at),
+                                "a span that a lever of the refresh path left out holds a block that is not title memory, under three askings in a row, and the journal says the copy was stale when the lever decided (a page written after the copy took it, by an asking up to the decision's): the lever was wrong (VICTORY_REFRESH_CHECK=1)"
+                            );
+                        }
+                    } else {
+                        bump(lever, UNBACKED);
+                        if loud {
+                            tracing::info!(
+                                said,
+                                lever = lever.name(),
+                                copy = self.id,
+                                copy_start = format_args!("{start:#x}"),
+                                copy_bytes = self.len,
+                                address = format_args!("{at:#x}"),
+                                left_out = format_args!("{from:#x}..{to:#x}"),
+                                asking = now,
+                                bound,
+                                on_the_card = self.card.is_some(),
+                                title_head = format_args!("{:02x?}", &title[..n.min(16)]),
+                                copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
+                                decision = %decision.text(self),
+                                detail = %self.stale_detail(at),
+                                "a block of a span that a lever of the refresh path left out differs from title memory under three askings in a row, and the journal says the copy was current when the lever decided: not the lever's (a refresh without it takes the pages the journal says were written, and none here); a write nothing noted, or bytes of the copy that are not title memory's (VICTORY_REFRESH_CHECK=1)"
+                            );
+                        }
                     }
                 }
             }
             // The first bytes of the next 64 KiB block.
             at = (at / PAGE + 1) * PAGE;
+        }
+    }
+
+    /// What the journal says of the 64 KiB block at `at` as of the decision made at asking `bound` (WARN1): the copy's stamp for
+    /// the page, the asking a whole range that holds it was taken under (`ranged`), the journal's last write of the page and the
+    /// asking the ledger exists since. The copy was stale then, by the rule of the walk's own take (`copy_stale`) and of the lane's
+    /// audit, if it had never taken the page, or the page was written after the copy took it by an asking up to the
+    /// decision's and after the ledger existed. A write numbered above `bound` (found by an asking made after the decision) is
+    /// the next submission's, as in `stale_by`.
+    pub(crate) fn decision_at(&self, at: usize, bound: u64) -> Decision {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let page = at / PAGE;
+        let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+        let ranged = self.ranged(lo, hi);
+        let copied = self
+            .copied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(page.wrapping_sub(start / PAGE))
+            .copied()
+            .unwrap_or(0);
+        let write = crate::watch::journal_written(page);
+        let since = self.ledger.since();
+        let taken = copied.max(ranged);
+        let stale = taken == 0 || (write > taken && write <= bound && write > since);
+        Decision {
+            page,
+            copied,
+            ranged,
+            write,
+            since,
+            bound,
+            stale,
         }
     }
 

@@ -254,7 +254,8 @@ mod tests {
     fn a_run_is_its_bytes_and_the_slack_at_most_the_cap() {
         assert_eq!(run(0, 4), SLACK);
         assert_eq!(run(1000, 4), 4000 + SLACK);
-        assert_eq!(run(3_000_000, 4), CAP);
+        assert_eq!(run(5_000_000, 4), CAP);
+        assert_eq!(run(3_000_000, 4), 12_000_000 + SLACK);
         assert_eq!(run(u64::MAX, u64::MAX), CAP);
         assert_eq!(run(1 << 22, 4), CAP);
     }

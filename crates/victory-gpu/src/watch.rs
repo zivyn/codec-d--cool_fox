@@ -2044,6 +2044,24 @@ fn open_one_view() -> bool {
     crate::toggled!("VICTORY_OPEN_ONE_VIEW")
 }
 
+/// The frame number the write-fault handler goes by to tell the blocks the title wrote lately ([`lean::hot`]): the title's
+/// frame, and in a test that gave its thread one ([`FRAME_IN_TEST`]), that, so that what other tests do to the frame
+/// counter and to the heat of the blocks (it is for all of memory, and the address of a view a test unmapped is the one
+/// the next test maps) is not seen by it.
+fn frame_now() -> u64 {
+    #[cfg(test)]
+    if let Some(frame) = FRAME_IN_TEST.get() {
+        return frame;
+    }
+    crate::frame::current()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`frame_now`], for what this thread does (none: the title's).
+    static FRAME_IN_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// How long a block the title has just opened by a write is left open by
 /// those that take it (`VICTORY_GUARD_REST=<microseconds>`, 3,000 unless
 /// given; `0`: not at all, as before).
@@ -4732,7 +4750,7 @@ pub(crate) fn install() {
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
         // other reason).
-        let frame = crate::frame::current();
+        let frame = frame_now();
         // (`VICTORY_GUARD_PARK`: in the handler for this block, for the threads that come in behind this one; None: off.)
         let mut opening: Option<park::Opening> = None;
         for _ in 0..3 {
@@ -5855,6 +5873,26 @@ mod tests {
         }
     }
 
+    /// The frame the faults of this thread go by is `frame` until this is dropped ([`frame_now`]). A test of what a fault
+    /// opens by the heat of the blocks takes a frame of its own, far from the frames the other tests run in (the
+    /// counter is the whole process's, and three tests advance it; the heat of a block is kept for all of memory and
+    /// the address of a view that was unmapped is the one the next map takes): the heat that others left in the
+    /// blocks it uses is long cold in that frame, and nothing they do to the counter changes its age.
+    struct FrameFor;
+
+    impl FrameFor {
+        fn set(frame: u64) -> FrameFor {
+            FRAME_IN_TEST.set(Some(frame));
+            FrameFor
+        }
+    }
+
+    impl Drop for FrameFor {
+        fn drop(&mut self) {
+            FRAME_IN_TEST.set(None);
+        }
+    }
+
     /// This thread owns the memory of `spans` (address, bytes) until it is dropped: no fault of it opens a block
     /// beside its own in any other ([`lean::OWN_IN_TEST`]).
     pub(super) struct OwnFor;
@@ -5874,6 +5912,11 @@ mod tests {
         }
     }
 
+    /// The frames of the two tests that open hot blocks beside a fault ([`FrameFor`]): far from the frames of the title's
+    /// counter in a test run (a few) and from each other, and in the 24 bits the heat keeps.
+    const FRAME_OF_THE_HOT_TEST: u64 = 0x40_0000;
+    const FRAME_OF_THE_OWN_TEST: u64 = 0x80_0000;
+
     /// The pages, of those written, that a check was not told of.
     fn missed(told: &[usize], wrote: &[usize]) -> Vec<usize> {
         wrote.iter().copied().filter(|page| !told.contains(page)).collect()
@@ -5887,14 +5930,21 @@ mod tests {
         use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
         const BLOCKS: usize = 16;
         let _lean = LeanFor::set(4, 0, false);
+        let _frame = FrameFor::set(FRAME_OF_THE_HOT_TEST);
         let (section, guarded, other) = two_views(BLOCKS * BLOCK);
         let _own = OwnFor::set(&[(guarded, BLOCKS * BLOCK), (other, BLOCKS * BLOCK)]);
         let page = |block: usize| guarded / PAGE + block;
         let end = guarded + BLOCKS * BLOCK;
+        // What an earlier test left in the heat of these addresses (it unmapped a view the system gave this one again,
+        // and wrote the blocks beside the ones this test makes hot, in a frame the counter was in then): not hot in
+        // this test's frame, so that a fault does not open it.
+        for block in [2, 3, 8, 10, 11] {
+            lean::faulted(guarded / BLOCK + block, crate::frame::current());
+        }
         assert_eq!(guard(guarded, end), Some((0..BLOCKS).map(page).collect()));
         assert_eq!(guard(guarded, end), Some(Vec::new()), "nothing written yet");
         // Blocks 4 to 7 and 9 were opened by faults in the last frame.
-        let frame = crate::frame::current();
+        let frame = frame_now();
         for block in [4, 5, 6, 7, 9] {
             lean::faulted(guarded / BLOCK + block, frame);
         }
@@ -5940,12 +5990,13 @@ mod tests {
     fn a_fault_opens_no_hot_block_past_the_memory_its_thread_owns() {
         const BLOCKS: usize = 8;
         let _lean = LeanFor::set(8, 0, false);
+        let _frame = FrameFor::set(FRAME_OF_THE_OWN_TEST);
         let (section, guarded, other) = two_views(BLOCKS * BLOCK);
         let end = guarded + BLOCKS * BLOCK;
         // Blocks 0 to 3 are this test's; 4 to 7 are "another test's", lying next to them.
         let _own = OwnFor::set(&[(guarded, 4 * BLOCK), (other, BLOCKS * BLOCK)]);
         assert_eq!(guard(guarded, end).map(|pages| pages.len()), Some(BLOCKS));
-        let frame = crate::frame::current();
+        let frame = frame_now();
         for block in 0..BLOCKS {
             lean::faulted(guarded / BLOCK + block, frame);
         }

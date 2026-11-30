@@ -26,6 +26,7 @@ pub mod code_patch;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+pub mod poke;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;

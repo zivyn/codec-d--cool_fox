@@ -1203,7 +1203,7 @@ fn extra_workers(
 
 /// Whether the extra workers also exist on a machine with little memory and rest while the title does not stall
 /// (`VICTORY_COLD_WORKERS`, [`cold::cold_workers_wanted`]).
-fn cold_workers() -> bool {
+pub(super) fn cold_workers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cold::cold_workers_wanted(cold::forced_by("VICTORY_COLD_WORKERS")))
 }

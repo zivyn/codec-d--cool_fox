@@ -1246,6 +1246,13 @@ mod cold;
 mod library;
 #[cfg(windows)]
 mod make;
+
+/// Whether `VICTORY_COLD_WORKERS` is on, as read (on unless it or `VICTORY_COLD_START` says `0`): the extra compile
+/// workers of a cold start also exist on a machine with 32 GB or less and rest once the title stops stalling on
+/// pipelines. The start-up line of defaults (`room::start`) says it.
+pub(crate) fn cold_workers_on() -> bool {
+    make::cold_workers()
+}
 #[cfg(windows)]
 pub(crate) mod sampler_table;
 

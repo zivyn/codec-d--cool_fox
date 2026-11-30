@@ -639,6 +639,43 @@ pub(super) fn declared_writes_summarized<L: onepass::StepList>(runs: &[L]) -> Ve
     back
 }
 
+/// [`declared_writes`] for a reader that needs the ranges and not the copies they are in (`VICTORY_LANE_LEAN`, the join test of
+/// [`join_refusal`](super::join_refusal)): the ranges `runs` declare, each once, pushed onto `out` as `(from, to)`. The same
+/// ranges as [`declared_writes`] gives, without a hold on each copy, the table of places and the vector of each. (The order
+/// is the order they are met in, not grouped by copy: whoever reads them sorts and joins them.)
+pub(super) fn declared_flat(runs: &[&HostList], out: &mut Vec<(usize, usize)>) {
+    if summarized() { declared_flat_summarized(runs, out) } else { declared_flat_steps(runs, out) }
+}
+
+/// [`declared_flat`] over the steps.
+pub(super) fn declared_flat_steps<L: onepass::StepList>(runs: &[L], out: &mut Vec<(usize, usize)>) {
+    let mut seen = std::collections::HashSet::<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
+    for list in runs {
+        list.steps(|steps| {
+            for step in steps {
+                if let Step::GpuWrite(_, address, len) = step
+                    && seen.insert((*address, *address + *len))
+                {
+                    out.push((*address, *address + *len));
+                }
+            }
+        });
+    }
+}
+
+/// [`declared_flat`] from the summaries of the lists' steps.
+pub(super) fn declared_flat_summarized<L: onepass::StepList>(runs: &[L], out: &mut Vec<(usize, usize)>) {
+    let mut seen = std::collections::HashSet::<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
+    for list in runs {
+        let summary = list.summary();
+        for (_, from, to) in summary.written() {
+            if seen.insert((from, to)) {
+                out.push((from, to));
+            }
+        }
+    }
+}
+
 /// The walls trace (`VICTORY_WALLS_TRACE=1` or `2`; off by default): log
 /// lines that say what the title's CPU was given while it decided whether
 /// the camera is in a room. The values of the small read-backs

@@ -437,7 +437,7 @@ pub fn title_memory_unprivate(at: usize, len: usize) {
 }
 
 /// Splits `[first, last)` into segments in order, each a part of one private run (`true`) or no private block (`false`).
-fn segments(first: usize, last: usize) -> Vec<(bool, usize, usize)> {
+pub(super) fn segments(first: usize, last: usize) -> Vec<(bool, usize, usize)> {
     let runs = RUNS.read().unwrap_or_else(|e| e.into_inner());
     let mut inside: Vec<(usize, usize)> = runs
         .range(..last)
@@ -470,26 +470,29 @@ fn private_written(first: usize, last: usize) -> Vec<(usize, u16)> {
         if !private {
             continue;
         }
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        match kernel_written(a, b) {
-            Some(found) => {
-                tally(count::ASKS, 1);
-                tally(
-                    count::FOUND,
-                    found.iter().map(|f| f.1.count_ones() as u64).sum(),
-                );
-                pages.extend(found);
-            }
-            None => {
-                tally(count::REFUSED, 1);
-                pages.extend((a..b).map(|page| (page, WHOLE)));
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        tally(count::ASK_US, started.elapsed().as_micros() as u64);
+        private_run_written(a, b, &mut pages);
     }
     pages
+}
+
+/// What [`private_written`] does for one segment of private blocks `[a, b)` it was given by [`segments`]: the pages found
+/// are pushed onto `pages`.
+fn private_run_written(a: usize, b: usize, pages: &mut Vec<(usize, u16)>) {
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    match kernel_written(a, b) {
+        Some(found) => {
+            tally(count::ASKS, 1);
+            tally(count::FOUND, found.iter().map(|f| f.1.count_ones() as u64).sum());
+            pages.extend(found);
+        }
+        None => {
+            tally(count::REFUSED, 1);
+            pages.extend((a..b).map(|page| (page, WHOLE)));
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    tally(count::ASK_US, started.elapsed().as_micros() as u64);
 }
 
 /// [`super::writes_with`] for a range that has private blocks in it, held by the caller: the kernel is asked about each
@@ -507,7 +510,13 @@ pub(super) fn writes_mixed(
     let mut unwatched = false;
     for (private, a, b) in segments(first, last) {
         if private {
-            pages.extend(private_written(a, b));
+            if crate::lane14::lean() {
+                // (`[a, b)` is a segment of one private run: `private_written` would cut it out again, with the lock of the
+                // runs, two vectors and a walk of the table, and find itself.)
+                private_run_written(a, b, &mut pages);
+            } else {
+                pages.extend(private_written(a, b));
+            }
             continue;
         }
         let refused = guarded && super::light() && super::PROTECTED.any(a, b);

@@ -843,16 +843,13 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
         let p = u128::from(a) * u128::from(b);
         p as u64 ^ (p >> 64) as u64
     };
-    let word = |b: &[u8]| {
-        let mut w = [0; 8];
-        w[..b.len()].copy_from_slice(b);
-        u64::from_le_bytes(w)
-    };
     let mut lanes = [K[0], K[1], K[2], K[3]];
     let mut step = |block: &[u8; 64]| {
+        // (The eight words of the block, loaded as words: a byte slice copied into an array by its length was a call of the
+        // copy for each of them, which the lane's profile put at 0.4 ms a frame in the digest alone.)
+        let words: [u64; 8] = std::array::from_fn(|k| u64::from_le_bytes([block[8 * k], block[8 * k + 1], block[8 * k + 2], block[8 * k + 3], block[8 * k + 4], block[8 * k + 5], block[8 * k + 6], block[8 * k + 7]]));
         for (i, lane) in lanes.iter_mut().enumerate() {
-            let a = word(&block[16 * i..16 * i + 8]);
-            let b = word(&block[16 * i + 8..16 * i + 16]);
+            let (a, b) = (words[2 * i], words[2 * i + 1]);
             // (What went in is added again: a product with a factor of zero
             // forgets neither the lane nor the block.)
             *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
@@ -2801,6 +2798,94 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
+    }
+
+    /// The digest as it was written before the lane's profile looked at it (a byte slice copied into an array for each word):
+    /// kept to say the words loaded as words are the same digest.
+    fn digest_as_it_was(bytes: &[u8]) -> u128 {
+        const K: [u64; 8] = [
+            0xa076_1d64_78bd_642f,
+            0xe703_7ed1_a0b4_28db,
+            0x8ebc_6af0_9c88_c6e3,
+            0x5899_65cc_7537_4cc3,
+            0x1d8e_4e27_c47d_124f,
+            0xeb44_acca_b455_d165,
+            0x9e37_79b9_7f4a_7c15,
+            0xc2b2_ae3d_27d4_eb4f,
+        ];
+        let fold = |a: u64, b: u64| {
+            let p = u128::from(a) * u128::from(b);
+            p as u64 ^ (p >> 64) as u64
+        };
+        let word = |b: &[u8]| {
+            let mut w = [0; 8];
+            w[..b.len()].copy_from_slice(b);
+            u64::from_le_bytes(w)
+        };
+        let mut lanes = [K[0], K[1], K[2], K[3]];
+        let mut step = |block: &[u8; 64]| {
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                let a = word(&block[16 * i..16 * i + 8]);
+                let b = word(&block[16 * i + 8..16 * i + 16]);
+                *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
+            }
+        };
+        let mut blocks = bytes.chunks_exact(64);
+        for block in &mut blocks {
+            step(block.try_into().unwrap_or(&[0; 64]));
+        }
+        let rest = blocks.remainder();
+        let mut last = [0u8; 64];
+        last[..rest.len()].copy_from_slice(rest);
+        step(&last);
+        let len = bytes.len() as u64;
+        let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
+        let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
+        u128::from(low) << 64 | u128::from(high)
+    }
+
+    /// The same digest for every length around the block sizes and for random bytes, as the one it replaces.
+    #[test]
+    fn the_digest_is_the_one_it_was() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let bytes: Vec<u8> = (0..70_000).map(|_| (next() >> 24) as u8).collect();
+        for len in (0..300).chain([1000, 4095, 4096, 4097, 65_535, 65_536, 69_999]) {
+            for start in [0usize, 1, 7] {
+                let part = &bytes[start..(start + len).min(bytes.len())];
+                assert_eq!(super::digest(part).0, digest_as_it_was(part), "{len} bytes from {start}");
+            }
+        }
+    }
+
+    /// The digest, as it was and as it is, in ms a megabyte (`cargo test --release -- --ignored refresh_bench_lane14_digest`).
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn refresh_bench_lane14_digest() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let bytes: Vec<u8> = (0..(8 << 20)).map(|_| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as u8 }).collect();
+        let mb = bytes.len() as f64 / 1e6;
+        let (mut was, mut is) = (Vec::new(), Vec::new());
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            for _ in 0..8 {
+                std::hint::black_box(digest_as_it_was(std::hint::black_box(&bytes)));
+            }
+            was.push(t.elapsed().as_secs_f64() * 1e3 / (8.0 * mb));
+            let t = std::time::Instant::now();
+            for _ in 0..8 {
+                std::hint::black_box(super::digest(std::hint::black_box(&bytes)));
+            }
+            is.push(t.elapsed().as_secs_f64() * 1e3 / (8.0 * mb));
+        }
+        was.sort_by(f64::total_cmp);
+        is.sort_by(f64::total_cmp);
+        println!("refresh_bench_lane14_digest: as it was {:.4} ms/MB, now {:.4} ms/MB (medians of 7 rounds of 64 MB; {:+.1} %)", was[3], is[3], 100.0 * (is[3] / was[3] - 1.0));
     }
 
     /// What a texture met for the first time costs, by step, in

@@ -79,11 +79,11 @@ use self::batches::{
 };
 pub(crate) use self::landing::{relay, waiting, walls_trace};
 use self::landing::{
-    HELPER_UP, ON_QUEUE, QUEUE_ORDER, RELAY_MOVED, RELAY_STATS, declare_once, declared_writes, hand_back,
+    HELPER_UP, ON_QUEUE, QUEUE_ORDER, RELAY_MOVED, RELAY_STATS, declare_once, declared_flat, declared_writes, hand_back,
     land, late_threads, read_backs, relay_exact, relay_wait,
 };
 #[cfg(test)]
-use self::landing::{declared_writes_steps, declared_writes_summarized, flagged_pieces, relay_copy};
+use self::landing::{declared_flat_steps, declared_flat_summarized, declared_writes_steps, declared_writes_summarized, flagged_pieces, relay_copy};
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -4039,16 +4039,18 @@ pub(crate) fn join_refusal<'a>(
     ahead: impl Iterator<Item = &'a HostList>,
     next: &[&HostList],
 ) -> Option<NoJoin> {
-    join_refusal_with(ahead, next, join_wide(), cfg!(feature = "diagnostics"))
+    join_refusal_with(ahead, next, join_wide(), cfg!(feature = "diagnostics"), crate::lane14::lean())
 }
 
 /// [`join_refusal`] with the size of the ranges that do not count for fills (`wide`, 0: all count) and whether a
-/// refusal that only they cause is told apart (`classify`: [`NoJoin::WideOnly`], else [`NoJoin::Written`]).
+/// refusal that only they cause is told apart (`classify`: [`NoJoin::WideOnly`], else [`NoJoin::Written`]); `lean` collects the
+/// declared ranges flat (`VICTORY_LANE_LEAN`: the same answer).
 fn join_refusal_with<'a>(
     ahead: impl Iterator<Item = &'a HostList>,
     next: &[&HostList],
     wide: usize,
     classify: bool,
+    lean: bool,
 ) -> Option<NoJoin> {
     if next.iter().any(|l| {
         l.deferred()
@@ -4061,10 +4063,17 @@ fn join_refusal_with<'a>(
     let ahead: Vec<&HostList> = ahead.collect();
     // What shaders may write (whole views), and what the lists write for sure when they are done (values, texture
     // read-backs): only the first can be wide by what it declares and not by what it does.
-    let declared: Vec<(usize, usize)> = declared_writes(&ahead)
-        .into_iter()
-        .flat_map(|(_, ranges)| ranges)
-        .collect();
+    let declared: Vec<(usize, usize)> = if lean {
+        // (`VICTORY_LANE_LEAN`: the ranges only, as they are met: no hold on the copies, no table of places.)
+        let mut flat = Vec::new();
+        declared_flat(&ahead, &mut flat);
+        flat
+    } else {
+        declared_writes(&ahead)
+            .into_iter()
+            .flat_map(|(_, ranges)| ranges)
+            .collect()
+    };
     let mut sure: Vec<(usize, usize)> = Vec::new();
     for list in &ahead {
         let deferred = list.deferred();

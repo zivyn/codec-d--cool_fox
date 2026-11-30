@@ -49,7 +49,11 @@ fn a_fill_inside_a_wide_declaration_joins_only_when_asked_and_nothing_else_does(
     copies.close();
     let four = 4 << 20;
     let no = |ahead: &HostList, next: &HostList, wide: usize, classify: bool| {
-        join_refusal_with(std::iter::once(ahead), &[next], wide, classify)
+        let old = join_refusal_with(std::iter::once(ahead), &[next], wide, classify, false);
+        // (`VICTORY_LANE_LEAN`: the declared ranges collected flat give the same answer.)
+        let lean = join_refusal_with(std::iter::once(ahead), &[next], wide, classify, true);
+        assert_eq!(old, lean, "the lean join test says what the old one says");
+        old
     };
     // As before: the wide range keeps the fill out; told apart when asked to.
     assert_eq!(no(&wide_list, &fills, 0, false), Some(NoJoin::Written));

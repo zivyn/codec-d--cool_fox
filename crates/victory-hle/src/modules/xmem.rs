@@ -89,6 +89,42 @@ macro_rules! live_flag_bundle {
     }};
 }
 
+/// A switch with a value of type `$ty` that `$parse` (a `fn(Option<&str>) -> $ty`) makes of the text of its variable (`None`
+/// when it is not set); with `VICTORY_AB` naming it (diagnostics builds) the value of the unset variable in the phases
+/// without its bit and `<switch>=<value>` (`1` if none) in those with it.
+macro_rules! live_value {
+    ($name:literal, $ty:ty, $parse:expr) => {{
+        let parse: fn(Option<&str>) -> $ty = $parse;
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            static CELL: std::sync::OnceLock<Result<$ty, (u32, $ty, $ty)>> = std::sync::OnceLock::new();
+            match CELL.get_or_init(|| match victory_gpu::ab::bit($name) {
+                Some(bit) => Err((bit, parse(None), parse(Some(victory_gpu::ab::value_b($name).unwrap_or("1"))))),
+                None => Ok(parse(std::env::var($name).ok().as_deref())),
+            }) {
+                Ok(value) => *value,
+                Err((bit, off, on)) => {
+                    if victory_gpu::ab::on(*bit) {
+                        *on
+                    } else {
+                        *off
+                    }
+                }
+            }
+        }
+        #[cfg(not(all(windows, feature = "diagnostics")))]
+        {
+            static CELL: std::sync::OnceLock<$ty> = std::sync::OnceLock::new();
+            *CELL.get_or_init(|| parse(std::env::var($name).ok().as_deref()))
+        }
+    }};
+}
+
+/// The number a variable's text is (`None`, or text that is not one: 0).
+fn count_of(text: Option<&str>) -> usize {
+    text.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0)
+}
+
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: LazyLock<bool> = LazyLock::new(|| {
@@ -1744,6 +1780,70 @@ fn run_pages() -> usize {
 #[cfg(test)]
 static RUN_PAGES: AtomicUsize = AtomicUsize::new(0);
 
+/// The most pages of one `CopyPageMappingsBatchX` call ([`map_aliases`]) that go by runs (`VICTORY_ALIAS_RUNS_MAX`, a number
+/// of pages, 0: no cap, as before; live in the A/B). The pages of the call past the cap are changed page by page, the way
+/// the call was done without `VICTORY_ALIAS_RUNS`, in the same slices.
+///
+/// FENCE3: in the dayroom with the runs on, an alias call is 143 pages in 12.2 ms of every 5 s where it was 129 pages in
+/// 8.8 ms without them (85 against 68 us a page), the longest 45 ms against 24, and the windows whose longest call is over
+/// 15 ms are the ones whose p95 and p99 are over the rest. The title thread is in the call from its start to its end (the
+/// call has no result before every page is done), so the length of a call is what one thread of the title is held for. The
+/// cap bounds the part of the call that is done the way that costs more a page here, to what a long call of the way before
+/// cost; the runs stay for the calls of up to the cap pages, which are nearly all of them (the median alias call is a few
+/// tens of pages).
+fn runs_max() -> usize {
+    #[cfg(test)]
+    {
+        let pages = RUNS_MAX.load(Ordering::Relaxed);
+        if pages != 0 {
+            return pages;
+        }
+    }
+    live_value!("VICTORY_ALIAS_RUNS_MAX", usize, count_of)
+}
+
+/// Tests set the most pages of a call that go by runs.
+#[cfg(test)]
+static RUNS_MAX: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// The pages the alias call this thread is in may still map by runs (`usize::MAX`: no cap, or no call by runs).
+    static RUNS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// The cap on the pages by runs of the alias call this thread is in ([`map_aliases`]); ends with it.
+struct RunsBudget;
+
+impl RunsBudget {
+    fn begin() -> Self {
+        let max = if alias_runs() { runs_max() } else { 0 };
+        RUNS_LEFT.set(if max == 0 { usize::MAX } else { max });
+        Self
+    }
+}
+
+impl Drop for RunsBudget {
+    fn drop(&mut self) {
+        RUNS_LEFT.set(usize::MAX);
+    }
+}
+
+/// Whether `pages` more pages of this call go by runs: they do while the cap has room for all of them; the first slice that
+/// does not fit and every one after it go page by page.
+fn runs_allowed(pages: usize) -> bool {
+    let left = RUNS_LEFT.get();
+    if left == usize::MAX {
+        return true;
+    }
+    if pages <= left {
+        RUNS_LEFT.set(left - pages);
+        return true;
+    }
+    RUNS_LEFT.set(0);
+    calls::run_capped(pages as u64);
+    false
+}
+
 /// Pages of a slice (a hold of [`PHYSICAL`] of 16 x 0.1 to 0.7 ms at the usual cost of a page).
 const SLICE_PAGES: usize = 16;
 
@@ -1782,7 +1882,7 @@ fn alias_in_slices(to: usize, from: usize, len: usize, pages: usize) -> bool {
             #[cfg(test)]
             SLICES.set(SLICES.get() + 1);
             let from = if from != 0 { from + done } else { 0 };
-            let ok = if runs && from != 0 {
+            let ok = if runs && from != 0 && runs_allowed(n / PAGE) {
                 alias_runs_of(&mut physical, to + done, from, n)
             } else {
                 alias_slice_of(&mut physical, to + done, from, n)
@@ -1969,6 +2069,8 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let pages_in = ranges.iter().map(|r| (r.2 as usize).div_ceil(PAGE)).sum();
     let _timed = calls::Timed::begin(calls::Kind::Alias, pages_in);
     let _costed = Costed::begin(None);
+    // (`VICTORY_ALIAS_RUNS_MAX`: the pages of this call that go by runs.)
+    let _budget = RunsBudget::begin();
     lift_thread();
     if side_by_side() <= 1 && !remap_batch::on() {
         if alias_runs() {
@@ -2190,6 +2292,10 @@ const GROUP: usize = 64;
 /// queue once at a time. In a bench (60,000 views, five threads changing
 /// protections) one thread mapped 1,500 pages a second, eight 30,000.
 fn side_by_side() -> usize {
+    #[cfg(test)]
+    if ONE_THREAD.get() {
+        return 1;
+    }
     // Diagnostics: 1 and 8 by turns.
     #[cfg(all(windows, feature = "diagnostics"))]
     if let Some(on) = victory_gpu::switched("VICTORY_MAP_THREADS") {
@@ -2205,6 +2311,13 @@ fn side_by_side() -> usize {
 /// Threads while the title streams fast: they stand in the host's queue side
 /// by side, each for a millisecond or two a page in the world's first seconds.
 const WIDE: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the calls of this thread are done as with `VICTORY_MAP_THREADS=1`, the executable's default (the tests read the
+    /// environment only, and an unset variable is 8 there).
+    static ONE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// `VICTORY_MAP_THREADS` as a number; `None`: by how much there is to map.
 fn asked_threads() -> Option<usize> {
@@ -3126,6 +3239,16 @@ mod tests {
             RUN_PAGES.store(pages, Ordering::Relaxed);
         }
 
+        /// `VICTORY_MAP_THREADS=1` for the calls of this thread.
+        fn one_thread(&self, on: bool) {
+            ONE_THREAD.set(on);
+        }
+
+        /// `VICTORY_ALIAS_RUNS_MAX`: the most pages of a call that go by runs, 0 as the environment says.
+        fn runs_max(&self, pages: usize) {
+            RUNS_MAX.store(pages, Ordering::Relaxed);
+        }
+
         /// `VICTORY_UNMAP_LATER`: 2 on, 0 as the environment says, for the calls of this thread alone (a view handed to the
         /// worker is not what the tests that run side by side expect of an unmapping).
         fn later(&self, value: u8) {
@@ -3141,6 +3264,8 @@ mod tests {
             SLICE.store(0, Ordering::Relaxed);
             RUNS.store(0, Ordering::Relaxed);
             RUN_PAGES.store(0, Ordering::Relaxed);
+            RUNS_MAX.store(0, Ordering::Relaxed);
+            ONE_THREAD.set(false);
             later::force(0);
         }
     }
@@ -4716,6 +4841,64 @@ mod tests {
         }
         assert_eq!(XMemFreePhysicalPages(12, pages.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(2, other.as_ptr()), 1);
+    }
+
+    /// `VICTORY_ALIAS_RUNS_MAX`: of one `CopyPageMappingsBatchX` call the first pages that fit the cap go by runs and the
+    /// slices past it page by page, with the same pages shown; the cap ends with the call (the next call, and a single
+    /// alias map, have all of theirs by runs again).
+    #[test]
+    fn a_call_past_the_cap_maps_the_rest_page_by_page_and_the_cap_ends_with_the_call() {
+        let set = AliasSet::take();
+        set.one_thread(true);
+        set.runs(2);
+        set.run_pages(4);
+        set.slice(4);
+        let pages = allocate(16);
+        for (k, page) in pages.iter().enumerate() {
+            assert!(write_physical(std::slice::from_ref(page), 0, &[10 + k as u8]));
+        }
+        let reserve = |n: usize| XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let (pool, heap) = (reserve(16), reserve(80));
+        assert!(pool != 0 && heap != 0);
+        assert_eq!(XMemMapPhysicalPages(pool as *mut c_void, 16, pages.as_ptr()), pool as *mut c_void);
+        let at = |k: usize| heap + k * PAGE;
+        let view_len = |at: usize| physical().views.get(&at).map(|v| v.0);
+        let bytes = |from: usize, n: usize| -> Vec<u8> {
+            // SAFETY: mapped read-write.
+            (0..n).map(|k| unsafe { ((from + k * PAGE) as *const u8).read() }).collect()
+        };
+        let want: Vec<u8> = (10..26).collect();
+        let whole = (16 * PAGE) as u64;
+
+        // No cap: four views of four pages.
+        assert!(map_aliases(&[(at(0) as u64, pool as u64, whole)]));
+        assert_eq!((0..4).map(|k| view_len(at(4 * k))).collect::<Vec<_>>(), vec![Some(4 * PAGE); 4]);
+        assert_eq!(bytes(at(0), 16), want);
+
+        // Eight pages by runs (two slices of four pages), the other eight page by page.
+        set.runs_max(8);
+        assert!(map_aliases(&[(at(32) as u64, pool as u64, whole)]));
+        assert_eq!((view_len(at(32)), view_len(at(36))), (Some(4 * PAGE), Some(4 * PAGE)));
+        assert!((40..48).all(|k| view_len(at(k)) == Some(PAGE)), "the pages past the cap are views of one page");
+        assert_eq!(bytes(at(32), 16), want);
+        assert_eq!(RUNS_LEFT.get(), usize::MAX, "the cap ends with the call");
+
+        // The cap is the call's: the same call as two calls of eight pages each is all by runs.
+        assert!(map_aliases(&[(at(48) as u64, pool as u64, (8 * PAGE) as u64)]));
+        assert!(map_aliases(&[(at(56) as u64, (pool + 8 * PAGE) as u64, (8 * PAGE) as u64)]));
+        assert_eq!((0..4).map(|k| view_len(at(48 + 4 * k))).collect::<Vec<_>>(), vec![Some(4 * PAGE); 4]);
+        assert_eq!(bytes(at(48), 16), want);
+
+        // A single alias map outside a call of the batch has no cap.
+        assert!(map_alias(at(64) as u64, pool as u64, whole));
+        assert_eq!((0..4).map(|k| view_len(at(64 + 4 * k))).collect::<Vec<_>>(), vec![Some(4 * PAGE); 4]);
+        assert_eq!(bytes(at(64), 16), want);
+
+        set.runs(0);
+        for (a, n) in [(heap, 80), (pool, 16)] {
+            assert_eq!(XMemMapPhysicalPages(a as *mut c_void, n, std::ptr::null()), a as *mut c_void);
+        }
+        assert_eq!(XMemFreePhysicalPages(16, pages.as_ptr()), 1);
     }
 
     /// Runs of spans that follow each other (what is told to the GPU side of the views an alias map takes away).

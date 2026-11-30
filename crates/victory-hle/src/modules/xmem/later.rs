@@ -177,15 +177,66 @@ impl Drop for Mourning {
     }
 }
 
-fn work() {
+/// Unmaps of a burst of the worker with `VICTORY_UNMAP_PACE` bit 2.
+const BURST: usize = 16;
+
+/// `VICTORY_UNMAP_PACE` (a sum of bits, 0 off; live in the A/B): how the worker takes its turns. Bit 1: it runs below normal
+/// priority instead of above, so that the title's threads that map and unmap are not the ones that wait for a core or the
+/// process's address-space lock while a queue of hundreds of views is worked off (the queue reached 142 to 512 views at
+/// once in the dayroom, and the worker's calls are 90 to 95 % of what a long alias call spends in the host). Bit 2: it
+/// unmaps at most [`BURST`] views and then stands aside for a millisecond, so that the lock is free for the title's calls
+/// between the bursts. A call that wants an address whose view is still queued unmaps it itself, so a slower worker costs
+/// the call as it was before the switch, never a wait.
+fn pace() -> usize {
+    #[cfg(test)]
+    {
+        let pace = PACE.load(Ordering::Relaxed);
+        if pace != 0 {
+            return pace;
+        }
+    }
+    live_value!("VICTORY_UNMAP_PACE", usize, count_of)
+}
+
+/// Tests set the pace.
+#[cfg(test)]
+static PACE: AtomicUsize = AtomicUsize::new(0);
+
+/// The worker's thread priority for `pace`: above normal as it always was, below normal with bit 1.
+fn priority_of(pace: usize) -> i32 {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
     };
+    if pace & 1 != 0 {
+        THREAD_PRIORITY_BELOW_NORMAL
+    } else {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    }
+}
+
+/// The worker has unmapped one more view: whether it stands aside now (`burst` counts the views since it last did).
+fn stands_aside(pace: usize, burst: &mut usize) -> bool {
+    if pace & 2 == 0 {
+        *burst = 0;
+        return false;
+    }
+    *burst += 1;
+    if *burst >= BURST {
+        *burst = 0;
+        return true;
+    }
+    false
+}
+
+fn work() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     let _mourning = Mourning;
     // The page is a placeholder again when the next call wants it: a thread that is not scheduled leaves that call to
     // do the unmapping itself, so it is a thread that runs soon, not one that runs early.
+    let mut priority = priority_of(0);
     // SAFETY: this thread's own pseudo handle.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    let mut burst = 0;
     loop {
         let at = {
             let mut q = queue();
@@ -210,9 +261,18 @@ fn work() {
         };
         #[cfg(test)]
         stall(at);
+        let pace = pace();
+        if priority_of(pace) != priority {
+            priority = priority_of(pace);
+            // SAFETY: this thread's own pseudo handle.
+            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        }
         unmap_host(at);
         calls::later(calls::Later::ByWorker, 1);
         finish(at);
+        if stands_aside(pace, &mut burst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
 
@@ -607,5 +667,59 @@ mod tests {
         force(0);
         await_all();
         assert_eq!(pending(), 0);
+    }
+
+    #[test]
+    fn the_pace_is_a_priority_and_a_burst() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        assert_eq!(priority_of(0), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(priority_of(2), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(priority_of(1), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(priority_of(3), THREAD_PRIORITY_BELOW_NORMAL);
+        // Without bit 2 it never stands aside; with it, once in every burst of unmaps.
+        let mut burst = 5;
+        assert!((0..100).all(|_| !stands_aside(1, &mut burst)) && burst == 0);
+        let asides: Vec<usize> = (1..=100).filter(|_| stands_aside(2, &mut burst)).collect();
+        assert_eq!(asides.len(), 100 / BURST);
+        assert_eq!(count_of(Some(" 3 ")), 3);
+        assert_eq!(count_of(Some("x")), 0);
+        assert_eq!(count_of(None), 0);
+    }
+
+    /// With the worker paced (below normal priority, bursts of unmaps with a stand aside between them) every view handed
+    /// over is unmapped, by the worker or by a thread of another test that wanted the address, the pages end as
+    /// placeholders, and nothing is left in the queue: a burst may be longer than the queue, shorter, or leave a rest.
+    #[test]
+    fn a_paced_worker_unmaps_every_view_handed_to_it() {
+        PACE.store(3, Ordering::Relaxed);
+        let n = 40;
+        let (heap, pages) = views(n);
+        force(2);
+        assert_eq!(
+            XMemMapPhysicalPages(heap as *mut c_void, n, std::ptr::null()),
+            heap as *mut c_void
+        );
+        force(0);
+        // Nobody asks for the addresses: the worker does them all.
+        let waited = std::time::Instant::now();
+        while queue()
+            .entries
+            .range(heap..heap + n * PAGE)
+            .next()
+            .is_some()
+        {
+            assert!(
+                waited.elapsed() < std::time::Duration::from_secs(20),
+                "the worker left views in the queue"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        PACE.store(0, Ordering::Relaxed);
+        for k in 0..n {
+            assert_eq!(state(heap + k * PAGE), MEM_RESERVE, "page {k}");
+        }
+        end(heap, &pages);
     }
 }

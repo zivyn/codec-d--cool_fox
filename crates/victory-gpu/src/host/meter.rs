@@ -273,6 +273,7 @@ impl Lines {
         crate::shadow::back_line(frames);
         crate::pagedrive::line(frames);
         crate::dirtylane::line(frames);
+        crate::shadow::skipcheck::line(frames);
         crate::refresh1::line(frames);
         super::pieces::line(frames);
         crate::refresh3::line(frames);

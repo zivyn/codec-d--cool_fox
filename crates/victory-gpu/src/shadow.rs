@@ -34,6 +34,7 @@ mod prefetch;
 mod promote;
 mod rearm;
 mod small;
+pub(crate) mod skipcheck;
 mod snap;
 pub(crate) mod zero;
 #[cfg(test)]
@@ -5665,7 +5666,13 @@ impl Shadow {
         if from >= to {
             return true;
         }
-        self.gate_by_ledger(from, to) && !crate::land::owed::owed_in(from, to - from)
+        let quiet = (self.gate_by_ledger(from, to) && !crate::land::owed::owed_in(from, to - from)) || skipcheck::broken_gate();
+        // (CHECK1, `VICTORY_REFRESH_CHECK=1`: a range the gate leaves alone is asked of the journal, which does not share the
+        // ledger's facts; if it says a page was written the merge runs as without the gate. `broken_gate`: a test's wrong gate.)
+        if quiet && skipcheck::on() && self.gate_omits(from, to) {
+            return false;
+        }
+        quiet
     }
 
     /// What [`Shadow::under_quiet`] stops at for `[from, to)` (inside the copy), in words: the first condition that fails, or "quiet".

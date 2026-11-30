@@ -1,0 +1,321 @@
+//! CHECK1: the oracles of `VICTORY_REFRESH_CHECK=1` for the levers that leave work out of the refresh path (the dirty lane,
+//! the prune of the front flush, `VICTORY_UNDER_GATE`).
+//!
+//! The lane, the prune and the gate decide "this span holds nothing new" from the ledgers, the copies' notes and the asking.
+//! A hole in those (a write nobody noted) is invisible to all of them together, so the check asks something else:
+//!
+//! - **A span a lever left out of the front flush** ([`Shadow::look_skipped`], REVLANE S2-2): the first 256 bytes of every
+//!   64 KiB block of it are read from title memory and compared with the copy, as [`Shadow::refresh_check`] does after a
+//!   refresh, under the asking that stands. A block that differs under three askings in a row, with no write of the title's
+//!   numbered above the asking (`differing_streak`, `written_after`), is stale: counted by the lever that left it out, and
+//!   said in a WARN. (Not on one look: a write that came between the asking and the look differs once and is the next
+//!   asking's.)
+//! - **A range the gate left alone under flights' writes** ([`Shadow::gate_omits`], REVLANE S2-3): the journal (not the
+//!   ledger) is asked whether a page of it was written, under the asking that stands, after the copy took it whole. If it
+//!   was, the gate was wrong: it is counted, said in a WARN, and the call goes on to put the bytes in as it would without
+//!   the gate. (Bytes cannot be compared there: the copy holds what the title wrote and the shaders' own writes are not yet
+//!   in title memory.)
+
+use super::{PAGE, Shadow, differing_streak, refresh_check_on};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Which lever left a span out of a front flush.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Skip {
+    /// `VICTORY_DIRTY_LANE=2` or `=3`: the copy's dense record said clean and the asking covers the span.
+    Lane = 0,
+    /// The prune of the flush with `VICTORY_REFRESH_PRUNE` or `VICTORY_REFRESH_PREFETCH` on: the copy's notes said nothing new.
+    Prune = 1,
+    /// The same stage with both off, which is the walk's own (the old code).
+    Walk = 2,
+}
+
+impl Skip {
+    fn name(self) -> &'static str {
+        match self {
+            Skip::Lane => "the dirty lane (VICTORY_DIRTY_LANE)",
+            Skip::Prune => {
+                "the prune of the front flush (VICTORY_REFRESH_PRUNE / VICTORY_REFRESH_PREFETCH)"
+            }
+            Skip::Walk => "the walk's own prune of the front flush",
+        }
+    }
+}
+
+/// The counters of a lever: spans looked at, blocks looked at, blocks that differ, blocks stale for the third time, spans the
+/// asking did not answer for (not looked at).
+const SPANS: usize = 0;
+const LOOKED: usize = 1;
+const DIFFER: usize = 2;
+const STALE: usize = 3;
+const UNASKED: usize = 4;
+
+#[cfg(not(test))]
+static COUNTS: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+
+/// The gate's: ranges looked at, ranges the journal says hold a page the title wrote since the copy took it, ranges the asking
+/// did not answer for.
+#[cfg(not(test))]
+static GATE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+// (In the tests the counters are each thread's own: the tests run side by side, and a test that makes a lever wrong on purpose
+// must not be counted by another that looks at its levers being right. What is looked at is looked at on the thread that
+// refreshes.)
+#[cfg(test)]
+thread_local! {
+    static COUNTS: std::cell::Cell<[[u64; 5]; 3]> = const { std::cell::Cell::new([[0; 5]; 3]) };
+    static GATE: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// One more of what `lever`'s counters count (`SPANS` ...).
+fn bump(lever: Skip, what: usize) {
+    #[cfg(not(test))]
+    COUNTS[lever as usize][what].fetch_add(1, Relaxed);
+    #[cfg(test)]
+    COUNTS.with(|c| {
+        let mut all = c.get();
+        all[lever as usize][what] += 1;
+        c.set(all);
+    });
+}
+
+/// One more of what the gate's counters count (0: looked at, 1: stale, 2: not answered for).
+fn bump_gate(what: usize) {
+    #[cfg(not(test))]
+    GATE[what].fetch_add(1, Relaxed);
+    #[cfg(test)]
+    GATE.with(|c| {
+        let mut all = c.get();
+        all[what] += 1;
+        c.set(all);
+    });
+}
+
+/// Blocks found differing, by address: how many askings in a row (see [`differing_streak`]).
+static STREAKS: Mutex<Option<std::collections::HashMap<usize, (u32, u64)>>> = Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own: `Some(on)` is what [`on`] says on its thread; and which lever it makes leave out everything (`broken`).
+    static FORCED: std::cell::Cell<(Option<bool>, Option<u8>)> = const { std::cell::Cell::new((None, None)) };
+}
+
+/// Whether the checks of this module run (`VICTORY_REFRESH_CHECK=1`).
+pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCED.with(|f| f.get().0) {
+        return on;
+    }
+    refresh_check_on()
+}
+
+/// A test's switch for its thread: [`on`] says `on`. `None`: what the environment says.
+#[cfg(test)]
+pub(crate) fn force(on: Option<bool>) {
+    FORCED.with(|f| f.set((on, f.get().1)));
+}
+
+/// A test's deliberately broken lever for its thread: every span the lever is asked of is left out, whatever the copy
+/// says (checked only where a check stands to look at what it left out). `None`: none.
+#[cfg(test)]
+pub(crate) fn force_broken(lever: Option<Skip>) {
+    FORCED.with(|f| f.set((f.get().0, lever.map(|l| l as u8))));
+}
+
+/// A test's deliberately broken gate for its thread: [`Shadow::under_quiet`] says yes to every range.
+#[cfg(test)]
+pub(crate) fn force_broken_gate(broken: bool) {
+    FORCED.with(|f| f.set((f.get().0, broken.then_some(GATE_LEVER))));
+}
+
+/// What [`FORCED`] holds for the gate (the lanes' are the numbers of [`Skip`]).
+#[cfg(test)]
+const GATE_LEVER: u8 = 3;
+
+/// Whether a test made `lever` leave out everything (never, outside the tests).
+#[inline(always)]
+pub(crate) fn broken(lever: Skip) -> bool {
+    #[cfg(test)]
+    {
+        FORCED.with(|f| f.get().1) == Some(lever as u8)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = lever;
+        false
+    }
+}
+
+/// Whether a test made the gate say yes to every range (never, outside the tests).
+#[inline(always)]
+pub(crate) fn broken_gate() -> bool {
+    #[cfg(test)]
+    {
+        FORCED.with(|f| f.get().1) == Some(GATE_LEVER)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// The counters of `lever` of this thread (tests: never taken, read as they are).
+#[cfg(test)]
+pub(crate) fn totals(lever: Skip) -> [u64; 5] {
+    COUNTS.with(|c| c.get()[lever as usize])
+}
+
+/// The gate's counters of this thread (tests).
+#[cfg(test)]
+pub(crate) fn gate_totals() -> [u64; 3] {
+    GATE.with(|c| c.get())
+}
+
+/// (The tests print no frame line.)
+#[cfg(test)]
+pub(crate) fn line(_frames: f64) {}
+
+/// The frame line of the checks: what they looked at and found, by lever. Nothing is printed while no check ran.
+#[cfg(not(test))]
+pub(crate) fn line(frames: f64) {
+    let taken: Vec<[u64; 5]> = (0..3)
+        .map(|l| std::array::from_fn(|i| COUNTS[l][i].swap(0, Relaxed)))
+        .collect();
+    let gate: [u64; 3] = std::array::from_fn(|i| GATE[i].swap(0, Relaxed));
+    if taken.iter().all(|t| t.iter().all(|&n| n == 0)) && gate.iter().all(|&n| n == 0) {
+        return;
+    }
+    let per = |n: u64| n as f64 / frames;
+    let one = |t: &[u64; 5]| {
+        format!(
+            "{:.0} spans, {:.0} blocks looked at, {:.0} differ now, {} STALE (must be 0), {:.0} spans the asking did not answer for",
+            per(t[SPANS]),
+            per(t[LOOKED]),
+            per(t[DIFFER]),
+            t[STALE],
+            per(t[UNASKED]),
+        )
+    };
+    tracing::info!(
+        "REFRESH_CHECK of what the levers leave out, per frame (bytes against title memory, 256 of each 64 KiB block, under the asking): left out by the dirty lane: {}; by the prune of the front flush (REFRESH_PRUNE / PREFETCH): {}; by the walk's own prune: {}; UNDER_GATE ranges left alone, asked of the journal: {:.0} looked at, {} STALE (must be 0), {:.0} the asking did not answer for",
+        one(&taken[0]),
+        one(&taken[1]),
+        one(&taken[2]),
+        per(gate[0]),
+        gate[1],
+        per(gate[2]),
+    );
+}
+
+impl Shadow {
+    /// A span `[from, to)` of this copy that `lever` left out of a front flush, looked at before the asking stands no more: the
+    /// first 256 bytes of every 64 KiB block of it, in title memory and in the copy. Counted by the lever; a block that
+    /// differs under three askings in a row, with no write of the title's numbered above them, is said in a WARN.
+    pub(crate) fn look_skipped(&self, from: usize, to: usize, lever: Skip) {
+        const SAMPLE: usize = 256;
+        let start = self.start as usize;
+        let (from, to) = (from.max(start), to.min((self.start + self.len) as usize));
+        if from >= to || self.place.is_some() {
+            return;
+        }
+        // (The asking that stands: a copy is title memory as of its number. Not asked of the journal: the spans a lever leaves out
+        // lie in what the asking covers, but a copy of view memory is known by the guards' bits and has no number.)
+        let Some((now, _)) = crate::watch::asked_with(from, to, false) else {
+            bump(lever, UNASKED);
+            return;
+        };
+        bump(lever, SPANS);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let mut title = [0u8; SAMPLE];
+        let mut at = from;
+        while at < to {
+            let n = SAMPLE.min(to - at);
+            if crate::host::read_into(at as *const u8, &mut title[..n]) {
+                // SAFETY: `[from, to)` lies inside the buffer, so these bytes are inside the copy's mapping.
+                let copy = unsafe {
+                    std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n)
+                };
+                bump(lever, LOOKED);
+                let same = copy == &title[..n];
+                if !same {
+                    bump(lever, DIFFER);
+                }
+                let stale = {
+                    let mut map = STREAKS.lock().unwrap_or_else(|e| e.into_inner());
+                    let map = map.get_or_insert_with(Default::default);
+                    differing_streak(map, at, same, || Self::written_after(at, now), now)
+                };
+                if stale {
+                    bump(lever, STALE);
+                    let said = SAID.fetch_add(1, Relaxed) + 1;
+                    if said <= 64 || said.is_power_of_two() {
+                        tracing::warn!(
+                            said,
+                            lever = lever.name(),
+                            copy = self.id,
+                            copy_start = format_args!("{start:#x}"),
+                            copy_bytes = self.len,
+                            address = format_args!("{at:#x}"),
+                            left_out = format_args!("{from:#x}..{to:#x}"),
+                            asking = now,
+                            on_the_card = self.card.is_some(),
+                            title_head = format_args!("{:02x?}", &title[..n.min(16)]),
+                            copy_head = format_args!("{:02x?}", &copy[..n.min(16)]),
+                            detail = %self.stale_detail(at),
+                            "a span that a lever of the refresh path left out holds a block that is not title memory, under three askings in a row, with no write of the title's noted after the asking: the lever was wrong, or the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
+                        );
+                    }
+                }
+            }
+            // The first bytes of the next 64 KiB block.
+            at = (at / PAGE + 1) * PAGE;
+        }
+    }
+
+    /// `VICTORY_REFRESH_CHECK=1`, for [`Shadow::under_quiet`] when it says the range holds nothing to put in: does the journal,
+    /// which does not share the ledger's facts, say a page of `[from, to)` (inside the copy) was written, by an asking up to the one
+    /// that stands, after the copy took it whole? Then the gate is wrong: counted, said in a WARN, and the caller must not leave
+    /// the range alone.
+    pub(crate) fn gate_omits(&self, from: usize, to: usize) -> bool {
+        let Some((now, _)) = crate::watch::asked_with(from, to, false) else {
+            bump_gate(2);
+            return false;
+        };
+        let base = self.start as usize / PAGE;
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = self.ranged(from, to);
+        let since = self.ledger.since();
+        // (Only a write numbered at or below the asking that stands counts: a note made since is queued for the ledgers and is the
+        // next submission's, as `copy_stale` counts it.)
+        let stale: Vec<_> =
+            crate::watch::journal_stale_pages(from, to, base, &copied, ranged, since, 64)
+                .into_iter()
+                .filter(|&(_, written, _)| written <= now)
+                .collect();
+        bump_gate(0);
+        if stale.is_empty() {
+            return false;
+        }
+        bump_gate(1);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let said = SAID.fetch_add(1, Relaxed) + 1;
+        if said <= 64 || said.is_power_of_two() {
+            let report = self.gate_miss_report(
+                from,
+                to,
+                &copied,
+                (ranged, since, crate::watch::asked_so_far()),
+            );
+            tracing::warn!(
+                said,
+                pages = stale.len(),
+                first_page = format_args!("{:#x}", stale[0].0 * PAGE),
+                report = %report,
+                "UNDER_GATE left alone a range under flights' writes in which the journal says the title wrote {} page(s) after the copy took them: the merge runs as without the gate (VICTORY_REFRESH_CHECK=1)",
+                stale.len()
+            );
+        }
+        true
+    }
+}

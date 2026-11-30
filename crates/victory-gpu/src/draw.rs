@@ -4399,10 +4399,12 @@ impl State {
                 continue;
             };
             let needs = crate::lux::NEEDS;
-            if size >= needs && crate::texture::committed(address as *const u8, needs as usize) {
+            if size >= needs
+                && crate::rawread::committed(crate::rawread::Site::Lux, address as usize, needs as usize)
+            {
                 once!(value, "VICTORY_LUX: the range of the title's lux block is forced to a value");
-                // SAFETY: the constants are committed title memory of at least NEEDS bytes.
-                unsafe { crate::lux::force(address, value) };
+                // (The title may unmap them since the check: then nothing is written.)
+                crate::lux::force(address, value);
                 return;
             }
         }
@@ -4423,9 +4425,10 @@ impl State {
                 continue;
             };
             let needs = crate::exposure::NEEDS;
-            if size >= needs && crate::texture::committed(address as *const u8, needs as usize) {
-                // SAFETY: the constants are committed title memory of at least NEEDS bytes.
-                if unsafe { crate::exposure::apply(address, bias) } {
+            if size >= needs
+                && crate::rawread::committed(crate::rawread::Site::Exposure, address as usize, needs as usize)
+            {
+                if crate::exposure::apply(address, bias) {
                     once!(bias, "VICTORY_EXPOSURE_BIAS: the limits of the title's exposure value are moved by the bias");
                     return;
                 }
@@ -4448,9 +4451,10 @@ impl State {
                 continue;
             };
             let needs = crate::exposure::RATE_NEEDS;
-            if size >= needs && crate::texture::committed(address as *const u8, needs as usize) {
-                // SAFETY: the constants are committed title memory of at least RATE_NEEDS bytes.
-                if unsafe { crate::exposure::scale_rate(address, rate) } {
+            if size >= needs
+                && crate::rawread::committed(crate::rawread::Site::ExposureRate, address as usize, needs as usize)
+            {
+                if crate::exposure::scale_rate(address, rate) {
                     once!(?rate, "VICTORY_EXPOSURE_RATE: the step of the title's exposure adaptation is multiplied by the rate's factor");
                     return;
                 }
@@ -4473,9 +4477,12 @@ impl State {
                 continue;
             };
             let needs = crate::exposure::TRACE_NEEDS;
-            if size >= needs && crate::texture::committed(address as *const u8, needs as usize) {
-                // SAFETY: the constants are committed title memory of at least TRACE_NEEDS bytes.
-                let words = unsafe { crate::exposure::traced(address) };
+            if size >= needs
+                && crate::rawread::committed(crate::rawread::Site::ExposureTrace, address as usize, needs as usize)
+            {
+                let Some(words) = crate::exposure::traced(address) else {
+                    return;
+                };
                 let due = crate::exposure::always(pass) || {
                     let mut last = crate::exposure::last(pass).lock().unwrap_or_else(|e| e.into_inner());
                     crate::exposure::due(&mut last, &words)
@@ -6913,11 +6920,17 @@ fn cbv_listed(hash: &str) -> bool {
 fn constants_text(address: u64, size: u32) -> String {
     use std::fmt::Write;
     let size = size.min(1 << 16) as usize & !3;
-    if size == 0 || !crate::texture::committed(address as *const u8, size) {
+    if size == 0 || !crate::rawread::committed(crate::rawread::Site::DiagConstants, address as usize, size) {
         return " nonzero [not committed]".into();
     }
-    // SAFETY: `size` committed bytes of title memory.
-    let words = unsafe { std::slice::from_raw_parts(address as *const u32, size / 4) };
+    // (Gone since the check: nothing to list.)
+    let Some(words) = crate::rawread::read_array::<u32>(
+        crate::rawread::Site::DiagConstants,
+        address as usize,
+        size / 4,
+    ) else {
+        return " nonzero [not committed]".into();
+    };
     let mut text = String::from(" nonzero [");
     for (i, &w) in words.iter().enumerate().filter(|(_, w)| **w != 0).take(400) {
         let f = f32::from_bits(w);
@@ -6999,7 +7012,7 @@ fn describe(view: Option<&View>) -> String {
         }
         // The first four values, as a colour rectangle's constants are.
         Some(View::Constant(address, size))
-            if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
+            if *size >= 16 && crate::rawread::committed(crate::rawread::Site::DiagView, *address as usize, 16) =>
         {
             // `VICTORY_CAPTURE_CBV_WORDS=<n>`: the first n words as hex too (IMG1: the
             // jitter and previous-frame constants of the TAA passes differ per process).
@@ -7008,16 +7021,20 @@ fn describe(view: Option<&View>) -> String {
                 std::env::var("VICTORY_CAPTURE_CBV_WORDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
             });
             let n = words.min(*size as usize / 4);
-            if n > 4 && crate::texture::committed(*address as *const u8, n * 4) {
-                // SAFETY: n * 4 committed bytes of title memory.
-                let w: Vec<u32> = (0..n)
-                    .map(|i| unsafe { (*address as *const u32).add(i).read_unaligned() })
-                    .collect();
-                let hex: Vec<String> = w.iter().map(|x| format!("{x:08x}")).collect();
-                return format!("Constant({address:#x}, {size}) words {}", hex.join(" "));
+            if n > 4 && crate::rawread::committed(crate::rawread::Site::DiagView, *address as usize, n * 4) {
+                if let Some(w) =
+                    crate::rawread::read_array::<u32>(crate::rawread::Site::DiagView, *address as usize, n)
+                {
+                    let hex: Vec<String> = w.iter().map(|x| format!("{x:08x}")).collect();
+                    return format!("Constant({address:#x}, {size}) words {}", hex.join(" "));
+                }
             }
-            // SAFETY: 16 committed bytes of title memory.
-            let v = unsafe { (*address as *const [f32; 4]).read_unaligned() };
+            // (Gone since the check: no values.)
+            let Some(v) = crate::rawread::read_array::<u32>(crate::rawread::Site::DiagView, *address as usize, 4)
+            else {
+                return format!("Constant({address:#x}, {size}) gone");
+            };
+            let v = [0, 1, 2, 3].map(|i| f32::from_bits(v[i]));
             format!("Constant({address:#x}, {size}) {v:?}")
         }
         Some(v) => format!("{v:?}").chars().take(60).collect(),

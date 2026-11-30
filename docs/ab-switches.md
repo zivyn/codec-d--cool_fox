@@ -728,6 +728,15 @@ integ/validation-41d (a85031742) plus, all `--no-ff`: perf/smt1, perf/title4, pe
 
 `VICTORY_TEX_WATCH_PARK` stays read once (not live).
 
+### fix/mosaic4 (MOSAIC4)
+
+| switch | read by | what a flip changes | tests |
+|---|---|---|---|
+| `VICTORY_RECHECK_MS` (`=1`) | `mosaic4::clock_on` (the pass's look schedule, `draw.rs`; the queue's `timed`) | whether the looks at uploaded textures are also due by time (`mosaic4::gap_ms`); read at each look and each pass, a look already scheduled by time that is passed over while it is off is due by its frame as before | `descriptor::host::tests` (fake clock) |
+| `VICTORY_ALIAS_NOTICES` (`=1`) | `mosaic4::alias_on` (`descriptor::host::written`, `texture_slots_remapped`) | whether a write noted by address also makes due the slots at the other addresses of the same pages; a range kept while on and taken while off is dropped | `descriptor::host::tests` (two views of one section) |
+
+
+
 ## What perf/title5 adds to the A/B (2026-11-29, tasks\title5.md)
 
 On integ/validation-42 (cabca70cb). `ab/registry.rs` gets two live switches, both numbers, both off (the A phase is 0). Neither changes what the guards know of a block or what a copy reads: a block that a pin leaves open is told written at every asking, as every block that rests (`VICTORY_GUARD_REST`, `VICTORY_GUARD_HOT`), and a thread that looked at its block and found it open goes on as after any open.

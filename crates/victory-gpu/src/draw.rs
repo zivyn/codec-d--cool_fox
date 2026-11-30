@@ -1398,6 +1398,38 @@ fn recheck_every() -> Option<u64> {
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// MOSAIC4's instrument (diagnostics builds, rate-limited by `crate::mosaic4::late_log_gate`): slot `index`, whose memory
+/// `[at, at + len)` a late look found changed, and the other addresses its pages are shown at: the first aliased pages
+/// with their other addresses, which says whether the title's writes can go through an alias the notices do not follow.
+#[cfg(feature = "diagnostics")]
+fn late_finding_aliases(index: u32, at: u64, len: u64, looks: u8, frames_after_upload: u64) {
+    if !crate::mosaic4::late_log_gate() {
+        return;
+    }
+    let shown = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
+    if !shown.is_empty() {
+        crate::mosaic4::LATE_SEEN[1].fetch_add(1, Ordering::Relaxed);
+    }
+    let aliases = crate::mosaic4::describe(&shown);
+    tracing::info!(
+        slot = index,
+        address = format_args!("{at:#x}"),
+        bytes = len,
+        looks,
+        frames_after_upload,
+        pages_shown_elsewhere = shown.len(),
+        aliases = %aliases,
+        "mosaic4: a late finding, and the other addresses its pages are shown at"
+    );
+}
+
+/// When the first look at a texture just uploaded is due: in `again_in` frames, and with `VICTORY_RECHECK_MS` also at the
+/// time the first of `crate::mosaic4::gap_ms` says (a look that follows a finding, a frame later, has no time).
+fn first_due(again_in: u64, frame: u64) -> (u64, u64) {
+    let ms = if again_in == RECHECK_FRAMES[0] && crate::mosaic4::clock_on() { crate::mosaic4::gap_ms(0) } else { None };
+    crate::mosaic4::due(Some(again_in), ms, frame, crate::mosaic4::clock())
+}
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -3746,9 +3778,11 @@ impl State {
         // counted, `crate::priority`.)
         host.texture_slots_waiting(frame);
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        // `VICTORY_RECHECK_MS`: the looks due by their time and not by their frames come first (a budget of them).
+        let clock = if crate::mosaic4::clock_on() && !baking { crate::mosaic4::clock() } else { 0 };
+        let (mut due, census, timed) = host.texture_slots_due_at(frame, clock, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
-        let on_time = due.len();
+        let on_time = due.len() - timed;
         // TEXUP2 (`VICTORY_TEX_ONSCREEN=1`): the slots whose first level dropped (finer levels arrived) and the ones the
         // shaders were seen to sample come first, and their textures are told to be hot (`crate::texprio`).
         let onscreen: std::collections::HashSet<u32> = if crate::texprio::on() && !baking {
@@ -3900,20 +3934,31 @@ impl State {
                         host.texture_slot_recheck(index, write, frame + 1, (at, len), print, looks, uploaded);
                         continue;
                     }
-                    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => {
-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
-                        }
+                    // The next look is due in the frames of `RECHECK_FRAMES` or, with `VICTORY_RECHECK_MS`, when the
+                    // time of `crate::mosaic4::gap_ms` has passed, whichever is first (which also lets the schedule go
+                    // on past the frames' five looks).
+                    let next = usize::from(looks) + 1;
+                    let clock_on = crate::mosaic4::clock_on();
+                    let frames = RECHECK_FRAMES.get(next).copied();
+                    let ms = if clock_on { crate::mosaic4::gap_ms(next) } else { None };
+                    if frames.is_some() || ms.is_some() {
+                        let due = crate::mosaic4::due(frames, ms, frame, crate::mosaic4::clock());
+                        host.texture_slot_recheck_by(index, write, due, (at, len), print, looks + 1, uploaded);
+                    } else {
                         // `VICTORY_HEAP_RECHECK_EVERY=<frames>` (diagnostic, off): after the
                         // last scheduled look the memory is still looked at that often, for
                         // the whole run; the title may fill it later than the schedule.
-                        // `VICTORY_TEX_RECHECK_LATE=<frames>`: the same for the slots that were found changed late.
-                        None => match recheck_every().or_else(|| changed::late_every().filter(|_| changed::was_late(index))) {
-                            Some(wait) => {
-                                host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, uploaded)
-                            }
-                            None => host.texture_slot_done(index, write, None),
-                        },
+                        // `VICTORY_TEX_RECHECK_LATE=<frames>`: the same for the slots that were found changed late
+                        // (`VICTORY_RECHECK_MS`: or when `VICTORY_RECHECK_LATE_MS` have passed, whichever is first).
+                        let late = changed::was_late(index);
+                        let frames = recheck_every().or_else(|| changed::late_every().filter(|_| late));
+                        let ms = if clock_on && late { crate::mosaic4::late_ms() } else { None };
+                        if frames.is_some() || ms.is_some() {
+                            let due = crate::mosaic4::due(frames, ms, frame, crate::mosaic4::clock());
+                            host.texture_slot_recheck_by(index, write, due, (at, len), print, looks, uploaded);
+                        } else {
+                            host.texture_slot_done(index, write, None);
+                        }
                     }
                     continue;
                 }
@@ -3927,10 +3972,16 @@ impl State {
                 // its upload) and a few early ones (it filled the memory after writing the view).
                 let look = usize::from(looks);
                 let behind = changed::gap(look, frame.saturating_sub(uploaded), &RECHECK_FRAMES);
+                // (With `VICTORY_RECHECK_MS`: the look's gap in milliseconds, 0 when the clock is off.)
+                let ms_behind = if crate::mosaic4::clock_on() { crate::mosaic4::gap_ms(look).unwrap_or(0) } else { 0 };
                 let windows = changed::windows_differing(changed::swap_baseline(index, parts), parts);
                 let class_n = changed::count(look, behind, windows);
                 if look >= changed::LATE {
                     changed::note_late(index);
+                    // MOSAIC4: a late finding (the look is the only thing that found it) says which other addresses show
+                    // its pages (the diagnostics build, the first few and then one in 256).
+                    #[cfg(feature = "diagnostics")]
+                    late_finding_aliases(index, at, len, looks, frame.saturating_sub(uploaded));
                 }
                 let level = changed::report(look, class_n, changed::report_all());
                 if level != changed::Report::Quiet {
@@ -3952,6 +4003,7 @@ impl State {
                                 frames_after_upload = frame.saturating_sub(uploaded),
                                 looks,
                                 frames_behind_at_most = behind,
+                                ms_behind_at_most = ms_behind,
                                 windows_changed = windows,
                                 changed = n + 1,
                                 $what
@@ -4152,6 +4204,9 @@ impl State {
             }
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+                if crate::mosaic4::alias_pending() {
+                    crate::mosaic4::alias_served(index, false);
+                }
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
                     if let Some(copy) = crate::resource::host_copy(resource) {
                         sync.keep.push(copy);
@@ -4176,7 +4231,7 @@ impl State {
                     Some((at, len)) => {
                         let (print, parts) = crate::texture::fingerprint_parts(at, len);
                         changed::baseline(index, parts);
-                        host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                        host.texture_slot_recheck_by(index, write, first_due(again_in, frame), (at, len), print, 0, frame);
                     }
                     None => host.texture_slot_done(index, write, again),
                 }
@@ -4276,6 +4331,9 @@ impl State {
                 return false;
             }
             let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
+            if crate::mosaic4::alias_pending() {
+                crate::mosaic4::alias_served(index, bytes > 0);
+            }
             // What made this upload (the breakdown of TEXUP2's counters).
             let cause = if found_by_look {
                 1
@@ -4333,7 +4391,7 @@ impl State {
                 Some((at, len)) => {
                     let (print, parts) = crate::texture::fingerprint_parts(at, len);
                     changed::baseline(index, parts);
-                    host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                    host.texture_slot_recheck_by(index, write, first_due(again_in, frame), (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
             }

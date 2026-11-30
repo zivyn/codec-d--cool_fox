@@ -3792,8 +3792,8 @@ fn open_for_writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
-    // A placed texture there changes with no descriptor written.
-    crate::descriptor::host::remapped(at, len);
+    // A placed texture there changes with no descriptor written (and at the other addresses of these pages).
+    crate::descriptor::host::written(at, len);
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
@@ -3830,7 +3830,8 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             }
         }
     }
-    crate::descriptor::host::remapped(at, len);
+    // (A write: with `VICTORY_ALIAS_NOTICES` the slots at the other addresses of these pages are made due as well.)
+    crate::descriptor::host::written(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
 }
 

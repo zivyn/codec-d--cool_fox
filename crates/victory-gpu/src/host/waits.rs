@@ -233,6 +233,8 @@ fn on() -> bool {
 /// The calling thread is the lane.
 pub(crate) fn this_is_the_lane() {
     LANE.set(true);
+    #[cfg(any(test, feature = "diagnostics"))]
+    crate::parks::this_is_the_lane();
 }
 
 /// Whether the calling thread is the lane, and its waits are counted.

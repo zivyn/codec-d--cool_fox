@@ -159,6 +159,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_OPUS_PITCH", Kind::Flag),
     ("VICTORY_OVERLAY_HOST", Kind::Flag),
     ("VICTORY_PAGE_REFRESH", Kind::Modes(&["0", "1", "2"])),
+    ("VICTORY_PARK_SPIN_US", Kind::Count),
     ("VICTORY_PIPELINE_BOOST", Kind::Flag),
     ("VICTORY_PIPELINE_PREPARE", Kind::Flag),
     ("VICTORY_PIPELINE_PRIORITY", Kind::OnByDefault),

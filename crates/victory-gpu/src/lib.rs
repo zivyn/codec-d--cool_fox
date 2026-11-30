@@ -54,6 +54,9 @@ mod faultbook;
 mod cores;
 #[cfg(windows)]
 mod lane7;
+#[cfg(all(windows, any(test, feature = "diagnostics")))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+mod parks;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]

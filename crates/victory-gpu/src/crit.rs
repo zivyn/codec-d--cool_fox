@@ -570,6 +570,24 @@ thread_local! {
     static INSIDE: std::cell::Cell<Inside> = const { std::cell::Cell::new(Inside { phase: NONE, children: 0 }) };
 }
 
+/// The phase the calling thread (the lane) is in, an index of `math::PHASE_NAMES`, or none: outside the phases, or the trace
+/// is off (the phases are only stamped with `VICTORY_CRIT`). For the park census (`crate::parks`).
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn current_phase() -> Option<usize> {
+    let phase = INSIDE.get().phase;
+    (phase != NONE).then_some(phase)
+}
+
+/// How many phases the lane has (`math::PHASES`).
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) const PHASE_COUNT: usize = math::PHASES;
+
+/// The name of lane phase `i` (an index of `math::PHASE_NAMES`).
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn phase_name(i: usize) -> &'static str {
+    math::PHASE_NAMES.get(i).copied().unwrap_or("outside the phases")
+}
+
 /// A phase of the lane's work, from [`phase`] to its drop (or [`Phase::next`], which ends it and begins another). The time
 /// goes to the lane frame it began in, as its own time with the phases inside it left out (they have their own).
 pub(crate) struct Phase {

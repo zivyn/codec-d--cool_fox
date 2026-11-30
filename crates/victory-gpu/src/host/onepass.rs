@@ -142,6 +142,9 @@ pub(super) struct Summary {
     has_copy_or_run: bool,
     /// The copies the refreshes and ranges given to shaders name, by their number in the list.
     copies: Vec<Arc<Shadow>>,
+    /// The record of each of them in the dense index of the lane driven by the pages written (`crate::dirtylane`; `NONE` with
+    /// the lane off): a copy's is given when it is made and kept until it is gone, and the list holds the copy.
+    slots: Vec<u32>,
     textures: Vec<Arc<crate::texture::Staging>>,
     /// One record for each step, in the order of the list.
     recs: Vec<Rec>,
@@ -242,9 +245,11 @@ impl Summary {
             has_placed: false,
             has_copy_or_run: false,
             copies: Vec::new(),
+            slots: Vec::new(),
             textures: Vec::new(),
             recs: Vec::with_capacity(steps.len()),
         };
+        let lane = crate::dirtylane::on();
         // The steps of a list name one copy several on end (the views of a draw).
         let mut last = (0usize, 0u32);
         for (index, step) in steps.iter().enumerate() {
@@ -320,9 +325,14 @@ impl Summary {
             if let Some(shadow) = shadow {
                 let key = Arc::as_ptr(shadow) as usize;
                 if last.0 != key {
-                    let copies = &mut summary.copies;
+                    let (copies, slots) = (&mut summary.copies, &mut summary.slots);
                     let number = *at.entry(key).or_insert_with(|| {
                         copies.push(shadow.clone());
+                        slots.push(if lane {
+                            shadow.dirty_slot()
+                        } else {
+                            crate::dirtylane::NONE
+                        });
                         (copies.len() - 1) as u32
                     });
                     last = (key, number);
@@ -389,6 +399,45 @@ pub(super) struct Pass {
     /// The title memory the lists' steps write (a title buffer copy, a copy at its place), `(from, to)`: what the lane driven
     /// by the pages written never leaves out (`crate::dirtylane::Written`).
     pub(super) written: Vec<(usize, usize)>,
+    /// The record of each copy, by number (`Summary::slots`).
+    slots: Vec<u32>,
+    /// A bit for each copy (by number) that a list of the pass gives to shaders (`GpuWrite`).
+    given_to_shaders: Vec<u64>,
+    /// What the decision by copy number keeps for each copy while the spans are made (`front_spans` with a [`Lane3`]).
+    lane: Vec<LaneCopy>,
+    /// The refreshes of the copies that are candidates, `(rank, from, to)`, until the copy is left out or kept.
+    held: Vec<(u32, usize, usize)>,
+    /// The copies the lane left out whole: number and the hull of their refreshes. What is ahead for each is that one range.
+    pub(super) skipped: Vec<(u32, usize, usize)>,
+    /// The refreshes of those, `(number, from, to)`, if the lane wants them (`VICTORY_REFRESH_CHECK`).
+    pub(super) skipped_refs: Vec<(u32, usize, usize)>,
+}
+
+/// Where a copy is in the decision by copy number.
+const NEW: u8 = 0;
+const CANDIDATE: u8 = 1;
+const KEPT: u8 = 2;
+const LEFT_OUT_WHOLE: u8 = 3;
+
+/// What `front_spans` keeps of a copy for the lane's decision (a copy that has none of its own has the first state).
+#[derive(Clone, Copy)]
+struct LaneCopy {
+    state: u8,
+    /// The refreshes of it that were looked at and held.
+    refs: u32,
+    /// The lowest start and the highest end of them.
+    hull: (usize, usize),
+    /// The last refresh that was found held: any refresh inside it is, with no look.
+    ok: (usize, usize),
+}
+
+impl LaneCopy {
+    const NEW: LaneCopy = LaneCopy {
+        state: NEW,
+        refs: 0,
+        hull: (usize::MAX, 0),
+        ok: (usize::MAX, 0),
+    };
 }
 
 impl Reset for Pass {
@@ -412,6 +461,12 @@ impl Reset for Pass {
         self.ranges.reset();
         self.spans.reset();
         self.written.reset();
+        self.slots.reset();
+        self.given_to_shaders.reset();
+        self.lane.reset();
+        self.held.reset();
+        self.skipped.reset();
+        self.skipped_refs.reset();
     }
 }
 
@@ -468,14 +523,28 @@ impl Pass {
         let summary = list.summary();
         // The copies of the list, each with the number it has in the submission (the next if it has none).
         self.map.clear();
-        for copy in &summary.copies {
+        for (at, copy) in summary.copies.iter().enumerate() {
             let key = Arc::as_ptr(copy) as usize;
-            let copies = &mut self.copies;
+            let (copies, slots) = (&mut self.copies, &mut self.slots);
+            let slot = summary
+                .slots
+                .get(at)
+                .copied()
+                .unwrap_or(crate::dirtylane::NONE);
             let number = *self.table.entry(key).or_insert_with(|| {
                 copies.push(copy.clone());
+                slots.push(slot);
                 (copies.len() - 1) as u32
             });
             self.map.push(number);
+        }
+        // The copies this list gives to shaders (a bit for each, by the number in the pass).
+        for &(copy, ..) in &summary.writes {
+            let number = self.map[copy as usize] as usize;
+            if self.given_to_shaders.len() <= number / 64 {
+                self.given_to_shaders.resize(number / 64 + 1, 0);
+            }
+            self.given_to_shaders[number / 64] |= 1 << (number % 64);
         }
         note_written(&mut self.written, crate::dirtylane::on(), summary.ops());
         let textures = self.textures.len();
@@ -581,12 +650,26 @@ impl Pass {
     /// the part that gave it to shaders last, joined where they lie within `gap`, the copies in the order a refresh
     /// or a range given to shaders first names them. A part begins at each of the lists of `parts`. `texture` is
     /// told each texture the lists name, in order.
+    ///
+    /// With a `lane` (stage 3 of the lane driven by the pages written, [`Lane3`]) the copies it leaves out whole have no span: none
+    /// of their records is sorted, joined or made a span; they are in `skipped` with the hull of their refreshes, which is what is
+    /// ahead for them. A copy is a candidate if no list of the pass gives it to shaders and the lane says so; it is left out if the
+    /// lane holds every one of its refreshes; one that is not held makes the copy's refreshes (all of them, in the same order of
+    /// the copies) the spans they are without the lane.
     pub(super) fn front_spans(
         &mut self,
         parts: &[usize],
         gap: usize,
         mut texture: impl FnMut(&Arc<crate::texture::Staging>),
+        mut lane: Option<&mut dyn crate::dirtylane::Lane3>,
     ) {
+        self.skipped.clear();
+        self.skipped_refs.clear();
+        self.held.clear();
+        if lane.is_some() {
+            self.lane.clear();
+            self.lane.resize(self.copies.len(), LaneCopy::NEW);
+        }
         self.rank.clear();
         self.rank.resize(self.copies.len(), UNSEEN);
         self.order.clear();
@@ -616,7 +699,62 @@ impl Pass {
                 if rec.what & WRITE != 0 {
                     self.given[at as usize] = part;
                 } else if self.given[at as usize] != part {
+                    if let Some(lane) = lane.as_mut()
+                        && rec.from < rec.to
+                    {
+                        let st = &mut self.lane[number];
+                        if st.state == NEW {
+                            let given = self
+                                .given_to_shaders
+                                .get(number / 64)
+                                .is_some_and(|word| word >> (number % 64) & 1 != 0);
+                            st.state = if lane.candidate(self.slots[number], given) {
+                                CANDIDATE
+                            } else {
+                                KEPT
+                            };
+                        }
+                        if st.state == CANDIDATE {
+                            let inside = st.ok.0 <= rec.from && rec.to <= st.ok.1;
+                            if inside || lane.holds(self.slots[number], rec.from, rec.to) {
+                                if !inside {
+                                    st.ok = (rec.from, rec.to);
+                                }
+                                st.refs += 1;
+                                st.hull = (st.hull.0.min(rec.from), st.hull.1.max(rec.to));
+                                self.held.push((at, rec.from, rec.to));
+                                continue;
+                            }
+                            st.state = KEPT;
+                        }
+                    }
                     self.flat.push((at, rec.from, rec.to));
+                }
+            }
+        }
+        if let Some(lane) = lane.as_mut() {
+            // The copies whose refreshes all hold are left out; the refreshes of the others that were held back go with the rest.
+            for &number in &self.order {
+                let number = number as usize;
+                let st = &mut self.lane[number];
+                if st.state == CANDIDATE {
+                    if st.refs > 0 && lane.leave_out(self.slots[number], st.refs as usize) {
+                        st.state = LEFT_OUT_WHOLE;
+                        self.skipped.push((number as u32, st.hull.0, st.hull.1));
+                    } else {
+                        st.state = KEPT;
+                    }
+                }
+            }
+            let wanted = lane.wants_refs();
+            for &(at, from, to) in &self.held {
+                let number = self.order[at as usize];
+                if self.lane[number as usize].state == LEFT_OUT_WHOLE {
+                    if wanted {
+                        self.skipped_refs.push((number, from, to));
+                    }
+                } else {
+                    self.flat.push((at, from, to));
                 }
             }
         }
@@ -828,8 +966,22 @@ mod tests {
     #[test]
     fn the_written_ranges_are_built_only_for_the_dirty_lane() {
         let ops = [
-            (0, Op::Copy { dst: 100, src: 900, len: 10 }),
-            (1, Op::Placed { dst: 200, src: 300, len: 5 }),
+            (
+                0,
+                Op::Copy {
+                    dst: 100,
+                    src: 900,
+                    len: 10,
+                },
+            ),
+            (
+                1,
+                Op::Placed {
+                    dst: 200,
+                    src: 300,
+                    len: 5,
+                },
+            ),
             (2, Op::Texture(0)),
         ];
         let mut off = Vec::new();
@@ -872,7 +1024,11 @@ mod tests {
                         3 => Step::Fill(base, base + 8, 4, None),
                         4 => Step::Run(Box::new(|| {})),
                         5 => Step::Plane((base + 8, 1 + dice.below(64)), Box::new(|| {})),
-                        6 => Step::Host(Box::new(|| {}), (base + 16, base + 16 + dice.below(40)), relax::Kind::RectVertices),
+                        6 => Step::Host(
+                            Box::new(|| {}),
+                            (base + 16, base + 16 + dice.below(40)),
+                            relax::Kind::RectVertices,
+                        ),
                         _ => Step::Refresh(copies[at].clone(), from, len),
                     });
                 }
@@ -988,7 +1144,7 @@ mod tests {
             );
             let mut pass = Pass::default();
             pass.add(&lists);
-            pass.front_spans(&parts, gap, |_| {});
+            pass.front_spans(&parts, gap, |_| {}, None);
             let by_number: Vec<_> = pass
                 .spans
                 .iter()
@@ -1001,6 +1157,177 @@ mod tests {
             found += by_number.len();
         }
         assert!(found > 1000, "{found} spans");
+    }
+
+    /// A lane that holds a refresh when it lies inside a range the test gives each record, and is a candidate for the copies
+    /// whose record number is not a multiple of three, if no list gives the copy to shaders.
+    struct Stub {
+        held: std::collections::HashMap<u32, (usize, usize)>,
+        audit: bool,
+        wants: bool,
+    }
+
+    impl crate::dirtylane::Lane3 for Stub {
+        fn candidate(&mut self, slot: u32, given: bool) -> bool {
+            !given && slot % 3 != 0
+        }
+
+        fn holds(&mut self, slot: u32, from: usize, to: usize) -> bool {
+            self.held
+                .get(&slot)
+                .is_some_and(|&(a, b)| a <= from && to <= b)
+        }
+
+        fn leave_out(&mut self, _slot: u32, _refs: usize) -> bool {
+            !self.audit
+        }
+
+        fn wants_refs(&self) -> bool {
+            self.wants
+        }
+    }
+
+    /// The decision by copy number: a copy is left out whole if no list gives it to shaders, the lane says it is a candidate and
+    /// holds every one of its refreshes (and it has one); then none of its records is a span, what is ahead for it is the hull of
+    /// them, and the spans of every other copy are what they are without the lane, in the same order. An audited flush leaves
+    /// nothing out. What is ahead covers every refresh of every copy not given to shaders, left out or not.
+    #[test]
+    fn the_decision_by_copy_number_leaves_out_whole_copies_and_nothing_else() {
+        let mut dice = Dice(0x3C6E_F372_FE94_F82B);
+        let memory = vec![0u8; 4096];
+        let copies = some_copies(&memory, 11);
+        let (mut left_all, mut kept_refs, mut kept_given, mut audited) =
+            (0usize, 0usize, 0usize, 0usize);
+        for trial in 0..600 {
+            let mut lists = random_lists(&mut dice, &copies);
+            if dice.below(2) == 0 {
+                lists
+                    .iter_mut()
+                    .for_each(|list| list.retain(|step| !matches!(step, Step::GpuWrite(..))));
+            }
+            let parts: Vec<usize> = (0..lists.len()).filter(|_| dice.below(3) == 0).collect();
+            let gap = [usize::MAX, 0, 64, 700, 64 << 10][dice.below(5)];
+            let mut pass = Pass::default();
+            pass.add(&lists);
+            pass.front_spans(&parts, gap, |_| {}, None);
+            let baseline = pass.spans.clone();
+            assert!(pass.skipped.is_empty());
+            let held: std::collections::HashMap<u32, (usize, usize)> = copies
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let base = 0x10_0000 * (i + 1);
+                    (
+                        c.dirty_slot(),
+                        (base + dice.below(400), base + 3000 + dice.below(600)),
+                    )
+                })
+                .collect();
+            // What the decision should be, from the lists alone: the copies left out, by number in the pass, with the hull of
+            // their refreshes and the refreshes themselves.
+            let mut left = std::collections::BTreeMap::<u32, (usize, usize)>::new();
+            let mut left_refs = Vec::new();
+            let mut covered_refs = Vec::new();
+            for c in copies.iter() {
+                let Some(number) = pass.copies.iter().position(|p| Arc::ptr_eq(p, c)) else {
+                    continue;
+                };
+                let given = lists
+                    .iter()
+                    .flatten()
+                    .any(|step| matches!(step, Step::GpuWrite(g, ..) if Arc::ptr_eq(g, c)));
+                let refs: Vec<(usize, usize)> = lists
+                    .iter()
+                    .flatten()
+                    .filter_map(|step| match step {
+                        Step::Refresh(r, at, len) if Arc::ptr_eq(r, c) && *len > 0 => {
+                            Some((*at, *at + *len))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if refs.is_empty() {
+                    continue;
+                }
+                if given {
+                    kept_given += 1;
+                    continue;
+                }
+                covered_refs.extend(refs.iter().map(|&(a, b)| (number as u32, a, b)));
+                let (lo, hi) = held[&c.dirty_slot()];
+                if c.dirty_slot() % 3 != 0 && refs.iter().all(|&(a, b)| lo <= a && b <= hi) {
+                    let hull = refs
+                        .iter()
+                        .fold((usize::MAX, 0), |h, &(a, b)| (h.0.min(a), h.1.max(b)));
+                    left.insert(number as u32, hull);
+                    left_refs.extend(refs.iter().map(|&(a, b)| (number as u32, a, b)));
+                } else {
+                    kept_refs += 1;
+                }
+            }
+            for audit in [false, true] {
+                let mut stub = Stub {
+                    held: held.clone(),
+                    audit,
+                    wants: true,
+                };
+                pass.front_spans(&parts, gap, |_| {}, Some(&mut stub));
+                if audit {
+                    assert_eq!(
+                        pass.spans, baseline,
+                        "trial {trial}: an audited flush leaves nothing out"
+                    );
+                    assert!(
+                        pass.skipped.is_empty() && pass.skipped_refs.is_empty(),
+                        "trial {trial}"
+                    );
+                    audited += 1;
+                    continue;
+                }
+                let mut skipped = pass.skipped.clone();
+                skipped.sort_unstable();
+                let want: Vec<(u32, usize, usize)> =
+                    left.iter().map(|(&n, &(a, b))| (n, a, b)).collect();
+                assert_eq!(
+                    skipped, want,
+                    "trial {trial}: the copies left out and the hulls"
+                );
+                let kept: Vec<_> = baseline
+                    .iter()
+                    .copied()
+                    .filter(|(n, ..)| !left.contains_key(n))
+                    .collect();
+                assert_eq!(
+                    pass.spans, kept,
+                    "trial {trial}: the spans of the other copies, in the same order"
+                );
+                let mut got = pass.skipped_refs.clone();
+                got.sort_unstable();
+                left_refs.sort_unstable();
+                assert_eq!(
+                    got, left_refs,
+                    "trial {trial}: the refreshes of the copies left out"
+                );
+                // What is ahead covers every refresh of every copy that no list gives to shaders.
+                let mut ahead = Ahead::default();
+                ahead.begin(pass.copies.len());
+                let mut unsorted = false;
+                for &(n, a, b) in pass.spans.iter().chain(pass.skipped.iter()) {
+                    ahead.put(n as usize, a, b, &mut unsorted);
+                }
+                for &(n, a, b) in &covered_refs {
+                    assert!(
+                        ahead.covered(n as usize, a, b, !unsorted),
+                        "trial {trial}: {a:#x}..{b:#x} of copy {n} is not ahead"
+                    );
+                }
+                left_all += left.len();
+            }
+        }
+        assert!(
+            left_all > 100 && kept_refs > 100 && kept_given > 100 && audited > 100,
+            "{left_all} copies left out, {kept_refs} kept by a refresh or the lane, {kept_given} given to shaders, {audited} audited"
+        );
     }
 
     fn clone_touch(t: &Touch) -> Touch {

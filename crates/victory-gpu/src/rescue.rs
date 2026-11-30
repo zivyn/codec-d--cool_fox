@@ -264,14 +264,35 @@ pub fn retry<T>(
     // (Set before anything that may allocate: the first read of the environment does, and its own failure must not begin
     // another rescue.)
     INSIDE.set(true);
+    // (A guard, not a store after the call: a call that unwinds would leave the flag set and every later refusal on the
+    // thread would be refused at once.)
+    let _inside = Inside;
     init();
-    let out = if enabled() {
+    if enabled() {
         retry_inside(what, bytes, call, attempt)
     } else {
         None
-    };
-    INSIDE.set(false);
-    out
+    }
+}
+
+/// The thread is inside a rescue until it is dropped (also when the rescue unwinds).
+struct Inside;
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        INSIDE.set(false);
+    }
+}
+
+/// This thread is the one that lets go until it is dropped (also when the rescue unwinds: the others would wait for nothing).
+struct Letting(bool);
+
+impl Drop for Letting {
+    fn drop(&mut self) {
+        if self.0 {
+            LETTING_GO.store(false, Relaxed);
+        }
+    }
 }
 
 fn retry_inside<T>(
@@ -290,6 +311,7 @@ fn retry_inside<T>(
         BUDGET_MS.load(Relaxed)
     };
     let lets_go = !LETTING_GO.swap(true, Relaxed);
+    let letting = Letting(lets_go);
     // (The watchdog is held for what the wait is, the stall of our own that it counts; not in the heap's own path.)
     let _hold = (call && budget > 0)
         .then(|| victory_game::watchdog::hold("the PC is out of memory: waiting for it"));
@@ -299,9 +321,7 @@ fn retry_inside<T>(
         caches: call,
     };
     let (value, run) = rescue_with(&mut env, budget, attempt);
-    if lets_go {
-        LETTING_GO.store(false, Relaxed);
-    }
+    drop(letting);
     WAITED_MS.fetch_add(run.spent_ms, Relaxed);
     let ended = crate::host::now_ms();
     match (&value, run.rescued_by) {
@@ -508,14 +528,36 @@ impl Watch {
         step
     }
 
+    /// What one look does, from the level at `now`: [`Watch::decide`] with what the world says. `held`: a real hold is
+    /// taken; `armed`: the title's watchdog can be held at all (before it is, a hold would be empty and the stretch would
+    /// have none for the rest of it: nothing is taken, and the next look asks again).
+    pub(crate) fn plan(&mut self, now: u64, level: u8, govern: bool, held: bool, armed: bool) -> Plan {
+        let step = self.decide(now, level >= 2, level >= 3, held);
+        Plan {
+            // (At Tight what the host keeps is cut to the caps of the level, as the governor does: let go of to zero it would
+            // be made again, write-combined and all, once a second for as long as the PC stays tight. Zero is for Critical.)
+            advance: (step.trim && !govern).then(|| {
+                if step.caches {
+                    Advance::All
+                } else {
+                    Advance::Caps(crate::ram::caps(crate::ram::Level::Tight))
+                }
+            }),
+            hold: step.hold && armed,
+            release: step.release,
+        }
+    }
+
     /// One look: `level` the PC's memory level now (`Tight` is 2), `govern`: the governor lets go of what it caps by itself.
     pub(crate) fn look(&mut self, now: u64, level: u8, govern: bool) {
-        let step = self.decide(now, level >= 2, level >= 3, self.hold.is_some());
-        if step.trim && !govern {
-            let mut bytes = let_go(Tier::Pools) + let_go(Tier::Lists);
-            if step.caches {
-                bytes += let_go(Tier::Caches);
-            }
+        let held = self.hold.is_some();
+        let armed = victory_game::watchdog::armed();
+        let plan = self.plan(now, level, govern, held, armed);
+        if let Some(advance) = plan.advance {
+            let bytes = match advance {
+                Advance::Caps(caps) => crate::ram::let_go_pools_to(caps),
+                Advance::All => let_go(Tier::Pools) + let_go(Tier::Lists) + let_go(Tier::Caches),
+            };
             PREEMPTIVE[0].fetch_add(1, Relaxed);
             PREEMPTIVE[1].fetch_add(bytes, Relaxed);
             if bytes > 0 {
@@ -526,7 +568,7 @@ impl Watch {
                 );
             }
         }
-        if step.hold {
+        if plan.hold {
             self.held_at = now;
             self.hold = Some(victory_game::watchdog::hold("the PC is short of memory"));
             tracing::warn!(
@@ -534,10 +576,27 @@ impl Watch {
                 "the PC is short of memory: the title's watchdog is held while it lasts (at most 120 s)"
             );
         }
-        if step.release {
+        if plan.release {
             self.hold = None;
         }
     }
+}
+
+/// What to let go of in advance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Advance {
+    /// Down to these caps (`Tight`).
+    Caps(crate::ram::Caps),
+    /// Everything optional: the pools, the lists and the caches (`Critical`).
+    All,
+}
+
+/// What a look does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub(crate) advance: Option<Advance>,
+    pub(crate) hold: bool,
+    pub(crate) release: bool,
 }
 
 /// For the memory line.
@@ -836,6 +895,33 @@ mod tests {
     }
 
     #[test]
+    fn a_rescue_that_unwinds_leaves_the_thread_able_to_rescue_again() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        LAST_GAVE_UP.store(0, Relaxed);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            retry("a test", 1 << 20, false, || -> Option<u8> {
+                panic!("the call unwinds (a test)")
+            })
+        }));
+        assert!(unwound.is_err());
+        assert!(!INSIDE.get(), "the flag of the thread was left set");
+        assert!(!LETTING_GO.load(Relaxed), "the one that lets go was left set");
+        // The next refusal is answered, not refused at once.
+        let mut left = 1;
+        let got = retry("a test", 1 << 20, false, || {
+            if left > 0 {
+                left -= 1;
+                None
+            } else {
+                Some(2u8)
+            }
+        });
+        assert_eq!(got, Some(2));
+        LAST_GAVE_UP.store(0, Relaxed);
+    }
+
+    #[test]
     fn a_retry_inside_a_retry_does_not_start_another() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         init();
@@ -903,6 +989,46 @@ mod tests {
         assert_eq!(w.decide(4_000, false, false, true), Step::default());
         assert!(!w.decide(8_000, false, false, true).release);
         assert!(w.decide(9_100, false, false, true).release);
+    }
+
+    #[test]
+    fn at_tight_the_host_is_cut_to_the_caps_of_the_level_and_at_critical_to_nothing() {
+        use crate::ram::{Level, caps};
+        let mut w = Watch::default();
+        // Tight, governor off: down to the caps of Tight, which are not zero (REVIEW51 S2-1).
+        let p = w.plan(2_000, 2, false, false, true);
+        assert_eq!(p.advance, Some(Advance::Caps(caps(Level::Tight))));
+        let Some(Advance::Caps(c)) = p.advance else { unreachable!() };
+        assert!(c.scratch > 0 && c.send > 0 && c.staging_blocks > 0);
+        // Once a second, not oftener.
+        assert_eq!(w.plan(2_400, 2, false, true, true).advance, None);
+        assert_eq!(
+            w.plan(3_100, 2, false, true, true).advance,
+            Some(Advance::Caps(caps(Level::Tight)))
+        );
+        // Critical: everything.
+        assert_eq!(w.plan(4_200, 3, false, true, true).advance, Some(Advance::All));
+        // The governor on: it trims by its own caps, this only holds.
+        let mut g = Watch::default();
+        let p = g.plan(2_000, 2, true, false, true);
+        assert_eq!(p.advance, None);
+        assert!(p.hold);
+    }
+
+    #[test]
+    fn a_watchdog_not_armed_yet_takes_no_hold_and_one_that_arms_is_held_in_the_same_stretch() {
+        let mut w = Watch::default();
+        // Tight during the load: nothing to hold yet, and nothing counted as taken.
+        for t in (1_000..20_000).step_by(250) {
+            let p = w.plan(t, 2, false, false, false);
+            assert!(!p.hold && !p.release, "at {t}");
+        }
+        // It arms: the next look takes the hold, in the stretch that went on (REVIEW51 S2-3).
+        let p = w.plan(20_250, 2, false, false, true);
+        assert!(p.hold);
+        // Held, it is not taken again.
+        w.held_at = 20_250;
+        assert!(!w.plan(20_500, 2, false, true, true).hold);
     }
 
     #[test]

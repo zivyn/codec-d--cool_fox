@@ -112,8 +112,10 @@ impl Opening {
                 PARKS[1].fetch_add(1, Relaxed);
                 break true;
             }
-            // (Only this thread is left in the handler for the slot: nobody is opening the block.)
-            if self.slot.intent.load(SeqCst) <= 1 {
+            // (Nobody is left in the handler for the slot but threads asleep like this one, which are counted in `intent` and in
+            // `parked` both: nobody is opening the block. Two sleepers behind an opener that left would each have counted the
+            // other as the opener and waited to their limits.)
+            if self.slot.intent.load(SeqCst) <= self.slot.parked.load(SeqCst) {
                 PARKS[2].fetch_add(1, Relaxed);
                 break false;
             }
@@ -254,6 +256,59 @@ mod tests {
         let took = began.elapsed();
         assert!(took >= Duration::from_millis(25) && took < Duration::from_secs(2), "{took:?}");
         drop((behind, opener));
+    }
+
+    #[test]
+    fn sleepers_do_not_count_each_other_as_the_opener() {
+        // Two threads behind an opener that leaves without opening the block: both are told no at once (REVIEW51 S2-2: each
+        // counted the other and waited to its limit).
+        let b = fresh();
+        let opener = Opening::enter(b);
+        let ready = AtomicU32::new(0);
+        std::thread::scope(|s| {
+            let sleepers: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        let behind = Opening::enter(b);
+                        ready.fetch_add(1, SeqCst);
+                        let began = Instant::now();
+                        let found = behind.park(Duration::from_secs(10), || false);
+                        (found, began.elapsed())
+                    })
+                })
+                .collect();
+            while ready.load(SeqCst) < 2 {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            drop(opener);
+            for sleeper in sleepers {
+                let (found, took) = sleeper.join().unwrap();
+                assert!(!found);
+                assert!(took < Duration::from_secs(3), "waited to its limit: {took:?}");
+            }
+        });
+        // An opener that stays: two sleepers both wait for it, to their limit.
+        let c = fresh();
+        let opener = Opening::enter(c);
+        std::thread::scope(|s| {
+            let sleepers: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        let behind = Opening::enter(c);
+                        let began = Instant::now();
+                        let found = behind.park(Duration::from_millis(60), || false);
+                        (found, began.elapsed())
+                    })
+                })
+                .collect();
+            for sleeper in sleepers {
+                let (found, took) = sleeper.join().unwrap();
+                assert!(!found);
+                assert!(took >= Duration::from_millis(50), "gave up with the opener still there: {took:?}");
+            }
+        });
+        drop(opener);
     }
 
     #[test]

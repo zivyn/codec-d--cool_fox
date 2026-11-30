@@ -275,6 +275,15 @@ struct Stats {
     counts: AtomicU64,
 }
 
+impl Stats {
+    /// Whether the line says anything: only a command run by the thread or by a waiting title thread (the switches
+    /// `VICTORY_APU_ASYNC` and `VICTORY_APU_FAST`) has numbers to show; the inline path, which counts commands only, says nothing
+    /// (REVIEW51 S3-1: an INFO line every 8192 commands with both off).
+    fn worth_saying(&self) -> bool {
+        self.by_thread.load(Relaxed) + self.by_title.load(Relaxed) != 0
+    }
+}
+
 /// What the title's threads and the decoding thread both use.
 struct Shared {
     state: Mutex<State>,
@@ -508,6 +517,9 @@ impl Shared {
     /// The line the connection says every 8192 commands.
     fn say(&self) {
         let s = &self.stats;
+        if !s.worth_saying() {
+            return;
+        }
         tracing::info!(
             enqueued = s.enqueued.load(Relaxed),
             by_thread = s.by_thread.load(Relaxed),
@@ -1164,6 +1176,19 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_inline_path_has_no_line_to_say() {
+        // Commands counted and none run by the thread or by a waiting title thread: nothing to say.
+        let stats = Stats::default();
+        stats.enqueued.fetch_add(8192, Relaxed);
+        assert!(!stats.worth_saying());
+        stats.by_title.fetch_add(1, Relaxed);
+        assert!(stats.worth_saying());
+        let stats = Stats::default();
+        stats.by_thread.fetch_add(1, Relaxed);
+        assert!(stats.worth_saying());
+    }
 
     #[test]
     fn the_kept_float_room_is_the_size_asked_each_time() {

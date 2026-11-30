@@ -22,6 +22,7 @@
 //! | 5 | 3 + the helpers the lane waits for run at the normal priority and not above it |
 //! | 6 | 3 + the threads of ours that do memory-bound or heavy work (the helpers, the list translators, the pipeline pool) are kept off the processors that share a core with a critical title thread: its sibling is left to the title's own other threads and to the light ones (`keep_off`) |
 //! | 7 | title first (`placefirst`): no priority is touched. The lane has a core to itself while it is on the path (`VICTORY_SMT_LANE`); the K critical title threads (`VICTORY_PLACE_TITLE`) and the thread that presents share a pool, the first processor of K other cores, whose siblings the heavy threads of ours (helpers, lists, pipelines) never use; the pool shrinks before the heavy threads have fewer than four processors; `VICTORY_SMT_ECO` (live) also marks the list translators and pipeline workers EcoQoS (`ThreadPowerThrottling`). The plan is logged at start-up and at each change; if the system refuses the sets three looks in a row, mode 7 puts everything back and stays off |
+//! | 8 | reserve (`reserve`): the lane has a whole core (both logical processors: its own set; nobody else's default set holds either), chosen outside every pin the title's threads have (the title pins its eight job workers to processors 0 to 7: cores 0 to 3), so no hard affinity can bring a title thread onto it; the lane at `HIGHEST` as in modes 1 to 6; nothing else gets a set or a priority; a title thread that is ready and runs nothing for two looks ends it for ten ticks |
 //!
 //! The title's critical threads are found by how much processor time they ran (a moving average over ticks, so one
 //! busy second does not move them), and a thread keeps its place until another is clearly busier (1.5 times) or it falls
@@ -145,7 +146,7 @@ pub(crate) struct Core {
 }
 
 impl Core {
-    fn ids(&self) -> Vec<u32> {
+    pub(crate) fn ids(&self) -> Vec<u32> {
         self.sets.iter().map(|s| s.id).collect()
     }
 }
@@ -219,7 +220,7 @@ pub(crate) struct Layout {
 }
 
 /// The fewest logical processors the others are left with (on a machine of fewer than eight, half of them).
-const LEAST_REST: usize = 4;
+pub(crate) const LEAST_REST: usize = 4;
 
 /// The layout of `mode` for `want` critical threads. `lane_core` is where the lane was last seen, `hints[i]` where critical
 /// thread `i` was placed before (it keeps the core when it still can). `None`: the machine is too small (fewer than three
@@ -413,12 +414,14 @@ pub(crate) fn class_of(group: &str, kind: Kind) -> Class {
 
 /// The mode that puts the title first ([`crate::placefirst`]).
 pub(crate) const TITLE_FIRST: u32 = 7;
+/// The mode that reserves a whole core for the lane, outside the title's pins ([`crate::reserve`]).
+pub(crate) const RESERVE: u32 = 8;
 
 /// `VICTORY_PLACE`'s value: a whole number, 0 when it is not one.
 pub(crate) fn parse_mode(text: Option<&str>) -> u32 {
     text.and_then(|v| v.trim().parse().ok())
         .unwrap_or(0)
-        .min(TITLE_FIRST)
+        .min(RESERVE)
 }
 
 /// The mode now (the A/B may flip it).
@@ -804,6 +807,8 @@ fn env_number(name: &str, default: u64, least: u64, most: u64) -> u64 {
 const REPORT_EVERY: u64 = 5;
 /// Ticks that the lowering stays off after a starved thread.
 const RELIEF_TICKS: u64 = 5;
+/// Ticks between two looks at the affinity of the title's threads (mode 8; the title pins its threads at start-up).
+const PIN_EVERY: u64 = 5;
 
 struct Placer {
     topo: Vec<Core>,
@@ -845,6 +850,12 @@ struct Placer {
     off7: bool,
     /// What the last look of mode 7 said (it says it again only when it changes).
     said7: Option<String>,
+    /// Mode 8: the affinity mask of each title thread (looked at again every [`PIN_EVERY`] ticks), the lane's core, and what
+    /// the last look said.
+    pins: HashMap<u32, u64>,
+    pins_at: u64,
+    res_core: Option<u8>,
+    said8: Option<String>,
 }
 
 impl Placer {
@@ -885,6 +896,10 @@ impl Placer {
             refused7: 0,
             off7: false,
             said7: None,
+            pins: HashMap::new(),
+            pins_at: 0,
+            res_core: None,
+            said8: None,
         }
     }
 
@@ -1009,8 +1024,12 @@ impl Placer {
             .collect();
         // Starved threads end the lowering for a while.
         for r in rows {
+            // (Mode 8 holds a core back from everything else: a title thread that waits ready for two looks ends it.)
             if matches!(class_of(&r.group, r.kind), Class::Lists | Class::Pipelines)
-                || (mode >= 5 && class_of(&r.group, r.kind) == Class::Helper)
+                || (mode >= 5 && mode != RESERVE && class_of(&r.group, r.kind) == Class::Helper)
+                || (mode == RESERVE
+                    && class_of(&r.group, r.kind) == Class::Title
+                    && self.ema.get(&r.tid).copied().unwrap_or(0.0) >= 0.02)
             {
                 let ready = states.get(&r.tid).is_some_and(|t| t.ready());
                 if self
@@ -1023,8 +1042,11 @@ impl Placer {
             }
         }
         let relief = self.ticks < self.relief_until;
-        // (Mode 7 touches no priority: the A/B reads placement alone.)
-        NICE.store(u32::from(!relief && mode != TITLE_FIRST), Relaxed);
+        // (Modes 7 and 8 lower no priority: the A/B reads placement alone.)
+        NICE.store(
+            u32::from(!relief && mode != TITLE_FIRST && mode != RESERVE),
+            Relaxed,
+        );
 
         // Priorities of the helpers (mode 5): the normal level, and back.
         for r in rows
@@ -1056,6 +1078,10 @@ impl Placer {
         }
         if mode == TITLE_FIRST {
             self.apply7(rows, load, relief);
+            return;
+        }
+        if mode == RESERVE {
+            self.apply8(rows, relief);
             return;
         }
         // The title's critical threads.
@@ -1332,6 +1358,82 @@ impl Placer {
         self.crit = picked.iter().map(|t| (*t, None)).collect();
     }
 
+    /// Mode 8, reserve (see [`crate::reserve`]): the lane has a whole core that no pin of the title reaches; every other
+    /// thread has the default set of the process, which leaves that core out. Nothing else gets a set or a priority. A
+    /// starved title thread (`relief`) puts the sets back for a few ticks.
+    fn apply8(&mut self, rows: &[Row], relief: bool) {
+        if relief {
+            self.clear_sets();
+            return;
+        }
+        let all = crate::reserve::all_mask(&self.topo);
+        if self.pins.is_empty() || self.ticks >= self.pins_at + PIN_EVERY {
+            self.pins = rows
+                .iter()
+                .filter(|r| r.kind == Kind::Title)
+                .filter_map(|r| Some((r.tid, thread_attrs(r.tid)?.affinity as u64)))
+                .collect();
+            self.pins_at = self.ticks;
+        }
+        let pins = crate::reserve::pinned(self.pins.values().copied(), all);
+        let Some(plan) = crate::reserve::plan(&self.topo, &pins, self.res_core) else {
+            if !self.refused {
+                self.refused = true;
+                tracing::info!(
+                    cores = self.cores,
+                    "placement: the machine is too small for VICTORY_PLACE=8: nothing is set"
+                );
+            }
+            self.clear_sets();
+            return;
+        };
+        self.refused = false;
+        self.res_core = Some(plan.core);
+        if set_process_default(&plan.rest) {
+            self.sets_on = true;
+        } else {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "placement: the default sets of the process could not be set");
+        }
+        let lane = rows
+            .iter()
+            .find(|r| class_of(&r.group, r.kind) == Class::Lane);
+        let mut wanted: HashSet<u32> = HashSet::new();
+        if let Some(r) = lane {
+            match Opened::new(r.tid) {
+                Some(t) if t.set_sets(&plan.lane) => {
+                    self.own_sets.insert(r.tid);
+                    wanted.insert(r.tid);
+                }
+                _ => {
+                    self.own_sets.remove(&r.tid);
+                }
+            }
+        }
+        // A thread that had a set of its own from another mode, or a lane that is another thread now, goes back to the default.
+        let gone: Vec<u32> = self
+            .own_sets
+            .iter()
+            .copied()
+            .filter(|t| !wanted.contains(t))
+            .collect();
+        for tid in gone {
+            if let Some(t) = Opened::new(tid) {
+                t.set_sets(&[]);
+            }
+            self.own_sets.remove(&tid);
+        }
+        self.crit.clear();
+        let summary = crate::reserve::describe(&self.topo, &plan, &pins);
+        if self.said8.as_deref() != Some(summary.as_str()) {
+            tracing::info!(
+                mode = RESERVE,
+                lane_core = plan.core,
+                "placement (reserve): {summary}"
+            );
+            self.said8 = Some(summary);
+        }
+    }
+
     /// Says, once for each plan, which of the pool's threads the title has pinned to processors outside the pool (its own
     /// affinity then wins over the sets).
     fn say_pins(&self, tids: &[u32], plan: &placefirst::Plan) {
@@ -1385,8 +1487,15 @@ impl Placer {
                 .map_or("-".to_string(), |s| format!("{:.0}%", s * 100.0));
             let critical =
                 self.crit.iter().any(|c| c.0 == r.tid) || (self.pt != 0 && self.pt == r.tid);
+            // Mode 8: a thread other than the lane that was seen on the lane's core is a leak of the reservation.
+            let leak = match self.res_core {
+                Some(core) if mode == RESERVE && class != Class::Lane => {
+                    crate::reserve::seen_on(&self.topo, core, &seen)
+                }
+                _ => 0,
+            };
             parts.push(format!(
-                "{} {} {:?}{} {:.2} core, ideal {}, priority {}, last cpu {}, seen on {}, sibling busy {}",
+                "{} {} {:?}{} {:.2} core, ideal {}, priority {}, last cpu {}, seen on {}{}, sibling busy {}",
                 r.tid,
                 if r.name.is_empty() { &r.group } else { &r.name },
                 class,
@@ -1396,6 +1505,11 @@ impl Placer {
                 prio.map_or("-".to_string(), |p| p.to_string()),
                 last.map_or("-".to_string(), |l| l.to_string()),
                 hist_text(&seen, 3),
+                if leak > 0 {
+                    format!(" (LEAK: {leak} looks on the lane's core)")
+                } else {
+                    String::new()
+                },
                 sib
             ));
         }
@@ -1787,13 +1901,14 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_is_a_whole_number_up_to_seven() {
+    fn the_mode_is_a_whole_number_up_to_eight() {
         assert_eq!(parse_mode(None), 0);
         assert_eq!(parse_mode(Some("3")), 3);
         assert_eq!(parse_mode(Some(" 4 ")), 4);
         assert_eq!(parse_mode(Some("6")), 6);
         assert_eq!(parse_mode(Some("7")), TITLE_FIRST);
-        assert_eq!(parse_mode(Some("9")), TITLE_FIRST);
+        assert_eq!(parse_mode(Some("8")), RESERVE);
+        assert_eq!(parse_mode(Some("9")), RESERVE);
         assert_eq!(parse_mode(Some("lane")), 0);
         assert_eq!(parse_mode(Some("")), 0);
     }

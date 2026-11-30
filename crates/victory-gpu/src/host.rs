@@ -53,6 +53,8 @@ mod pieces_tests;
 #[cfg(test)]
 mod refresh3_tests;
 #[cfg(test)]
+mod refresh4_tests;
+#[cfg(test)]
 mod refresh_tests;
 #[cfg(test)]
 mod batch;

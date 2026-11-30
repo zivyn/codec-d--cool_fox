@@ -174,6 +174,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_REFRESH_PIECES", Kind::Count),
     ("VICTORY_REFRESH_PREFETCH", Kind::Flag),
     ("VICTORY_REFRESH_PRUNE", Kind::Count),
+    ("VICTORY_REFRESH_WHOLE", Kind::Flag),
     ("VICTORY_REMAKE_NAMED", Kind::Modes(&["1", "2"])),
     ("VICTORY_REMAP_BATCH", Kind::Flag),
     ("VICTORY_RESIDENT_BATCH", Kind::OnByDefault),

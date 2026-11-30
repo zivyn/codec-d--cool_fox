@@ -783,6 +783,18 @@ On integ/validation-47 (321e2d4f1). `ab/registry.rs` gets two more live switches
 
 What the picture could depend on: nothing. No switch changes which spans are refreshed, in which order, or what a copy holds after a flush: the threads only share the asking of the same question of each span, and a prefetch is a hint.
 
+## What perf/refresh4 adds to the A/B (2026-11-29, tasks\refresh4.md)
+
+On integ/validation-50 (316e9b560). One more live entry in `ab/registry.rs`, off (rule 14: nothing is decided without the rows of `tasks\refresh4.md`), the idea of upstream PR 3289 ("a refresh takes the whole pages it touches") re-implemented, none of its code used.
+
+| switch | where | off / on | tests |
+|---|---|---|---|
+| `VICTORY_REFRESH_WHOLE` | `Shadow::update` (`shadow/whole.rs`, `refresh4.rs`), read at each refresh | off: a range a page of which it holds in part copies that part and leaves the page unstamped, so every later range that cuts it and that no `ranged` record holds copies the page's bytes again. On: the range of a write-watched copy is grown to the 64 KiB pages it touches, cut to the copy, before the split around the ranges shaders write (`pending`), so a page cut by a range is taken whole and stamped (and its ledger entry settled in the driven mode). Left as asked: the side of the range where a landing is owed (`land::owed::owed_in`), a copy not known to be watched, listed in `VICTORY_BUFFER_WHOLE`, in place, or in a heap the title's CPU cannot write (`gpu_only`). | `refresh4_tests`: a page taken whole is not copied again by another range of it and is copied again once written, without the switch it is; a widened refresh leaves the bytes of a flight's range alone and takes the page around it; 600 rounds of random writers, landings (`Shadow::put`) and ranges: the range and every byte of the pages it touches hold title memory. `refresh_tests`: the 120-round landing stress tests run again with the switch on (also with the lane acting, and with the front flush pruned across threads) |
+
+Not in the A/B, in the environment: `VICTORY_REFRESH_STATS=1` (counters, one frame line `the pages the refreshes took per frame`). Both arms of a A/B on WHOLE print the line with the switch's value of the moment, but the counters are summed over the whole line's window, so read it in single-arm runs (the counter rows of `tasks\refresh4.md`), not per arm.
+
+What the picture could depend on: nothing, if the widened bytes are title memory's (they are copied from title memory as any refresh does). The risk is a copy that holds bytes title memory does not (shaders' writes through a view nobody declared): `VICTORY_REFRESH_CHECK=1` and `VICTORY_KEEP_CHECK=1` in the check rows.
+
 ## What fix/bounce2 adds to the A/B (2026-11-29)
 
 One live entry in `ab/registry.rs`: `VICTORY_SUN_BOUNCE=<strength>` (`ambient::sun_bounce`, a constant of the stand-in's passes read at each dispatch of the resolve; A is 0, off, B is the value, `VICTORY_AB=12,VICTORY_SUN_BOUNCE=1`). Nothing is kept between dispatches for it: the points' buffer always holds the lit cells' light, share and direction (computed every frame, off or on), and the strength is one more root constant, so a flip at any instant is safe and takes effect on the next frame. The estimate it adds to feeds back through the title's radiance cache (the cells of the next frame), so give a phase 10 s or more before reading its picture. The points' buffer grew from three to five float4s a point (+0.46 MB); no translation changes, so the shader cache key is the same as integ/validation-48's.

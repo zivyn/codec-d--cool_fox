@@ -9,12 +9,12 @@ use windows_sys::Win32::System::Memory::{
     VirtualAlloc,
 };
 
-const PAGE: usize = 64 << 10;
+pub(super) const PAGE: usize = 64 << 10;
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
 /// Title memory for the tests (never given back: copies of it stay in
 /// the guards): write-watched, or a view of a section.
-fn title(len: usize, view: bool) -> usize {
+pub(super) fn title(len: usize, view: bool) -> usize {
     // SAFETY: plain allocations.
     let at = unsafe {
         if view {
@@ -31,7 +31,30 @@ fn title(len: usize, view: bool) -> usize {
         }
     };
     assert_ne!(at, 0);
+    if WHOLE.with(|w| w.get()) {
+        // (`VICTORY_REFRESH_WHOLE` for the copies of this memory: the refreshes run on other threads, so the memory is named.)
+        crate::refresh4::force_range(at, len);
+    }
     at
+}
+
+thread_local! {
+    /// Whether the title memory this thread's test makes (`title`) has the refreshes of its copies take whole pages
+    /// (`VICTORY_REFRESH_WHOLE`).
+    pub(super) static WHOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `test` with the title memory it makes refreshed by whole pages, whichever way it ends.
+pub(super) fn in_whole(test: impl FnOnce()) {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WHOLE.with(|w| w.set(false));
+        }
+    }
+    let _back = Back;
+    WHOLE.with(|w| w.set(true));
+    test();
 }
 
 /// Title memory of `blocks` pages in a placeholder, one view to a page,
@@ -78,15 +101,15 @@ fn with_holes(blocks: usize) -> usize {
     }
 }
 
-fn memory(len: usize) -> *mut u8 {
+pub(super) fn memory(len: usize) -> *mut u8 {
     // SAFETY: a plain allocation.
     unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast() }
 }
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -100,7 +123,7 @@ pub(super) use crate::watch::ASKING_TESTS as ONE;
 
 /// Prepares as a submission does: one asking for all the ranges, the
 /// refreshes in several flushes, the asking's end.
-fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
+pub(super) fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
     crate::watch::ask_once(&asked);
@@ -589,6 +612,32 @@ fn landings_title_writes_and_light_refreshes_at_once_with_the_front_pruned_acros
 #[test]
 fn landings_title_writes_and_patching_refreshes_at_once_with_the_front_pruned_across_threads() {
     in_front(|| at_once(true, false));
+}
+
+/// The stress tests again with the refreshes taking the whole pages they touch (`VICTORY_REFRESH_WHOLE`): the copies must hold
+/// title memory (and the card's side the card's) at every still moment, the undeclared words of the first copy must not be
+/// overwritten by an older value, and what landings owed and flights wrote is never written over by a widened refresh.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_whole_pages() {
+    in_whole(|| at_once(false, false));
+}
+
+/// The patching one, the same way.
+#[test]
+fn landings_title_writes_and_patching_refreshes_at_once_with_whole_pages() {
+    in_whole(|| at_once(true, false));
+}
+
+/// With the lane acting (the driven page mode: the ledger's pages settle as whole pages are taken), the same way.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_when_the_lane_acts_with_whole_pages() {
+    in_whole(|| at_once(false, true));
+}
+
+/// The refreshes in front of the steps with the prune across threads and the lines ahead, and whole pages.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_front_pruned_across_threads_and_whole_pages() {
+    in_front(|| in_whole(|| at_once(false, false)));
 }
 
 fn at_once(patch: bool, acting: bool) {

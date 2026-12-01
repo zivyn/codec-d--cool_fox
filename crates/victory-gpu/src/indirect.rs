@@ -550,9 +550,13 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    // (`VICTORY_GPU_CENSUS=1`: stamps before the wait, behind it and behind the pass, `host::gpucensus`.)
+    let census = crate::host::gpucensus::mark(crate::host::gpucensus::class::CLAMP);
     unsafe {
+        crate::host::gpucensus::stamp(l, census, 0);
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
+        crate::host::gpucensus::stamp(l, census, 1);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -564,6 +568,7 @@ fn record_clamp_as(
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
         l.ResourceBarrier(&second[skip..]);
+        crate::host::gpucensus::stamp(l, census, 2);
     }
     true
 }

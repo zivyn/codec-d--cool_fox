@@ -280,6 +280,7 @@ impl Lines {
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
         spans::line(frames);
+        super::gpucensus::line(frames);
         bus::line(frames);
         crate::heat::line(frames);
         crate::shadow::place_line();

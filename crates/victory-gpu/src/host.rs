@@ -4331,6 +4331,7 @@ pub(crate) mod lanes;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) mod spans;
 pub(crate) mod cmdtrace;
+pub(crate) mod gpucensus;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;

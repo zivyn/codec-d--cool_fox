@@ -320,8 +320,14 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && before.is_none() {
         return true;
     }
+    // (`VICTORY_GPU_CENSUS=1`: stamps around the state changes and around the copies, `host::gpucensus`.)
+    let census = crate::host::gpucensus::mark(crate::host::gpucensus::class::ALIAS);
+    // SAFETY: an open list.
+    unsafe { crate::host::gpucensus::stamp(&list.list, census, 0) };
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
+    // SAFETY: as above.
+    unsafe { crate::host::gpucensus::stamp(&list.list, census, 1) };
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -362,6 +368,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+        crate::host::gpucensus::stamp(&list.list, census, 2);
     }
     list.keep(&through.buffer);
     // A draw that also writes the source (a view of it handled before

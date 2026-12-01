@@ -415,11 +415,15 @@ pub(super) fn record(
     );
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
+    // (`VICTORY_GPU_CENSUS=1`: stamps before the wait, behind it and behind the pass, `host::gpucensus`.)
+    let census = crate::host::gpucensus::mark(crate::host::gpucensus::class::BATCH);
     unsafe {
+        crate::host::gpucensus::stamp(l, census, 0);
         l.ResourceBarrier(&[
             uav_barrier(),
             transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ]);
+        crate::host::gpucensus::stamp(l, census, 1);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -432,5 +436,6 @@ pub(super) fn record(
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         l.ResourceBarrier(&[after]);
+        crate::host::gpucensus::stamp(l, census, 2);
     }
 }

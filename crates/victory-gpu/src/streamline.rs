@@ -1622,10 +1622,16 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
+    // (`VICTORY_GPU_CENSUS=1`: stamps inside the title's list around the upscaling, `host::gpucensus`.)
+    let census = crate::host::gpucensus::mark(crate::host::gpucensus::class::DLSS);
+    // SAFETY: the title's open list.
+    unsafe { crate::host::gpucensus::stamp(&host.list, census, 0) };
     let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    // SAFETY: as above.
+    unsafe { crate::host::gpucensus::stamp(&host.list, census, 2) };
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;

@@ -352,6 +352,24 @@ pub(crate) fn log(used: u64) {
             why[2],
         );
     }
+    // VRAM5: the heaps of tiles by the class of their tiles (the packed tails and small levels, the large levels) and how free each is.
+    {
+        let heaps = crate::tiles::heap_classes();
+        let [keep, big] = crate::relief::tally_by_class(&heaps, 1024);
+        let free_mb = |tiles: u32| u64::from(tiles) * 64 / 1024;
+        tracing::info!(
+            "vram census, tile heaps by class (VICTORY_VRAM_RELIEF={}, VICTORY_RELIEF_ACROSS_PCT={}): tails and small levels: {} heaps, {} MB free, {} of them three quarters free or more; large levels: {} heaps, {} MB free, {} of them three quarters free or more; the heaps in their order (K tails and small levels, B large levels, the free MB): {}",
+            u8::from(crate::relief::on()),
+            crate::relief::across_percent(),
+            keep[0],
+            free_mb(keep[1]),
+            keep[2],
+            big[0],
+            free_mb(big[1]),
+            big[2],
+            crate::relief::heap_map(&heaps, 64),
+        );
+    }
     // The textures that show a lower mip than the title holds because the card had no room, now (the counters of
     // the tiles line only grow): the quality price of a line of the texture room that is too low (VRAM3). VRAM4:
     // the textures that show only the packed tail and the tiles they hold (the MB held at tail-only), the share of

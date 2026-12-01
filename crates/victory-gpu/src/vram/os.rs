@@ -336,6 +336,57 @@ pub(crate) fn log(api_used: u64, api_shared: u64, set: [u64; 3]) {
         CPU_US.load(Ordering::Relaxed) / 1000,
         LAST_BUDGET.load(Ordering::Relaxed) / MB,
     );
+    // VRAM5: the same evictions by segment (the line above sums them over the card's own segment and the two
+    // apertures, the PC's memory the card reaches).
+    let deltas = {
+        let mut prev = PREVIOUS_SEGMENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let now = segment_deltas(&prev, &r.segments);
+        *prev = r
+            .segments
+            .iter()
+            .map(|s| (s.id, s.evicted_by_class))
+            .collect();
+        now
+    };
+    let parts = r
+        .segments
+        .iter()
+        .zip(&deltas)
+        .map(|(s, d)| {
+            format!(
+                "{} {}: {} MB ({} MB by class minimum/low/normal/high/maximum), {} MB resident of {} MB committed, ours {} MB",
+                s.id,
+                if s.aperture { "aperture" } else { "segment" },
+                d.iter().sum::<u64>() / MB,
+                classes(d),
+                mb(s.resident),
+                mb(s.committed),
+                mb(s.mine_committed),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::info!(
+        "vram os, evictions by segment since the line before (all processes; the card's own segment is the one that is not an aperture): [{}]",
+        parts
+    );
+}
+
+/// The evictions by class of each segment at the line before (`(segment, by class, cumulative)`).
+static PREVIOUS_SEGMENTS: Mutex<Vec<(u32, [u64; 5])>> = Mutex::new(Vec::new());
+
+/// What each of `now` evicted since `before` (the same segment by its id; a segment not seen before counts from zero).
+fn segment_deltas(before: &[(u32, [u64; 5])], now: &[Segment]) -> Vec<[u64; 5]> {
+    now.iter()
+        .map(|s| {
+            let was = before.iter().find(|b| b.0 == s.id).map_or([0; 5], |b| b.1);
+            let mut d = [0u64; 5];
+            for i in 0..5 {
+                d[i] = s.evicted_by_class[i].saturating_sub(was[i]);
+            }
+            d
+        })
+        .collect()
 }
 
 /// Budget change events seen (wakes of the thread), the reads of the system's state they made, and this thread's
@@ -461,6 +512,35 @@ pub(crate) fn start(host: &'static crate::host::Host) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evictions_are_counted_by_segment_since_the_line_before() {
+        let seg = |id: u32, by_class: [u64; 5]| Segment {
+            id,
+            evicted_by_class: by_class,
+            ..Segment::default()
+        };
+        let before = vec![
+            (1u32, [0, 0, 10 * MB, 0, 0]),
+            (2u32, [0, 0, 50 * MB, 5 * MB, 0]),
+        ];
+        let now = [
+            seg(0, [0, 0, 7 * MB, 0, 0]),
+            seg(1, [0, 0, 10 * MB, MB, 0]),
+            seg(2, [0, 0, 1050 * MB, 9 * MB, 0]),
+        ];
+        let d = segment_deltas(&before, &now);
+        // A segment not seen before counts from zero; the card's own segment moved 1 MB of the high class; the
+        // aperture moved 1,000 MB of the normal class.
+        assert_eq!(d[0], [0, 0, 7 * MB, 0, 0]);
+        assert_eq!(d[1], [0, 0, 0, MB, 0]);
+        assert_eq!(d[2], [0, 0, 1000 * MB, 4 * MB, 0]);
+        // A counter that went back (a segment made again) is not a negative number.
+        assert_eq!(
+            segment_deltas(&[(1, [5 * MB; 5])], &[seg(1, [MB; 5])])[0],
+            [0; 5]
+        );
+    }
 
     #[test]
     fn what_the_system_demoted_is_read_by_the_class_we_gave() {

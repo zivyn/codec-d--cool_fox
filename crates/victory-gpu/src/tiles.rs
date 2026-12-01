@@ -211,7 +211,7 @@ fn take(device: &ID3D12Device, count: u32, class: crate::relief::Class) -> Optio
     // (A card at the system's budget fills the holes of the other class before it makes a heap: the memory matters more than
     // the order then.)
     let found = if relief {
-        by_class(&pool, crate::relief::pressed_now())
+        by_class(&pool, crate::relief::across_now())
     } else if crate::pool::fit_best() {
         // The fullest heap with room: the others empty as their levels go,
         // and a heap with no tile left goes back to the card ([`trim`]).
@@ -291,6 +291,11 @@ fn take(device: &ID3D12Device, count: u32, class: crate::relief::Class) -> Optio
             h.class = class;
         } else if h.class != class {
             stats[crate::relief::CROSSED].fetch_add(1, Ordering::Relaxed);
+            // (VRAM5: a crossing the pressed card would not have made: the switch's own.)
+            if !crate::relief::pressed_now() {
+                stats[crate::relief::CROSSED_EARLY].fetch_add(1, Ordering::Relaxed);
+                stats[crate::relief::CROSSED_EARLY_TILES].fetch_add(u64::from(count), Ordering::Relaxed);
+            }
         }
     }
     let mut runs = Vec::new();
@@ -477,8 +482,16 @@ pub(crate) fn set_priority(lowered: bool) {
     );
 }
 
+/// VRAM5: the pool's heaps in their places, each as (the class of its tiles, free tiles), for the census line of the heaps by class.
+pub(crate) fn heap_classes() -> Vec<(crate::relief::Class, u32)> {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.iter()
+        .flatten()
+        .map(|h| (h.class, h.free_tiles()))
+        .collect()
+}
+
 /// The pool's heaps by how free they are ([`crate::vram::occupancy`]).
-pub(crate) fn occupancy() -> [u32; 4] {
     let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     crate::vram::occupancy(pool.iter().flatten().map(|h| (h.free_tiles(), HEAP_TILES)))
 }

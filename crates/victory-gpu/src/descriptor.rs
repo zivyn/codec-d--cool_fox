@@ -22,6 +22,8 @@ pub(crate) mod lazy;
 #[cfg(windows)]
 pub(crate) mod lifetimes;
 #[cfg(windows)]
+pub(crate) mod nullcache;
+#[cfg(windows)]
 pub(crate) mod persist;
 #[cfg(windows)]
 pub(crate) mod ring;

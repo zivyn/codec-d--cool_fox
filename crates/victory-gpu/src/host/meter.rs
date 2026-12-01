@@ -232,6 +232,7 @@ impl Lines {
     fn say(&mut self, second: &Second) {
         // The counts of the per-event lines of this second (`eventlog`): `n` of the line is the events since the last one.
         crate::eventlog::flush();
+        crate::descriptor::nullcache::line();
         let (frames, ms, fps, draws) = (
             second.frames,
             second.ms(),

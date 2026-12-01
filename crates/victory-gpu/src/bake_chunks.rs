@@ -897,6 +897,33 @@ mod tests {
         make_until: AtomicUsize,
         /// The next submission panics.
         panic_next: AtomicBool,
+        /// A submission stands here until the test opens it (FLAKE8: a test of a chunk that never comes back must not depend on
+        /// what a clock says about a sleep). Open unless a test closes it.
+        submit_gate: Gate,
+    }
+
+    /// Something threads wait at until a test opens it.
+    struct Gate(Mutex<bool>, std::sync::Condvar);
+
+    impl Gate {
+        fn new() -> Self {
+            Gate(Mutex::new(true), std::sync::Condvar::new())
+        }
+        fn close(&self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        }
+        fn open(&self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.1.notify_all();
+        }
+        /// Waits while it is closed. A limit so that a test that fails before it opens does not leave the thread standing for
+        /// ever.
+        fn pass(&self) {
+            let open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self
+                .1
+                .wait_timeout_while(open, Duration::from_secs(120), |open| !*open);
+        }
     }
 
     impl Driver<u32> for Fake {
@@ -917,6 +944,7 @@ mod tests {
             if self.slow.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(20));
             }
+            self.submit_gate.pass();
             self.submissions
                 .lock()
                 .unwrap()
@@ -944,6 +972,7 @@ mod tests {
             waited: AtomicBool::new(true),
             make_until: AtomicUsize::new(usize::MAX),
             panic_next: AtomicBool::new(false),
+            submit_gate: Gate::new(),
         })
     }
 
@@ -1145,7 +1174,10 @@ mod tests {
 
     #[test]
     fn a_chunk_that_never_comes_back_ends_the_wait_with_a_failure() {
-        let host = fake(true);
+        // The submission stands at a gate until the test opens it: whatever the machine does with the clock (a pass that is not
+        // run for 100 ms, a short sleep), it has not come back when the wait looks, and the first look is past the limit.
+        let host = fake(false);
+        host.submit_gate.close();
         let mut c = chunker(&host, 10);
         c.poll = Duration::from_millis(10);
         c.limit = Duration::from_millis(5);
@@ -1153,9 +1185,11 @@ mod tests {
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.finish(vec![(1, 0, 0)], Vec::new());
         }));
+        // (Before the assert, so that a failure does not leave the thread standing.)
+        host.submit_gate.open();
         assert!(
             failed.is_err(),
-            "a 20 ms submission was waited for past a 5 ms limit"
+            "a submission that never came back was waited for past a 5 ms limit"
         );
     }
 

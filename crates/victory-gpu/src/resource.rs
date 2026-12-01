@@ -4509,6 +4509,10 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
 extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
+/// Gives back a reference [`crate::object::add_ref`] took on a title resource (BAKEREDO holds one while it waits).
+pub(crate) fn release_ref(this: This) {
+    resource_release(this);
+}
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {

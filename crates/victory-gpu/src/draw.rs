@@ -258,7 +258,7 @@ pub(crate) struct IndexView {
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
-const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+pub(crate) const SHADER_RESOURCE: u32 = 0x40 | 0x80;
 
 thread_local! {
     /// While a draw is prepared (`State::bind`, then its targets' states):

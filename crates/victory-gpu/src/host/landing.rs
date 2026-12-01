@@ -1468,6 +1468,10 @@ impl Host {
                     ranges.extend(flight.texture_back_ranges.iter().copied());
                 }
             }
+            // (What the flights still in the line write besides what their shaders declare: `card_steps::wait_all`.)
+            if card_steps::wait_all() {
+                ranges.extend(card_steps::blocking_writes(&items[..]));
+            }
             rebuilt(written, ranges, pending);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,

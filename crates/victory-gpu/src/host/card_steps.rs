@@ -83,6 +83,36 @@ pub(super) fn stage() -> u32 {
     })
 }
 
+/// Whether `line.written`, what a read of title memory on the CPU waits for the landing of, holds everything the flights write
+/// into title memory: the read-backs of buffers, the values written when a list is done and the copies done on the card, besides
+/// the shader writes they declare (`VICTORY_CPU_WAIT_ALL`: `0` off, any other text on; unset: on with `VICTORY_CARD_STEPS=0`,
+/// where every fill and copy of a submission is a read on the CPU that this decides, and off otherwise, where the plan of the
+/// card's steps looks at [`writers`], which has them all).
+///
+/// Why: the wait (`late_blocked`, `relay_wait`) was judged against the declared shader writes alone. A fill that reads a
+/// read-back's destination, or a value a list writes when it is done, before the landing that puts it there, reads the bytes
+/// of the frame before, and nothing said so: the plan of the card's steps refuses it (and the old wait is taken, which is this
+/// one), so only with the steps off could it go unseen.
+pub(super) fn wait_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_CPU_WAIT_ALL").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("") | None => stage() == 0,
+        Some(_) => true,
+    })
+}
+
+/// What [`wait_all`] adds to `line.written` for the flights and values of `items` (the line's things in order): every range
+/// they write into title memory (read-backs, values, copies done on the card), as `(from, to)`, none empty.
+pub(super) fn blocking_writes(items: &[Late]) -> Vec<(usize, usize)> {
+    blocking_ranges(&writers(items))
+}
+
+/// [`blocking_writes`] of writers already made (a submission being registered).
+pub(super) fn blocking_ranges(writers: &[Writer]) -> Vec<(usize, usize)> {
+    writers.iter().map(Writer::range).filter(|r| r.0 < r.1).collect()
+}
+
 /// Whether a copy at its place in a list ([`place`]) is only in the way of
 /// what is done on the card in front of the lists if that stands behind it in
 /// them (`VICTORY_PLACED_ORDER=1`; off: wherever it stands), and a
@@ -139,6 +169,11 @@ impl Writer {
     /// whether it is the destination of a copy done on the card.
     pub(super) fn new(shadow: Option<Arc<Shadow>>, from: usize, to: usize, copy: bool) -> Writer {
         Writer { shadow, from, to, copy }
+    }
+
+    /// The bytes it writes, `[from, to)`.
+    pub(super) fn range(&self) -> (usize, usize) {
+        (self.from, self.to)
     }
 
     /// Another of the same.
@@ -1032,6 +1067,34 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// How a submission came to read title memory on the CPU after a wait for flights (the route `VICTORY_CARD_STEPS=0` takes
+/// for every submission) although the card's steps are on: its reads were not taken by the plan (`READS`), or title bytes
+/// under flights' writes could not be put in beside them and the flights were settled (`STALE`).
+pub(super) const CPU_READS: usize = 0;
+pub(super) const CPU_STALE: usize = 1;
+
+/// Per kind of [`cpu_route`]: since the start (the first is told once in the log), and since the last frame-rate line.
+static CPU_ROUTE: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+
+/// A submission took the CPU's route to title memory (a wait for flights, then reads of the landed bytes) with the card's
+/// steps on. Counted for the frame line, and told once per kind: that route is the one of `VICTORY_CARD_STEPS=0`, which was
+/// found to leave characters without their diffuse term (tasks/steps1.md), so the default process must be seen not to
+/// take it often.
+pub(super) fn cpu_route(kind: usize) {
+    if stage() == 0 {
+        return;
+    }
+    let first = CPU_ROUTE[kind][0].fetch_add(1, Ordering::Relaxed) == 0;
+    CPU_ROUTE[kind][1].fetch_add(1, Ordering::Relaxed);
+    if first {
+        tracing::warn!(
+            "a submission read title memory on the CPU after a wait for flights although VICTORY_CARD_STEPS={} is on ({}): the route of              VICTORY_CARD_STEPS=0, counted per frame in the line of the card's steps",
+            stage(),
+            if kind == CPU_READS { "its reads were not taken by the card's plan" } else { "title bytes under flights' writes were settled" }
+        );
+    }
+}
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
@@ -1546,6 +1609,12 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    let route: Vec<f64> = CPU_ROUTE.iter().map(|r| r[1].swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "submissions that read title memory on the CPU after a wait for flights with the card's steps on (the route of VICTORY_CARD_STEPS=0),          per frame: {:.2} whose reads the plan did not take, {:.2} that settled the flights for title bytes under their writes",
+        route[CPU_READS],
+        route[CPU_STALE],
+    );
     if views_on() || plan_on() || arena_on() {
         let f: Vec<f64> = FAST.iter().map(|f| f.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -1600,6 +1669,24 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `VICTORY_CPU_WAIT_ALL` adds to what the CPU waits for: the values a list writes when it is done are ranges a
+    /// read of title memory waits for, and an empty one is left out.
+    #[test]
+    fn values_written_behind_flights_are_ranges_a_cpu_read_waits_for() {
+        let items = [
+            Late::Write(0x4000, crate::queue::Written::Value(1), 8),
+            Late::Signal(1, 5, early::Told::default()),
+            Late::Write(0x9000, crate::queue::Written::Value(2), 0),
+        ];
+        let ranges = blocking_writes(&items);
+        assert_eq!(ranges, [(0x4000, 0x4008)]);
+        let mut written = Vec::new();
+        rebuilt(&mut written, ranges, &[]);
+        assert!(touches(&written, 0x4004, 0x4005), "a fill that reads the value waits for the landing that puts it there");
+        assert!(!touches(&written, 0x4008, 0x4010));
+        assert!(blocking_ranges(&[]).is_empty());
+    }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
         Does::Copy { dst, src, len, asked }

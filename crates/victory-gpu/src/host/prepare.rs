@@ -400,6 +400,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         blame_stale(&stale);
+        card_steps::cpu_route(card_steps::CPU_STALE);
         self.settle(submitted, WHY_STALE);
         ask_for_submission(ranges, asking);
     }
@@ -556,6 +557,7 @@ impl Host {
             // What the flights land may be descriptors: a round after it.
             early = 0;
             flights_waited = true;
+            card_steps::cpu_route(card_steps::CPU_READS);
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
@@ -956,7 +958,11 @@ impl Host {
             // next submission looks at them too, and plans its reads for the card from them.)
             let (reads_back, writes) = plan::backs_and_writes(runs);
             let copies = own.as_ref().map(|own| own.copied().collect::<Vec<_>>()).unwrap_or_default();
-            PendingFlight::register_with(ranges, plan::pending_writers(&back, reads_back, writes, copies))
+            let writers = plan::pending_writers(&back, reads_back, writes, copies);
+            if card_steps::wait_all() {
+                ranges.extend(card_steps::blocking_ranges(&writers));
+            }
+            PendingFlight::register_with(ranges, writers)
         });
         // The copies this submission still does something to after the card's
         // plan is made: its title buffer copies' places.

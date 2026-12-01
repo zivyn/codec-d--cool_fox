@@ -246,9 +246,8 @@ pub(super) fn ahead_of_writes() -> bool {
 }
 
 /// Whether everything a submission refreshes is brought up to date in one go,
-/// on several threads, ahead of its steps (`VICTORY_REFRESH_FRONT=1`, and with
-/// more than one joined part, `VICTORY_JOIN_PARTS`, 8 by default, which needs it; else in groups where the steps ask
-/// for it). Measured on its own at nothing (run submit-1: refreshes 17.1 ms a
+/// on several threads, ahead of its steps (on unless `VICTORY_REFRESH_FRONT=0`, with any number of joined parts
+/// `VICTORY_JOIN_PARTS`; off: in groups where the steps ask for it). Measured on its own at nothing (run submit-1: refreshes 17.1 ms a
 /// frame without, 18.3 with).
 ///
 /// A submission's refreshes were done in up to five groups one after the other
@@ -261,7 +260,11 @@ pub(super) fn ahead_of_writes() -> bool {
 /// was.
 pub(super) fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
+    // On unless `VICTORY_REFRESH_FRONT=0`, whatever the number of parts joined: with one part (`VICTORY_JOIN_PARTS=1`) it
+    // used to fall back to the groups of the older walk (`Batch::refresh_ahead`, which stops at the first title copy or
+    // placed copy), a different order of refreshes that the cloud's all-off and S_cpu arms ran and the default never does
+    // (tasks/steps1.md). `=0` brings that walk back for the comparison.
+    ahead_of_writes() && *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_FRONT").is_none_or(|v| v != "0"))
 }
 
 /// Per copy what is refreshed in front of a submission's steps, as

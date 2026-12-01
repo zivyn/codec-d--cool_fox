@@ -227,6 +227,11 @@ fn lane_branch_with(over: Over, body: Body, threads: u32, reverse: bool, later: 
         0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
         0xBF88_0000 | region.len() as u32, // s_cbranch_execz past the region
     ];
+    // (a group of several console waves meets by counters in no block but the first, which has to stay
+    // first: its own block holds the setup, a jump to the next instruction ends it)
+    if threads > 64 {
+        words.insert(0, 0xBF82_0000); // s_branch to the next instruction
+    }
     words.extend(region);
     if over == Over::Skip {
         words.extend_from_slice(&[

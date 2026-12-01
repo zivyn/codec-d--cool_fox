@@ -51,9 +51,22 @@ fn refresh(copy: &Shadow, g: usize, len: usize) {
 /// about. The refresh is made under the last number of the journal, which is what a real asking's stamp is (a number above it
 /// would make a later asking's note look older than the copy). Returns the bytes taken and the number.
 fn walk(copy: &Shadow, g: usize, len: usize, which: &[usize]) -> (usize, u64) {
+    walk_in(copy, g, g + len, g, which)
+}
+
+/// [`walk`] over `[from, to)` of a copy that need not start on a block (`g` is the address of block 0).
+fn walk_in(copy: &Shadow, from: usize, to: usize, g: usize, which: &[usize]) -> (usize, u64) {
     let now = crate::watch::asked_so_far();
     let written: Vec<(usize, u64)> = which.iter().map(|&b| (g / PAGE + b, now + 1)).collect();
-    (copy.copy_stale(g, g + len, now, &written, 0, None), now)
+    (copy.copy_stale(from, to, now, &written, 0, None), now)
+}
+
+/// What the compares found is due: two frames and a later asking (the next `copy_stale` judges it).
+fn later(g: usize, len: usize) {
+    for _ in 0..2 {
+        crate::frame::test_advance();
+    }
+    assert!(crate::watch::writes(g, g + len, true).is_some());
 }
 
 fn stamp(copy: &Shadow, g: usize, block: usize) -> u64 {
@@ -363,11 +376,19 @@ fn the_guard_says_why_a_word_may_not_be_trusted() {
     assert_eq!(crate::watch::epoch_untrusted(first + 2), Some(Why::NoGuard));
 }
 
-/// The audit (`VICTORY_SPINE_SKIP=2`) makes the decision and compares it with the bytes, and skips nothing: the page a writer the
-/// epoch cannot see changed is counted would-be-wrong and said (a WARN with the detail of the block, said under the copy's lock),
-/// the others are counted as right, and every page is taken as before.
+/// The lines a run said that are the S2 judgement of a difference.
+fn judged(said: &[String]) -> Vec<&String> {
+    said.iter()
+        .filter(|line| line.contains("SPINE S2:"))
+        .collect()
+}
+
+/// The audit (`VICTORY_SPINE_SKIP=2`) makes the decision and compares it with the bytes, and skips nothing. A difference in a quiet
+/// window (a store through a view nobody told the runtime of) is kept, and two frames later, with no note of the journal for it,
+/// is counted would-be-wrong and said (a WARN with the detail of the block, said with no lock of the copy); the others are right,
+/// and every page is taken as before.
 #[test]
-fn the_audit_counts_the_skips_that_would_be_wrong_and_takes_every_page() {
+fn the_audit_judges_a_difference_two_frames_later_and_calls_it_wrong_when_no_note_comes() {
     let _one = super::narrow_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -383,17 +404,18 @@ fn the_audit_counts_the_skips_that_would_be_wrong_and_takes_every_page() {
         let watched = [
             C::AuditPages,
             C::AuditWrong,
+            C::AuditExplained,
             C::AuditRaced,
             C::AuditUnread,
             C::SkipPages,
             C::TakeBytes,
         ];
-        // Nothing wrote anywhere: the audit says right four times.
+        // Nothing wrote anywhere: four audited, all right.
         let before = counted(&watched);
         walk(&copy, g, len, &[0, 1, 2, 3]);
         let got = delta(&before, &watched);
-        assert_eq!(got[..5], [4, 0, 0, 0, 0], "{got:?}");
-        assert!(got[5] > 0, "every page is taken as before: {got:?}");
+        assert_eq!(got[..6], [4, 0, 0, 0, 0, 0], "{got:?}");
+        assert!(got[6] > 0, "every page is taken as before: {got:?}");
         // A store through a view nobody told the runtime of: the epoch is blind, the compare says the copy differs.
         // SAFETY: a dword of the view.
         unsafe { ((silent + 2 * PAGE + 16) as *mut u32).write_volatile(0xBAD) };
@@ -401,28 +423,208 @@ fn the_audit_counts_the_skips_that_would_be_wrong_and_takes_every_page() {
         walk(&copy, g, len, &[0, 1, 2, 3]);
         let got = delta(&before, &watched);
         assert_eq!(
-            got[..5],
-            [4, 1, 0, 0, 0],
-            "one would-be-wrong skip: {got:?}"
+            got[..6],
+            [4, 0, 0, 0, 0, 0],
+            "kept, not judged yet: {got:?}"
         );
         // Nothing was skipped: the take brought the copy to title memory.
         assert_eq!(
             u32::from_le_bytes(side[2 * PAGE + 16..2 * PAGE + 20].try_into().unwrap()),
             0xBAD
         );
+        // Two frames and an asking later no note came for the block: wrong.
+        let before = counted(&watched);
+        later(g, len);
+        walk(&copy, g, len, &[]);
+        let got = delta(&before, &watched);
+        assert_eq!(got[..3], [0, 1, 0], "one would-be-wrong skip: {got:?}");
         epoch::force_skip(0, false);
     });
-    let wrong: Vec<&String> = said
-        .iter()
-        .filter(|line| line.contains("SPINE S2 audit"))
-        .collect();
+    let wrong = judged(&said);
     assert_eq!(wrong.len(), 1, "said once: {said:?}");
     assert!(
         wrong[0].contains("detail=block "),
         "with the detail of the block: {}",
         wrong[0]
     );
+    assert!(
+        wrong[0].contains("owed landing in the block"),
+        "{}",
+        wrong[0]
+    );
     assert!(wrong[0].contains("first_difference="), "{}", wrong[0]);
+}
+
+/// The same difference, but a note of the journal comes for the block within the two frames (a landing beside the guards or a
+/// DirectStorage page write announces after its bytes; here the title writes the block through a view the runtime knows and an asking
+/// finds it): explained, not wrong, and nothing is said.
+#[test]
+fn a_difference_the_journal_explains_within_two_frames_is_not_wrong() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let said = said_at_warn(|| {
+        epoch::force_skip(2, false);
+        let (g, alias, silent) = world(4);
+        let len = 4 * PAGE;
+        let mut side = vec![0u8; len];
+        let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+        refresh(&copy, g, len);
+        refresh(&copy, g, len);
+        let watched = [C::AuditPages, C::AuditWrong, C::AuditExplained];
+        // SAFETY: dwords of the views.
+        unsafe { ((silent + 2 * PAGE + 16) as *mut u32).write_volatile(0xBAD) };
+        walk(&copy, g, len, &[0, 1, 2, 3]);
+        // The announced write and the asking that notes it.
+        // SAFETY: a dword of the view; a store to a read-only block faults into the handler.
+        unsafe { ((alias + 2 * PAGE + 32) as *mut u32).write_volatile(7) };
+        assert!(crate::watch::writes(g, g + len, true).is_some());
+        let before = counted(&watched);
+        later(g, len);
+        walk(&copy, g, len, &[]);
+        let got = delta(&before, &watched);
+        assert_eq!(got, [0, 0, 1], "explained: {got:?}");
+        epoch::force_skip(0, false);
+    });
+    assert!(judged(&said).is_empty(), "{said:?}");
+}
+
+/// `=1` with the sampled verify: the skip leaves the copy as it holds it and one skipped page in N is compared in place; the page a
+/// writer nobody announced changed is found two frames later (the check's rotation could take its time over it) and the copy is
+/// still stale.
+#[test]
+fn the_sampled_verify_of_the_skip_finds_a_writer_nobody_announced_and_does_not_heal_it() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let said = said_at_warn(|| {
+        epoch::force_skip(1, false);
+        epoch::force_verify(1);
+        let (g, _, silent) = world(4);
+        let len = 4 * PAGE;
+        let mut side = vec![0u8; len];
+        let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+        refresh(&copy, g, len);
+        refresh(&copy, g, len);
+        let watched = [
+            C::SkipPages,
+            C::VerifyPages,
+            C::VerifyWrong,
+            C::VerifyExplained,
+            C::TakeBytes,
+        ];
+        // Nothing wrote: four skipped, four compared, all equal.
+        let before = counted(&watched);
+        walk(&copy, g, len, &[0, 1, 2, 3]);
+        assert_eq!(delta(&before, &watched), [4, 4, 0, 0, 0]);
+        // SAFETY: a dword of the view.
+        unsafe { ((silent + 2 * PAGE + 16) as *mut u32).write_volatile(0xBAD) };
+        let before = counted(&watched);
+        walk(&copy, g, len, &[0, 1, 2, 3]);
+        assert_eq!(
+            delta(&before, &watched),
+            [4, 4, 0, 0, 0],
+            "kept, not judged yet"
+        );
+        assert_eq!(
+            u32::from_le_bytes(side[2 * PAGE + 16..2 * PAGE + 20].try_into().unwrap()),
+            0,
+            "the skip did not heal the copy"
+        );
+        let before = counted(&watched);
+        later(g, len);
+        walk(&copy, g, len, &[]);
+        assert_eq!(delta(&before, &watched)[..4], [0, 0, 1, 0]);
+        epoch::force_skip(0, false);
+    });
+    assert_eq!(judged(&said).len(), 1, "{said:?}");
+}
+
+/// A copy that starts and ends inside a 64 KiB block holds its first and last block in part, and the walk calls them whole: the
+/// compare is clipped to the copy (it read before the mapping and past it), a store outside the copy is no difference, one inside is.
+#[test]
+fn the_compare_is_clipped_to_a_copy_that_starts_and_ends_inside_a_block() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let said = said_at_warn(|| {
+        for (mode, verify) in [(2u8, 0u32), (1, 1)] {
+            epoch::force_skip(mode, false);
+            epoch::force_verify(verify);
+            let (g, _, silent) = world(4);
+            // From +0x8000 of block 0 to +0x8000 of block 3: 4 blocks looked at, the first and the last in part.
+            let (start, len) = (g + 0x8000, 3 * PAGE);
+            let mut side = vec![0u8; len];
+            let copy = Shadow::unbacked(start as u64, side.as_mut_ptr(), len as u64, false);
+            for _ in 0..2 {
+                crate::watch::ask_once(&[(start, start + len)]);
+                copy.update(start, len);
+                crate::watch::ask_once_end();
+            }
+            let watched = [
+                C::AuditPages,
+                C::VerifyPages,
+                C::SkipPages,
+                C::AuditWrong,
+                C::VerifyWrong,
+                C::AuditUnread,
+                C::VerifyUnread,
+            ];
+            // Stores just outside the copy, on its first and last block.
+            // SAFETY: dwords of the view.
+            unsafe {
+                ((silent + 0x4000) as *mut u32).write_volatile(0xAAAA);
+                ((silent + 3 * PAGE + 0x9000) as *mut u32).write_volatile(0xBBBB);
+            }
+            let before = counted(&watched);
+            walk_in(&copy, start, start + len, g, &[0, 1, 2, 3]);
+            let got = delta(&before, &watched);
+            let (compared, skipped) = if mode == 2 {
+                (got[0], 0)
+            } else {
+                (got[1], got[2])
+            };
+            assert_eq!(
+                compared, 4,
+                "mode {mode}: four blocks compared, edges included: {got:?}"
+            );
+            assert_eq!(
+                skipped,
+                if mode == 1 { 4 } else { 0 },
+                "mode {mode}: {got:?}"
+            );
+            assert_eq!(
+                got[5] + got[6],
+                0,
+                "mode {mode}: every compare could read title memory: {got:?}"
+            );
+            later(g, len);
+            walk_in(&copy, start, start + len, g, &[]);
+            let got = delta(&before, &watched);
+            assert_eq!(
+                got[3] + got[4],
+                0,
+                "mode {mode}: a store outside the copy is no difference: {got:?}"
+            );
+            // A store inside the copy's first block, after its start.
+            // SAFETY: a dword of the view.
+            unsafe { ((silent + 0x8000 + 64) as *mut u32).write_volatile(0xCCCC) };
+            walk_in(&copy, start, start + len, g, &[0, 1, 2, 3]);
+            later(g, len);
+            walk_in(&copy, start, start + len, g, &[]);
+            let got = delta(&before, &watched);
+            assert_eq!(
+                got[3] + got[4],
+                1,
+                "mode {mode}: a store inside is: {got:?}"
+            );
+            epoch::force_skip(0, false);
+        }
+    });
+    assert_eq!(judged(&said).len(), 2, "one a mode: {said:?}");
 }
 
 /// A writer on a thread while the decisions are made, in the audit and in the skip: the audit never finds a skip that would be
@@ -445,12 +647,15 @@ fn a_writer_during_the_decisions_is_never_skipped_over_and_no_write_is_lost() {
         false,
     ));
     let side_ptr = side.as_ptr() as usize;
-    let results = Arc::new(std::sync::Mutex::new(Vec::<(u8, u64, u64, u64)>::new()));
+    let results = Arc::new(std::sync::Mutex::new(
+        Vec::<(u8, u64, u64, u64, u64, u64)>::new(),
+    ));
     let said = said_at_warn({
         let (copy, results) = (copy.clone(), results.clone());
         move || {
             for mode in [2u8, 1] {
                 epoch::force_skip(mode, false);
+                epoch::force_verify(1);
                 let stop = Arc::new(AtomicBool::new(false));
                 let stores = Arc::new(AtomicU64::new(0));
                 let writer = {
@@ -470,10 +675,17 @@ fn a_writer_during_the_decisions_is_never_skipped_over_and_no_write_is_lost() {
                     })
                 };
                 refresh(&copy, g, len);
-                let watched = [C::AuditPages, C::AuditWrong, C::SkipPages];
+                let watched = [
+                    C::AuditPages,
+                    C::AuditWrong,
+                    C::SkipPages,
+                    C::VerifyPages,
+                    C::VerifyWrong,
+                ];
                 let before = counted(&watched);
                 let began = std::time::Instant::now();
                 while began.elapsed() < std::time::Duration::from_millis(400) {
+                    crate::frame::test_advance();
                     refresh(&copy, g, len);
                     // Walks that find every page written by an asking above the copy's stamp, as the numbers of two askings that ran at
                     // the same time do: the decisions are made while the writer stores.
@@ -488,13 +700,19 @@ fn a_writer_during_the_decisions_is_never_skipped_over_and_no_write_is_lost() {
                     "the writer stored {} times",
                     stores.load(SeqCst)
                 );
-                let got = delta(&before, &watched);
                 // Quiescent: what the writer wrote is told and taken.
                 for _ in 0..3 {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     refresh(&copy, g, len);
                 }
-                results.lock().unwrap().push((mode, got[0], got[1], got[2]));
+                // What the compares found is judged: nothing is wrong, the writer announces itself.
+                later(g, len);
+                walk(&copy, g, len, &[]);
+                let got = delta(&before, &watched);
+                results
+                    .lock()
+                    .unwrap()
+                    .push((mode, got[0], got[1], got[2], got[3], got[4]));
                 epoch::force_skip(0, false);
                 // SAFETY: the view and the copy's side.
                 let (title, copied) = unsafe {
@@ -519,8 +737,7 @@ fn a_writer_during_the_decisions_is_never_skipped_over_and_no_write_is_lost() {
         "no skip would have been wrong: {audit:?} {said:?}"
     );
     assert!(skip.3 > 0, "the skip skipped pages: {skip:?}");
-    assert!(
-        !said.iter().any(|line| line.contains("SPINE S2 audit")),
-        "{said:?}"
-    );
+    assert!(skip.4 > 0, "the verify compared some: {skip:?}");
+    assert_eq!(skip.5, 0, "no skip left a copy stale: {skip:?} {said:?}");
+    assert!(judged(&said).is_empty(), "{said:?}");
 }

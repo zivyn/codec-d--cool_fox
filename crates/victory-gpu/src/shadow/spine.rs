@@ -112,8 +112,12 @@ impl Shadow {
         }
         let page = at / PAGE;
         let base = self.start as usize / PAGE;
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let mut seen = self.epochs.lock().unwrap_or_else(|e| e.into_inner());
+        // (Tried, never waited for: `look_for_stale` calls this with the static DIFFERING held, and a copy that is being refreshed
+        // holds both locks for the whole refresh. A busy copy is counted with the spans' busy.)
+        let (Ok(copied), Ok(mut seen)) = (self.copied.try_lock(), self.epochs.try_lock()) else {
+            epoch::count(C::SpanBusy);
+            return;
+        };
         seen.fit(copied.len());
         let Some(index) = page.checked_sub(base) else {
             return;

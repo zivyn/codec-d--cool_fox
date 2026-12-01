@@ -278,6 +278,19 @@ pub(crate) fn skip_mode() -> u8 {
     })
 }
 
+/// `VICTORY_SPINE_SKIP_VERIFY=N`: with `VICTORY_SPINE_SKIP=1`, one skipped page in N is compared in place with title memory
+/// (default 64; 0: never). Read once.
+#[cfg(not(test))]
+pub(crate) fn skip_verify() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_SPINE_SKIP_VERIFY")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(64)
+    })
+}
+
 /// Whether a page a landing of ours wrote lately may be skipped (`VICTORY_SPINE_SKIP_LANDED=1`; off: such a page is taken as
 /// before, for a landing puts its bytes beside the guard with no `begin`, gap G1 of `tasks\spine1.md`). Read once.
 #[cfg(not(test))]
@@ -313,15 +326,29 @@ pub(crate) fn force(on: bool) {
 #[cfg(test)]
 thread_local! {
     /// A test's own `VICTORY_SPINE_SKIP` and `VICTORY_SPINE_SKIP_LANDED` for its thread.
-    static SKIP: std::cell::Cell<(u8, bool)> = const { std::cell::Cell::new((0, false)) };
+    static SKIP: std::cell::Cell<(u8, bool, u32)> = const { std::cell::Cell::new((0, false, 0)) };
 }
 
 /// A test's `VICTORY_SPINE_SKIP` (and whether pages a landing wrote lately may be skipped) for its thread; turns the
 /// epoch's decisions on with it.
 #[cfg(test)]
 pub(crate) fn force_skip(mode: u8, landed: bool) {
-    SKIP.with(|f| f.set((mode, landed)));
+    SKIP.with(|f| f.set((mode, landed, 0)));
     force(mode > 0);
+}
+
+/// A test's `VICTORY_SPINE_SKIP_VERIFY` for its thread (0 in the tests unless set).
+#[cfg(test)]
+pub(crate) fn force_verify(n: u32) {
+    SKIP.with(|f| {
+        let (mode, landed, _) = f.get();
+        f.set((mode, landed, n));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn skip_verify() -> u32 {
+    SKIP.with(|f| f.get().2)
 }
 
 #[cfg(test)]
@@ -535,6 +562,18 @@ pub(crate) enum C {
     AuditWrong,
     AuditRaced,
     AuditUnread,
+    /// A difference the compare found with the word and the guard unmoved, which the journal explained within two frames (a note
+    /// above the decision's asking: a landing beside the guards or a DirectStorage page write, announced after its bytes), and
+    /// the same for the sampled verify of `=1`. `AuditWrong` / `VerifyWrong` count only the differences nothing explained.
+    AuditExplained,
+    /// Mode 1, `VICTORY_SPINE_SKIP_VERIFY`: skipped pages compared in place (after the bookkeeping, same window rule).
+    VerifyPages,
+    VerifyWrong,
+    VerifyExplained,
+    VerifyRaced,
+    VerifyUnread,
+    /// Differences waiting for their explanation that were dropped (too old, or the list was full).
+    PendingLost,
     /// Pages the walk would take again, the epoch says unchanged or does not know, and the page is taken as before: by reason.
     FbUnknown,
     FbNoGuard,
@@ -754,49 +793,62 @@ pub(crate) fn classify_span(verdict: Verdict, newer: impl FnOnce() -> bool) -> C
 }
 
 /// What one refresh (or one span) counted, put into the process's counters in one go: a page a walk looks at costs no atomic.
-pub(crate) struct Tally([u64; COUNTERS]);
+pub(crate) struct Tally(Option<[u64; COUNTERS]>);
 
 // (By hand: `Default` is derived for arrays of 32 at most.)
 impl Default for Tally {
     fn default() -> Self {
-        Tally([0; COUNTERS])
+        Tally(Some([0; COUNTERS]))
     }
 }
 
 impl Tally {
+    /// A tally that counts nothing and costs nothing (a refresh of a copy with the epochs off: no array to zero, no flush).
+    pub(crate) const fn off() -> Self {
+        Tally(None)
+    }
+
+    fn bump(&mut self, what: C, n: u64) {
+        if let Some(all) = self.0.as_mut() {
+            all[what as usize] += n;
+        }
+    }
+
     /// A page of the walk: its class, and the totals it belongs to.
     pub(crate) fn page(&mut self, what: C) {
-        self.0[what as usize] += 1;
+        self.bump(what, 1);
         if what != C::Unknown {
-            self.0[C::Looked as usize] += 1;
+            self.bump(C::Looked, 1);
         }
         if what == C::MovedLanded {
-            self.0[C::Moved as usize] += 1;
+            self.bump(C::Moved, 1);
         }
         if what == C::WastedLanded {
-            self.0[C::Wasted as usize] += 1;
+            self.bump(C::Wasted, 1);
         }
     }
 
     /// A page the walk would take that the skip leaves to the take, for `why`.
     pub(crate) fn fallback(&mut self, why: Why) {
-        self.0[why.counter() as usize] += 1;
+        self.bump(why.counter(), 1);
     }
 
     /// A page of a span left out.
     pub(crate) fn span_page(&mut self, what: C) {
-        self.0[what as usize] += 1;
-        self.0[C::SpanPages as usize] += 1;
+        self.bump(what, 1);
+        self.bump(C::SpanPages, 1);
     }
 
     pub(crate) fn add(&mut self, what: C, n: u64) {
-        self.0[what as usize] += n;
+        self.bump(what, n);
     }
 
     pub(crate) fn flush(self) {
-        for (i, &n) in self.0.iter().enumerate() {
-            if n != 0 {
-                count_at(i, n);
+        if let Some(all) = self.0 {
+            for (i, &n) in all.iter().enumerate() {
+                if n != 0 {
+                    count_at(i, n);
+                }
             }
         }
     }
@@ -863,13 +915,15 @@ pub(crate) fn line(frames: f64) {
         // would have cost the refresh, not a measure of the frame.)
         let ns_per_byte = c(C::TakeNs) as f64 / c(C::TakeBytes).max(1) as f64;
         let audited = c(C::AuditPages);
+        let verified = c(C::VerifyPages);
         tracing::info!(
-            "SPINE S2 skip (VICTORY_SPINE_SKIP={mode}{}), per frame: {:.0} blocks skipped = {:.2} MB not refreshed, EST {:.2} ms saved ({:.3} ns a byte taken, {:.2} MB taken); fallbacks to the full refresh: {:.0} no entry (another road advanced the stamp), {:.0} no guard / not published, {:.0} kernel write or remap in flight, {:.0} landed lately, {:.0} word moved; AUDIT (mode 2): {:.0} blocks the skip would have left, {:.0} WOULD-BE-WRONG (copy differs from title memory with the word and the guard unmoved: must be 0), {:.0} raced (no verdict), {:.0} unreadable",
+            "SPINE S2 skip (VICTORY_SPINE_SKIP={mode}{}, verify 1 in {}), per frame: {:.0} blocks skipped = {:.2} MB not refreshed, EST {:.2} ms saved ({:.3} ns a byte taken, {:.2} MB taken); fallbacks to the full refresh: {:.0} no entry (another road advanced the stamp), {:.0} no guard / not published, {:.0} kernel write or remap in flight, {:.0} landed lately, {:.0} word moved; AUDIT (mode 2): {:.0} blocks the skip would have left, {:.0} WOULD-BE-WRONG (a difference with the word and the guard unmoved that no note of the journal explained within 2 frames: must be 0), {:.0} explained by a note (a landing beside the guards or a DirectStorage page write, announced after its bytes: benign), {:.0} raced (no verdict), {:.0} unreadable; VERIFY (mode 1, one skipped page in N compared in place): {:.0} compared, {:.0} WOULD-BE-WRONG (must be 0), {:.0} explained, {:.0} raced, {:.0} unreadable; {:.0} differences dropped before they were explained",
             if skip_landed() {
                 ", landed allowed"
             } else {
                 ""
             },
+            skip_verify(),
             per(c(C::SkipPages)),
             per(skipped as u64) / 1e6,
             per(skipped as u64) * ns_per_byte / 1e6,
@@ -882,8 +936,15 @@ pub(crate) fn line(frames: f64) {
             per(c(C::FbMoved)),
             per(audited),
             c(C::AuditWrong) as f64 / frames,
+            per(c(C::AuditExplained)),
             per(c(C::AuditRaced)),
             per(c(C::AuditUnread)),
+            per(verified),
+            c(C::VerifyWrong) as f64 / frames,
+            per(c(C::VerifyExplained)),
+            per(c(C::VerifyRaced)),
+            per(c(C::VerifyUnread)),
+            per(c(C::PendingLost)),
         );
     }
 }

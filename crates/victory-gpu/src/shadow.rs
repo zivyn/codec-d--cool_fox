@@ -311,6 +311,9 @@ fn resolve_card_limits(
 /// Title buffers turned down by [`card_limits`]' second number, since the start.
 static CARD_CAPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Counts the pages the skip skipped, to compare one in `VICTORY_SPINE_SKIP_VERIFY`.
+static SPINE_TICK: AtomicU64 = AtomicU64::new(0);
+
 /// The bytes of those, and the buffers (and bytes) turned down by the line
 /// of the card's use ([`CARD_REFUSED`]) from [`big_copy`] on, for the vram
 /// line: what stays in the PC's memory.
@@ -7210,6 +7213,8 @@ impl Shadow {
         mode: u8,
         scratch: Option<&mut crate::rpool1::Scratch>,
     ) -> usize {
+        // (SPINE S2: the differences the compares found two frames ago are judged here, before any lock of a copy is taken.)
+        spine2::resolve();
         // (`VICTORY_RPOOL` scratch: the lists this builds are the thread's, kept; without it they are this call's own.)
         let lean = scratch.is_some();
         let mut own = crate::rpool1::Scratch::default();
@@ -7252,11 +7257,13 @@ impl Shadow {
             seen.fit(copied.len());
         }
         let mut sampled: Vec<(usize, u32)> = Vec::new();
-        let mut tally = crate::epoch::Tally::default();
+        // (Nothing to zero, count or flush with the epochs off.)
+        let mut tally = if epochs.is_some() { crate::epoch::Tally::default() } else { crate::epoch::Tally::off() };
         // SPINE S2 (`VICTORY_SPINE_SKIP`): 1 skips the pages the epoch vouches for, 2 only audits the same decision. Only with the
         // table kept (`epochs`).
         let skip_mode = if epochs.is_some() { crate::epoch::skip_mode() } else { 0 };
         let stats = crate::epoch::stats_on();
+        let verify_every = if skip_mode == 1 { crate::epoch::skip_verify() } else { 0 };
         let mut skipped = 0u64;
         let since = self.ledger.since();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7330,9 +7337,13 @@ impl Shadow {
                         if let Some((first, known)) = run.take() {
                             runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
                         }
+                        // (One skipped page in N is compared in place, the copy as the skip leaves it.)
+                        if verify_every > 0 && SPINE_TICK.fetch_add(1, Ordering::Relaxed) % u64::from(verify_every) == 0 {
+                            self.spine_judge(spine2::Kind::Verify, page, word, *at, now, &mut tally);
+                        }
                         continue;
                     }
-                    crate::epoch::Decision::Skip => self.spine_audit(page, word, *at, now, &mut tally),
+                    crate::epoch::Decision::Skip => self.spine_judge(spine2::Kind::Audit, page, word, *at, now, &mut tally),
                     crate::epoch::Decision::Fallback(why) => tally.fallback(why),
                     crate::epoch::Decision::Take => {}
                 }
@@ -7462,7 +7473,7 @@ impl Shadow {
             tally.add(crate::epoch::C::Taken, sampled.len() as u64);
             tally.add(crate::epoch::C::Torn, torn as u64);
         }
-        std::mem::take(&mut tally).flush();
+        std::mem::replace(&mut tally, crate::epoch::Tally::off()).flush();
         crate::dirtylane::took(self.ledger.id(), self.ledger.slot(), (from, to), index, &cause, journal_says);
         // (A piece of a span cut for the threads, `VICTORY_REFRESH_PIECES`, leaves it to the note of its span: `cut`.)
         if crate::watch::light() && !cut::noted(from, to, now) {

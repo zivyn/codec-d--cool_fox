@@ -704,6 +704,24 @@ mod tests {
         assert_eq!(pending(), 0);
     }
 
+    /// How long a test waits for something to happen before it says it will not: a limit of NO progress (the worker never
+    /// answers), not of speed: a loaded runner is slow, and that is no failure.
+    const NO_PROGRESS: std::time::Duration = std::time::Duration::from_secs(120);
+
+    /// Asks again and again for a read that does not wait until it is given (and drops it); false if it never is.
+    fn asked_until_given<T>(mut ask: impl FnMut() -> Option<T>) -> bool {
+        let began = std::time::Instant::now();
+        loop {
+            if ask().is_some() {
+                return true;
+            }
+            if began.elapsed() > NO_PROGRESS {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+    }
+
     /// The host's state of the page at `at`, asked of the host alone (`state` waits for every view handed over).
     fn host_state(at: usize) -> u32 {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
@@ -738,7 +756,7 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(heap as *mut c_void, 2, std::ptr::null()), heap as *mut c_void);
         assert_eq!(XMemMapPhysicalPages(third as *mut c_void, 2, std::ptr::null()), third as *mut c_void);
         force(0);
-        let waited = entered_rx.recv_timeout(std::time::Duration::from_secs(20));
+        let waited = entered_rx.recv_timeout(NO_PROGRESS);
         let mut seen = None;
         if waited.is_ok() {
             let still = (host_state(second), host_state(third));
@@ -746,31 +764,38 @@ mod tests {
             drop(victory_gpu::title_memory_reading_of(clear, PAGE));
             let kept = (host_state(second), host_state(third));
             // A read that does not wait is refused for the views handed over in its bytes, and not for other bytes.
+            // (The state the refusal is for: a view of `fourth` is handed over and still queued behind the stalled worker, and
+            // there is none of `clear`.)
+            let handed = (pending_in(fourth, PAGE), pending_in(clear, PAGE));
             let refused = victory_gpu::title_memory_reading_now_of(fourth, PAGE).is_none();
-            // (A change of mapping of another test in the same stripe refuses it too: it is asked again.)
-            let free = (0..2000).any(|_| {
-                victory_gpu::title_memory_reading_now_of(clear, PAGE).is_some() || {
-                    std::thread::yield_now();
-                    false
-                }
-            });
+            // (A read that does not wait is also refused while any other test changes a mapping or waits to, whatever the
+            // bytes: FLAKE8, it failed once on `beside` for being asked a single time. So a read that must be given is asked
+            // until it is, and only a call that never answers fails: the views of its bytes are what refuses, and they stay.)
+            let free = asked_until_given(|| victory_gpu::title_memory_reading_now_of(clear, PAGE));
             // A read that is only beside the title's memory is not.
-            let beside = victory_gpu::title_memory_reading_beside_now_of(fourth, PAGE).is_some();
+            let beside = asked_until_given(|| victory_gpu::title_memory_reading_beside_now_of(fourth, PAGE));
             let reading = victory_gpu::title_memory_reading_of(second, PAGE);
             let gone = host_state(second);
             drop(reading);
-            seen = Some((still, kept, refused, free, beside, gone));
+            seen = Some((still, kept, handed, refused, free, beside, gone));
         }
         // The bytes the worker is in: a read waits for the call to end.
         let returned = std::sync::atomic::AtomicBool::new(false);
+        let started = std::sync::atomic::AtomicBool::new(false);
         let mut blocked = false;
         std::thread::scope(|scope| {
             let reader = waited.is_ok().then(|| {
                 scope.spawn(|| {
+                    started.store(true, Ordering::SeqCst);
                     drop(victory_gpu::title_memory_reading_of(first, PAGE));
                     returned.store(true, Ordering::SeqCst);
                 })
             });
+            // (The 300 ms are counted from the reader's start, not from the spawn: a thread a loaded runner is slow to run
+            // would have had no time to ask.)
+            while reader.is_some() && !started.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
             std::thread::sleep(std::time::Duration::from_millis(300));
             blocked = !returned.load(Ordering::SeqCst);
             // Released before any assert, so that a failure does not leave the worker standing.
@@ -781,9 +806,10 @@ mod tests {
         });
         *FENCE.lock().unwrap() = None;
         waited.expect("the worker took the first view");
-        let (still, kept, refused, free, beside, gone) = seen.unwrap();
+        let (still, kept, handed, refused, free, beside, gone) = seen.unwrap();
         assert_eq!(still, (MEM_COMMIT, MEM_COMMIT), "the host still has the views that were handed over");
         assert_eq!(kept, (MEM_COMMIT, MEM_COMMIT), "a read of other bytes does not unmap them");
+        assert_eq!(handed, (true, false), "a view of the fourth page is handed over and none of the clear one");
         assert!(refused, "a read that does not wait was given bytes with a view handed over");
         assert!(free, "a read that does not wait was refused bytes with no view handed over");
         assert!(beside, "a read beside the title's memory was refused");

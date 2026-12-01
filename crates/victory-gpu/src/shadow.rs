@@ -585,8 +585,33 @@ fn window_reserve() -> u64 {
     )
 }
 
+/// The line of `VICTORY_PLACE_SCORE` for the frame line (nothing with the switch off): the buffers' copies on and off the card
+/// by class (a copy shaders were ever declared to write is "writable"), the choices at creation, the swaps a second.
+fn score_line() {
+    if !crate::placescore::on() {
+        return;
+    }
+    let m = crate::placescore::model();
+    let mut table: crate::placescore::Table = Default::default();
+    for entry in buffers_read().values() {
+        let Some(shadow) = entry.shadow.as_ref() else { continue };
+        if shadow.place.is_some() {
+            continue;
+        }
+        let size = shadow.card.as_ref().map_or_else(|| shadow.len.next_multiple_of(1 << 16), |c| c.size);
+        let class = crate::placescore::Class::of(crate::placescore::Feat { size, uav: shadow.written() }, m) as usize;
+        let side = usize::from(shadow.card.is_none());
+        table[side][class][0] += 1;
+        table[side][class][1] += size;
+    }
+    if let Some(text) = crate::placescore::line(&table, &promote::score_held(), crate::host::now_ms()) {
+        tracing::info!("{text}");
+    }
+}
+
 /// The line of `VICTORY_PLACE_AUTO` for the frame line (nothing with the switch off).
 pub(crate) fn place_line() {
+    score_line();
     if let Some(text) = crate::placeauto::line(
         small::held(),
         small::limits().most,
@@ -657,8 +682,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
+fn card_for(size: u64, key: (u64, usize)) -> Option<ID3D12Resource> {
+    let there = card_room_for(size, key);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -691,7 +716,7 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64, key: (u64, usize)) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
@@ -742,6 +767,14 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
                 crate::frame::current()
             );
         }
+        return None;
+    }
+    // `VICTORY_PLACE_SCORE`: the cap goes to the copies that save the lane the most (`crate::placescore`), whatever the order
+    // they are asked for in; a copy outside the plan is made only into the room the plan's members do not need.
+    if crate::placescore::on()
+        && !crate::placescore::admit(key, size, CARD_BYTES[0].load(Ordering::Relaxed), most, big_copy(), least, crate::host::now_ms())
+    {
+        CARD_LEFT[0].fetch_add(size, Ordering::Relaxed);
         return None;
     }
     // Small copies count against a budget of their own with `VICTORY_CARD_SMALL_MB` (`small.rs`); off, every copy is of the
@@ -8722,6 +8755,8 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     if let Some(entry) = map.remove(&(start, resource)) {
         changed(start, entry.end);
     }
+    drop(map);
+    crate::placescore::note_unregistered(start, resource);
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -8936,7 +8971,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return entry.shadow.clone();
     }
     if !made_aside() {
-        let shadow = make_copy(key.0, blen, size, gpu_only)?;
+        let shadow = make_copy(key, blen, size, gpu_only)?;
+        if shadow.card.is_some() {
+            crate::placescore::note_carded(key.0, key.1);
+        }
         entry.shadow = Some(shadow);
         return entry.shadow.clone();
     }
@@ -8950,7 +8988,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return lookup(address, len, any);
     };
     drop(held);
-    let made = make_copy(key.0, blen, size, gpu_only);
+    let made = make_copy(key, blen, size, gpu_only);
+    if made.as_ref().is_some_and(|m| m.card.is_some()) {
+        crate::placescore::note_carded(key.0, key.1);
+    }
     let mut map = buffers_for(4);
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() && entry.end == end_of {
@@ -9090,12 +9131,13 @@ fn keep_quiet(shadow: &Shadow, gpu_only: bool) {
 /// The copy of the title buffer at `start` (`len` bytes, `size` of them
 /// rounded up to 64 KiB in the PC's memory), in the PC's memory and, when
 /// [`card_for`] gives one, in the card's.
-fn make_copy(start: u64, len: u64, size: u64, gpu_only: bool) -> Option<Arc<Shadow>> {
+fn make_copy(key: (u64, usize), len: u64, size: u64, gpu_only: bool) -> Option<Arc<Shadow>> {
+    let start = key.0;
     let (buffer, data) = host()?.shared_buffer(size)?;
     crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", start));
     // A big one, with `cards`: shaders get a buffer in the card's own
     // memory, and the one just made is the CPU's side.
-    let (buffer, card) = match card_for(size) {
+    let (buffer, card) = match card_for(size, key) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", start));
             // (A count a second: ~700 lines a process otherwise, FIRSTBIND1; `VICTORY_LOG_EACH=1` for a line each.)

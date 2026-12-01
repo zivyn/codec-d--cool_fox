@@ -177,6 +177,8 @@ mod heat;
 #[cfg(windows)]
 mod placeauto;
 #[cfg(windows)]
+mod placescore;
+#[cfg(windows)]
 mod hotkeys;
 #[cfg(windows)]
 mod pace;

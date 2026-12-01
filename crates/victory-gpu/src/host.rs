@@ -5583,7 +5583,7 @@ impl HostList {
         if bus::on() {
             bus::bind(shadow.bus_class(), len as u64, fresh);
         }
-        if crate::heat::on() {
+        if crate::heat::collecting() {
             shadow.heat_bind(address as u64, len as u64, fresh);
         }
         if fresh {
@@ -5609,7 +5609,7 @@ impl HostList {
         if bus::on() {
             bus::write(shadow.bus_class(), len as u64);
         }
-        if crate::heat::on() {
+        if crate::heat::collecting() {
             shadow.heat_write(len as u64);
         }
         if deferred.gpu_written.insert(key) || !declare_once() {

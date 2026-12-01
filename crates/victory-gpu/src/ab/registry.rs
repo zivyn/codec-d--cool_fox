@@ -176,6 +176,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_PLACED_CONSTANTS", Kind::Flag),
     ("VICTORY_PLACED_ORDER", Kind::Flag),
     ("VICTORY_PLACED_PARTIAL", Kind::Flag),
+    ("VICTORY_PLACE_SCORE", Kind::Flag),
     ("VICTORY_PLAN_DENSE", Kind::OnByDefault),
     ("VICTORY_POOL_CONCURRENT", Kind::Flag),
     ("VICTORY_PRECISE_BARRIERS", Kind::Flag),

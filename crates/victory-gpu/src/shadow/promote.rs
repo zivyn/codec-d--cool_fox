@@ -33,7 +33,10 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use super::{Card, LOOSE, Shadow, buffers_for, buffers_read, carded_note, changed, moved};
+use super::{
+    CARD_BYTES, Card, LOOSE, Shadow, buffers_for, buffers_read, card_limits, carded_note, changed,
+    moved,
+};
 use crate::heat::{self, Cand, Governor, Inputs, Params, Refusal, stat};
 
 /// Where a copy lies in the tables.
@@ -63,6 +66,9 @@ struct State {
     was_on: bool,
     /// Copies moved so far, for saying the first ones.
     said: u64,
+    /// `VICTORY_PLACE_SCORE`: the swaps' state machine, and whether it was on at the last pass.
+    score: crate::placescore::Machine,
+    was_score: bool,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -71,6 +77,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     halted_until: 0,
     was_on: false,
     said: 0,
+    score: crate::placescore::Machine::new(),
+    was_score: false,
 });
 
 /// Whether a shader's write to the copy makes it unfit to move (see the module).
@@ -358,6 +366,115 @@ fn release_all(frames: f64, p: &Params) {
     }
 }
 
+/// What the machine of `VICTORY_PLACE_SCORE` held back, for the line.
+pub(super) fn score_held() -> crate::placescore::Held {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).score.held
+}
+
+/// Whether the card has room for `bytes` more under the line the governor draws (the old copy of a swap stays alive until the lists
+/// that hold it are done, so the new one is counted on top).
+fn room_for(host: &crate::host::Host, bytes: u64, p: &heat::Params) -> bool {
+    let Some(memory) = host.video_memory() else {
+        return false;
+    };
+    let inputs = Inputs {
+        budget: memory[0],
+        used: memory[1].saturating_add(bytes),
+        tex_room: crate::resource::headroom_over_tail(Some(memory)),
+    };
+    inputs.used <= heat::ceiling(p, &inputs)
+        && inputs.tex_room >= i64::try_from(bytes).unwrap_or(i64::MAX)
+}
+
+/// One pass of `VICTORY_PLACE_SCORE` (see `crate::placescore`): the buffers' copies no shader is declared to write are ranked by
+/// what the lists bind of them, per MiB of card memory, and a copy off the card that is better than the worst it would
+/// replace, by a margin and for several passes, takes the place of the worst ones; what the cap leaves free is filled first.
+/// The card's use does not grow past that room, and nothing is put on it under pressure.
+fn score_pass(st: &mut State, frames: f64) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let p = heat::params();
+    let (m, c) = (crate::placescore::model(), crate::placescore::cfg());
+    let seen = scan(frames, p);
+    let Some(memory) = host.video_memory() else {
+        return;
+    };
+    let inputs = Inputs {
+        budget: memory[0],
+        used: memory[1],
+        tex_room: crate::resource::headroom_over_tail(Some(memory)),
+    };
+    let pressure = inputs.used > heat::ceiling(p, &inputs) || crate::room::distressed();
+    let items: Vec<crate::placescore::Item> = seen
+        .iter()
+        .filter(|s| matches!(s.key, Key::Buffer { .. }))
+        .map(|s| crate::placescore::Item {
+            id: s.cand.id,
+            bytes: s.cand.bytes,
+            us: s.cand.us,
+            on_card: s.cand.on_card,
+            movable: s.cand.movable,
+        })
+        .collect();
+    // What the cap leaves free (the general cap, as `card_room_for` counts it).
+    let (_, most) = card_limits();
+    let held = CARD_BYTES[0]
+        .load(Ordering::Relaxed)
+        .saturating_add(heat::promoted_bytes());
+    let slack = most.saturating_sub(held);
+    let moves = st.score.step(&items, slack, pressure, m, c);
+    if moves.is_empty() {
+        return;
+    }
+    let by_id: std::collections::HashMap<u64, usize> = seen
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.cand.id, i))
+        .collect();
+    for mv in moves {
+        use crate::placescore as ps;
+        let (id, victims) = match mv {
+            ps::Move::Fill { promote } => (promote, Vec::new()),
+            ps::Move::Swap { promote, demote } => (promote, demote),
+        };
+        let Some(&at) = by_id.get(&id) else { continue };
+        let s = &seen[at];
+        if !room_for(host, s.cand.bytes, p) {
+            st.score.held.pressure += 1;
+            continue;
+        }
+        match promote(s) {
+            Ok(_) => {
+                ps::count(ps::PROMOTED, 1);
+                ps::count(ps::PROMOTED_BYTES, s.cand.bytes);
+                say(st, "score: put on the card", s, "");
+            }
+            Err(Why::Lost) => {
+                ps::count(ps::LOST, 1);
+                continue;
+            }
+            Err(Why::Failed) => {
+                ps::count(ps::FAILED, 1);
+                continue;
+            }
+        }
+        for v in victims {
+            let Some(&vat) = by_id.get(&v) else { continue };
+            let vs = &seen[vat];
+            match demote(vs) {
+                Ok(()) => {
+                    ps::count(ps::DEMOTED, 1);
+                    ps::count(ps::DEMOTED_BYTES, vs.cand.bytes);
+                    say(st, "score: put back in the PC's memory", vs, "");
+                }
+                Err(Why::Lost) => ps::count(ps::LOST, 1),
+                Err(Why::Failed) => ps::count(ps::FAILED, 1),
+            }
+        }
+    }
+}
+
 /// One pass of the heat thread (see the module).
 pub(crate) fn heat_pass() {
     let Some(host) = crate::host::host() else {
@@ -386,8 +503,15 @@ pub(crate) fn heat_pass() {
         release_all(frames, p);
     }
     if !heat::on() {
-        if st.was_on {
+        if crate::placescore::on() {
+            // (`VICTORY_PLACE_SCORE`: swaps at the same cadence, by the score; what it promoted is given back when it goes off.)
+            st.was_score = true;
+            score_pass(&mut st, frames);
+            return;
+        }
+        if st.was_on || st.was_score {
             st.was_on = false;
+            st.was_score = false;
             release_all(frames, p);
         }
         return;

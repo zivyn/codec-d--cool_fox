@@ -3977,6 +3977,9 @@ fn hand_out_resource(
         // title writes the buffer, only shaders and our own copies.
         let gpu_only = heap.kind == 1 || (heap.kind == 4 && heap.cpu_pages == 1);
         crate::shadow::register(at, resource.data() as u64, desc.width, gpu_only);
+        // (`VICTORY_PLACE_SCORE`: the book of the buffers a card copy may be made for, with how the title made each: shaders
+        // may write one made with unordered access.)
+        crate::placescore::note_registered(resource.data() as u64, at, desc.width, desc.flags & 4 != 0);
         // An upload heap and no unordered access: the title's CPU writes it and no shader can
         // (`VICTORY_ZEROCOPY=2`: the GPU reads the title's own bytes).
         const UNORDERED_ACCESS: u32 = 4;

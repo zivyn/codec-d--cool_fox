@@ -26,6 +26,12 @@ pub(crate) fn on() -> bool {
     crate::ab::live_flag!("VICTORY_HEAT") || crate::placeauto::heat_on()
 }
 
+/// Whether the lists' binds and declared writes are counted per copy: the heat switch, or `VICTORY_PLACE_SCORE`, whose swaps
+/// rank the copies by them.
+pub(crate) fn collecting() -> bool {
+    on() || crate::placescore::on()
+}
+
 const MIB: f64 = 1_048_576.0;
 
 /// The bus's rate as a scale, bytes a microsecond (PCIe 3.0 x8 at 6 GB/s, as `host::bus`).
@@ -634,7 +640,12 @@ pub(crate) fn line(frames: f64) {
 /// Starts the thread of the passes, once, if the switch is on or the A/B names it. Called from the host's sweep.
 pub(crate) fn poke() {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if STARTED.load(Ordering::Relaxed) || !(on() || crate::ab::bit("VICTORY_HEAT").is_some()) {
+    if STARTED.load(Ordering::Relaxed)
+        || !(on()
+            || crate::ab::bit("VICTORY_HEAT").is_some()
+            || crate::placescore::on()
+            || crate::ab::bit("VICTORY_PLACE_SCORE").is_some())
+    {
         return;
     }
     if STARTED.swap(true, Ordering::Relaxed) {

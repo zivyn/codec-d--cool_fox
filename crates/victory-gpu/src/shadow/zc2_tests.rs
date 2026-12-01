@@ -352,5 +352,6 @@ fn a_flight_declared_by_the_submission_is_taken_out_of_the_air_by_its_landing() 
         zcwrite::lands_hold(&[(base + 0x8008, base + 0x8009)])
             || crate::host::submissions().1 >= number
     );
+    drop(back);
     release(shadow, base);
 }

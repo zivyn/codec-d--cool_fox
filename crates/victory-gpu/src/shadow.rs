@@ -9543,6 +9543,7 @@ static LOOSE_MAKING: crate::claims::Claims = crate::claims::Claims::new();
 
 /// A window `[start, start + len)` of title memory outside buffers, made but not put in [`LOOSE`].
 fn make_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    crate::zcwrite::window_made(start, len);
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));

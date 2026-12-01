@@ -490,7 +490,8 @@ pub(crate) fn sample(done: &[(Arc<Shadow>, Vec<(usize, usize)>)]) {
             // The title's own write or an undeclared one: not told apart.
             COUNT[C_MOVED].fetch_add(1, Relaxed);
         }
-        piece.bytes.copy_from_slice(&now[..piece.bytes.len()]);
+        let n = piece.bytes.len();
+        piece.bytes.copy_from_slice(&now[..n]);
         piece.expected = false;
         true
     });
@@ -526,6 +527,46 @@ pub(crate) fn sample(done: &[(Arc<Shadow>, Vec<(usize, usize)>)]) {
             }
         }
     }
+}
+
+/// Windows made as copies (not in place) by the memory they lie in: private memory (no view holds its first byte), one run
+/// of one section (the in-place stage for views can take it), views otherwise (scattered over sections or with holes);
+/// each as (count, bytes).
+static WINDOWS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A window `[start, start + len)` of title memory outside buffers is made as a copy: counted by the kind of memory (the
+/// census that says which stage of in-place windows can reach how many MB: `VICTORY_INPLACE_VIEWS` or private only).
+pub(crate) fn window_made(start: u64, len: u64) {
+    if crate::inplace::level() == 0 && crate::inplace::zero_level() == 0 {
+        return;
+    }
+    let kind = match crate::inplace::cover(start as usize, len as usize) {
+        crate::inplace::Cover::None => 0,
+        crate::inplace::Cover::Run(..) => 1,
+        _ => 2,
+    };
+    WINDOWS[kind * 2].fetch_add(1, Relaxed);
+    WINDOWS[kind * 2 + 1].fetch_add(len, Relaxed);
+}
+
+/// The line of [`window_made`], every ten seconds while something is in place.
+pub(crate) fn say_windows() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 10_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let w: Vec<u64> = WINDOWS.iter().map(|c| c.load(Relaxed)).collect();
+    tracing::info!(
+        "windows made as copies, by the memory they lie in (the census of in-place windows): private memory {} ({} MB),          one run of one section {} ({} MB), other view memory {} ({} MB)",
+        w[0],
+        w[1] >> 20,
+        w[2],
+        w[3] >> 20,
+        w[4],
+        w[5] >> 20
+    );
 }
 
 /// The line every ten seconds while the protocol is on.

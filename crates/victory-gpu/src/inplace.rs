@@ -1698,6 +1698,9 @@ pub(crate) fn tick() {
     if crate::zcwrite::on() {
         crate::zcwrite::say();
     }
+    if level() > 0 || zero_level() > 0 {
+        crate::zcwrite::say_windows();
+    }
     if probe_level() == 0 {
         return;
     }

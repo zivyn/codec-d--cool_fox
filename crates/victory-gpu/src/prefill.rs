@@ -135,7 +135,12 @@ pub(crate) fn offer(copy: &Arc<Shadow>, from: usize, len: usize) {
 /// Whether [`run`] has something to look at and the last go was long enough ago (two relaxed loads).
 #[inline]
 pub(crate) fn pending() -> bool {
-    on() && HELD.load(Relaxed) > 0 && now_us() >= RESUME_US.load(Relaxed)
+    ((on() && HELD.load(Relaxed) > 0) || crate::cardahead::pending()) && now_us() >= RESUME_US.load(Relaxed)
+}
+
+/// A go of the lane's idle work took `wall`: the next one comes after as long (at most half of the lane's wall).
+pub(crate) fn rest(wall: std::time::Duration) {
+    RESUME_US.store(now_us() + wall.as_micros() as u64, Relaxed);
 }
 
 /// What [`take_slice`] says of an offer.
@@ -219,6 +224,9 @@ fn put_back<T>(queue: &mut VecDeque<T>, rest: VecDeque<T>) {
 /// nothing took, and returns (the caller looks at the line again and comes back while offers are held, after as long as
 /// this took).
 pub(crate) fn run() {
+    // (`VICTORY_CARD_BEFORE_AHEAD`: first the twins of copies lists declared shader writes of, which take the lane's time as well
+    // and set the pace themselves.)
+    crate::cardahead::run();
     if !on() {
         return;
     }

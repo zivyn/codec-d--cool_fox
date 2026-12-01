@@ -5592,6 +5592,8 @@ impl HostList {
                 .push(Step::Refresh(shadow.clone(), address, len));
             // (`VICTORY_FRONT_PREFILL`: the lane may take this range early while it stands idle at lists.)
             crate::prefill::offer(shadow, address, len);
+            // (`VICTORY_PREFAULT_COPIES`: a helper makes the copy's pages for the range present before the refresh writes them.)
+            crate::prefault::offer(shadow, address, len);
         }
     }
 

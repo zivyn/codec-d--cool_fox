@@ -892,3 +892,11 @@ One more live entry in `ab/registry.rs`: `VICTORY_BINDLESS_CBV` (a flag; `descri
 ## What perf/cut10 adds to the A/B
 
 `VICTORY_TEX_PACE` (a count: the cap in MB a frame, `1` is 96; `VICTORY_AB=6,VICTORY_TEX_PACE` is off in the A phases and 96 MB in the B phases) and `VICTORY_TEX_PACE_TAIL` (MiB of the first picture; B phases use 8 unless it is set in the environment). Both are read at each pass (`texpace.rs`), so a flip is the next pass's budget. `ab/registry.rs` has the two names (sorted, after `VICTORY_TEXTURE_PACE_MS`). `VICTORY_LANE_STALL` is a diagnostics line, not an A/B switch.
+
+
+On perf/lanephase2 (from perf/lanephase1 21e8a297c), two more live switches, both counts, off arm = the unset variable:
+
+| switch | where | off / on | tests |
+|---|---|---|---|
+| `VICTORY_KEPT_THREADS` (`=<n>`, name it with a value, e.g. `=6`) | `shadow::kept_threads` / `wide_threads`, read at each call of the kept threads' work (`workers`, the loop of each kept thread, `wide_each`) | the default (a quarter of the processors, 2 to 6) / `n`; threads past the number asked for are made on the first call that asks and sleep while a smaller number stands; nothing is kept by it | (the text is parsed as a count; 0 or unset is the default) |
+| `VICTORY_KEPT_BURST` (`=<n>`, e.g. `=6`) | `Batch::front_go` (`host/batches.rs`), once per flush of a submission's refreshes | off / the flush expected to take 20 ms or more runs on `n` kept threads for its own length (`shadow::burst`); nothing is kept: the extra threads sleep again when the flush ends | (the text is parsed as a count) |

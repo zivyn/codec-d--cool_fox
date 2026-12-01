@@ -150,6 +150,10 @@ mod pagedrive;
 #[cfg(windows)]
 mod dirtylane;
 #[cfg(windows)]
+mod cardahead;
+#[cfg(windows)]
+mod prefault;
+#[cfg(windows)]
 mod prefill;
 #[cfg(windows)]
 mod refresh1;

@@ -3522,7 +3522,28 @@ pub(crate) fn copy_made() -> [u64; 3] {
     [0, 1, 2].map(|i| COPY_MADE[i].load(Ordering::Relaxed))
 }
 
+/// The live bytes of host copies of title memory (buffers' and windows'), all threads (HEAPPASS1's cap counts these, not
+/// what was made: a copy let go and made again counts once).
+pub(crate) fn live_bytes() -> u64 {
+    LIVE[1].load(Ordering::Relaxed)
+}
+
+/// The copies the early walk gave a card side, and their bytes ([`mark_early_thread`]).
+static EARLY_CARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`EARLY_CARD`]: copies, bytes.
+pub(crate) fn early_card() -> [u64; 2] {
+    [0, 1].map(|i| EARLY_CARD[i].load(Ordering::Relaxed))
+}
+
+/// The calling thread is the early walk's (`VICTORY_HEAP_EARLY`): the copies it makes that have a side in the card's memory
+/// are counted in [`early_card`].
+pub(crate) fn mark_early_thread() {
+    EARLY_THREAD.with(|e| e.set(true));
+}
+
 thread_local! {
+    static EARLY_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The bytes of the copies this thread made so far ([`made_here`]).
     static MADE_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -9123,6 +9144,10 @@ fn make_copy(start: u64, len: u64, size: u64, gpu_only: bool) -> Option<Arc<Shad
     COPY_MADE[0].fetch_add(1, Ordering::Relaxed);
     COPY_MADE[1].fetch_add(pc_us, Ordering::Relaxed);
     COPY_MADE[2].fetch_add(timed.elapsed().as_micros() as u64 - pc_us, Ordering::Relaxed);
+    if on_card.is_some() && EARLY_THREAD.with(std::cell::Cell::get) {
+        EARLY_CARD[0].fetch_add(1, Ordering::Relaxed);
+        EARLY_CARD[1].fetch_add(size, Ordering::Relaxed);
+    }
     let (buffer, card) = match on_card {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", start));

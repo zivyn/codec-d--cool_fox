@@ -17,8 +17,10 @@
 //! immutable: its generation and index are the whole of it), so a rewritten slot is walked again at the next cycle and a
 //! cycle that finds nothing new costs a read of 12 bytes a slot. The delta the title wrote since is all the first pass is left.
 //!
-//! It stops at the first pass, when the copies it made reach `VICTORY_HEAP_EARLY_MB` (3,072), and rests while the PC has less
-//! than `VICTORY_HEAP_EARLY_RAM_MB` (4,096) free or the card's use is over `VICTORY_HEAP_EARLY_VRAM_PCT` (80) of its budget.
+//! It stops at the first pass over its heap (and for good after `VICTORY_HEAP_EARLY_SECS`, 240, without one); it rests while the
+//! copies alive it added reach `VICTORY_HEAP_EARLY_MB` (3,072) or the card copies it placed reach `VICTORY_HEAP_EARLY_CARD_MB`
+//! (2,048), and while the PC has less than `VICTORY_HEAP_EARLY_RAM_MB` (4,096) free, `VICTORY_HEAP_EARLY_COMMIT_MB` (8,192) of
+//! commit left, or the card's use is over `VICTORY_HEAP_EARLY_VRAM_PCT` (60) of its budget.
 //!
 //! `VICTORY_HEAP_EARLY_CHECK=1` makes the walk keep, per slot, what it made, and the first pass compares it with what it
 //! finds itself, and says the counts (`heap early: ...`; a `WARN` "heap early differs" if a slot the walk saw at the same record
@@ -28,8 +30,8 @@
 
 use crate::descriptor::host::HostHeap;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed},
+    AtomicBool, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -66,44 +68,53 @@ struct Config {
     step: Duration,
     gap: Duration,
     slots: usize,
+    /// Most bytes of host copies alive that the walk added (all threads' copies count: `shadow::live_bytes`).
     cap: u64,
     ram_free: u64,
     vram_pct: u64,
+    /// The commit (pagefile + RAM) that must be left.
+    commit_left: u64,
+    /// Seconds after which the walk stops for good if no first pass has come.
+    secs: u64,
+    /// Most bytes of card copies the walk places.
+    card_cap: u64,
 }
+
+/// The variables of [`Config`], in the order of [`Config::of`].
+const VARS: [&str; 9] = [
+    "VICTORY_HEAP_EARLY_STEP_MS",
+    "VICTORY_HEAP_EARLY_GAP_MS",
+    "VICTORY_HEAP_EARLY_SLOTS",
+    "VICTORY_HEAP_EARLY_MB",
+    "VICTORY_HEAP_EARLY_RAM_MB",
+    "VICTORY_HEAP_EARLY_VRAM_PCT",
+    "VICTORY_HEAP_EARLY_COMMIT_MB",
+    "VICTORY_HEAP_EARLY_SECS",
+    "VICTORY_HEAP_EARLY_CARD_MB",
+];
 
 impl Config {
     fn read() -> Config {
-        let var = |name: &str| std::env::var(name).ok();
-        Config::of(
-            var("VICTORY_HEAP_EARLY_STEP_MS").as_deref(),
-            var("VICTORY_HEAP_EARLY_GAP_MS").as_deref(),
-            var("VICTORY_HEAP_EARLY_SLOTS").as_deref(),
-            var("VICTORY_HEAP_EARLY_MB").as_deref(),
-            var("VICTORY_HEAP_EARLY_RAM_MB").as_deref(),
-            var("VICTORY_HEAP_EARLY_VRAM_PCT").as_deref(),
-        )
+        let texts = VARS.map(|name| std::env::var(name).ok());
+        Config::of(texts.each_ref().map(Option::as_deref))
     }
 
-    fn of(
-        step: Option<&str>,
-        gap: Option<&str>,
-        slots: Option<&str>,
-        cap: Option<&str>,
-        ram: Option<&str>,
-        vram: Option<&str>,
-    ) -> Config {
+    fn of(v: [Option<&str>; 9]) -> Config {
         let n = |t: Option<&str>, default: u64, lo: u64, hi: u64| {
             t.and_then(|v| v.trim().parse::<u64>().ok())
                 .filter(|v| (lo..=hi).contains(v))
                 .unwrap_or(default)
         };
         Config {
-            step: Duration::from_millis(n(step, 2, 1, 50)),
-            gap: Duration::from_millis(n(gap, 8, 0, 1000)),
-            slots: n(slots, 256, 1, 8192) as usize,
-            cap: n(cap, 3072, 1, 65536) << 20,
-            ram_free: n(ram, 4096, 0, 1 << 20) << 20,
-            vram_pct: n(vram, 80, 1, 100),
+            step: Duration::from_millis(n(v[0], 2, 1, 50)),
+            gap: Duration::from_millis(n(v[1], 8, 0, 1000)),
+            slots: n(v[2], 256, 1, 8192) as usize,
+            cap: n(v[3], 3072, 1, 65536) << 20,
+            ram_free: n(v[4], 4096, 0, 1 << 20) << 20,
+            vram_pct: n(v[5], 60, 1, 100),
+            commit_left: n(v[6], 8192, 0, 1 << 20) << 20,
+            secs: n(v[7], 240, 10, 3600),
+            card_cap: n(v[8], 2048, 0, 65536) << 20,
         }
     }
 }
@@ -207,7 +218,10 @@ impl Walk {
                 continue;
             }
             let made = look(index);
-            self.record(index, key, made);
+            // (The record may have been rewritten while the slot was made: then it is made from one of the two and the key
+            // is not kept, so that the next cycle looks again.)
+            let after = key_of(index);
+            self.record(index, if after == key { key } else { 0 }, made);
             if made.is_none() {
                 self.retry.push(index);
             }
@@ -308,7 +322,10 @@ pub(super) fn compare(
     diff
 }
 
-static FIRST_PASS: AtomicBool = AtomicBool::new(false);
+/// Set by the first pass over the walked heap, or when the walk gives up: the helper ends.
+static STOP: AtomicBool = AtomicBool::new(false);
+/// The host heap (its address) the walk is over: a first pass over another one does not stop it.
+static TARGET: AtomicUsize = AtomicUsize::new(0);
 /// The walk, made by the helper once it knows the heap; the first pass takes it.
 static WALK: Mutex<Option<Walk>> = Mutex::new(None);
 static BEGAN: OnceLock<Instant> = OnceLock::new();
@@ -321,6 +338,8 @@ static MAX_STEP_US: AtomicU64 = AtomicU64::new(0);
 static PAUSES: AtomicU64 = AtomicU64::new(0);
 static BUSY_US: AtomicU64 = AtomicU64::new(0);
 static RESIDENT_US: AtomicU64 = AtomicU64::new(0);
+/// The live bytes of host copies when the walk began.
+static LIVE_AT_START: AtomicU64 = AtomicU64::new(0);
 
 /// A step whose memory was made resident at this many microseconds a call or more (the card is at its budget) makes the
 /// walk rest longer.
@@ -333,6 +352,12 @@ pub(crate) fn start() {
     }
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
+        if crate::inplace::level() > 0 || crate::inplace::zero_level() > 0 {
+            tracing::info!(
+                "heap early: not started: VICTORY_INPLACE / VICTORY_ZEROCOPY open title memory in place, which a walk 90 s ahead of the draws must not do"
+            );
+            return;
+        }
         let cfg = Config::read();
         let _ = BEGAN.set(Instant::now());
         tracing::info!(
@@ -341,6 +366,9 @@ pub(crate) fn start() {
             slots = cfg.slots,
             cap_mb = cfg.cap >> 20,
             ram_free_mb = cfg.ram_free >> 20,
+            commit_left_mb = cfg.commit_left >> 20,
+            card_cap_mb = cfg.card_cap >> 20,
+            secs = cfg.secs,
             vram_pct = cfg.vram_pct,
             check = check(),
             "the heap's buffer views are made early, a few slots at a time (VICTORY_HEAP_EARLY=1)"
@@ -355,10 +383,14 @@ pub(crate) fn start() {
     });
 }
 
-/// Why the helper rests now: the PC or the card is short.
+/// Why the helper rests now: the PC (free RAM, and the commit the system may still promise: a machine of ours ran out of
+/// it with 20 GB of RAM free) or the card (its use past the line the walk has for itself, stricter than the copies' own) is short.
 fn pressed(cfg: &Config) -> Option<&'static str> {
     if crate::host::available_physical_ram().is_some_and(|free| free < cfg.ram_free) {
         return Some("RAM");
+    }
+    if crate::residency::avail_commit_fast().is_some_and(|left| left < cfg.commit_left) {
+        return Some("commit");
     }
     let memory = crate::host::host()?.video_memory()?;
     (memory[0] > 0 && memory[1].saturating_mul(100) > memory[0].saturating_mul(cfg.vram_pct))
@@ -373,13 +405,28 @@ fn look(heap: &crate::descriptor::Heap, host: &HostHeap, index: u32) -> Option<(
     Some((shadow.id(), address, address + len))
 }
 
-fn lower_priority() {
+/// This thread's priority: below normal between looks, normal inside one (a look holds a slot's lock across a creation, and
+/// a below-normal holder that is preempted would keep the title's threads that share the lock waiting).
+fn priority(normal: bool) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
     };
     // SAFETY: this thread's own priority.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    unsafe {
+        SetThreadPriority(
+            GetCurrentThread(),
+            if normal {
+                THREAD_PRIORITY_NORMAL
+            } else {
+                THREAD_PRIORITY_BELOW_NORMAL
+            },
+        )
+    };
 }
+
+/// How many looks a hold of the heap list's lock and of the walk's lasts at most (and so a MakeResident that the lock waits
+/// for: eight looks, not a whole step).
+const CHUNK: usize = 8;
 
 fn say(why: &str) {
     tracing::info!(
@@ -395,36 +442,100 @@ fn say(why: &str) {
         copies_card_ms = crate::shadow::copy_made()[2] / 1000,
         max_step_us = MAX_STEP_US.load(Relaxed),
         pauses = PAUSES.load(Relaxed),
+        card_copies = crate::shadow::early_card()[0],
+        card_mb = crate::shadow::early_card()[1] >> 20,
+        live_mb = crate::shadow::live_bytes().saturating_sub(LIVE_AT_START.load(Relaxed)) >> 20,
         at_s = BEGAN.get().map_or(0, |t| t.elapsed().as_secs()),
         "heap early: the walk over the heap's buffer views"
     );
 }
 
+/// One hold of the heap list's lock and the walk's: at most [`CHUNK`] looks of the step. `None`: nothing to walk now (no host
+/// heap, the first pass came); else how the chunk ended and how many slots it looked at.
+fn chunk(at: usize, cfg: &Config, began: Instant) -> Option<(Ended, u64)> {
+    crate::descriptor::with_heap(at, |heap| {
+        let host = heap.host_made()?;
+        let host_at = std::ptr::from_ref(host) as usize;
+        let mut guard = WALK.lock().unwrap_or_else(|e| e.into_inner());
+        if STOP.load(Acquire) {
+            return None;
+        }
+        TARGET.store(host_at, Relaxed);
+        if guard.as_ref().is_none_or(|w| w.heap != host_at) {
+            *guard = Some(Walk::new(host_at, check()));
+        }
+        let walk = guard.as_mut()?;
+        let frame = crate::frame::current();
+        let (before, looked) = (crate::shadow::made_here(), walk.looked);
+        priority(true);
+        let ended = walk.step(
+            CHUNK,
+            &mut || host.buffer_slots(),
+            &|index| heap.handle(index).map_or(0, HostHeap::record_key),
+            &|index| host.copied_tabled(index, frame),
+            &mut |index| look(heap, host, index),
+            &mut || began.elapsed() >= cfg.step || STOP.load(Relaxed),
+        );
+        priority(false);
+        MADE_BYTES.fetch_add(crate::shadow::made_here().saturating_sub(before), Relaxed);
+        LOOKED.store(walk.looked, Relaxed);
+        Some((ended, walk.looked - looked))
+    })
+    .flatten()
+}
+
 fn run(cfg: Config) {
-    lower_priority();
-    let mut said = Instant::now();
-    let mut over = false;
+    crate::shadow::mark_early_thread();
+    priority(false);
+    LIVE_AT_START.store(crate::shadow::live_bytes(), Relaxed);
+    let (mut said, started) = (Instant::now(), Instant::now());
+    let mut over = None;
     let (mut slow, mut seen_calls, mut seen_micros) = (0u32, 0u64, 0u64);
     loop {
-        if FIRST_PASS.load(Acquire) || crate::descriptor::host::device_removed().is_some() {
+        if STOP.load(Acquire) {
+            return;
+        }
+        if crate::descriptor::host::device_removed().is_some() {
+            say("stopped: the device went");
+            return;
+        }
+        if started.elapsed() >= Duration::from_secs(cfg.secs) {
+            STOP.store(true, Release);
+            say(&format!(
+                "stopped for good: no first pass within {} s (VICTORY_HEAP_EARLY_SECS)",
+                cfg.secs
+            ));
             return;
         }
         if said.elapsed() >= Duration::from_secs(10) {
             said = Instant::now();
             say("progress");
         }
-        if MADE_BYTES.load(Relaxed) >= cfg.cap {
-            if !over {
-                over = true;
-                say(
-                    "the copies made reach the cap (VICTORY_HEAP_EARLY_MB): the walk rests; the first pass makes the rest",
-                );
+        // The cap is on the copies ALIVE (those let go and made again are not counted twice), and the card's on what the
+        // walk placed there.
+        let live = crate::shadow::live_bytes().saturating_sub(LIVE_AT_START.load(Relaxed));
+        let why = if live >= cfg.cap {
+            Some("the copies alive reach VICTORY_HEAP_EARLY_MB")
+        } else if crate::shadow::early_card()[1] >= cfg.card_cap {
+            Some("the card copies placed reach VICTORY_HEAP_EARLY_CARD_MB")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            if over != Some(why) {
+                over = Some(why);
+                say(&format!("resting: {why}; the first pass makes the rest"));
             }
             std::thread::sleep(Duration::from_millis(500));
             continue;
         }
-        if pressed(&cfg).is_some() {
-            PAUSES.fetch_add(1, Relaxed);
+        if let Some(what) = pressed(&cfg) {
+            if PAUSES.fetch_add(1, Relaxed) % 50 == 0 {
+                tracing::info!(
+                    what,
+                    "heap early: the walk rests while the PC or the card is short"
+                );
+            }
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
@@ -433,31 +544,19 @@ fn run(cfg: Config) {
             continue;
         };
         let began = Instant::now();
-        let ended = crate::descriptor::with_heap(at, |heap| {
-            let host = heap.host_made()?;
-            let mut guard = WALK.lock().unwrap_or_else(|e| e.into_inner());
-            if FIRST_PASS.load(Acquire) {
-                return None;
+        let (mut looked_in_step, mut ended) = (0u64, None);
+        // (A hold at a time: between two, the first pass, a title thread that writes a heap and a heap's drop may take the locks.)
+        while let Some((e, n)) = chunk(at, &cfg, began) {
+            looked_in_step += n;
+            ended = Some(e);
+            if matches!(e, Ended::Cycle(_))
+                || looked_in_step >= cfg.slots as u64
+                || began.elapsed() >= cfg.step
+                || STOP.load(Relaxed)
+            {
+                break;
             }
-            if guard.as_ref().is_none_or(|w| w.heap != at) {
-                *guard = Some(Walk::new(at, check()));
-            }
-            let walk = guard.as_mut()?;
-            let frame = crate::frame::current();
-            let before = crate::shadow::made_here();
-            let ended = walk.step(
-                cfg.slots,
-                &mut || host.buffer_slots(),
-                &|index| heap.handle(index).map_or(0, HostHeap::record_key),
-                &|index| host.copied_tabled(index, frame),
-                &mut |index| look(heap, host, index),
-                &mut || began.elapsed() >= cfg.step,
-            );
-            MADE_BYTES.fetch_add(crate::shadow::made_here().saturating_sub(before), Relaxed);
-            LOOKED.store(walk.looked, Relaxed);
-            Some(ended)
-        })
-        .flatten();
+        }
         let used = began.elapsed();
         // MakeResident answers of the step (every thread's: a card near its budget answers in milliseconds, and the walk
         // makes room for the others then: its rest grows fourfold, to half a second, until the answers are quick again).
@@ -493,28 +592,42 @@ fn run(cfg: Config) {
     }
 }
 
-/// The first pass over `heap_at` begins: the walk stops, says what it did, and (with the check, and when it was over this
-/// heap) hands over what it made, to be compared with what the pass finds ([`compare`]). `None` when the walk is off, this
-/// is not the first pass of the process, or there is nothing to compare.
-pub(super) fn first_pass(heap_at: usize) -> Option<Walk> {
-    if !on() || FIRST_PASS.swap(true, AcqRel) {
+/// The first pass over the host heap at `host_at` begins: the walk stops (a first pass over another heap leaves it going),
+/// says what it did, and with the check hands over what it made, to be compared with what the pass finds ([`compare`]).
+/// Without the check nothing here waits for the walk. `None` when the walk is off, this is not its heap or its first pass, or
+/// there is nothing to compare.
+pub(super) fn first_pass(host_at: usize) -> Option<Walk> {
+    if !on() {
         return None;
     }
-    // (Waits for the step in hand, a few milliseconds: it holds the lock for as long as it looks.)
-    let walk = WALK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let target = TARGET.load(Acquire);
+    if target != 0 && target != host_at {
+        static SAID: Once = Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "heap early: a first pass over another heap than the walked one: the walk goes on"
+            )
+        });
+        return None;
+    }
+    if STOP.swap(true, AcqRel) {
+        return None;
+    }
+    let waited = Instant::now();
+    // (With the check: waits for the chunk in hand, eight looks at most; the walk ends its chunk when it sees the stop.)
+    let walk = check()
+        .then(|| WALK.lock().unwrap_or_else(|e| e.into_inner()).take())
+        .flatten();
+    tracing::info!(
+        wait_us = waited.elapsed().as_micros() as u64,
+        "heap early: the first pass has the walk's lock"
+    );
     say("the first pass begins");
-    let walk = walk?;
-    if walk.heap != heap_at {
-        tracing::info!(
-            "heap early: the first pass is over another heap than the one the walk was over"
-        );
-        return None;
-    }
-    check().then_some(walk)
+    walk.filter(|w| w.heap == host_at)
 }
 
 /// The first pass has what it found: says the comparison with `walk`.
-pub(super) fn compared(walk: &Walk, diff: Diff) {
+pub(super) fn compared(walk: &Walk, diff: Diff, remade: u64) {
     tracing::info!(
         slots = diff.slots,
         same = diff.same,
@@ -525,6 +638,7 @@ pub(super) fn compared(walk: &Walk, diff: Diff) {
         extra = diff.extra,
         walked = walk.keys.iter().filter(|&&k| k != 0).count(),
         passed_without_a_look = walk.skipped,
+        slots_made_again_by_the_pass = remade,
         "heap early: the first pass against the walk (same: made as the pass finds; unwalked + changed: the pass's own delta)"
     );
     if diff.differs > 0 {
@@ -835,48 +949,66 @@ mod tests {
 
     #[test]
     fn the_switches_read_their_numbers_or_keep_the_default() {
-        assert_eq!(
-            Config::of(None, None, None, None, None, None),
-            Config {
-                step: Duration::from_millis(2),
-                gap: Duration::from_millis(8),
-                slots: 256,
-                cap: 3072 << 20,
-                ram_free: 4096 << 20,
-                vram_pct: 80,
-            }
-        );
-        let c = Config::of(
+        let defaults = Config {
+            step: Duration::from_millis(2),
+            gap: Duration::from_millis(8),
+            slots: 256,
+            cap: 3072 << 20,
+            ram_free: 4096 << 20,
+            vram_pct: 60,
+            commit_left: 8192 << 20,
+            secs: 240,
+            card_cap: 2048 << 20,
+        };
+        assert_eq!(Config::of([None; 9]), defaults);
+        let c = Config::of([
             Some("5"),
             Some("0"),
             Some("64"),
             Some("100"),
             Some("0"),
             Some("90"),
-        );
+            Some("1000"),
+            Some("60"),
+            Some("0"),
+        ]);
         assert_eq!(
-            (c.step, c.gap, c.slots, c.cap, c.ram_free, c.vram_pct),
+            (
+                c.step,
+                c.gap,
+                c.slots,
+                c.cap,
+                c.ram_free,
+                c.vram_pct,
+                c.commit_left,
+                c.secs,
+                c.card_cap
+            ),
             (
                 Duration::from_millis(5),
                 Duration::ZERO,
                 64,
                 100 << 20,
                 0,
-                90
+                90,
+                1000 << 20,
+                60,
+                0
             )
         );
         // Out of range or not a number: the default.
-        assert_eq!(
-            Config::of(
-                Some("0"),
-                Some("x"),
-                Some("0"),
-                Some("-1"),
-                None,
-                Some("101")
-            ),
-            Config::of(None, None, None, None, None, None)
-        );
+        let bad = [
+            Some("0"),
+            Some("x"),
+            Some("0"),
+            Some("-1"),
+            None,
+            Some("101"),
+            Some("y"),
+            Some("5"),
+            Some("-3"),
+        ];
+        assert_eq!(Config::of(bad), defaults);
         assert_eq!(
             (
                 par_of(None),
@@ -886,5 +1018,40 @@ mod tests {
             ),
             (0, 0, 4, 0)
         );
+    }
+
+    /// A slot whose record was rewritten while its view was made (the key read after the look is not the one before) is not
+    /// kept as walked: the next cycle looks again. One rewritten and put back (A, B, A) between the two reads is the same
+    /// record as far as a walk can say, and is kept.
+    #[test]
+    fn a_record_rewritten_during_its_look_is_walked_again() {
+        let mut walk = Walk::new(1, false);
+        let reads = std::cell::Cell::new(0u32);
+        // Reads of the key: before the look 5, after it 6 (rewritten), then 6 from then on.
+        let key_of = |_: u32| {
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 { 5 } else { 6 }
+        };
+        let looks = std::cell::Cell::new(0);
+        let cycle = |walk: &mut Walk| {
+            walk.step(
+                10,
+                &mut || vec![0],
+                &key_of,
+                &|_| false,
+                &mut |_| {
+                    looks.set(looks.get() + 1);
+                    Some((1, 0, 1))
+                },
+                &mut || false,
+            )
+        };
+        cycle(&mut walk);
+        assert_eq!(looks.get(), 1);
+        // The next cycle finds key 6 against nothing kept: looked at again, and now kept.
+        cycle(&mut walk);
+        assert_eq!(looks.get(), 2);
+        cycle(&mut walk);
+        assert_eq!(looks.get(), 2);
     }
 }

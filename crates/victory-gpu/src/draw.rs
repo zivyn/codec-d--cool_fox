@@ -1083,7 +1083,6 @@ type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 /// (diagnostics; for the memory line). It stays 0 while the pass and the
 /// slots agree; with `VICTORY_VIEW_EXTENT=0` it counts the views that were
 /// read stale.
-#[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
@@ -1642,7 +1641,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let all = *passes == 0 || (*passes % round == 0 && !heap_spread());
     // The first pass of the process: the early walk over the heap's buffer views (`VICTORY_HEAP_EARLY`) stops, says what
     // it made, and with the check hands over what it saw.
-    let heap_at = std::ptr::from_ref(heap) as usize;
+    let heap_at = std::ptr::from_ref(host) as usize;
     let early_walk = if *passes == 0 { early::first_pass(heap_at) } else { None };
     let slots = if all {
         ranges.0.clear();
@@ -1681,13 +1680,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let handle = heap.handle(index)?;
+        let mut view = host.mirror(index, handle, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
-        #[cfg(feature = "diagnostics")]
+        let (mut shadow, mut address, mut len) = crate::descriptor::host::buffer_copy(&view)?;
+        // A slot made some time ago (by the early walk, minutes before) may show a copy that is not the one the registry
+        // answers with now (a buffer released, another registered at the same place): the pass brings up to date the answer
+        // of now, so the slot is made again from its record, once.
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+            host.unmake(index);
+            view = host.mirror(index, handle, true)?;
+            (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
@@ -1735,7 +1740,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let found_at = |slot: u32| ranges.0.get(slot as usize).and_then(|r| r.as_ref()).map(|(shadow, from, to)| (shadow.id(), *from, *to));
         let key_of = |slot: u32| heap.handle(slot).map_or(0, crate::descriptor::host::HostHeap::record_key);
         let diff = early::compare(walk.seen(), &slots, key_of, found_at);
-        early::compared(walk, diff);
+        early::compared(walk, diff, HEAP_VIEWS_ELSEWHERE.load(Ordering::Relaxed));
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();

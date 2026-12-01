@@ -4548,6 +4548,14 @@ impl HostHeap {
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
+    /// Slot `index` is to be made again by the next [`HostHeap::mirror`] of its record (its view is as it was, but what it
+    /// shows is not what the pass brings up to date).
+    pub(crate) fn unmake(&self, index: u32) {
+        let _held = self.made.lock(index);
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+    }
+
     /// The key of the record at `handle` as [`HostHeap::mirror`] makes it (its view's generation and index); 0 if the
     /// slot holds no view of ours. A view is immutable, so a slot whose key is the one it was walked at shows the same
     /// view (the early walk of the heap's buffer views, `VICTORY_HEAP_EARLY`).
@@ -4624,9 +4632,9 @@ impl HostHeap {
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (diagnostics: a buffer view's slot must show the host copy
-    /// that is brought up to date for it).
-    #[cfg(feature = "diagnostics")]
+    /// resource (a buffer view's slot must show the host copy that is
+    /// brought up to date for it: the pass checks it, and makes the slot
+    /// again where it does not).
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         let shown = self.kept_in(index)?;
         Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))

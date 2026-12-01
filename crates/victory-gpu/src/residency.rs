@@ -60,6 +60,13 @@ fn sample_commit(now: u64) -> u64 {
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
 
+/// The commit the system may still promise (`ullAvailPageFile`) as of the last sample, at most 32 ms old: what a walk that
+/// makes memory ahead of need rests on, with the free physical memory (HEAPPASS1). `None` before the first sample.
+pub(crate) fn avail_commit_fast() -> Option<u64> {
+    let bytes = sample_commit(crate::host::coarse_ms());
+    (bytes != u64::MAX).then_some(bytes)
+}
+
 /// The free physical memory as of the last sample, at most 32 ms old when the
 /// texture passes run (they sample it for the commit), and
 /// [`crate::ram`]'s thread keeps it fresh when it runs. `None` before the

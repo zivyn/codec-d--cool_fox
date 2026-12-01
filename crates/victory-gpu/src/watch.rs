@@ -870,26 +870,62 @@ type Answer = (Vec<(usize, usize)>, Vec<(usize, u16)>);
 /// `ask` for every run of `runs` (of [`runs_of`], over `pieces`), on the kept threads and on this one, and the answers put
 /// together in the order of the runs: the same `asked` and `written` as the runs asked one after the other give. The caller
 /// holds the ranges ([`Asking`]); the kernel's answer is per range and does not depend on the thread that asks.
+///
+/// A run that panicked on a kept thread (no known way) leaves its slot empty and is asked again here, by the asking thread. A page
+/// that two runs both found (the runs of a gap-joined asking can overlap by a few pages when a cut falls inside a piece) is told
+/// once, with the parts of both.
 fn ask_runs_wide<F>(pieces: Vec<(usize, usize)>, runs: Vec<(usize, usize)>, ask: F) -> Answer
 where
     F: Fn(&[(usize, usize)], &mut Vec<(usize, usize)>, &mut Vec<(usize, u16)>) + Send + Sync + 'static,
 {
     let n = runs.len();
-    let answers: std::sync::Arc<Vec<Mutex<Answer>>> = std::sync::Arc::new((0..n).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect());
-    let (put, pieces, runs) = (answers.clone(), std::sync::Arc::new(pieces), std::sync::Arc::new(runs));
+    let ask = std::sync::Arc::new(ask);
+    let answers: std::sync::Arc<Vec<Mutex<Option<Answer>>>> = std::sync::Arc::new((0..n).map(|_| Mutex::new(None)).collect());
+    let (pieces, runs) = (std::sync::Arc::new(pieces), std::sync::Arc::new(runs));
+    let (put, in_pieces, in_runs, by) = (answers.clone(), pieces.clone(), runs.clone(), ask.clone());
     crate::shadow::wide_each(n, move |r| {
-        let (i, k) = runs[r];
-        let mut mine = put[r].lock().unwrap_or_else(|e| e.into_inner());
-        let (asked, written) = &mut *mine;
-        ask(&pieces[i..k], asked, written);
+        let (i, k) = in_runs[r];
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (mut asked, mut written) = (Vec::new(), Vec::new());
+            by(&in_pieces[i..k], &mut asked, &mut written);
+            (asked, written)
+        }));
+        if let Ok(answer) = made {
+            *put[r].lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+        }
     });
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for slot in answers.iter() {
-        let mut mine = slot.lock().unwrap_or_else(|e| e.into_inner());
-        asked.append(&mut mine.0);
-        written.append(&mut mine.1);
+    let (mut asked, mut written): Answer = (Vec::new(), Vec::new());
+    for (r, slot) in answers.iter().enumerate() {
+        let got = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match got {
+            Some((mut a, mut w)) => {
+                asked.append(&mut a);
+                written.append(&mut w);
+            }
+            None => {
+                let (i, k) = runs[r];
+                ask(&pieces[i..k], &mut asked, &mut written);
+            }
+        }
     }
+    merge_pages(&mut written);
     (asked, written)
+}
+
+/// Pages in `written` are in order; those that are told twice (runs that overlap) are told once, with the parts of both.
+fn merge_pages(written: &mut Vec<(usize, u16)>) {
+    if written.windows(2).all(|w| w[0].0 < w[1].0) {
+        return;
+    }
+    written.sort_by_key(|w| w.0);
+    written.dedup_by(|later, kept| {
+        if later.0 == kept.0 {
+            kept.1 |= later.1;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 /// One asking about `ranges` that stands for a submission, in one pass ([`merged`]). With `more`, what the asking
@@ -927,9 +963,10 @@ fn ask_into(ranges: &[(usize, usize)], more: bool, since: u64) {
     let split = crate::join1::ask_split();
     let (asked, written) = if split > 0 && runs.len() as u64 >= split {
         let began = std::time::Instant::now();
-        let got = ask_runs_wide(pieces.clone(), runs.clone(), ask_run_each);
+        let count = runs.len();
+        let got = ask_runs_wide(pieces, runs, ask_run_each);
         if crate::join1::counting() {
-            crate::join1::split(runs.len(), began.elapsed().as_nanos() as u64);
+            crate::join1::split(count, began.elapsed().as_nanos() as u64);
         }
         got
     } else {
@@ -8235,14 +8272,8 @@ mod ask_pass_tests {
 
     fn written_before_an_asking(split: Option<u64>) {
         let _asking = crate::watch::ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _unforce = crate::join1::Forcing(crate::join1::Forcing::SPLIT);
         crate::join1::force_split(split);
-        struct Unforce;
-        impl Drop for Unforce {
-            fn drop(&mut self) {
-                crate::join1::force_split(None);
-            }
-        }
-        let _unforce = Unforce;
         let mut memory = Memory::new(96);
         let mut held: Vec<Held> = vec![None; memory.pages];
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
@@ -8394,6 +8425,38 @@ mod ask_pass_tests {
             let (asked, written) = ask_runs_wide(pieces.clone(), runs.clone(), ask);
             assert_eq!((asked, written), (want_asked, want_written), "round {round}, {} runs", runs.len());
         }
+    }
+
+    /// A page told by two runs that overlap is told once with both runs' parts; pages already in order are left alone.
+    #[test]
+    fn a_page_two_runs_both_found_is_told_once() {
+        let mut ordered = vec![(1, 1), (2, 2), (5, 4)];
+        merge_pages(&mut ordered);
+        assert_eq!(ordered, [(1, 1), (2, 2), (5, 4)]);
+        let mut overlapping = vec![(1, 1), (2, 2), (3, 4), (2, 4), (3, 1), (5, 2)];
+        merge_pages(&mut overlapping);
+        assert_eq!(overlapping, [(1, 1), (2, 6), (3, 5), (5, 2)]);
+    }
+
+    /// A run that panics on a kept thread does not hang the asking: its slot stays empty and the asking thread asks it again; the
+    /// answer is the one of the runs asked in turn.
+    #[test]
+    fn a_run_that_panics_on_a_kept_thread_is_asked_again_by_the_asking_thread() {
+        let me = std::thread::current().id();
+        let ask = move |pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>| {
+            if std::thread::current().id() != me {
+                panic!("a run that went wrong on a kept thread");
+            }
+            asked.push(pieces[0]);
+            written.push((pieces[0].0, 1));
+        };
+        let pieces: Vec<(usize, usize)> = (0..40).map(|i| (i * 100, i * 100 + 2)).collect();
+        let runs = runs_of(&pieces, 0);
+        assert_eq!(runs.len(), 40);
+        let (asked, written) = ask_runs_wide(pieces.clone(), runs, ask);
+        assert_eq!(asked, pieces);
+        assert_eq!(written.len(), 40);
+        assert!(written.windows(2).all(|w| w[0].0 < w[1].0));
     }
 
     /// The gap of the variable's text, and the default of none.

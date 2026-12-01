@@ -483,7 +483,8 @@ pub(super) fn run(
     let loopers = plan.pieces.len().min(16);
     if loopers >= 2 {
         let at = std::ptr::from_ref(&run) as usize;
-        crate::shadow::wide_each(loopers, move |_| {
+        // (`wide_each_pooled`: the number is a count of threads, each drives the whole plan; never done by the caller alone.)
+        crate::shadow::wide_each_pooled(loopers, move |_| {
             // SAFETY: `wide_each` returns when every looper is done, before `run` (on the caller's stack) ends.
             let run = unsafe { &*(at as *const Run<'_>) };
             run.drive();

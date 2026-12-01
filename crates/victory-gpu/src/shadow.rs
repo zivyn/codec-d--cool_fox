@@ -2333,39 +2333,48 @@ impl Aside {
         if left.over() {
             return;
         }
-        // (`VICTORY_JOIN_FAST` bit 1: looks at the counter for a few microseconds before the park, as `VICTORY_WIDE_SPIN` does
-        // for all the waits of the pool.)
+        // The lane's whole time from here is its wait at the join, whichever way it ends: the spin (`VICTORY_JOIN_FAST` bit 1: looks
+        // at the counter for a few microseconds before the park, as `VICTORY_WIDE_SPIN` does for all the waits of the pool) and the
+        // park both.
+        let began = std::time::Instant::now();
         let spin_us = if crate::join1::fast() & crate::join1::COMPLETE != 0 { crate::join1::spin_us() } else { 0 };
+        let mut spun_ns = 0;
         if spin_us > 0 {
-            let began = std::time::Instant::now();
             while !left.over() && (began.elapsed().as_micros() as u64) < spin_us {
                 for _ in 0..16 {
                     std::hint::spin_loop();
                 }
             }
+            spun_ns = began.elapsed().as_nanos() as u64;
             if left.over() {
+                crate::host::waits::joined(spun_ns);
                 if crate::join1::counting() {
-                    crate::join1::spun(began.elapsed().as_nanos() as u64);
+                    crate::join1::spun(spun_ns);
                 }
                 return;
             }
         } else {
             spin(|| left.over());
         }
+        let mut parked = false;
         let mut held = left.lock.lock().unwrap_or_else(|e| e.into_inner());
         if !left.over() {
-            let waiting = std::time::Instant::now();
+            parked = true;
             left.waiting.store(true, std::sync::atomic::Ordering::SeqCst);
             while !left.over() {
                 held = left.done.wait(held).unwrap_or_else(|e| e.into_inner());
             }
-            let ns = waiting.elapsed().as_nanos() as u64;
-            crate::host::waits::joined(ns);
-            if crate::join1::counting() {
-                crate::join1::waited(ns, crate::host::waits::lane());
-            }
         }
         drop(held);
+        let ns = began.elapsed().as_nanos() as u64;
+        crate::host::waits::joined(ns);
+        if crate::join1::counting() {
+            if parked {
+                crate::join1::waited(ns, spun_ns, crate::host::waits::lane());
+            } else {
+                crate::join1::spun(ns);
+            }
+        }
     }
 }
 
@@ -2379,7 +2388,7 @@ impl Drop for Aside {
 /// refreshes, the merge of what shaders wrote to card copies).
 ///
 /// (`VICTORY_JOIN_INLINE_US`: a call from a site whose jobs have taken so little, lately, that the call is expected to take
-/// less than that is done by the caller, one job after the other.)
+/// less than that, and none of them has been long, is done by the caller, one job after the other.)
 #[track_caller]
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     let limit = crate::join1::inline_us();
@@ -2390,15 +2399,20 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     let site = std::panic::Location::caller() as *const _ as usize;
     let items = jobs.len();
     if crate::join1::inline_wanted(site, items, limit) {
-        let began = std::time::Instant::now();
+        let (mut total, mut longest) = (0u64, 0u64);
         for job in jobs {
+            let began = std::time::Instant::now();
             job();
+            let ns = began.elapsed().as_nanos() as u64;
+            total += ns;
+            longest = longest.max(ns);
         }
-        crate::join1::inlined(site, items, began.elapsed().as_nanos() as u64);
+        crate::join1::inlined(site, items, total, longest);
         return;
     }
-    // (Each job timed by itself: what the threads were busy for is what the next call from here is expected to take.)
-    let busy = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // (Each job timed by itself: what the threads were busy for, and the longest, is what the next call from here is expected
+    // to take.)
+    let busy = Arc::new((std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)));
     let timed: Vec<Job> = jobs
         .into_iter()
         .map(|job| {
@@ -2406,36 +2420,65 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
             Box::new(move || {
                 let began = std::time::Instant::now();
                 job();
-                busy.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let ns = began.elapsed().as_nanos() as u64;
+                busy.0.fetch_add(ns, Ordering::Relaxed);
+                busy.1.fetch_max(ns, Ordering::Relaxed);
             }) as Job
         })
         .collect();
     wide(timed);
-    crate::join1::learn(site, items, busy.load(Ordering::Relaxed));
+    crate::join1::learn(site, items, busy.0.load(Ordering::Relaxed), busy.1.load(Ordering::Relaxed));
 }
 
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 ///
-/// (`VICTORY_JOIN_INLINE_US`: as [`wide_run`], a call from a site whose numbers have taken so little lately that all of
-/// them are expected to take less than that is done by the caller alone.)
+/// (`VICTORY_JOIN_INLINE_US`: as [`wide_run`], a call from a site whose numbers have taken so little lately, and none of them
+/// long, that all of them are expected to take less than that is done by the caller alone.)
 #[track_caller]
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     let limit = crate::join1::inline_us();
     let site = if limit > 0 { std::panic::Location::caller() as *const _ as usize } else { 0 };
+    each(n, work, limit, site);
+}
+
+/// [`wide_each`] for a `n` that is not a count of work but of threads that each drive a whole plan: never done by the caller
+/// alone, whatever `VICTORY_JOIN_INLINE_US` says.
+pub(crate) fn wide_each_pooled(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    each(n, work, 0, 0);
+}
+
+/// Items of a call are timed one by one up to this many (the longest of them is what the inline decision looks at).
+const TIMED_ITEMS: usize = 32;
+
+fn each(n: usize, work: impl Fn(usize) + Send + Sync + 'static, limit: u64, site: usize) {
     if limit > 0 && n > 0 && crate::join1::inline_wanted(site, n, limit) {
-        let began = std::time::Instant::now();
-        for i in 0..n {
-            work(i);
+        let (mut total, mut longest) = (0u64, 0u64);
+        if n <= TIMED_ITEMS {
+            for i in 0..n {
+                let began = std::time::Instant::now();
+                work(i);
+                let ns = began.elapsed().as_nanos() as u64;
+                total += ns;
+                longest = longest.max(ns);
+            }
+        } else {
+            let began = std::time::Instant::now();
+            for i in 0..n {
+                work(i);
+            }
+            total = began.elapsed().as_nanos() as u64;
+            longest = total / n as u64;
         }
-        crate::join1::inlined(site, n, began.elapsed().as_nanos() as u64);
+        crate::join1::inlined(site, n, total, longest);
         return;
     }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let busy = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let busy = Arc::new((std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
+    let timed_each = limit > 0 && n <= TIMED_ITEMS;
     let jobs = (0..threads)
         .map(|_| {
             let (next, work, busy) = (next.clone(), work.clone(), busy.clone());
@@ -2446,17 +2489,25 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
                     if i >= n {
                         break;
                     }
-                    work(i);
+                    if timed_each {
+                        let item = std::time::Instant::now();
+                        work(i);
+                        busy.1.fetch_max(item.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    } else {
+                        work(i);
+                    }
                 }
                 if let Some(began) = began {
-                    busy.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    busy.0.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             }) as Job
         })
         .collect();
     wide(jobs);
     if limit > 0 {
-        crate::join1::learn(site, n, busy.load(Ordering::Relaxed));
+        let total = busy.0.load(Ordering::Relaxed);
+        let longest = if timed_each { busy.1.load(Ordering::Relaxed) } else { total / n.max(1) as u64 };
+        crate::join1::learn(site, n, total, longest);
     }
 }
 
@@ -2813,6 +2864,7 @@ mod wide_tests {
     #[test]
     fn every_call_ends_whichever_way_the_end_is_made() {
         let _one = FORCING.lock().unwrap_or_else(|e| e.into_inner());
+        let _unforce = crate::join1::Forcing(crate::join1::Forcing::FAST);
         for fast in 0..=3u64 {
             crate::join1::force_fast(Some(fast));
             std::thread::scope(|scope| {
@@ -2845,7 +2897,6 @@ mod wide_tests {
                 }
             });
         }
-        crate::join1::force_fast(None);
     }
 
     /// A call from a site whose items took little is done by the thread that calls, all of it; the first is pooled (the site is
@@ -2853,6 +2904,7 @@ mod wide_tests {
     #[test]
     fn a_small_call_is_done_by_its_caller_once_its_site_is_known() {
         let _one = FORCING.lock().unwrap_or_else(|e| e.into_inner());
+        let _unforce = crate::join1::Forcing(crate::join1::Forcing::INLINE);
         crate::join1::force_inline(Some(5_000_000));
         let me = std::thread::current().id();
         let mut inline_last = false;
@@ -2882,7 +2934,6 @@ mod wide_tests {
             super::wide_run(jobs);
         }
         assert_eq!(ran.load(Ordering::Relaxed), 120);
-        crate::join1::force_inline(None);
     }
 
     /// Snapshots copied by jobs given away hold the same bytes as those copied by `wide`, when the wait is over.

@@ -65,6 +65,32 @@ pub(crate) fn force_split(split: Option<u64>) {
     FORCED_SPLIT.store(split.unwrap_or(NONE), Relaxed);
 }
 
+/// A test's forcing of the switches, undone when this is dropped, a failing assert too.
+#[cfg(test)]
+pub(crate) struct Forcing(pub u8);
+
+#[cfg(test)]
+impl Forcing {
+    pub(crate) const FAST: u8 = 1;
+    pub(crate) const INLINE: u8 = 2;
+    pub(crate) const SPLIT: u8 = 4;
+}
+
+#[cfg(test)]
+impl Drop for Forcing {
+    fn drop(&mut self) {
+        if self.0 & Forcing::FAST != 0 {
+            force_fast(None);
+        }
+        if self.0 & Forcing::INLINE != 0 {
+            force_inline(None);
+        }
+        if self.0 & Forcing::SPLIT != 0 {
+            force_split(None);
+        }
+    }
+}
+
 /// Which of the cheaper completion's bits are on. May change while the title runs (`VICTORY_AB`); a call reads it once.
 pub(crate) fn fast() -> u64 {
     #[cfg(test)]
@@ -116,13 +142,21 @@ pub(crate) fn spin_us() -> u64 {
         .unwrap_or(40))
 }
 
-/// Call sites: the address of the `Location` of the caller, and the nanoseconds an item of its calls took (0: not known yet).
-const SITES: usize = 64;
+/// Call sites, by the size of the call: `site << 3 | bucket` (the address of the `Location` of the caller; the bucket of the number
+/// of items, [`bucket`]), the nanoseconds an item of such calls took (0: not known yet), and the longest item lately.
+const SITES: usize = 512;
 static SITE_KEY: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITES];
 static SITE_NS: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+static SITE_MAX: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
 
-fn slot_of(key: usize) -> Option<usize> {
-    let start = (key >> 4) % SITES;
+/// A call of 1 item, 2-3, 4-7, 8-15, 16-31 or 32 and more: a call is judged by the calls of its own size.
+fn bucket(items: usize) -> usize {
+    (usize::BITS - items.max(1).leading_zeros()).min(6) as usize - 1
+}
+
+fn slot_of(site: usize, items: usize) -> Option<usize> {
+    let key = site << 3 | bucket(items);
+    let start = (key >> 1) % SITES;
     for step in 0..SITES {
         let i = (start + step) % SITES;
         match SITE_KEY[i].load(Relaxed) {
@@ -138,18 +172,21 @@ fn slot_of(key: usize) -> Option<usize> {
     None
 }
 
-/// What a call of `items` items from `site` is expected to take, if the site is known.
-pub(crate) fn expected_ns(site: usize, items: usize) -> Option<u64> {
-    let per = SITE_NS[slot_of(site)?].load(Relaxed);
-    (per > 0).then(|| per.saturating_mul(items as u64))
+/// What a call of `items` items from `site` is expected to take, and the longest item lately, if calls of its size from the site
+/// are known.
+pub(crate) fn expected_ns(site: usize, items: usize) -> Option<(u64, u64)> {
+    let i = slot_of(site, items)?;
+    let per = SITE_NS[i].load(Relaxed);
+    (per > 0).then(|| (per.saturating_mul(items as u64), SITE_MAX[i].load(Relaxed)))
 }
 
-/// A call of `items` items from `site` took `busy_ns` of thread time in all: what an item costs, up at once, down slowly.
-pub(crate) fn learn(site: usize, items: usize, busy_ns: u64) {
+/// A call of `items` items from `site` took `busy_ns` of thread time in all, its longest item `longest_ns`: what an item costs
+/// goes up at once and down slowly; the longest item is kept as a maximum that decays by a quarter a call.
+pub(crate) fn learn(site: usize, items: usize, busy_ns: u64, longest_ns: u64) {
     if items == 0 {
         return;
     }
-    let Some(i) = slot_of(site) else {
+    let Some(i) = slot_of(site, items) else {
         return;
     };
     let sample = (busy_ns / items as u64).max(1);
@@ -160,12 +197,15 @@ pub(crate) fn learn(site: usize, items: usize, busy_ns: u64) {
         old => (3 * old + sample) / 4,
     };
     SITE_NS[i].store(new.max(1), Relaxed);
+    let was = SITE_MAX[i].load(Relaxed);
+    SITE_MAX[i].store(longest_ns.max(was - was / 4), Relaxed);
 }
 
-/// Whether a call of `items` from `site` is done by its caller: the site is known and the call is expected to take
-/// `limit_us` or less.
+/// Whether a call of `items` from `site` is done by its caller: calls of its size from the site are known, all of it is expected to
+/// take `limit_us` or less, and no item lately took more than half of that (a mean over items says little where a few are long).
 pub(crate) fn inline_wanted(site: usize, items: usize, limit_us: u64) -> bool {
-    expected_ns(site, items).is_some_and(|ns| ns <= limit_us * 1000)
+    expected_ns(site, items)
+        .is_some_and(|(sum, longest)| sum <= limit_us * 1000 && longest <= limit_us * 500)
 }
 
 const CALLS: usize = 0;
@@ -183,7 +223,8 @@ const WOKEN: usize = 11;
 const SPLITS: usize = 12;
 const SPLIT_RUNS: usize = 13;
 const ASKED_NS: usize = 14;
-const N: usize = 15;
+const SPUN_PARKED_NS: usize = 15;
+const N: usize = 16;
 static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 /// A call queued `jobs` jobs for the kept threads and woke `woken` of them.
@@ -194,15 +235,16 @@ pub(crate) fn pooled(jobs: usize, woken: usize) {
 }
 
 /// A call of `items` items was done by its caller, in `ns`.
-pub(crate) fn inlined(site: usize, items: usize, ns: u64) {
-    learn(site, items, ns);
+pub(crate) fn inlined(site: usize, items: usize, ns: u64, longest_ns: u64) {
+    learn(site, items, ns, longest_ns);
     STATS[INLINED].fetch_add(1, Relaxed);
     STATS[INLINED_ITEMS].fetch_add(items as u64, Relaxed);
     STATS[INLINED_NS].fetch_add(ns, Relaxed);
 }
 
-/// A thread stood `ns` parked at a join; `lane`: it was the lane.
-pub(crate) fn waited(ns: u64, lane: bool) {
+/// A thread stood `ns` at a join and parked, `spun_ns` of it looking at the counter first; `lane`: it was the lane.
+pub(crate) fn waited(ns: u64, spun_ns: u64, lane: bool) {
+    STATS[SPUN_PARKED_NS].fetch_add(spun_ns, Relaxed);
     STATS[WAITS].fetch_add(1, Relaxed);
     STATS[WAIT_NS].fetch_add(ns, Relaxed);
     if lane {
@@ -243,7 +285,7 @@ pub(crate) fn line(frames: f64) {
     let per = |i: usize| s[i] / frames;
     tracing::info!(
         "the joins of the kept pools per frame (VICTORY_JOIN_FAST={fast}, VICTORY_JOIN_INLINE_US={inline}, VICTORY_ASK_SPLIT={split}): {:.1} calls pooled with {:.0} jobs ({:.1} threads woken a call), \
-         {:.1} calls done by the caller ({:.0} items, {:.2} ms); joins that parked: {:.1} for {:.2} ms (the lane's {:.1} for {:.2} ms), {:.1} ended by the spin before the park ({:.2} ms of looking); \
+         {:.1} calls done by the caller ({:.0} items, {:.2} ms); joins that parked: {:.1} for {:.2} ms (the lane's {:.1} for {:.2} ms), {:.1} ended by the spin before the park ({:.2} ms of looking, and {:.2} ms looking before a park); \
          {:.2} askings split over the pool ({:.1} runs each, {:.2} ms)",
         per(CALLS),
         per(JOBS),
@@ -261,6 +303,7 @@ pub(crate) fn line(frames: f64) {
         per(LANE_WAIT_NS) / 1e6,
         per(SPUN),
         per(SPUN_NS) / 1e6,
+        per(SPUN_PARKED_NS) / 1e6,
         per(SPLITS),
         if s[SPLITS] > 0.0 {
             s[SPLIT_RUNS] / s[SPLITS]
@@ -298,22 +341,47 @@ mod tests {
         );
     }
 
-    /// A site's cost goes up at once and down slowly, and a site that was never timed is not inline.
+    /// A site's cost goes up at once and down slowly, a site that was never timed is not inline, a call is judged by calls of its
+    /// own size, and a site with one long item is not inline until the long item is forgotten.
     #[test]
     fn a_site_is_known_only_after_a_call_and_its_cost_follows_the_calls() {
         let site = 0x1234_5670usize;
         assert!(!inline_wanted(site, 1, 1_000_000), "never timed");
-        learn(site, 10, 10_000);
-        assert_eq!(expected_ns(site, 10), Some(10_000));
+        learn(site, 10, 10_000, 1_000);
+        assert_eq!(expected_ns(site, 10), Some((10_000, 1_000)));
         assert!(inline_wanted(site, 10, 10));
-        assert!(!inline_wanted(site, 11, 10));
-        learn(site, 10, 90_000);
+        assert!(!inline_wanted(site, 11, 10), "11 items: 11 us against 10");
+        assert!(
+            !inline_wanted(site, 1, 1_000_000),
+            "calls of one item were never timed"
+        );
+        learn(site, 10, 90_000, 9_000);
         // (1000 + 3 * 9000) / 4 an item.
-        assert_eq!(expected_ns(site, 1), Some(7_000));
-        learn(site, 10, 10_000);
-        assert_eq!(expected_ns(site, 1), Some(5_500));
-        learn(site, 0, 5);
-        assert_eq!(expected_ns(site, 1), Some(5_500));
+        assert_eq!(expected_ns(site, 1), None);
+        assert_eq!(expected_ns(site, 10).map(|e| e.0), Some(70_000));
+        learn(site, 10, 10_000, 1_000);
+        assert_eq!(expected_ns(site, 10).map(|e| e.0), Some(55_000));
+        learn(site, 0, 5, 5);
+        assert_eq!(expected_ns(site, 10).map(|e| e.0), Some(55_000));
+    }
+
+    /// Ten items of 2 us, then a call whose first item took 5 ms: the next call is pooled, and stays so until the long item has
+    /// decayed to under half the limit.
+    #[test]
+    fn a_long_item_keeps_a_site_out_of_inlining_for_a_while() {
+        let site = 0x2345_6780usize;
+        for _ in 0..3 {
+            learn(site, 10, 20_000, 2_000);
+        }
+        assert!(inline_wanted(site, 10, 60), "ten items of 2 us");
+        learn(site, 10, 5_018_000, 5_000_000);
+        assert!(!inline_wanted(site, 10, 60), "an item took 5 ms");
+        let mut calls = 0;
+        while !inline_wanted(site, 10, 60) && calls < 200 {
+            learn(site, 10, 20_000, 2_000);
+            calls += 1;
+        }
+        assert!((10..200).contains(&calls), "forgotten after {calls} calls");
     }
 
     /// Sites keep slots of their own.
@@ -321,9 +389,12 @@ mod tests {
     fn sites_have_slots_of_their_own() {
         let sites = [0x4000_0010usize, 0x4000_0020, 0x4000_0030];
         for (k, site) in sites.iter().enumerate() {
-            learn(*site, 1, 1000 * (k as u64 + 1));
+            learn(*site, 1, 1000 * (k as u64 + 1), 1);
         }
-        let got: Vec<_> = sites.iter().map(|s| expected_ns(*s, 1)).collect();
+        let got: Vec<_> = sites
+            .iter()
+            .map(|s| expected_ns(*s, 1).map(|e| e.0))
+            .collect();
         assert_eq!(got, [Some(1000), Some(2000), Some(3000)]);
     }
 }

@@ -169,13 +169,24 @@ impl Pool {
             return cell;
         }
         self.made += 1;
-        Box::leak(Box::new(Cell::new(initial, 0)))
+        let cell: &'static Cell = Box::leak(Box::new(Cell::new(initial, 0)));
+        // (A page of our own heap: no write watch of `watch::lanewake` goes on it.)
+        CELL_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert((cell as *const Cell as usize) >> 12);
+        cell
     }
 
     /// The fence is released at `now` (µs): its cell waits for a new one.
     fn give_back(&mut self, now: u64, cell: &'static Cell) {
         self.retired.push_back((now, cell));
     }
+}
+
+/// The 4 KiB pages (address >> 12) that hold a fence's cell, which is ours and which a title may be given the address of.
+static CELL_PAGES: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether the page at `at` holds a fence's cell (our memory, not the title's).
+pub(crate) fn is_cell_page(at: usize) -> bool {
+    CELL_PAGES.lock().unwrap_or_else(|e| e.into_inner()).contains(&(at >> 12))
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool {

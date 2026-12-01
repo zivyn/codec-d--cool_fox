@@ -202,15 +202,31 @@ pub(super) fn store(at: usize) -> bool {
         crate::queue::wake_from_fault();
         return false;
     };
-    let guards = super::guards_around(block, block + 1, false);
-    let guarded = PROTECTED.any(block, block + 1);
-    let held = slot.page.swap(0, AcqRel);
-    // (Guarded: the guards' protection is on the page and their handler opens the block. Not held: not ours, or given back
-    // already; the guards' handler goes on from what the page is.)
-    let handled = !guarded && held == page && restore(page, slot.old.load(Relaxed));
-    if handled {
-        add(OWN_FAULTS, 1);
+    // A guarded block is the guards' (their handler opens it and the store goes on); a private run of WATCH2 is changed by the
+    // runtime in ways that put a read-only barrier on it (demote): nothing of ours is restored there.
+    if PROTECTED.any(block, block + 1) || super::private::any(block, block + 1) {
+        add(SHARED_FAULTS, 1);
+        crate::queue::wake_from_fault();
+        return false;
     }
+    let guards = super::guards_around(block, block + 1, false);
+    // The slot was found before the stripe was had: what it stands for is looked at again under it (the lane may have let it go
+    // and taken it for another value meanwhile: the note it holds now is not this page's).
+    let same = slot.block.load(Acquire) == block + 1 && slot.vpage.load(Acquire) == page;
+    let guarded = PROTECTED.any(block, block + 1);
+    let handled = if guarded {
+        false
+    } else if same && slot.page.compare_exchange(page, 0, AcqRel, Acquire).is_ok() {
+        let given = restore(page, slot.old.load(Relaxed));
+        if given {
+            add(OWN_FAULTS, 1);
+        }
+        given
+    } else {
+        // Not held now: another thread's fault gave the page back (and the lane has not set it again: it would hold the
+        // note, and the stripe is ours), or it was never ours. The store goes on if the page can be written.
+        super::writable(at)
+    };
     drop(guards);
     // After the restore: the lane's look finds the page writable, and the store about to run again lands within microseconds.
     crate::queue::wake_from_fault();
@@ -248,7 +264,10 @@ fn let_go(s: &Slot, restore_page: bool) {
     }
     if s.block.swap(0, AcqRel) != 0 {
         s.vpage.store(0, Relaxed);
-        ARMED_N.fetch_sub(1, SeqCst);
+        if ARMED_N.fetch_sub(1, SeqCst) == 1 {
+            // (Nothing is watched: a store noted for the park that ended is of no use to the next.)
+            STORE_NS.store(0, Release);
+        }
         add(RELEASED, 1);
     }
 }
@@ -261,7 +280,10 @@ fn release(s: &Slot) {
     }
     let block = b - 1;
     let guards = super::guards_around(block, block + 1, false);
-    let_go(s, true);
+    // (The slot is the one asked about only if it still stands for the block whose stripe is held.)
+    if s.block.load(Acquire) == b {
+        let_go(s, true);
+    }
     drop(guards);
 }
 
@@ -279,6 +301,22 @@ pub(super) fn forget_pages_locked(first: usize, last: usize) {
     }
     for s in TABLE.iter().filter(|s| in_range(s, first, last)) {
         s.page.store(0, Release);
+    }
+}
+
+/// For the hooks of the guards that protect a block read-only (`protect_here`, `protect_alias`, `protect_alias_run`), with the
+/// stripes of `[first, last)` held, before they decide: a page of ours there is given back (they protect it again if they go
+/// on; if they do not, it must not stay read-only with no note). Not over a block that is guarded already.
+pub(super) fn give_back_locked(first: usize, last: usize) {
+    if !armed() {
+        return;
+    }
+    for s in TABLE.iter().filter(|s| in_range(s, first, last)) {
+        let b = s.block.load(Acquire);
+        let page = s.page.swap(0, AcqRel);
+        if page != 0 && b != 0 && !PROTECTED.any(b - 1, b) {
+            restore(page, s.old.load(Relaxed));
+        }
     }
 }
 
@@ -324,8 +362,16 @@ pub(super) fn kernel_writes(at: usize, len: usize) {
     if !USED.load(Relaxed) {
         return;
     }
-    HOLD_OFF_UNTIL_NS.store(now_ns() + HOLD_OFF_NS, Release);
+    // (Before the pages are looked at, and as a fence: `own` asks it under the stripe, after it has the stripe.)
+    HOLD_OFF_UNTIL_NS.swap(now_ns() + HOLD_OFF_NS, SeqCst);
     release_range(at, len);
+}
+
+/// The end of [`kernel_writes`]'s call: the moment before the kernel's write is counted from here.
+pub(super) fn kernel_writes_end() {
+    if USED.load(Relaxed) {
+        HOLD_OFF_UNTIL_NS.swap(now_ns() + HOLD_OFF_NS, SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -338,7 +384,8 @@ fn own(slot: &Slot, block: usize, vpage: usize) {
     if slot.page.load(Acquire) == vpage {
         return;
     }
-    if now_ns() < HOLD_OFF_UNTIL_NS.load(Acquire) {
+    // (Memory that is not the title's, or that the runtime or the guards change in their own ways: left to the poll.)
+    if super::gated() || crate::fence::is_cell_page(vpage) {
         add(SKIPPED, 1);
         return;
     }
@@ -352,7 +399,13 @@ fn own(slot: &Slot, block: usize, vpage: usize) {
     if slot.block.load(Acquire) != block + 1 || slot.vpage.load(Relaxed) != vpage {
         return;
     }
+    // (Under the stripe: `kernel_writes` sets the hold-off before it looks for the pages to give back, which waits for it.)
+    if now_ns() < HOLD_OFF_UNTIL_NS.load(SeqCst) {
+        add(SKIPPED, 1);
+        return;
+    }
     if PROTECTED.any(block, block + 1)
+        || super::private::any(block, block + 1)
         || super::left_alone(block)
         || super::being_changed(block)
         || crate::pagetrap::armed()
@@ -1137,6 +1190,128 @@ mod tests {
             region.written(true).contains(&(3 * PAGE)),
             "written again after a reset"
         );
+        clean();
+    }
+
+    /// REVIEW88 S2.2: a slot let go and taken for another value while the handler waits for the stripe keeps its new note.
+    #[test]
+    fn a_slot_taken_for_another_value_while_the_handler_waits_keeps_its_note() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::install();
+        clean();
+        let region = Arc::new(Region::new());
+        let waits = [equals(&region, PAGE + 64, 99)];
+        assert!(!arm_check(&waits));
+        let slot = TABLE.iter().find(|s| s.block.load(SeqCst) != 0).unwrap();
+        assert_eq!(slot.page.load(SeqCst), region.0 + PAGE);
+        let block = region.0 / BLOCK;
+        let held = super::super::STRIPE[super::super::stripe_of(block, super::super::shards())]
+            .0
+            .lock()
+            .unwrap();
+        let writer = {
+            let region = region.clone();
+            std::thread::spawn(move || region.word(PAGE + 64).store(1, SeqCst))
+        };
+        // The store faults on the read-only page and its handler waits for the stripe we hold.
+        std::thread::sleep(Duration::from_millis(30));
+        let_go(slot, true);
+        let page2 = region.0 + 2 * PAGE;
+        let again = claim(block, page2).unwrap();
+        assert!(
+            std::ptr::eq(again, slot),
+            "the same slot, for another value"
+        );
+        assert_eq!(protect(page2, PAGE_READONLY), Some(PAGE_READWRITE));
+        again.old.store(PAGE_READWRITE, SeqCst);
+        again.page.store(page2, SeqCst);
+        drop(held);
+        writer.join().expect("the store of the first page went on");
+        assert_eq!(region.word(PAGE + 64).load(SeqCst), 1);
+        assert_eq!(
+            again.page.load(SeqCst),
+            page2,
+            "the note of the new value is not taken away"
+        );
+        // The new value's page still goes through the handler.
+        region.word(2 * PAGE + 64).store(2, SeqCst);
+        assert_eq!(region.word(2 * PAGE + 64).load(SeqCst), 2);
+        assert_eq!(again.page.load(SeqCst), 0);
+        clean();
+    }
+
+    /// REVIEW88 S2.3: the thread that comes into the handler after another gave the page back goes through if it can be written,
+    /// and not if somebody else made it read-only.
+    #[test]
+    fn the_loser_of_two_faults_on_the_page_goes_through_when_the_page_is_writable() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::install();
+        clean();
+        let region = Region::new();
+        let waits = [equals(&region, PAGE + 64, 99)];
+        assert!(!arm_check(&waits));
+        region.word(PAGE + 64).store(1, SeqCst);
+        let at = region.0 + PAGE + 64;
+        assert!(
+            store(at),
+            "the page is read-write: the late thread's store goes on"
+        );
+        // Read-only for another protector (not ours, not noted): not ours to open.
+        assert_eq!(
+            protect(region.0 + PAGE, PAGE_READONLY),
+            Some(PAGE_READWRITE)
+        );
+        assert!(!store(at));
+        protect(region.0 + PAGE, PAGE_READWRITE);
+        clean();
+    }
+
+    /// REVIEW88 S2.4: a guard that decides not to protect (the kernel's range) leaves the page given back, not read-only with no note.
+    #[test]
+    fn a_guard_that_does_not_go_on_leaves_the_page_given_back() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::install();
+        clean();
+        let region = Region::new();
+        let waits = [equals(&region, PAGE + 8, 1)];
+        assert!(!arm_check(&waits));
+        let first = region.0 / BLOCK;
+        super::super::kernel_add(first, first + 1);
+        {
+            let mut g = super::super::guards_for(first, first + 1, false);
+            assert!(
+                !super::super::protect_alias(&mut g, first),
+                "left alone: no guard"
+            );
+            g.aliased.remove(first);
+        }
+        super::super::kernel_remove(first, first + 1);
+        assert!(
+            kernel_write(region.0 + PAGE + 64, &[7, 0, 0, 0]),
+            "the page was given back"
+        );
+        assert!(TABLE.iter().all(|s| s.page.load(SeqCst) == 0));
+        clean();
+    }
+
+    /// REVIEW88 S2.5: a block of a private run (WATCH2) is not made read-only by us.
+    #[test]
+    fn a_private_run_is_left_alone() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::install();
+        clean();
+        let region = Region::new();
+        super::super::title_memory_private(region.0, 4 * BLOCK);
+        let waits = [equals(&region, PAGE + 8, 1)];
+        arm_check(&waits);
+        assert_eq!(COUNT[PROTECTS].load(SeqCst), 0);
+        assert!(
+            kernel_write(region.0 + PAGE + 64, &[1, 0, 0, 0]),
+            "no page was made read-only"
+        );
+        // A store to it wakes the lane (the slot stays) and is the title's own.
+        region.word(PAGE + 8).store(5, SeqCst);
+        super::super::title_memory_unprivate(region.0, 4 * BLOCK);
         clean();
     }
 }

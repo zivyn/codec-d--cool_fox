@@ -3490,7 +3490,7 @@ fn protect_aliases(g: &mut Guards, blocks: &[usize]) -> Vec<usize> {
 /// The core of [`protect_alias`] for the blocks `[first, past)`: read-only by one call, and noted so, or as they were.
 fn protect_alias_run(g: &mut Guards, first: usize, past: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-    lanewake::forget_pages_locked(first, past);
+    lanewake::give_back_locked(first, past);
     // Ahead of the protection.
     (first..past).for_each(|block| PROTECTED.set(block));
     let mut old = 0;
@@ -3530,7 +3530,7 @@ fn protect_alias_run(g: &mut Guards, first: usize, past: usize) -> bool {
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     debug_assert!(g.covers(block));
-    lanewake::forget_pages_locked(block, block + 1);
+    lanewake::give_back_locked(block, block + 1);
     g.aliased.insert(block);
     if g.protected.contains(block) {
         return true;
@@ -3570,8 +3570,8 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     debug_assert!(g.covers_range(from, to));
-    // (A page `lanewake` made read-only in these blocks is the guards' now.)
-    lanewake::forget_pages_locked(from, to);
+    // (A page `lanewake` made read-only in these blocks is given back: the guards protect it again if they go on.)
+    lanewake::give_back_locked(from, to);
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
@@ -3802,6 +3802,8 @@ fn open_for_writing(at: usize, len: usize) {
     }
     // A placed texture there changes with no descriptor written (and at the other addresses of these pages).
     crate::descriptor::host::written(at, len);
+    // (The moment before the kernel's write is counted from here: the work above can take longer than the hold-off.)
+    lanewake::kernel_writes_end();
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns

@@ -764,7 +764,13 @@ impl<W: Work> Lane<W> {
                             crate::host::waits::idle(stands, idle_ns);
                             super::ahead::idle(idle_ns);
                         }
-                        let woke = watching && crate::watch::lanewake::after(&values, began_ns, timed_out);
+                        // (Not under the line's mutex: it reads the value, which may land a unit, and looks again for a moment.)
+                        let woke = watching && {
+                            drop(state);
+                            let woke = crate::watch::lanewake::after(&values, began_ns, timed_out);
+                            state = self.lock();
+                            woke
+                        };
                         if timed_out || woke {
                             break;
                         }

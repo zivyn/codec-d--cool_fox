@@ -597,7 +597,7 @@ impl<B: Clone> Pool<B> {
                 if spare > most
                     && (self.hold == 0 || now.saturating_sub(b.empty_at) >= self.hold || spare > most + HOLD_MOST)
                 {
-                    let gone = block.take();
+                    let gone = block.take().map(|b| b.memory);
                     match (self.grave, gone) {
                         (Some(grave), Some(gone)) => grave(gone),
                         (_, gone) => {

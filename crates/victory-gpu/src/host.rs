@@ -4571,6 +4571,11 @@ impl Host {
         prepare::last_sync_split()
     }
 
+    /// Whether the last submission waited for on this thread was waited for to the end (its fence reached its number).
+    pub(crate) fn last_sync_waited() -> bool {
+        prepare::last_sync_waited()
+    }
+
     /// Moves the debug layer's messages into our log; returns the first
     /// error among them.
     pub(crate) fn log_messages(&self) -> Option<String> {

@@ -42,8 +42,9 @@ pub(crate) const DEFAULT_MB: u64 = 192;
 const MIN_MB: u64 = 16;
 const MAX_MB: u64 = 1024;
 
-/// Lists of the ring: the one the pass records into, and two with the submitting thread.
-pub(crate) const RING: usize = 3;
+/// Lists of the ring: the one the pass records into, and three with the submitting thread (one in its submission, two
+/// queued behind it, which go in one call when it comes back: the fixed cost of a submission is paid once for them).
+pub(crate) const RING: usize = 4;
 
 /// The chunk size in bytes that the text of `VICTORY_BAKE_CHUNK` asks for: none for no text, `0` and a text that is not
 /// a number; [`DEFAULT_MB`] for `1` and `on`; else the megabytes, from 16 to 1,024.
@@ -225,16 +226,27 @@ pub(crate) trait Driver<L>: Send + Sync + 'static {
     fn has_work(&self, list: &L) -> bool;
     fn close(&self, list: &L);
     /// Submits the closed lists in one submission and returns when the card has run them (and whatever such a
-    /// submission does after its wait).
-    fn submit(&self, lists: &[&L]) -> Option<[u64; 5]>;
+    /// submission does after its wait). `waited` says the fence was waited for and has reached the submission's number:
+    /// a submission that was not (the host warns "not waited for") leaves the card reading the lists' staging.
+    fn submit(&self, lists: &[&L]) -> Option<Submitted>;
     /// What a bake does when it recorded no upload but has slots that need the flights settled.
     fn settle(&self);
-    /// The list has run: empty it for the next chunk. Staging it held is free at once.
-    fn reset(&self, list: &L);
+    /// Empty the list for the next chunk. With `waited` (the fence of its submission has been reached) the staging it
+    /// held is free at once; without, it rests as it always did.
+    fn reset(&self, list: &L, waited: bool);
     /// Staging alive, in MiB: the textures' staging objects, and the pool's blocks.
     fn staging_mb(&self) -> [u64; 2] {
         [0, 0]
     }
+}
+
+/// What a submission says of itself.
+#[derive(Clone, Copy)]
+pub(crate) struct Submitted {
+    /// Where it spent its time (`Host::last_sync_split`).
+    pub(crate) split: [u64; 5],
+    /// The wait for its fence ran and the fence reached its number.
+    pub(crate) waited: bool,
 }
 
 struct Job<L> {
@@ -253,9 +265,13 @@ struct Done<L> {
     split: Option<[u64; 5]>,
     /// How many chunks the submission held.
     batch: usize,
+    /// The submission panicked on the thread (the list is not given back: its state is not known).
+    failed: bool,
 }
 
-/// The thread that submits: takes what is waiting, submits it in one call, resets the lists, answers each job.
+/// The thread that submits: takes what is waiting, submits it in one call, resets the lists, answers each job. A panic
+/// in the driver is caught and answered as a failure (the pass that waits for it fails with a message, and the thread
+/// goes on for the next bake); an answer nobody waits for any more is dropped.
 fn serve<L: Send + 'static>(rx: Receiver<Job<L>>, driver: Arc<dyn Driver<L>>) {
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
@@ -263,28 +279,39 @@ fn serve<L: Send + 'static>(rx: Receiver<Job<L>>, driver: Arc<dyn Driver<L>>) {
             batch.push(more);
         }
         let picked = Instant::now();
-        let mut split = None;
-        {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let runs: Vec<&L> = batch.iter().filter_map(|j| j.list.as_ref()).collect();
             if runs.is_empty() {
                 driver.settle();
-            } else {
-                split = driver.submit(&runs);
-                for list in &runs {
-                    driver.reset(list);
-                }
+                return None;
             }
-        }
+            let submitted = driver.submit(&runs);
+            let waited = submitted.is_some_and(|s| s.waited);
+            for list in &runs {
+                driver.reset(list, waited);
+            }
+            submitted.map(|s| s.split)
+        }));
+        let (split, failed) = match result {
+            Ok(split) => (split, false),
+            Err(_) => {
+                tracing::error!(
+                    "a submission of a decoration bake's chunks panicked (VICTORY_BAKE_CHUNK)"
+                );
+                (None, true)
+            }
+        };
         let submit_us = picked.elapsed().as_micros() as u64;
         let n = batch.len();
         for (i, job) in batch.into_iter().enumerate() {
             let done = Done {
-                list: job.list,
+                list: if failed { None } else { job.list },
                 seq: job.seq,
                 queued_us: picked.saturating_duration_since(job.sent).as_micros() as u64,
                 submit_us,
                 split: if i == 0 { split } else { None },
                 batch: n,
+                failed,
             };
             let _ = job.reply.send(done);
         }
@@ -353,6 +380,12 @@ pub(crate) struct Chunker<L: Send + 'static> {
     stats: Vec<ChunkStat>,
     opened: Instant,
     summary: Summary,
+    /// No list could be made for the next chunk: the pass goes on in the one it has (a bigger chunk), as a bake whose
+    /// first list could not be made goes on in one list as before.
+    nolist: bool,
+    /// How often a wait for a chunk says it is long, and how long it may be before the pass gives up.
+    poll: Duration,
+    limit: Duration,
 }
 
 impl<L: Send + 'static> Chunker<L> {
@@ -378,10 +411,14 @@ impl<L: Send + 'static> Chunker<L> {
             stats: Vec::new(),
             opened: Instant::now(),
             summary: Summary::default(),
+            nolist: false,
+            poll: Duration::from_secs(5),
+            limit: Duration::from_secs(60),
         })
     }
 
-    /// The list the pass records into now.
+    /// The list the pass records into now. (There always is one while the pass runs: `rotate` has the next before it
+    /// seals this one, and only `finish` leaves none.)
     pub(crate) fn current(&self) -> &L {
         self.cur.as_ref().expect("a chunk's list")
     }
@@ -395,7 +432,7 @@ impl<L: Send + 'static> Chunker<L> {
     }
 
     pub(crate) fn full(&self) -> bool {
-        self.tracker.full()
+        !self.nolist && self.tracker.full()
     }
 
     fn sample(&mut self) {
@@ -405,9 +442,11 @@ impl<L: Send + 'static> Chunker<L> {
     }
 
     /// Closes the current list into the line of the submitting thread, with the slots (`publish`) whose uploads are in it
-    /// and the textures that must live until it has run (`keep`).
-    fn seal(&mut self, publish: Vec<Slot>, keep: Vec<Arc<HostTexture>>) {
-        let list = self.cur.take().expect("a chunk's list");
+    /// and the textures that must live until it has run (`keep`); the pass goes on in `next`, if there is one.
+    fn seal(&mut self, publish: Vec<Slot>, keep: Vec<Arc<HostTexture>>, next: Option<L>) {
+        let Some(list) = self.cur.take() else {
+            return;
+        };
         let pass_us = self.opened.elapsed().as_micros() as u64;
         if self.driver.has_work(&list) {
             self.driver.close(&list);
@@ -419,16 +458,20 @@ impl<L: Send + 'static> Chunker<L> {
                 ..ChunkStat::default()
             });
             self.keeps.push((seq, keep));
-            let _ = self.to_thread.send(Job {
+            self.send(Job {
                 list: Some(list),
                 seq,
                 sent: Instant::now(),
                 reply: self.reply.clone(),
             });
+            self.cur = next;
         } else {
-            // Nothing for the card in it: the list stays open for the next chunk. Slots that need no upload still need
-            // the flights settled before they show.
+            // Nothing for the card in it: the list stays open for the next chunk (the one made for it goes back to the
+            // ring). Slots that need no upload still need the flights settled before they show.
             self.cur = Some(list);
+            if let Some(next) = next {
+                self.ring.give(next);
+            }
             self.tracker.drop_open();
             if !publish.is_empty() {
                 let seq = self.tracker.seal(publish);
@@ -437,7 +480,7 @@ impl<L: Send + 'static> Chunker<L> {
                     ..ChunkStat::default()
                 });
                 self.keeps.push((seq, keep));
-                let _ = self.to_thread.send(Job {
+                self.send(Job {
                     list: None,
                     seq,
                     sent: Instant::now(),
@@ -447,7 +490,23 @@ impl<L: Send + 'static> Chunker<L> {
         }
     }
 
+    /// Gives the thread a job. A thread that is gone (the channel is closed) is a failure the pass says at once, not a
+    /// wait that never ends.
+    fn send(&self, job: Job<L>) {
+        if self.to_thread.send(job).is_err() {
+            panic!(
+                "the thread that submits the chunks of a decoration bake is gone (VICTORY_BAKE_CHUNK)"
+            );
+        }
+    }
+
     fn land(&mut self, done: Done<L>) {
+        if done.failed {
+            panic!(
+                "a submission of a decoration bake's chunk {} failed on the thread that submits them (VICTORY_BAKE_CHUNK; see the log)",
+                done.seq
+            );
+        }
         self.tracker.done(done.seq);
         if let Some(stat) = self.stats.get_mut(done.seq as usize) {
             stat.queued_us = done.queued_us;
@@ -467,17 +526,26 @@ impl<L: Send + 'static> Chunker<L> {
         }
     }
 
-    /// Waits for one chunk to land (the thread answers in order).
+    /// Waits for one chunk to land (the thread answers in order): says so every `poll`, and gives up after `limit` (the
+    /// host itself resets a submission that runs for about 2 s).
     fn wait_one(&mut self) {
         let began = Instant::now();
         loop {
-            match self.back.recv_timeout(Duration::from_secs(5)) {
+            match self.back.recv_timeout(self.poll) {
                 Ok(done) => return self.land(done),
-                Err(RecvTimeoutError::Timeout) => tracing::warn!(
-                    waited_s = began.elapsed().as_secs(),
-                    in_flight = self.tracker.in_flight(),
-                    "a decoration bake's chunk has not come back from the submitting thread (VICTORY_BAKE_CHUNK)"
-                ),
+                Err(RecvTimeoutError::Timeout) => {
+                    tracing::warn!(
+                        waited_s = began.elapsed().as_secs(),
+                        in_flight = self.tracker.in_flight(),
+                        "a decoration bake's chunk has not come back from the submitting thread (VICTORY_BAKE_CHUNK)"
+                    );
+                    if began.elapsed() >= self.limit {
+                        panic!(
+                            "a decoration bake's chunk did not come back from the submitting thread in {} s (VICTORY_BAKE_CHUNK)",
+                            began.elapsed().as_secs()
+                        );
+                    }
+                }
                 Err(RecvTimeoutError::Disconnected) => {
                     panic!("the thread that submits the chunks of a decoration bake went away")
                 }
@@ -501,31 +569,49 @@ impl<L: Send + 'static> Chunker<L> {
         out
     }
 
-    /// The current chunk is full: seals it, takes (or waits for) a list for the next one, and gives back the slots of the
-    /// chunks that have landed. Those may be published now: their copies have run.
-    pub(crate) fn rotate(&mut self, publish: Vec<Slot>, keep: Vec<Arc<HostTexture>>) -> Vec<Slot> {
-        self.seal(publish, keep);
-        self.sample();
-        if self.cur.is_none() {
-            self.drain();
-            let waiting = Instant::now();
-            let list = loop {
-                let driver = self.driver.clone();
-                if let Some(list) = self.ring.take(|| driver.make()) {
-                    break list;
-                }
-                if self.tracker.in_flight() == 0 {
-                    panic!("no list for a chunk of a decoration bake");
-                }
-                debug_assert!(self.tracker.must_wait() || self.ring.made() < RING);
-                self.wait_one();
-            };
-            self.summary.ring_wait_ms += waiting.elapsed().as_secs_f64() * 1e3;
-            self.cur = Some(list);
-        } else {
-            self.drain();
+    /// A list for the next chunk: a free one, a new one, or (waiting for the thread) one that comes back. `None`: none
+    /// can be made and none is on its way.
+    fn next_list(&mut self) -> Option<L> {
+        loop {
+            let driver = self.driver.clone();
+            if let Some(list) = self.ring.take(|| driver.make()) {
+                return Some(list);
+            }
+            if self.tracker.in_flight() == 0 {
+                return None;
+            }
+            debug_assert!(self.tracker.must_wait() || self.ring.made() < RING);
+            self.wait_one();
         }
-        self.opened = Instant::now();
+    }
+
+    /// The current chunk is full: gets a list for the next one first (waiting for the thread if all are with it), then
+    /// seals this one and takes the slots of the chunks that have landed. Those may be published now: their copies have
+    /// run. With no list to be had the pass goes on in this one (`publish` and `keep` stay where they are) and no more
+    /// chunks are cut in this bake.
+    pub(crate) fn rotate(
+        &mut self,
+        publish: &mut Vec<Slot>,
+        keep: &mut Vec<Arc<HostTexture>>,
+    ) -> Vec<Slot> {
+        self.drain();
+        let waiting = Instant::now();
+        let next = self.next_list();
+        self.summary.ring_wait_ms += waiting.elapsed().as_secs_f64() * 1e3;
+        match next {
+            Some(next) => {
+                self.seal(std::mem::take(publish), std::mem::take(keep), Some(next));
+                self.sample();
+                self.opened = Instant::now();
+            }
+            None => {
+                self.nolist = true;
+                tracing::warn!(
+                    "no host list for the next chunk of a decoration bake: the pass goes on in one (VICTORY_BAKE_CHUNK)"
+                );
+            }
+        }
+        self.drain();
         let ready = self.ready();
         self.summary.published_early += ready.len() as u64;
         ready
@@ -534,7 +620,7 @@ impl<L: Send + 'static> Chunker<L> {
     /// The pass is over: seals the last chunk, waits for every one, and gives back the slots that are left.
     pub(crate) fn finish(&mut self, publish: Vec<Slot>, keep: Vec<Arc<HostTexture>>) -> Vec<Slot> {
         let waiting = Instant::now();
-        self.seal(publish, keep);
+        self.seal(publish, keep, None);
         self.sample();
         while self.tracker.in_flight() > 0 {
             self.wait_one();
@@ -597,20 +683,24 @@ impl Driver<Box<ChunkList>> for Real {
         list.0.close();
     }
 
-    fn submit(&self, lists: &[&Box<ChunkList>]) -> Option<[u64; 5]> {
+    fn submit(&self, lists: &[&Box<ChunkList>]) -> Option<Submitted> {
         let gpu = crate::host::host()?;
         let runs: Vec<&HostList> = lists.iter().map(|l| &l.0).collect();
         gpu.execute_sync_internal_many(&runs);
-        Some(crate::host::Host::last_sync_split())
+        Some(Submitted {
+            split: crate::host::Host::last_sync_split(),
+            waited: crate::host::Host::last_sync_waited(),
+        })
     }
 
     fn settle(&self) {
         crate::host::settle_for_fence();
     }
 
-    fn reset(&self, list: &Box<ChunkList>) {
-        // The submission was waited for: the staging the list held is not read by the card any more.
-        let _ripe = crate::pool::ripe_pieces();
+    fn reset(&self, list: &Box<ChunkList>, waited: bool) {
+        // The submission was waited for and its fence reached its number: the staging the list held is not read by the
+        // card any more. Otherwise the pieces rest as they always did.
+        let _ripe = waited.then(crate::pool::ripe_pieces);
         list.0.reset();
     }
 
@@ -758,7 +848,7 @@ mod tests {
                 .unwrap(),
             );
         }
-        assert_eq!(lists, vec![1, 2, 3]);
+        assert_eq!(lists, (1..=RING as u32).collect::<Vec<_>>());
         // All are with the thread that submits: wait, and make none.
         assert_eq!(ring.take(|| panic!("a fourth list")), None);
         assert_eq!(ring.made(), RING);
@@ -769,6 +859,7 @@ mod tests {
         assert_eq!(kept.take(|| panic!("a list was free")), Some(8));
         assert_eq!(kept.take(|| panic!("a list was free")), Some(7));
         assert_eq!(kept.take(|| Some(9)), Some(9));
+        assert_eq!(kept.take(|| Some(10)), Some(10));
         assert_eq!(kept.take(|| panic!("the ring is full")), None);
     }
 
@@ -797,19 +888,31 @@ mod tests {
         submissions: Mutex<Vec<Vec<u32>>>,
         made: AtomicUsize,
         settled: AtomicUsize,
-        reset: Mutex<Vec<u32>>,
+        /// The lists reset, and whether each reset was told its submission had been waited for.
+        reset: Mutex<Vec<(u32, bool)>>,
         slow: AtomicBool,
+        waited: AtomicBool,
+        /// `make` fails once this many lists were made.
+        make_until: AtomicUsize,
+        /// The next submission panics.
+        panic_next: AtomicBool,
     }
 
     impl Driver<u32> for Fake {
         fn make(&self) -> Option<u32> {
+            if self.made.load(Ordering::SeqCst) >= self.make_until.load(Ordering::SeqCst) {
+                return None;
+            }
             Some(self.made.fetch_add(1, Ordering::SeqCst) as u32)
         }
         fn has_work(&self, list: &u32) -> bool {
             *list != 99
         }
         fn close(&self, _: &u32) {}
-        fn submit(&self, lists: &[&u32]) -> Option<[u64; 5]> {
+        fn submit(&self, lists: &[&u32]) -> Option<Submitted> {
+            if self.panic_next.swap(false, Ordering::SeqCst) {
+                panic!("a submission that fails");
+            }
             if self.slow.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -817,13 +920,16 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(lists.iter().map(|l| **l).collect());
-            Some([1, 2, 3, 4, 5])
+            Some(Submitted {
+                split: [1, 2, 3, 4, 5],
+                waited: self.waited.load(Ordering::SeqCst),
+            })
         }
         fn settle(&self) {
             self.settled.fetch_add(1, Ordering::SeqCst);
         }
-        fn reset(&self, list: &u32) {
-            self.reset.lock().unwrap().push(*list);
+        fn reset(&self, list: &u32, waited: bool) {
+            self.reset.lock().unwrap().push((*list, waited));
         }
     }
 
@@ -834,6 +940,9 @@ mod tests {
             settled: AtomicUsize::new(0),
             reset: Mutex::new(Vec::new()),
             slow: AtomicBool::new(slow),
+            waited: AtomicBool::new(true),
+            make_until: AtomicUsize::new(usize::MAX),
+            panic_next: AtomicBool::new(false),
         })
     }
 
@@ -853,7 +962,7 @@ mod tests {
         let mut publish: Vec<Slot> = Vec::new();
         for i in 0..60u32 {
             if c.full() {
-                got.extend(c.rotate(std::mem::take(&mut publish), Vec::new()));
+                got.extend(c.rotate(&mut publish, &mut Vec::new()));
                 // A chunk is 4 slots (4 x 30 bytes pass the 100): what has come out is of chunks the fake has submitted,
                 // and (it records a submission before it answers) never of more.
                 let submitted: usize = host.submissions.lock().unwrap().iter().map(Vec::len).sum();
@@ -876,12 +985,13 @@ mod tests {
         assert_eq!(order.len(), 60);
         let s = c.summary();
         assert!(s.chunks >= 10, "{} chunks", s.chunks);
-        // 3 lists in all, however many chunks: the ring is reused.
+        // RING lists in all, however many chunks: the ring is reused.
         assert_eq!(host.made.load(Ordering::SeqCst), RING);
         assert!(s.lists_made <= RING);
-        // Every list that was submitted was reset after its submission.
+        // Every list that was submitted was reset after its submission, and told it had been waited for.
         let submitted: usize = host.submissions.lock().unwrap().iter().map(Vec::len).sum();
         assert_eq!(host.reset.lock().unwrap().len(), submitted);
+        assert!(host.reset.lock().unwrap().iter().all(|(_, waited)| *waited));
         assert_eq!(submitted, s.chunks);
         assert!(
             s.published_early > 0,
@@ -936,7 +1046,7 @@ mod tests {
         let mut out = Vec::new();
         for i in 0..3u32 {
             c.note(10);
-            out.extend(c.rotate(vec![(i, 0, 0)], Vec::new()));
+            out.extend(c.rotate(&mut vec![(i, 0, 0)], &mut Vec::new()));
         }
         out.extend(c.finish(Vec::new(), Vec::new()));
         assert_eq!(out.iter().map(|s| s.0).collect::<Vec<_>>(), vec![0, 1, 2]);
@@ -945,5 +1055,121 @@ mod tests {
             calls.iter().any(|call| call.len() > 1),
             "{calls:?}: no two chunks shared a submission"
         );
+    }
+
+    #[test]
+    fn a_submission_that_was_not_waited_for_does_not_free_its_staging_at_once() {
+        let host = fake(false);
+        host.waited.store(false, Ordering::SeqCst);
+        let mut c = chunker(&host, 10);
+        c.note(10);
+        let out = c.finish(vec![(1, 0, 0)], Vec::new());
+        assert_eq!(out, vec![(1, 0, 0)]);
+        let reset = host.reset.lock().unwrap().clone();
+        assert_eq!(reset.len(), 1);
+        assert!(
+            !reset[0].1,
+            "a list was reset as if its fence had been reached"
+        );
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_made_does_not_stop_the_pass_and_does_not_panic() {
+        let host = fake(false);
+        // The first list is made; no other can be.
+        host.make_until.store(1, Ordering::SeqCst);
+        let mut c = chunker(&host, 10);
+        let mut publish: Vec<Slot> = Vec::new();
+        let mut got = Vec::new();
+        for i in 0..5u32 {
+            if c.full() {
+                got.extend(c.rotate(&mut publish, &mut Vec::new()));
+            }
+            c.note(10);
+            publish.push((i, 0, 0));
+        }
+        // The slots stayed with the open chunk, which is one list, one submission.
+        assert!(got.is_empty());
+        assert_eq!(publish.len(), 5);
+        assert!(!c.full(), "no more chunks are cut once no list can be had");
+        got.extend(c.finish(publish, Vec::new()));
+        assert_eq!(got.len(), 5);
+        assert_eq!(host.submissions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_rotation_that_has_no_list_yet_waits_for_one_before_it_seals() {
+        let host = fake(true);
+        host.make_until.store(2, Ordering::SeqCst);
+        let mut c = chunker(&host, 10);
+        let mut publish: Vec<Slot> = Vec::new();
+        let mut got = Vec::new();
+        for i in 0..6u32 {
+            if c.full() {
+                got.extend(c.rotate(&mut publish, &mut Vec::new()));
+            }
+            c.note(10);
+            publish.push((i, 0, 0));
+        }
+        got.extend(c.finish(publish, Vec::new()));
+        // Two lists for six chunks: each rotation waited for the one with the thread, none panicked, none was lost.
+        assert_eq!(
+            got.iter().map(|s| s.0).collect::<Vec<_>>(),
+            (0..6).collect::<Vec<_>>()
+        );
+        assert_eq!(host.made.load(Ordering::SeqCst), 2);
+        assert!(c.summary().ring_wait_ms > 0.0);
+    }
+
+    #[test]
+    fn a_submission_that_panics_is_a_failure_the_pass_says_and_the_thread_goes_on() {
+        let host = fake(false);
+        let driver: Arc<dyn Driver<u32>> = host.clone();
+        let tx = spawn(driver.clone(), "test-chunks");
+        host.panic_next.store(true, Ordering::SeqCst);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut c = Chunker::new(10, Vec::new(), driver.clone(), tx.clone()).unwrap();
+            c.note(10);
+            c.finish(vec![(1, 0, 0)], Vec::new());
+        }));
+        assert!(
+            failed.is_err(),
+            "the pass went on as if the submission had run"
+        );
+        // The thread is alive: the next bake is served.
+        let mut c = Chunker::new(10, Vec::new(), driver, tx).unwrap();
+        c.note(10);
+        assert_eq!(c.finish(vec![(2, 0, 0)], Vec::new()), vec![(2, 0, 0)]);
+    }
+
+    #[test]
+    fn a_chunk_that_never_comes_back_ends_the_wait_with_a_failure() {
+        let host = fake(true);
+        let mut c = chunker(&host, 10);
+        c.poll = Duration::from_millis(10);
+        c.limit = Duration::from_millis(5);
+        c.note(10);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.finish(vec![(1, 0, 0)], Vec::new());
+        }));
+        assert!(
+            failed.is_err(),
+            "a 20 ms submission was waited for past a 5 ms limit"
+        );
+    }
+
+    #[test]
+    fn a_thread_that_is_gone_is_a_failure_at_the_send() {
+        let host = fake(false);
+        let driver: Arc<dyn Driver<u32>> = host.clone();
+        // A sender whose receiver is dropped at once.
+        let (tx, rx) = channel();
+        drop(rx);
+        let mut c = Chunker::new(10, Vec::new(), driver, tx).unwrap();
+        c.note(10);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.finish(vec![(1, 0, 0)], Vec::new());
+        }));
+        assert!(failed.is_err());
     }
 }

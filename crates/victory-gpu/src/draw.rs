@@ -4220,8 +4220,7 @@ impl State {
             if let Some(s) = sync.as_deref_mut()
                 && s.chunks.as_ref().is_some_and(|c| c.full())
             {
-                let (publish, keep) = (std::mem::take(&mut s.publish), std::mem::take(&mut s.keep));
-                let ready = s.chunks.as_mut().map(|c| c.rotate(publish, keep)).unwrap_or_default();
+                let ready = s.chunks.as_mut().map(|c| c.rotate(&mut s.publish, &mut s.keep)).unwrap_or_default();
                 for (index, handle, key) in ready {
                     let _ = host.publish_uploaded_slot(index, handle, key);
                 }

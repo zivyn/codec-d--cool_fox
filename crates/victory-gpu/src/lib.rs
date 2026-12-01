@@ -146,6 +146,8 @@ mod pagedrive;
 #[cfg(windows)]
 mod dirtylane;
 #[cfg(windows)]
+mod prefill;
+#[cfg(windows)]
 mod refresh1;
 #[cfg(windows)]
 mod refresh3;

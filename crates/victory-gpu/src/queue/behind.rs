@@ -701,6 +701,15 @@ impl<W: Work> Lane<W> {
                                 first.what.hurry();
                             }
                         }
+                        // (`VICTORY_FRONT_PREFILL`: while it stands at a list that is not translated yet, the lane takes the
+                        // first ranges that lists being recorded will refresh, a few milliseconds at a time; the line is
+                        // looked at again after each.)
+                        if !compute && stands == crate::host::waits::Wait::IdleTranslate && crate::prefill::pending() {
+                            drop(state);
+                            crate::prefill::run();
+                            state = self.lock();
+                            continue;
+                        }
                         let began = Instant::now();
                         #[cfg(feature = "diagnostics")]
                         let _idle = crate::parks::idle();

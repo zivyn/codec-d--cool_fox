@@ -5590,6 +5590,8 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
+            // (`VICTORY_FRONT_PREFILL`: the lane may take this range early while it stands idle at lists.)
+            crate::prefill::offer(shadow, address, len);
         }
     }
 

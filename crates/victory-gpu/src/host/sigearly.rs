@@ -470,7 +470,7 @@ mod tests {
         state.drained(&[flight(1), signal_of(F, 1)]);
         state.mark(A, 2);
         let rest = vec![flight(2)];
-        assert_eq!(state.place(&rest, A, F, true), Place::End(Why::Nothing));
+        assert_eq!(state.place(&rest, A, F, true), Place::At(0));
         // The landing is over and everything of the queue is told: at once, for the fence that was in it too.
         state.landed();
         assert_eq!(state.place(&rest, A, F, true), Place::Now);
@@ -495,11 +495,14 @@ mod tests {
     #[test]
     fn a_queue_without_a_mark_or_without_the_relay_keeps_its_place() {
         let mut state = State::new();
-        let line = vec![flight(1)];
+        let line = vec![flight(1), flight(2)];
         assert_eq!(state.place(&line, A, F, true), Place::End(Why::NoMark));
-        state.mark(A, 0);
+        state.mark(A, 1);
         assert_eq!(state.place(&line, A, F, false), Place::End(Why::NoRelay));
-        assert_eq!(state.place(&line, A, F, true), Place::At(0));
+        assert_eq!(state.place(&line, A, F, true), Place::At(1));
+        // A queue that stands behind nothing in the line is set at once.
+        state.mark(A, 0);
+        assert_eq!(state.place(&line, A, F, true), Place::Now);
         // The line was settled whole: nothing counted as in hand.
         let mut state = State::new();
         state.drained(&[flight(1)]);
@@ -757,6 +760,9 @@ mod tests {
         assert_eq!(line.line.len(), 1);
         line.sig.landed();
         line.settling = false;
-        assert!(!put(&mut line, a, fence_a, 4, 1, true));
+        assert!(
+            !put(&mut line, a, fence_b, 10, 1, true),
+            "a signal of another fence stands in the line: not in its way"
+        );
     }
 }

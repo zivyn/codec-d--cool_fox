@@ -431,7 +431,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=52, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -455,6 +455,11 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float base; float air_max; float direction;
     float air_clip; float sun;
     float air_robust; float air_reach;
+    // From dword 18 on: the world-space light cache (lightcache.rs, VICTORY_LIGHT_CACHE), zero when it is off.
+    float lc_gain; uint lc_view;
+    uint4 lc_a;
+    float4 lc_eye_zb; float4 lc_right_za; float4 lc_up_tx; float4 lc_fwd_ty;
+    int4 lc_org0; int4 lc_org1; int4 lc_org2;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -463,6 +468,7 @@ RWStructuredBuffer<float4> cells : register(u1);
 // STRIDE a point: red, green and blue, each a mean and a direction; then what the lobe needs.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// @LIGHTCACHE
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -703,8 +709,45 @@ void raise(uint3 at : SV_DispatchThreadID) {
         found += lc / max(ll, 1e-6) * b;
     }
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    bool drop_was = false;
+#ifdef LC
+    // VICTORY_LIGHT_CACHE_GAIN / _VIEW: the light the world-space cache holds at this point, in place of the estimate
+    // (gain; where it is confident) or alone (the debug views). With both at 0 nothing here runs.
+    if ((lc_a.x & 2u) != 0u && (lc_gain > 0.0 || lc_view > 0u)) {
+        float zc, z1, z2, z3, z4;
+        float3 wc = lc_world(p, size, zc);
+        float3 wl = lc_world(p + int2(-1, 0), size, z1), wr = lc_world(p + int2(1, 0), size, z2);
+        float3 wu = lc_world(p + int2(0, -1), size, z3), wd = lc_world(p + int2(0, 1), size, z4);
+        float3 gx = abs(z1 - zc) < abs(z2 - zc) ? wc - wl : wr - wc;
+        float3 gy = abs(z3 - zc) < abs(z4 - zc) ? wc - wu : wd - wc;
+        float3 nw = normalize(cross(gy, gx) + float3(0, 0, -1e-9));
+        if (dot(nw, wc - lc_eye_zb.xyz) > 0.0) nw = -nw;
+        float3 cf = 0;
+        float conf = 0;
+        uint served = LC_NC;
+        if (zc < 300.0) lc_sample(wc, nw, cf, conf, served);
+        cf = lc_bad(cf) ? 0.0 : cf * level * open;
+        bool split = lc_view == 4u && p.x < int(width >> 1);
+        if (lc_view == 1u || split) {
+            found = conf > 0.02 ? cf : float3(0.03, 0.0, 0.0);
+            drop_was = true;
+        } else if (lc_view == 2u) {
+            found = lerp(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), saturate(conf)) * (LC_SHOW * 0.3);
+            drop_was = true;
+        } else if (lc_view == 3u) {
+            found = LC_TINT[served] * (LC_SHOW * 0.3);
+            drop_was = true;
+        } else if (lc_gain > 0.0) {
+            // Never more than LC_CAP times the estimate it replaces (the loop of radiance, cache and radiance).
+            float ss = max(dot(found, LUMA), 0.02);
+            cf *= min(1.0, LC_CAP * ss / max(dot(cf, LUMA), 1e-6));
+            found = lerp(found, cf * max(lc_gain, 1.0), min(lc_gain, 1.0) * saturate(conf));
+        }
+    }
+#endif
     found = max(found, float3(1.0, 0.98, 0.94) * base * open);
     float3 was = unpack(light[p]);
+    if (drop_was) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -720,6 +763,26 @@ const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 80;
 
+/// The marker line of [`SOURCE`] where the light cache's HLSL goes (nothing without it).
+const LIGHT_CACHE_MARKER: &str = "// @LIGHTCACHE";
+
+/// What the cache adds to the passes (`VICTORY_LIGHT_CACHE=1`, diagnostics builds): the two passes and the buffer.
+#[cfg(feature = "diagnostics")]
+struct CachePass {
+    samples: ID3D12PipelineState,
+    probe: ID3D12PipelineState,
+    buffer: ID3D12Resource,
+}
+
+/// The source the passes are compiled from: with the cache's HLSL and `LC` when it is on, else as it always was.
+fn source_text() -> String {
+    #[cfg(feature = "diagnostics")]
+    if crate::lightcache::wanted() {
+        return format!("#define LC\n{}", SOURCE.replace(LIGHT_CACHE_MARKER, crate::lightcache::HLSL));
+    }
+    SOURCE.replace(LIGHT_CACHE_MARKER, "")
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
@@ -730,6 +793,8 @@ struct Pass {
     air: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    #[cfg(feature = "diagnostics")]
+    lc: Option<CachePass>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -738,8 +803,9 @@ unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
+    let text = source_text();
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{text}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -760,6 +826,16 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
+    #[cfg(feature = "diagnostics")]
+    let lc = if crate::lightcache::wanted() {
+        Some(CachePass {
+            samples: pipeline("LC_SAMPLES", s!("lc_samples"))?,
+            probe: pipeline("LC_PROBE", s!("lc_probe"))?,
+            buffer: made(crate::lightcache::buffer_bytes())?,
+        })
+    } else {
+        None
+    };
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
@@ -770,6 +846,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         air,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
+        #[cfg(feature = "diagnostics")]
+        lc,
     })
 }
 
@@ -832,7 +910,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 18];
+    // The stand-in's 18 constants, then the light cache's (lightcache.rs; zero while it is off or has no camera).
+    let mut words = [0u32; 52];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -850,6 +929,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
     words[15] = sun.to_bits();
     words[16] = air_robust().to_bits();
     words[17] = air_reach().to_bits();
+    // VICTORY_LIGHT_CACHE: the constants of the frame and what to record, or why not (counted, told once).
+    #[cfg(feature = "diagnostics")]
+    let cache = match (&pass.lc, role, constant == 0.0) {
+        (Some(_), Role::Resolve, true) => crate::lightcache::begin(crate::frame::current()).ok().inspect(|f| words[18..].copy_from_slice(&f.words)),
+        _ => None,
+    };
+    #[cfg(feature = "diagnostics")]
+    if let Some(lc) = &pass.lc {
+        list.keep(&lc.buffer);
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -857,11 +946,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 18, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 52, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        // (The cache's buffer; the cells' again while there is none: nothing reads it then.)
+        #[cfg(feature = "diagnostics")]
+        let cache_buffer = pass.lc.as_ref().map_or(&pass.cells, |lc| &lc.buffer);
+        #[cfg(not(feature = "diagnostics"))]
+        let cache_buffer = &pass.cells;
+        l.SetComputeRootUnorderedAccessView(5, cache_buffer.GetGPUVirtualAddress());
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -876,6 +971,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
+                    // The cache: the 64 x 36 cells placed in the world, then the probes of the cascades due this frame
+                    // (it needs the cells and the depth, not the points).
+                    #[cfg(feature = "diagnostics")]
+                    if let (Some(lc), Some(frame)) = (&pass.lc, &cache)
+                        && let Some(plan) = &frame.plan
+                    {
+                        run(&lc.samples, 8, 9, 1);
+                        for c in (0..crate::lightcache::CASCADES).filter(|c| plan.due[*c]) {
+                            let cascade = c as u32;
+                            l.SetComputeRoot32BitConstants(0, 1, (&raw const cascade).cast(), crate::lightcache::CASCADE_DWORD);
+                            let n = crate::lightcache::RES as u32 / 4;
+                            run(&lc.probe, n, n, n);
+                        }
+                    }
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }
@@ -1019,6 +1128,10 @@ pub(crate) fn report(frame: u64) {
     };
     for line in lines {
         tracing::info!(frame, "ambient coverage: {line}");
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::lightcache::wanted() {
+        crate::lightcache::report(frame);
     }
 }
 
@@ -1606,12 +1719,40 @@ mod tests {
         assert!(after.starts_with("w * points[at0 + 3];\n            sd += w * points[at0 + 4].xyz;\n        }"));
     }
 
-    /// The constants the passes take are the 18 the root signature and the cbuffer have.
+    /// The constants the passes take are the 18 of the stand-in and the cache's 34 (LIGHT2) that the root signature and
+    /// the cbuffer have: 18 scalars, two scalars and eight vectors of four (the cache's), and the root signature's
+    /// 52 + 1 + 1 + 3 x 2 + 2 dwords are within the 64 a root signature may have.
     #[test]
     fn the_constants_of_the_passes_are_as_many_as_the_shader_has() {
-        assert!(SOURCE.contains("num32BitConstants=18"));
+        assert!(SOURCE.contains("num32BitConstants=52"));
+        assert_eq!(18 + crate::lightcache::WORDS, 52);
+        assert!(52 + 1 + 1 + 4 * 2 <= 64);
         let fields = SOURCE.split("cbuffer Set : register(b0) {").nth(1).and_then(|t| t.split("};").next()).unwrap();
-        assert_eq!(fields.matches(';').count(), 18);
+        assert_eq!(fields.matches(';').count(), 18 + 2 + 8);
+        // The cache's registers are where its constants say: gain and view in the register of the 18th and 19th dwords,
+        // then the vectors in the order lightcache.rs fills them.
+        let order = ["lc_gain", "lc_view", "lc_a", "lc_eye_zb", "lc_right_za", "lc_up_tx", "lc_fwd_ty", "lc_org0", "lc_org1", "lc_org2"];
+        let at: Vec<usize> = order.iter().map(|n| fields.find(n).unwrap()).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]));
+        assert!(SOURCE.contains(LIGHT_CACHE_MARKER));
+        assert!(!source_text().contains(LIGHT_CACHE_MARKER));
+        assert!(SOURCE.contains("UAV(u3)"));
+    }
+
+    /// With the cache off nothing of it reaches the passes' source, and with it on the source has its code and `LC`.
+    #[test]
+    fn the_cache_is_in_the_source_only_when_it_is_asked_for() {
+        assert!(!SOURCE.contains("float3 lc_world("), "the cache's functions are in lightcache.hlsl, not the stand-in's source");
+        assert!(SOURCE.contains("#ifdef LC
+"));
+        // (raise's hook is inside `#ifdef LC` and runs only with the gain or a view)
+        let hook = SOURCE.split("#ifdef LC
+").nth(1).unwrap();
+        assert!(hook.contains("lc_gain > 0.0 || lc_view > 0u"));
+        assert!(hook.contains("(lc_a.x & 2u) != 0u"));
+        #[cfg(feature = "diagnostics")]
+        assert!(!source_text().contains("#define LC
+") || crate::lightcache::wanted());
     }
 
     /// What the executable alone is set to (`crate::defaults`) reads as the launcher's text did.

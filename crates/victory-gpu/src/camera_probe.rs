@@ -37,7 +37,8 @@ pub(crate) const KEEP_SCORE: u32 = 60;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_CAMERA_PROBE").is_ok_and(|v| v.trim() == "1");
+        // (The world-space light cache, VICTORY_LIGHT_CACHE, needs the camera.)
+        let on = std::env::var("VICTORY_CAMERA_PROBE").is_ok_and(|v| v.trim() == "1") || crate::lightcache::wanted();
         if on {
             tracing::info!(
                 every = every(),
@@ -56,7 +57,7 @@ fn every() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .filter(|n| (1..=100_000).contains(n))
-            .unwrap_or(30)
+            .unwrap_or(if crate::lightcache::wanted() { 2 } else { 30 })
     })
 }
 

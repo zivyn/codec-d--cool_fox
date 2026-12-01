@@ -43,6 +43,8 @@ mod probe_watch;
 mod camera;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod camera_probe;
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+mod lightcache;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod shadowdump;
 #[cfg(any(test, all(windows, feature = "diagnostics")))]

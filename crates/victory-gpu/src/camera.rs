@@ -39,7 +39,7 @@ pub(crate) const IDENTITY: M4 = [
 const WIDESCREEN: f64 = 16.0 / 9.0;
 
 /// Bytes of a constant buffer scanned at most.
-pub(crate) const MAX_SCAN_BYTES: usize = 4096;
+pub(crate) const MAX_SCAN_BYTES: usize = 16384;
 
 pub(crate) fn mul(a: &M4, b: &M4) -> M4 {
     let mut o = [[0.0; 4]; 4];
@@ -320,6 +320,63 @@ pub(crate) fn rigid(m: &M4) -> Option<Rigid> {
     (!is_identity).then_some(Rigid { rows, t })
 }
 
+/// The camera's frame as a shader that turns a screen point into a world ray reads it: three registers holding
+/// the matrix `[A B C]` (the ray through NDC `(x, y)` is `A x + B y + C`), with `A` the right axis over
+/// `sx`, `B` the up axis over `sy` and `C` the forward axis, a unit vector. The screen-probe passes of the title's
+/// indirect light read such a block; it has the camera's turn, field of view and aspect, and no position.
+#[derive(Debug, Clone)]
+pub(crate) struct RayBasis {
+    pub(crate) right: [f64; 3],
+    pub(crate) up: [f64; 3],
+    pub(crate) forward: [f64; 3],
+    pub(crate) fov_v_deg: f64,
+    pub(crate) fov_h_deg: f64,
+    /// Width over height.
+    pub(crate) aspect: f64,
+}
+
+/// Reads three registers (`regs[i]` the floats of register i; `columns`: the registers are `A`, `B`, `C`
+/// themselves, else they are the rows of `[A B C]`) as a ray basis, or `None`.
+fn ray_basis(regs: &[[f64; 4]; 3], columns: bool) -> Option<RayBasis> {
+    let col = |k: usize| -> [f64; 3] {
+        if columns {
+            [regs[k][0], regs[k][1], regs[k][2]]
+        } else {
+            [regs[0][k], regs[1][k], regs[2][k]]
+        }
+    };
+    let (a, b, c) = (col(0), col(1), col(2));
+    let (na, nb, nc) = (norm(a), norm(b), norm(c));
+    if (nc - 1.0).abs() > 2e-3 || !(0.05..=10.0).contains(&na) || !(0.05..=10.0).contains(&nb) {
+        return None;
+    }
+    // (A rotation is three unit vectors: not a screen. The screen is wider than it is tall, or the other way.)
+    let ratio = na.max(nb) / na.min(nb);
+    if !(1.2..=2.6).contains(&ratio) {
+        return None;
+    }
+    if dot(a, b).abs() > 3e-3 * na * nb
+        || dot(a, c).abs() > 3e-3 * na
+        || dot(b, c).abs() > 3e-3 * nb
+    {
+        return None;
+    }
+    // The longer axis is the horizontal one (`tan` of the half angle is larger across the wider side).
+    let (wide, narrow, nw, nn) = if na >= nb {
+        (a, b, na, nb)
+    } else {
+        (b, a, nb, na)
+    };
+    Some(RayBasis {
+        right: scale(wide, 1.0 / nw),
+        up: scale(narrow, 1.0 / nn),
+        forward: c,
+        fov_v_deg: 2.0 * nn.atan().to_degrees(),
+        fov_h_deg: 2.0 * nw.atan().to_degrees(),
+        aspect: nw / nn,
+    })
+}
+
 /// What a buffer's run of 16 floats made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Kind {
@@ -331,6 +388,8 @@ pub(crate) enum Kind {
     ProjOnly,
     /// A rigid matrix and no projection beside it.
     ViewOnly,
+    /// Three registers that map a point of the screen to a ray in the world: [`RayBasis`].
+    RayBasis,
 }
 
 #[derive(Debug, Clone)]
@@ -346,6 +405,8 @@ pub(crate) struct Candidate {
     /// A view-only candidate: the eye if it is a view, and the eye if it is the camera's world matrix.
     pub(crate) eye_as_view: Option<[f64; 3]>,
     pub(crate) eye_as_world: Option<[f64; 3]>,
+    /// A ray basis candidate: what its registers say of the camera (no position).
+    pub(crate) basis: Option<RayBasis>,
     /// The inverse of the matrix is in the buffer too.
     pub(crate) inverse: bool,
     /// A second, close view-projection (the previous frame's) is in the buffer too.
@@ -359,6 +420,8 @@ pub(crate) mod points {
     pub(crate) const ASPECT_16_9: u32 = 40;
     pub(crate) const ASPECT_OTHER: u32 = 8;
     pub(crate) const PLANES: u32 = 5;
+    /// A ray basis has the turn, the field of view and the aspect, and no position nor planes.
+    pub(crate) const FRAME_ONLY: u32 = 5;
     pub(crate) const SEPARATE: u32 = 15;
     pub(crate) const INVERSE: u32 = 10;
     pub(crate) const PREV: u32 = 10;
@@ -405,6 +468,16 @@ pub(crate) fn score(c: &Candidate, binds: u32) -> u32 {
         {
             s += JITTER;
         }
+    } else if let Some(b) = &c.basis {
+        if !(15.0..=120.0).contains(&b.fov_v_deg) {
+            return 0;
+        }
+        s += if (b.aspect / WIDESCREEN - 1.0).abs() < 0.02 {
+            ASPECT_16_9
+        } else {
+            ASPECT_OTHER
+        };
+        s += FRAME_ONLY;
     } else {
         s += 10;
     }
@@ -476,6 +549,41 @@ impl Tracker {
     }
 }
 
+impl Camera {
+    /// What a ray basis says of a camera (no position: the origin), for the tracker.
+    fn from_basis(b: &RayBasis) -> Camera {
+        Camera {
+            pos: [0.0; 3],
+            forward: b.forward,
+            right: b.right,
+            up: b.up,
+            sx: 1.0 / (b.fov_h_deg.to_radians() / 2.0).tan(),
+            sy: 1.0 / (b.fov_v_deg.to_radians() / 2.0).tan(),
+            fov_v_deg: b.fov_v_deg,
+            fov_h_deg: b.fov_h_deg,
+            aspect: b.aspect,
+            depth_a: 0.0,
+            depth_b: 0.0,
+            near: 0.0,
+            far: 0.0,
+            planes_ok: false,
+            reversed: false,
+            jitter: [0.0; 2],
+            view_proj: IDENTITY,
+            prev_view_proj: None,
+        }
+    }
+}
+
+impl Candidate {
+    /// The camera this candidate says, for [`Tracker`] (a ray basis has the turn and the lens, not the place).
+    pub(crate) fn tracked_camera(&self) -> Option<Camera> {
+        self.camera
+            .clone()
+            .or_else(|| self.basis.as_ref().map(Camera::from_basis))
+    }
+}
+
 fn words_of(bytes: &[u8]) -> Vec<f32> {
     bytes
         .chunks_exact(4)
@@ -530,6 +638,41 @@ pub(crate) fn scan(bytes: &[u8], binds: u32) -> Vec<Candidate> {
             }
             mats.push((at, m));
         }
+        // Three registers that map a screen point to a world ray.
+        for at in (0..words.len().saturating_sub(11)).step_by(4) {
+            let reg = |i: usize| -> [f64; 4] {
+                let w = &words[at + 4 * i..at + 4 * i + 4];
+                [
+                    f64::from(w[0]),
+                    f64::from(w[1]),
+                    f64::from(w[2]),
+                    f64::from(w[3]),
+                ]
+            };
+            let regs = [reg(0), reg(1), reg(2)];
+            if regs
+                .iter()
+                .flatten()
+                .any(|v| !v.is_finite() || v.abs() > 1e7)
+            {
+                continue;
+            }
+            if let Some(basis) = ray_basis(&regs, transposed) {
+                out.push(Candidate {
+                    kind: Kind::RayBasis,
+                    offset: at * 4,
+                    view_offset: None,
+                    transposed,
+                    camera: None,
+                    eye_as_view: None,
+                    eye_as_world: None,
+                    basis: Some(basis),
+                    inverse: false,
+                    prev: false,
+                    score: 0,
+                });
+            }
+        }
         // A matrix of this buffer whose product with `w` is the identity, away from the matrix itself.
         let has_inverse = |at: usize, w: &M4| {
             mats.iter()
@@ -551,6 +694,7 @@ pub(crate) fn scan(bytes: &[u8], binds: u32) -> Vec<Candidate> {
                 camera: Some(cam.clone()),
                 eye_as_view: None,
                 eye_as_world: None,
+                basis: None,
                 inverse,
                 prev: false,
                 score: 0,
@@ -576,6 +720,7 @@ pub(crate) fn scan(bytes: &[u8], binds: u32) -> Vec<Candidate> {
                         camera: Some(composed),
                         eye_as_view: Some(v.eye_if_view()),
                         eye_as_world: Some(v.t),
+                        basis: None,
                         inverse,
                         prev: false,
                         score: 0,
@@ -597,6 +742,7 @@ pub(crate) fn scan(bytes: &[u8], binds: u32) -> Vec<Candidate> {
                     camera: None,
                     eye_as_view: Some(v.eye_if_view()),
                     eye_as_world: Some(v.t),
+                    basis: None,
                     inverse,
                     prev: false,
                     score: 0,
@@ -653,12 +799,14 @@ pub(crate) fn scan(bytes: &[u8], binds: u32) -> Vec<Candidate> {
     out
 }
 
-/// Register-aligned float triples of `bytes` that could be a world position (10 m to 1,000 km from the origin,
-/// finite), outside the 64-byte runs `skip` names: where a title that renders relative to the camera keeps the
-/// eye's position. Up to `max` of them, with their byte offset.
+/// Register-aligned float triples of `bytes` that could be a world position (2 m to 1,000 km from the origin,
+/// finite), outside the 64-byte runs `skip` names, nearest to byte offset `around` first: where a title that
+/// renders relative to the camera, or hands the shaders a ray basis, keeps the eye's position. Up to `max` of
+/// them, with their byte offset.
 pub(crate) fn position_candidates(
     bytes: &[u8],
     skip: &[usize],
+    around: usize,
     max: usize,
 ) -> Vec<(usize, [f64; 3])> {
     let words = words_of(&bytes[..bytes.len().min(MAX_SCAN_BYTES)]);
@@ -674,13 +822,12 @@ pub(crate) fn position_candidates(
             f64::from(words[4 * reg + 2]),
         ];
         let n = norm(v);
-        if v.iter().all(|x| x.is_finite()) && (10.0..1e6).contains(&n) {
+        if v.iter().all(|x| x.is_finite()) && (2.0..1e6).contains(&n) {
             out.push((off, v));
-            if out.len() == max {
-                break;
-            }
         }
     }
+    out.sort_by_key(|(off, _)| off.abs_diff(around));
+    out.truncate(max);
     out
 }
 
@@ -720,6 +867,17 @@ pub(crate) fn describe(c: &Candidate, delta: Option<&Delta>) -> String {
             cam.jitter[0],
             cam.jitter[1],
             u8::from(cam.relative()),
+        );
+    }
+    if let Some(b) = &c.basis {
+        text += &format!(
+            " fwd={} right={} up={} fov_v={:.2} fov_h={:.2} aspect={:.4}",
+            v3(b.forward),
+            v3(b.right),
+            v3(b.up),
+            b.fov_v_deg,
+            b.fov_h_deg,
+            b.aspect
         );
     }
     if let (Some(a), Some(b)) = (c.eye_as_view, c.eye_as_world) {
@@ -1106,6 +1264,7 @@ mod tests {
                 )],
             ),
             &[],
+            160,
             64,
         );
         assert!(at
@@ -1157,6 +1316,74 @@ mod tests {
         let w = mul(&p, &view([9.0, 3.0, 1.0], 0.3, 0.1, true));
         assert!(inverse_pair(&w, &inverse(&w).unwrap()));
         assert!(inverse(&[[0.0; 4]; 4]).is_none());
+    }
+
+    /// The three registers the screen-probe passes read: rows of `[A B C]` (or the columns themselves).
+    fn ray_registers(
+        fwd: [f64; 3],
+        right: [f64; 3],
+        up: [f64; 3],
+        fov_v: f64,
+        aspect: f64,
+        columns: bool,
+    ) -> [f32; 12] {
+        let ty = (fov_v.to_radians() / 2.0).tan();
+        let tx = ty * aspect;
+        let a = scale(right, tx);
+        let b = scale(up, ty);
+        let c = fwd;
+        let mut w = [0f32; 12];
+        for k in 0..3 {
+            if columns {
+                w[k] = a[k] as f32;
+                w[4 + k] = b[k] as f32;
+                w[8 + k] = c[k] as f32;
+            } else {
+                w[4 * k] = a[k] as f32;
+                w[4 * k + 1] = b[k] as f32;
+                w[4 * k + 2] = c[k] as f32;
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn a_ray_basis_gives_the_turn_and_the_lens_without_a_position() {
+        let f = [0.6f64, 0.0, 0.8];
+        let r = [0.8f64, 0.0, -0.6];
+        let u = [0.0f64, 1.0, 0.0];
+        for columns in [false, true] {
+            let regs = ray_registers(f, r, u, 60.0, 16.0 / 9.0, columns);
+            let mut words = [0f32; 16];
+            words[..12].copy_from_slice(&regs);
+            let found = scan(&buffer(96, 21, &[(20, words)]), 20);
+            let c = found
+                .iter()
+                .find(|c| c.kind == Kind::RayBasis && c.offset == 80)
+                .expect("basis");
+            let b = c.basis.as_ref().unwrap();
+            assert_eq!(c.transposed, columns);
+            assert!(
+                dot(b.forward, f) > 0.9999 && dot(b.right, r) > 0.9999 && dot(b.up, u) > 0.9999
+            );
+            assert!(
+                near(b.fov_v_deg, 60.0, 0.01) && near(b.aspect, 16.0 / 9.0, 1e-3),
+                "{b:?}"
+            );
+            assert_eq!(
+                c.score,
+                points::ASPECT_16_9 + points::FRAME_ONLY + points::BINDS_MANY
+            );
+            assert!(describe(c, None).contains("kind=RayBasis"));
+            assert!(c.tracked_camera().is_some());
+        }
+        // A rotation is three unit vectors: not a screen.
+        let rot = ray_registers(f, r, u, 90.0, 1.0, false);
+        let mut words = [0f32; 16];
+        words[..12].copy_from_slice(&rot);
+        assert!(scan(&buffer(96, 21, &[(20, words)]), 20)
+            .iter()
+            .all(|c| c.kind != Kind::RayBasis));
     }
 
     #[test]

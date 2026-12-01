@@ -273,8 +273,14 @@ pub(crate) struct Ranges {
 /// is to be declared and looked at, if one of its lists runs a shader that
 /// stores through a picked view.
 pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
-    if !on() || !runs.iter().any(|list| list.used(KEY)) {
+    if !runs.iter().any(|list| list.used(KEY)) {
         return Ranges::default();
+    }
+    if !on() {
+        // Not looking at copies (`VICTORY_PICKED_WRITES` off): of the buffers in place only, where nothing can be compared
+        // afterwards, every unordered view the heap shows of them is declared whole (they wait, nothing is landed).
+        let written = crate::zcwrite::picked_ranges();
+        return Ranges { written, looked: Vec::new(), wide: Vec::new() };
     }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = state.as_mut() else {
@@ -295,7 +301,9 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
             .filter_map(|(id, at, len)| Some((state.shown.get(&id)?.copy.upgrade()?, at as usize, len as usize)))
             .collect()
     };
-    Ranges { written: of(written, 0), looked: of(looked, 1), wide: Vec::new() }
+    let mut written = of(written, 0);
+    written.extend(crate::zcwrite::picked_ranges());
+    Ranges { written, looked: of(looked, 1), wide: Vec::new() }
 }
 
 /// The compare found a piece changed (it begins at offset `at` of `copy`)

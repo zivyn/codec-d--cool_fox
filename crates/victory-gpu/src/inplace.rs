@@ -167,6 +167,40 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
 }
 
+/// `VICTORY_INPLACE_VIEWS=1` (with `VICTORY_INPLACE` and `VICTORY_ZEROCOPY`, which makes the title's physical pages
+/// committed sections): a window of title memory outside buffers that lies in view memory (the 32-bit heap, the page
+/// pool), all of it one run of one committed section, is a buffer placed in the heap of that section, as a window in
+/// private memory is ([`place_for`]). Nothing is locked: the heap is the section. Read once.
+pub(crate) fn views_level() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| level() > 0 && zero_level() > 0 && std::env::var_os("VICTORY_INPLACE_VIEWS").is_some_and(|v| v == "1"))
+}
+
+/// A window `[start, start + len)` of view memory in place ([`views_level`]): `None` leaves the caller to make a copy.
+pub(crate) fn place_window_view(start: u64, len: u64) -> Option<Placed> {
+    if !views_level() {
+        return None;
+    }
+    let Cover::Run(section, offset) = cover(start as usize, len as usize) else {
+        // (Scattered over sections or with holes: the copy's; counted.)
+        if cover(start as usize, 1) != Cover::None {
+            ZERO[Z_VIEW].fetch_add(1, Ordering::Relaxed);
+        }
+        return None;
+    };
+    let host = crate::host::host()?;
+    match place_view(&host.device, start, len, section, offset) {
+        Ok(placed) => {
+            account(true, len);
+            Some(placed)
+        }
+        Err(why) => {
+            refused(start, len, why);
+            None
+        }
+    }
+}
+
 /// `VICTORY_ZEROCOPY`: 0 (unset) off. 1: ranges of title memory that the title itself declares read-only to the
 /// GPU (its page protection; the constant rings and dynamic data the title's CPU writes and shaders only read) are
 /// not copied up to the card: the GPU reads the title's own bytes over the bus ([`crate::shadow`]'s `zero`), in
@@ -1660,6 +1694,9 @@ pub(crate) fn tick() {
     }
     if zero_level() > 0 {
         say_zero();
+    }
+    if crate::zcwrite::on() {
+        crate::zcwrite::say();
     }
     if probe_level() == 0 {
         return;

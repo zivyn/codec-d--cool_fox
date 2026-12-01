@@ -5158,6 +5158,11 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether the buffer is in a heap the title's CPU cannot write ([`Shadow::mark_gpu_only`]).
+    pub(crate) fn gpu_only(&self) -> bool {
+        self.gpu_only.load(Ordering::Acquire)
+    }
+
     /// Where the card finds the copy and whether it is a window, for the count of what lists bind
     /// ([`crate::host::bus`], `VICTORY_BUS_USE=1`).
     pub(crate) fn bus_class(&self) -> crate::host::bus::Class {
@@ -5318,7 +5323,18 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
-            self.wrote_in_place();
+            if !crate::zcwrite::on() {
+                self.wrote_in_place();
+                return;
+            }
+            // `VICTORY_INPLACE_WRITES`: declared to the flights (they wait for it, it is told on landing) and nothing
+            // else: no snapshot, no compare, no copy back (`crate::zcwrite`).
+            let len = len.min(self.left(address));
+            if len > 0 {
+                self.written.store(true, Ordering::Relaxed);
+                crate::zcwrite::declared(len);
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -5334,7 +5350,7 @@ impl Shadow {
     /// console the GPU's MMU does not let a shader store there, so nothing
     /// is found in them afterwards, and nothing waits on them.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        if self.place.is_some() {
+        if self.place.is_some() && !crate::zcwrite::on() {
             self.wrote_in_place();
             return;
         }
@@ -8926,13 +8942,17 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     // are read too often to stay in the PC's.
     let big = cards() && (size >= card_limits().0 || card_all());
     if !big && let Some(placed) = crate::inplace::place_for(key.0, blen, false) {
-        entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, blen, false)));
+        let shadow = Shadow::placed(placed, key.0, blen, false);
+        shadow.gpu_only.store(gpu_only, Ordering::Release);
+        entry.shadow = Some(Arc::new(shadow));
         return entry.shadow.clone();
     }
     // A buffer in a heap the title's CPU writes and no shader can write (`VICTORY_ZEROCOPY=2`): its own bytes, in
     // place, whatever its size (bigger ones are the card's copies today, filled up over the bus at every change).
     if (cpu_written && zero::wants_buffer(blen) || zero::listed(blen)) && let Some(placed) = crate::inplace::place_zero(key.0, blen, false) {
-        entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, blen, false)));
+        let shadow = Shadow::placed(placed, key.0, blen, false);
+        shadow.gpu_only.store(gpu_only, Ordering::Release);
+        entry.shadow = Some(Arc::new(shadow));
         return entry.shadow.clone();
     }
     if !made_aside() {
@@ -9479,7 +9499,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::inplace::place_for(start, len, true) {
+    if let Some(placed) = crate::inplace::place_for(start, len, true).or_else(|| crate::inplace::place_window_view(start, len)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());

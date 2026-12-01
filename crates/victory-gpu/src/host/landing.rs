@@ -1343,6 +1343,13 @@ impl Host {
                 let began = std::time::Instant::now();
                 hand_back.merge();
                 pc_us = began.elapsed().as_micros() as u64;
+                // What shaders wrote into title memory in place is there: told to everything that copies the same
+                // pages, before the title is told anything (`crate::zcwrite`).
+                if crate::zcwrite::any_air() {
+                    let numbers: Vec<u64> = flights.iter().map(|f| f.number).collect();
+                    crate::zcwrite::land(&numbers);
+                    crate::zcwrite::sample(&back);
+                }
                 stage.next("landing: ranges done with");
                 let finishing = std::time::Instant::now();
                 // Only now, and flight by flight: a range another flight
@@ -1377,6 +1384,7 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
+        let _landing_reads = crate::zcwrite::landing_scope();
         let telling_all = std::time::Instant::now();
         let mut last = 0;
         let mut landed = Vec::new();

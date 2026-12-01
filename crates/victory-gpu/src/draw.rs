@@ -1741,7 +1741,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
-        let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
+        let written = (crate::picked::on() || crate::zcwrite::on()) && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
     };
     // Some slots at a time, on several threads.
@@ -1773,6 +1773,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             range
         });
         ranges.set(index, range);
+    }
+    if crate::zcwrite::on() {
+        crate::zcwrite::shown(&unordered, all);
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
@@ -2628,7 +2631,7 @@ impl State {
                 Some(Root::Constants(v)) => v.get(dword as usize).copied(),
                 _ => None,
             });
-            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
+            if t.stores && (crate::picked::on() || crate::zcwrite::on()) && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
             let made = self.tables(list, &t.tables, compute);

@@ -3668,7 +3668,9 @@ fn blocked_by_for(written: &[(usize, usize)], fills: &[(usize, usize)], runs: &[
         return None;
     }
     // (With the summaries of the lists' steps [`onepass`] the steps are not walked; a list with a copy at its place is.)
-    let scanned = if summarized() { blocked_summarized(written, fills, runs, count) } else { None };
+    // (With in-place writes in the air the steps are read, not their summaries: the refreshes of other copies and the
+    // title memory a step of ours reads are in the steps; `crate::zcwrite`.)
+    let scanned = if summarized() && !(crate::zcwrite::on() && crate::zcwrite::any_air()) { blocked_summarized(written, fills, runs, count) } else { None };
     let placed = match scanned.unwrap_or_else(|| blocked_scan(written, fills, runs, count)) {
         Ok(placed) => placed,
         Err(why) => return Some(why),
@@ -3776,6 +3778,12 @@ fn blocked_scan<L: onepass::StepList>(written: &[(usize, usize)], fills: &[(usiz
                             Some(WHY_READ)
                         }
                     },
+                    // (In-place memory, `crate::zcwrite`: a step of ours that reads title memory waits for the flights that
+                    // write it in place, and with `VICTORY_INPLACE_WRITES=2` so does a refresh of another copy of it.)
+                    &Step::Host(_, (from, to), _) if from < to && crate::zcwrite::host_read_waits(from, to) => Some(WHY_READ),
+                    Step::Refresh(shadow, at, len) if crate::zcwrite::on() && !shadow.in_place() && crate::zcwrite::refresh_under(*at, *at + *len) => {
+                        Some(WHY_READ)
+                    }
                     Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => None,
                 };
                 if stop.is_some() {

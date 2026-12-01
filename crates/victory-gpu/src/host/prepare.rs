@@ -117,6 +117,7 @@ impl Host {
             );
             *flying += order.len();
             *target = *submitted;
+            crate::zcwrite::in_flight(sent.number, crate::zcwrite::ranges_of(&sent.back));
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -185,6 +186,7 @@ impl Host {
             );
             *flying += 1;
             *target = *submitted;
+            crate::zcwrite::in_flight(number, crate::zcwrite::ranges_of(&sent.back));
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,
@@ -325,6 +327,10 @@ impl Host {
                     }
                 }
                 hand_back(&back);
+                // (In-place ranges: told written, the oracle looks.)
+                let numbers: Vec<u64> = items.iter().filter_map(|i| if let Late::Run(f) = i { Some(f.number) } else { None }).collect();
+                crate::zcwrite::land(&numbers);
+                crate::zcwrite::sample(&back);
                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // In the order given: what tells the title the card is done.
@@ -1361,6 +1367,7 @@ impl Host {
         }
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back);
+        crate::zcwrite::landed_sync(&back);
         if let Some(card) = card {
             self.card_done(card);
         }

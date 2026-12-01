@@ -80,6 +80,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod zcwrite;
+#[cfg(windows)]
 mod land;
 #[cfg(windows)]
 mod lean;

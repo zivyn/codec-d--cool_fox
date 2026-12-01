@@ -32,10 +32,14 @@ pub mod id {
     pub const MAKING: usize = 11;
     pub const SHADER_HEAPS: usize = 12;
     pub const PLACED: usize = 13;
+    /// The free dynamic descriptor slots of a host view heap (asked and released by every list thread).
+    pub const DYNAMIC: usize = 14;
+    /// The queue of the views whose host unmapping was handed to the worker (`VICTORY_UNMAP_LATER`).
+    pub const UNMAP_QUEUE: usize = 15;
 }
 
 /// What each slot is called in the line, by number.
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 16] = [
     "views (xmem PHYSICAL)",
     "shown (xmem SHOWN)",
     "pages (xmem PAGES)",
@@ -50,6 +54,8 @@ const NAMES: [&str; 14] = [
     "buffer copies being made (MAKING)",
     "shader heaps",
     "placed textures (resource PLACED_TEXTURES)",
+    "free dynamic descriptor slots (descriptor next)",
+    "unmapping queue (xmem later QUEUE)",
 ];
 
 struct Stat {

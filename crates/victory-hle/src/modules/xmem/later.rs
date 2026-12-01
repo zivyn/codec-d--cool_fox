@@ -24,7 +24,9 @@
 
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Condvar, Mutex};
+use std::sync::Condvar;
+#[cfg(test)]
+use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -53,7 +55,8 @@ struct Queue {
     waiting: usize,
 }
 
-static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(Mutex::default);
+static QUEUE: LazyLock<victory_gpu::lockstat::Mutex<Queue>> =
+    LazyLock::new(|| victory_gpu::lockstat::Mutex::with_default(victory_gpu::lockstat::id::UNMAP_QUEUE));
 static WORK: Condvar = Condvar::new();
 static DONE: Condvar = Condvar::new();
 

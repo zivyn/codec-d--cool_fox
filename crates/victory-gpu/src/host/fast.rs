@@ -124,8 +124,9 @@ pub(super) fn type_noted(name: &'static str, us: u64) {
         return;
     }
     let mut types = TYPES.lock().unwrap_or_else(|e| e.into_inner());
-    match types.iter_mut().find(|t| t.0 == name) {
-        Some(t) => {
+    match types.iter().position(|t| t.0 == name) {
+        Some(i) => {
+            let t = &mut types[i];
             t.1 += 1;
             t.2 += us;
             t.3 = t.3.max(us);

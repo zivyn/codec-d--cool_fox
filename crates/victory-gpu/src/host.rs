@@ -4325,6 +4325,7 @@ mod scratch;
 pub(crate) mod shared_args;
 pub(crate) mod trim;
 mod send;
+mod pipe;
 pub(crate) mod direct;
 mod stage;
 pub(crate) mod lanes;

@@ -243,7 +243,11 @@ impl Host {
         // what is taken is on the queue, and the taking is numbered.
         // (Read once: how this submission looks at the copies' twins.)
         let lean = lean_card();
+        // (The split of this call's wall, `pipe::step`: each lap is counted for the step that ended.)
+        let entered = std::time::Instant::now();
+        let mut lap_at = entered;
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+        pipe::lap(pipe::step::LOCK, &mut lap_at);
         let sent_as = match order.as_mut() {
             Some(order) => {
                 **order += 1;
@@ -254,6 +258,7 @@ impl Host {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let (mut dirty, mut recorded) = crate::shadow::card_dirty(sent_as);
         gathering.end();
+        pipe::lap(pipe::step::DIRTY, &mut lap_at);
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
@@ -275,6 +280,7 @@ impl Host {
                 }
             }
         }
+        pipe::lap(pipe::step::TWINS, &mut lap_at);
         let mut used: Vec<(u8, Prelude)> = Vec::new();
         let mut looks = None;
         // (`VICTORY_CARD_GAPS=1`: when the CPU was in the call that sends the sync list.)
@@ -285,16 +291,29 @@ impl Host {
         if let Some(route) = route.as_mut() {
             route.card(&dirty, &declared, &looked);
         }
+        pipe::lap(pipe::step::ROUTE, &mut lap_at);
         // The bytes as they are now, whatever later submissions put there.
-        let taking = crate::timeline::span("copies in the card's memory: taken");
+        let taking_span = crate::timeline::span("copies in the card's memory: taken");
         recorded.resize_with(dirty.len(), Vec::new);
-        let own = if send::own() { send::take(self, &dirty, recorded) } else { None };
-        taking.end();
+        // (`VICTORY_CARD_BEFORE_PIPE`: the copying of a take is begun on threads and joined below, after the list is recorded;
+        // not where what the take writes is read by checks.)
+        let piped = pipe::on() && !upcheck::on() && crate::inplace::zero_level() == 0;
+        let taken = if send::own() { send::take(self, &dirty, recorded, piped) } else { None };
+        let (own, mut taking) = match taken {
+            Some((own, taking)) => (Some(own), taking),
+            None => (None, None),
+        };
+        taking_span.end();
+        pipe::lap(pipe::step::TAKE, &mut lap_at);
         // What the card is sent is out of the copies: the next submission's
         // refreshes may begin ([`prefetch`]). Not if the list below copies
         // the CPU side itself, when the card runs it (no own copies): the
         // refreshes would change what it reads.
-        after_take(prefetch::may_offer(own.is_some(), dirty.is_empty()));
+        let offer = prefetch::may_offer(own.is_some(), dirty.is_empty());
+        if taking.is_none() {
+            after_take(offer);
+            pipe::lap(pipe::step::AFTER, &mut lap_at);
+        }
         // The sync list goes with the submission's own lists if it can: its bytes are from upload memory (nothing crosses on
         // a copy queue, which the call would have to wait for first), on the host's queue.
         let folding = fold && !compute && own.as_ref().is_some_and(|own| !own.staged());
@@ -305,6 +324,7 @@ impl Host {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
+            pipe::SPLIT[pipe::step::LISTS].fetch_add(1, Ordering::Relaxed);
             let (allocator, list) = &sync;
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
@@ -407,10 +427,20 @@ impl Host {
                     self.pass_stamp(list, stamps, 2);
                     #[cfg(feature = "diagnostics")]
                     sync_lap(1, &mut lap);
+                    pipe::lap(pipe::step::RECORD, &mut lap_at);
+                    // The bytes of the take are all in the memory before the list is closed (so before it can go to the queue),
+                    // and the next submission's refreshes begin only after that: the order of `pipe::order`.
+                    if let Some(taking) = taking.take() {
+                        taking.finish();
+                        pipe::lap(pipe::step::JOIN, &mut lap_at);
+                        after_take(offer);
+                        pipe::lap(pipe::step::AFTER, &mut lap_at);
+                    }
                     {
                         let _close = crate::drvcall::time(crate::drvcall::K::Close);
                         list.Close()?;
                     }
+                    pipe::lap(pipe::step::RECORD, &mut lap_at);
                     #[cfg(feature = "diagnostics")]
                     sync_lap(2, &mut lap);
                     if folding {
@@ -438,6 +468,7 @@ impl Host {
                         // (The count of sends on the queue takes this one's number in the step that puts it there.)
                         super::landing::with_send(&ON_QUEUE, sent_as, || queue.ExecuteCommandLists(&[list]));
                     }
+                    pipe::lap(pipe::step::EXECUTE, &mut lap_at);
                     #[cfg(feature = "diagnostics")]
                     {
                         sync_lap(3, &mut lap);
@@ -454,6 +485,16 @@ impl Host {
             }
             used.push((if compute { 2 } else { 0 }, sync));
         }
+        // (A take whose copying was begun and not joined above: there was no list to record. Never with the code above, which
+        // begins only a take that has dirty ranges; the join is not left to the drop of `taking`.)
+        if let Some(taking) = taking.take() {
+            taking.finish();
+            pipe::lap(pipe::step::JOIN, &mut lap_at);
+            after_take(offer);
+            pipe::lap(pipe::step::AFTER, &mut lap_at);
+        }
+        // (It borrows the dirty ranges, which the plan takes below.)
+        drop(taking);
         drop(order);
         #[cfg(feature = "diagnostics")]
         let crosses = own.as_ref().is_some_and(send::Own::crosses_on_copy_queue);
@@ -581,6 +622,9 @@ impl Host {
             plan.lists.push((if compute { 3 } else { 1 }, check));
         }
         work.out += 1;
+        pipe::lap(pipe::step::PLAN, &mut lap_at);
+        pipe::SPLIT[pipe::step::CALLS].fetch_add(1, Ordering::Relaxed);
+        pipe::SPLIT[pipe::step::ALL].fetch_add(entered.elapsed().as_micros() as u64, Ordering::Relaxed);
         Some(plan)
     }
 

@@ -135,6 +135,7 @@ pub(super) fn late_line(frames: f64) {
                 t[2],
                 t[3] / 1000.0,
             );
+            pipe::log(frames);
             if direct::on() {
                 let d: Vec<f64> = direct::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
                 tracing::info!(

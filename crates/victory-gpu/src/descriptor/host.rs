@@ -2269,11 +2269,11 @@ impl HostHeap {
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let taken = &mut guard.1;
-        let (from, to) = (from as usize, (from + size) as usize);
-        if to > taken.len() || taken.any(from, to) {
+        let (lo, hi) = (from as usize, (from + size) as usize);
+        if hi > taken.len() || taken.any(lo, hi) {
             return None;
         }
-        taken.fill(from, to, true);
+        taken.fill(lo, hi, true);
         self.free.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
         Some(self.count + from)
     }

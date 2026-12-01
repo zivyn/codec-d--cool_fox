@@ -450,6 +450,11 @@ fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     let started = std::time::Instant::now();
     let out = f();
     REFRESH_WAITS[slot].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    // (CUT10: when the lane does the refresh itself, the lane-stall line can name what it waited for.)
+    crate::stallmark::step(
+        [crate::stallmark::REFRESH_LOCK, crate::stallmark::REFRESH_WATCH, crate::stallmark::REFRESH_HOLD][slot.min(2)],
+        started,
+    );
     out
 }
 
@@ -2200,6 +2205,26 @@ pub(crate) fn levels_verdict(resource: This) -> Option<levels::Verdict> {
         stats[6].fetch_add(1, Relaxed);
     }
     Some(verdict)
+}
+
+/// The first picture (`VICTORY_TEX_PACE`, [`levels::tail_of`]): for a texture the card holds no level of yet, `verdict` cut
+/// to the smallest levels that fit in `tail` bytes, and the bytes of title memory the levels left out take (they are written
+/// by the next look at the slot). `None`: the texture has a picture already (it is brought up to date whole), or the cut
+/// is none.
+pub(crate) fn tail_verdict(resource: This, verdict: &levels::Verdict, tail: u64) -> Option<(levels::Verdict, u64)> {
+    let copy = crate::resource::made_copy(resource)?;
+    let tiled = copy.tiled.as_ref()?;
+    if copy.base != 0 || tiled.without(verdict.held) != verdict.held {
+        return None;
+    }
+    let (_memory, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?;
+    let layout = &layout.planes[0].layout;
+    let size = layout.bytes_from(0) as usize;
+    let units = levels::units(layout, size);
+    let cut = levels::tail_of(&units, verdict, tail, |level| tiled.with_level(level))?;
+    let left = ranges::bytes_of(layout, verdict.mask & !cut.mask, size);
+    Some((cut, left))
 }
 
 /// Where the levels from `first` on of a title texture are: address and

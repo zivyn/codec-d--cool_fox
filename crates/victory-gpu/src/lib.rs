@@ -59,6 +59,10 @@ mod lane7;
 #[cfg(all(windows, any(test, feature = "diagnostics")))]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod parks;
+#[cfg(all(windows, any(test, feature = "diagnostics")))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+mod lanestall;
+mod stallmark;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]

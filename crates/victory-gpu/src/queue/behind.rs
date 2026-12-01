@@ -1452,7 +1452,16 @@ impl<W: Work> Lane<W> {
         // (The critical-path trace's lane is one thread: the compute lane has its own count, `clane::line`.)
         let stamped = if role == Role::Compute { (0, 0) } else { crate::crit::lane_job() };
         phase.next(crate::crit::p::JOB);
+        #[cfg(any(test, feature = "diagnostics"))]
+        let (job_name, job_began) = (entry.what.kind(), Instant::now());
         entry.what.go(forced);
+        // (CUT10: the lane-stall line names the longest job of a long frame.)
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            if role != Role::Compute {
+                crate::lanestall::job(job_name, job_began.elapsed().as_nanos() as u64);
+            }
+        }
         phase.next(crate::crit::p::STEP);
         crate::crit::lane_job_end(stamped);
         DOING.set(false);

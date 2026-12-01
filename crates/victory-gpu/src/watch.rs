@@ -1398,6 +1398,7 @@ pub(crate) fn writes_with(start: usize, end: usize, guarded: bool, list: bool) -
                 use crate::copystat::{C, add};
                 let us = guarding.elapsed().as_micros() as u64;
                 add(C::GuardUs, us);
+                crate::frontcensus::note_guard(us * 1000);
                 if written.is_some() {
                     add(C::Watches, 1);
                     add(C::WatchUs, us);

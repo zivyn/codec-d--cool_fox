@@ -206,11 +206,13 @@ static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// The nanoseconds a refresh spent asking the write watch (`Shadow::update_free`).
 pub(crate) fn asking(ns: u64) {
     STATS[ASK_NS].fetch_add(ns, Relaxed);
+    crate::frontcensus::note_ask(ns);
 }
 
 /// The nanoseconds a refresh spent taking pages into the copy (`Shadow::copy_stale`'s `take_all`).
 pub(crate) fn taking(ns: u64) {
     STATS[TAKE_NS].fetch_add(ns, Relaxed);
+    crate::frontcensus::note_take(ns);
 }
 
 /// A chunk of `jobs` jobs done, with `spans` refreshes of which `bytes` bytes were copied.

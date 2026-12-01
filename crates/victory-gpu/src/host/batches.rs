@@ -1519,7 +1519,8 @@ impl Batch {
         }
         if let Some(running) = running {
             let (watch, card) = group.first().map_or((0, false), |&i| spans[i].0.census_kind());
-            running.copy_done(crate::frontcensus::Class::of(watch, card, range), counted, known, taken as u64);
+            let pending = group.first().is_some_and(|&i| spans[i].0.census_pending());
+            running.copy_done(crate::frontcensus::Class::of(watch, card, range), counted, known, taken as u64, pending);
         }
     }
 

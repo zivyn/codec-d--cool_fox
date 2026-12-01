@@ -5364,6 +5364,11 @@ impl Shadow {
         (watch, self.card.is_some())
     }
 
+    /// For the census of the front flush's jobs: whether ranges of the copy are declared to shaders in flight.
+    pub(crate) fn census_pending(&self) -> bool {
+        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     /// Whether a submission asks the kernel about the copy's ranges ahead:
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).

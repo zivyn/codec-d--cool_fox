@@ -120,6 +120,13 @@ struct Slot {
     bytes: AtomicU64,
     /// Jobs that took no byte.
     empty: AtomicU64,
+    /// Nanoseconds of the jobs spent asking the write watch and taking pages (diagnostics builds: `rpool1`'s clocks).
+    ask_ns: AtomicU64,
+    take_ns: AtomicU64,
+    /// Of the asking, the nanoseconds in `watch::guard` (the stripe's wait and the protection calls; diagnostics builds).
+    guard_ns: AtomicU64,
+    /// Jobs over a copy that has ranges declared to shaders in flight (no refresh ahead of the lane may touch it).
+    pending: AtomicU64,
 }
 
 impl Slot {
@@ -132,6 +139,10 @@ impl Slot {
             cycles: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             empty: AtomicU64::new(0),
+            ask_ns: AtomicU64::new(0),
+            take_ns: AtomicU64::new(0),
+            guard_ns: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
         }
     }
 
@@ -145,6 +156,10 @@ impl Slot {
         if one.bytes == 0 {
             self.empty.fetch_add(1, Relaxed);
         }
+        self.ask_ns.fetch_add(one.ask_ns, Relaxed);
+        self.take_ns.fetch_add(one.take_ns, Relaxed);
+        self.guard_ns.fetch_add(one.guard_ns, Relaxed);
+        self.pending.fetch_add(u64::from(one.pending), Relaxed);
     }
 
     fn take(&self) -> Sum {
@@ -156,6 +171,10 @@ impl Slot {
             cycles: self.cycles.swap(0, Relaxed),
             bytes: self.bytes.swap(0, Relaxed),
             empty: self.empty.swap(0, Relaxed),
+            ask_ns: self.ask_ns.swap(0, Relaxed),
+            take_ns: self.take_ns.swap(0, Relaxed),
+            guard_ns: self.guard_ns.swap(0, Relaxed),
+            pending: self.pending.swap(0, Relaxed),
         }
     }
 }
@@ -168,6 +187,10 @@ struct One {
     wall_ns: u64,
     cycles: u64,
     bytes: u64,
+    ask_ns: u64,
+    take_ns: u64,
+    guard_ns: u64,
+    pending: bool,
 }
 
 /// A [`Slot`] taken out of the counters.
@@ -180,6 +203,10 @@ struct Sum {
     cycles: u64,
     bytes: u64,
     empty: u64,
+    ask_ns: u64,
+    take_ns: u64,
+    guard_ns: u64,
+    pending: u64,
 }
 
 /// The copies' jobs by who ran them (0 a kept thread, 1 the lane) and by kind.
@@ -246,6 +273,7 @@ impl FlushClock {
             } else {
                 0
             },
+            asked_taken: ASKED_TAKEN.with(|c| c.get()),
         }
     }
 
@@ -291,6 +319,36 @@ impl FlushClock {
     }
 }
 
+thread_local! {
+    /// What this thread has spent asking the write watch and taking pages in refreshes, in nanoseconds (the diagnostics builds'
+    /// clocks of [`crate::rpool1`] add here too): a job's share is the difference over the job.
+    static ASKED_TAKEN: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// A refresh of this thread spent `ns` asking the write watch.
+pub(crate) fn note_ask(ns: u64) {
+    ASKED_TAKEN.with(|c| {
+        let (ask, take, guard) = c.get();
+        c.set((ask + ns, take, guard));
+    });
+}
+
+/// A `watch::guard` of this thread (the stripe's wait and the protection calls) took `ns`; it is in what was asked.
+pub(crate) fn note_guard(ns: u64) {
+    ASKED_TAKEN.with(|c| {
+        let (ask, take, guard) = c.get();
+        c.set((ask, take, guard + ns));
+    });
+}
+
+/// A refresh of this thread spent `ns` taking pages into its copy.
+pub(crate) fn note_take(ns: u64) {
+    ASKED_TAKEN.with(|c| {
+        let (ask, take, guard) = c.get();
+        c.set((ask, take + ns, guard));
+    });
+}
+
 /// A job that is running: dropped without being said done, it counts nothing.
 pub(crate) struct Running<'a> {
     clock: &'a FlushClock,
@@ -298,16 +356,18 @@ pub(crate) struct Running<'a> {
     at: Instant,
     start_ns: u64,
     cycles: u64,
+    asked_taken: (u64, u64, u64),
 }
 
 impl Running<'_> {
-    fn one(&self, spans: u64, known: u64, bytes: u64) -> (One, u64) {
+    fn one(&self, spans: u64, known: u64, bytes: u64, pending: bool) -> (One, u64) {
         let wall_ns = self.at.elapsed().as_nanos() as u64;
         let cycles = if self.clock.level >= 2 {
             crate::opcost::thread_cycles().saturating_sub(self.cycles)
         } else {
             0
         };
+        let (ask, take, guard) = ASKED_TAKEN.with(|c| c.get());
         (
             One {
                 spans,
@@ -315,21 +375,26 @@ impl Running<'_> {
                 wall_ns,
                 cycles,
                 bytes,
+                ask_ns: ask.saturating_sub(self.asked_taken.0),
+                take_ns: take.saturating_sub(self.asked_taken.1),
+                guard_ns: guard.saturating_sub(self.asked_taken.2),
+                pending,
             },
             self.start_ns + wall_ns,
         )
     }
 
-    /// The job of a copy ended: its kind, the spans it had, how many the journal knew without asking, the bytes it took.
-    pub(crate) fn copy_done(self, class: Class, spans: u64, known: u64, bytes: u64) {
-        let (one, end_ns) = self.one(spans, known, bytes);
+    /// The job of a copy ended: its kind, the spans it had, how many the journal knew without asking, the bytes it took, and
+    /// whether the copy had ranges declared to shaders in flight.
+    pub(crate) fn copy_done(self, class: Class, spans: u64, known: u64, bytes: u64, pending: bool) {
+        let (one, end_ns) = self.one(spans, known, bytes, pending);
         COPY[usize::from(self.lane)][class.index()].add(&one);
         self.clock.note(self.lane, self.start_ns, end_ns);
     }
 
     /// The job of a texture ended.
     pub(crate) fn texture_done(self) {
-        let (one, end_ns) = self.one(1, 0, 0);
+        let (one, end_ns) = self.one(1, 0, 0, false);
         TEXTURE[usize::from(self.lane)].add(&one);
         self.clock.note(self.lane, self.start_ns, end_ns);
     }
@@ -384,6 +449,24 @@ fn sum_text(sum: &Sum, frames: f64, ghz: f64) -> String {
     } else {
         String::new()
     };
+    let parts = if sum.ask_ns + sum.take_ns > 0 {
+        format!(
+            ", asking {:.2} ms (in the guards {:.2}) and taking {:.2} ms of it",
+            sum.ask_ns as f64 / 1e6 / frames,
+            sum.guard_ns as f64 / 1e6 / frames,
+            sum.take_ns as f64 / 1e6 / frames
+        )
+    } else {
+        String::new()
+    };
+    let declared = if sum.pending > 0 {
+        format!(
+            ", {:.0}% over copies with shader writes declared",
+            100.0 * sum.pending as f64 / sum.jobs.max(1) as f64
+        )
+    } else {
+        String::new()
+    };
     let known = if sum.spans > 0 {
         format!(
             ", {:.0}% of {:.0} spans known without asking",
@@ -394,7 +477,7 @@ fn sum_text(sum: &Sum, frames: f64, ghz: f64) -> String {
         String::new()
     };
     format!(
-        "{:.0} jobs {ms:.2} ms{cpu}, {:.2} MB taken, {:.0}% took nothing{known}",
+        "{:.0} jobs {ms:.2} ms{cpu}{parts}, {:.2} MB taken, {:.0}% took nothing{declared}{known}",
         sum.jobs as f64 / frames,
         sum.bytes as f64 / f64::from(1 << 20) / frames,
         100.0 * sum.empty as f64 / sum.jobs.max(1) as f64
@@ -434,6 +517,10 @@ fn text(taken: &Taken, frames: f64, ghz: f64, shown: usize) -> Option<String> {
                 a.cycles += s.cycles;
                 a.bytes += s.bytes;
                 a.empty += s.empty;
+                a.ask_ns += s.ask_ns;
+                a.take_ns += s.take_ns;
+                a.guard_ns += s.guard_ns;
+                a.pending += s.pending;
                 a
             })
     };
@@ -565,6 +652,7 @@ mod tests {
             cycles,
             bytes,
             empty,
+            ..Sum::default()
         };
         let taken = Taken {
             copies: vec![
@@ -607,6 +695,20 @@ mod tests {
         let said = text(&taken, 10.0, 3.6, 8).expect("a flush was counted");
         assert!(said.contains("VICTORY_FRONT_CENSUS=2"), "{said}");
         assert!(said.contains("100.00 ms on a processor"), "{said}");
+        assert!(!said.contains("asking"), "{said}");
+        taken.copies[1].2.ask_ns = 20_000_000;
+        taken.copies[1].2.take_ns = 10_000_000;
+        taken.copies[1].2.guard_ns = 12_000_000;
+        taken.copies[1].2.pending = 5;
+        let said = text(&taken, 10.0, 3.6, 8).expect("a flush was counted");
+        assert!(
+            said.contains("asking 2.00 ms (in the guards 1.20) and taking 1.00 ms of it"),
+            "{said}"
+        );
+        assert!(
+            said.contains("50% over copies with shader writes declared"),
+            "{said}"
+        );
         assert!(text(&Taken::default(), 10.0, 1.0, 8).is_none());
     }
 
@@ -617,7 +719,17 @@ mod tests {
         let before = jobs_so_far();
         let running = clock.start();
         assert!(running.lane, "the thread that began the flush is the lane");
-        running.copy_done(Class::of(0, false, 10), 3, 2, 4096);
+        // What the thread spends asking and taking while the job runs is the job's.
+        note_ask(7_000);
+        note_guard(2_000);
+        note_take(3_000);
+        let (one, _) = running.one(3, 2, 4096, true);
+        assert_eq!(
+            (one.ask_ns, one.take_ns, one.guard_ns),
+            (7_000, 3_000, 2_000)
+        );
+        assert!(one.pending && one.bytes == 4096);
+        running.copy_done(Class::of(0, false, 10), 3, 2, 4096, true);
         // (The totals are the process's: other tests of the front flush add to them meanwhile; the flush's own counts are exact.)
         assert!(jobs_so_far() > before);
         assert_eq!(

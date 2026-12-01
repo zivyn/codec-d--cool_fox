@@ -75,8 +75,12 @@ pub fn enabled() -> bool {
         _ => {
             // (`VICTORY_TITLE_OWN` counts the waits of these locks too: they are taken out of the scope they happen in.)
             let on = std::env::var_os("VICTORY_LOCK_STATS").is_some_and(|v| v == "1") || crate::crit::own::on();
-            STATE.store(if on { 2 } else { 1 }, Relaxed);
-            on
+            // The first decision stands: a state put there meanwhile (a test turns the counting on) is not overwritten by one
+            // that was read before it.
+            match STATE.compare_exchange(0, if on { 2 } else { 1 }, Relaxed, Relaxed) {
+                Ok(_) => on,
+                Err(now) => now == 2,
+            }
         }
     }
 }
@@ -104,11 +108,19 @@ pub fn note(slot: usize, waited: Option<Duration>) {
 pub struct Mutex<T> {
     slot: usize,
     inner: std::sync::Mutex<T>,
+    /// In a test: the takers that found the lock held and went on to wait for it (so that a test can know a waiter is there).
+    #[cfg(test)]
+    blocked: AtomicU64,
 }
 
 impl<T> Mutex<T> {
     pub const fn new(slot: usize, value: T) -> Mutex<T> {
-        Mutex { slot, inner: std::sync::Mutex::new(value) }
+        Mutex {
+            slot,
+            inner: std::sync::Mutex::new(value),
+            #[cfg(test)]
+            blocked: AtomicU64::new(0),
+        }
     }
 
     #[inline]
@@ -126,6 +138,8 @@ impl<T> Mutex<T> {
                 Err(e)
             }
             Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                self.blocked.fetch_add(1, Relaxed);
                 let asked = Instant::now();
                 let got = self.inner.lock();
                 note(self.slot, Some(asked.elapsed()));
@@ -264,7 +278,14 @@ mod tests {
         let waiter = std::thread::spawn(|| {
             *LOCK.lock().unwrap() += 1;
         });
-        std::thread::sleep(Duration::from_millis(60));
+        // The lock is let go once the waiter has found it held and is on its way to wait for it (no sleep that a busy runner
+        // may stretch past the waiter's start: the thread may be late, the test waits for it).
+        let began = Instant::now();
+        while LOCK.blocked.load(Relaxed) == 0 {
+            assert!(began.elapsed() < Duration::from_secs(120), "the waiter never found the lock held");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(5));
         drop(held);
         waiter.join().unwrap();
         let line = take_line(1.0).expect("something was taken");

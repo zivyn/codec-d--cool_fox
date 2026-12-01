@@ -803,6 +803,35 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     v.pages.get(&(section, offset + within as u64)).map(|shown| shown.iter().collect()).unwrap_or_default()
 }
 
+/// The views, read once for a batch of lookups ([`Aliases::others_of`]): what [`pages_of`] does for one page, without taking
+/// the lock and making a vector for each (`VICTORY_LANE_LEAN`).
+pub(crate) struct Aliases(std::sync::RwLockReadGuard<'static, Views>);
+
+/// Reads the views until the result is dropped. The caller takes no lock a thread that maps or unmaps memory holds while it
+/// asks for the views' write lock.
+pub(crate) fn aliases_held() -> Aliases {
+    Aliases(views())
+}
+
+impl Aliases {
+    /// Pushes onto `out`, in the order [`pages_of`] gives them, the 64 KiB page numbers (`address / K64`) of the views that show
+    /// the physical page `page` is, `page` itself left out.
+    pub(crate) fn others_of(&self, page: usize, out: &mut Vec<usize>) {
+        let v = &*self.0;
+        let at = page * K64;
+        let Some((&base, &(bytes, section, offset))) = v.views.range(..=at).next_back() else {
+            return;
+        };
+        let within = at.wrapping_sub(base);
+        if within >= bytes || !within.is_multiple_of(K64) {
+            return;
+        }
+        if let Some(shown) = v.pages.get(&(section, offset + within as u64)) {
+            out.extend(shown.iter().map(|shown_at| shown_at / K64).filter(|&other| other != page));
+        }
+    }
+}
+
 /// The title views that show any of the physical bytes `[offset, offset +
 /// len)` of `section`, as `(address, bytes)` ranges in address order; not
 /// those of a page shown in very many views (`MANY_VIEWS`).
@@ -1769,6 +1798,47 @@ mod tests {
         views_gone(many, 13 * K64);
         assert_eq!(cover(many, 13 * K64), Cover::None);
         assert!(pages_of(one).is_empty() && pages_of(many).is_empty());
+    }
+
+    /// `VICTORY_LANE_LEAN`: the other views of a page, read through the guard held for a batch, are what the old way gave
+    /// (`pagedrive::views_of`: [`pages_of`] as page numbers, the page itself left out), in the same order.
+    #[test]
+    fn the_aliases_read_through_a_held_guard_are_those_of_pages_of() {
+        let base = 0x7_e000_0000usize;
+        let page = |k: usize, section: usize, offset: usize| (base + k * K64, K64, section, (offset * K64) as u64);
+        // Page 0, 3 and 5 show one physical page; 1 and 4 another; 2 and 6 show a page of their own; 7 is two pages long.
+        let told = vec![
+            page(0, 51, 1),
+            page(1, 51, 2),
+            page(2, 51, 3),
+            page(3, 51, 1),
+            page(4, 51, 2),
+            page(5, 51, 1),
+            page(6, 52, 9),
+            (base + 7 * K64, 2 * K64, 53, 0),
+        ];
+        title_memory_views(&told);
+        let held = aliases_held();
+        let first = base / K64;
+        let mut out = Vec::new();
+        let mut shown_twice = 0;
+        for k in 0..12usize {
+            let page = first + k;
+            let old: Vec<usize> = pages_of(page * K64).into_iter().map(|at| at / K64).filter(|&other| other != page).collect();
+            out.clear();
+            held.others_of(page, &mut out);
+            assert_eq!(out, old, "page {k}");
+            shown_twice += usize::from(!old.is_empty());
+        }
+        assert_eq!(shown_twice, 5, "pages 0, 1, 3, 4 and 5 have another view");
+        // (Pushed after what is there: the caller clears.)
+        out.clear();
+        out.push(7);
+        held.others_of(first + 3, &mut out);
+        assert_eq!(out.first(), Some(&7));
+        drop(held);
+        title_memory_views(&[]);
+        views_gone(base, 9 * K64);
     }
 
     /// Only private memory committed whole, read-write, is taken for a part.

@@ -560,6 +560,7 @@ fn defaults_line() -> String {
         fence_early: crate::host::fence_early_mode(),
         vram_trim: crate::host::trim::places() && crate::host::trim::pin(),
         vram_relief: crate::relief::on(),
+        safe_read: crate::rawread::on(),
     })
 }
 
@@ -611,12 +612,15 @@ struct Defaults {
     /// are not counted as room while the card is at its budget, spare blocks go, the compaction stops waiting on blocks
     /// that do not empty, and a sparse heap of tiles is emptied by taking back the levels of silent textures.
     vram_relief: bool,
+    /// Since integ54 (RAWREAD1): reads and writes of title memory in place that took no lock go through the guarded copy
+    /// (`VICTORY_SAFE_READ`, on unless `=0`).
+    safe_read: bool,
 }
 
 /// [`defaults_line`]'s text for the given states. Grep: `switches on by default in this build`.
 fn defaults_text(d: &Defaults) -> String {
     format!(
-        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={}, VICTORY_HEAP_PRIVATE={}, VICTORY_UPLOAD_LEVELS={}, VICTORY_TEX_ONSCREEN={}, VICTORY_ROOM_PRIO={}, VICTORY_TEX_RECHECK_LATE={}, VICTORY_DLSS_ROOM={}, VICTORY_COLD_WORKERS={}, VICTORY_COMMIT_RESCUE={}, VICTORY_RESIDENT_ASYNC={}, VICTORY_SHARED_POOL={}, VICTORY_SHARED_POOL_AHEAD={}, VICTORY_LOCK_ASIDE={}, VICTORY_LIST_URGENT={}, VICTORY_ALIAS_RUNS={}, VICTORY_UNMAP_LATER={}, VICTORY_FENCE_EARLY={}, VICTORY_VRAM_TRIM={}, VICTORY_VRAM_RELIEF={} (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN; SHARED_POOL_AHEAD counts blocks of 64 MiB and needs SHARED_POOL); off by default, =1 turns on: VICTORY_XMA_CHAIN={}",
+        "switches on by default in this build: VICTORY_HEAPS_EARLY={}, VICTORY_LAND_UNWATCH={}, VICTORY_PAGE_REFRESH={}, VICTORY_ROOM_GOVERN={}, VICTORY_HEAP_PRIVATE={}, VICTORY_UPLOAD_LEVELS={}, VICTORY_TEX_ONSCREEN={}, VICTORY_ROOM_PRIO={}, VICTORY_TEX_RECHECK_LATE={}, VICTORY_DLSS_ROOM={}, VICTORY_COLD_WORKERS={}, VICTORY_COMMIT_RESCUE={}, VICTORY_RESIDENT_ASYNC={}, VICTORY_SHARED_POOL={}, VICTORY_SHARED_POOL_AHEAD={}, VICTORY_LOCK_ASIDE={}, VICTORY_LIST_URGENT={}, VICTORY_ALIAS_RUNS={}, VICTORY_UNMAP_LATER={}, VICTORY_FENCE_EARLY={}, VICTORY_VRAM_TRIM={}, VICTORY_VRAM_RELIEF={}, VICTORY_SAFE_READ={} (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN; SHARED_POOL_AHEAD counts blocks of 64 MiB and needs SHARED_POOL); off by default, =1 turns on: VICTORY_XMA_CHAIN={}",
         u8::from(d.heaps_early),
         u8::from(d.land_unwatch),
         d.page_refresh,
@@ -639,6 +643,7 @@ fn defaults_text(d: &Defaults) -> String {
         d.fence_early,
         u8::from(d.vram_trim),
         u8::from(d.vram_relief),
+        u8::from(d.safe_read),
         u8::from(d.xma_chain)
     )
 }
@@ -927,13 +932,14 @@ mod tests {
             list_urgent: true,
             alias_runs: true,
             unmap_later: true,
-            fence_early: 1,
+            fence_early: 3,
             vram_trim: true,
             vram_relief: true,
+            safe_read: true,
         };
         assert_eq!(
             defaults_text(&on),
-            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1, VICTORY_HEAP_PRIVATE=1, VICTORY_UPLOAD_LEVELS=1, VICTORY_TEX_ONSCREEN=1, VICTORY_ROOM_PRIO=1, VICTORY_TEX_RECHECK_LATE=120, VICTORY_DLSS_ROOM=1, VICTORY_COLD_WORKERS=1, VICTORY_COMMIT_RESCUE=1, VICTORY_RESIDENT_ASYNC=1, VICTORY_SHARED_POOL=1, VICTORY_SHARED_POOL_AHEAD=28, VICTORY_LOCK_ASIDE=1, VICTORY_LIST_URGENT=1, VICTORY_ALIAS_RUNS=1, VICTORY_UNMAP_LATER=1, VICTORY_FENCE_EARLY=1, VICTORY_VRAM_TRIM=1, VICTORY_VRAM_RELIEF=1 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN; SHARED_POOL_AHEAD counts blocks of 64 MiB and needs SHARED_POOL); off by default, =1 turns on: VICTORY_XMA_CHAIN=1"
+            "switches on by default in this build: VICTORY_HEAPS_EARLY=1, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=2, VICTORY_ROOM_GOVERN=1, VICTORY_HEAP_PRIVATE=1, VICTORY_UPLOAD_LEVELS=1, VICTORY_TEX_ONSCREEN=1, VICTORY_ROOM_PRIO=1, VICTORY_TEX_RECHECK_LATE=120, VICTORY_DLSS_ROOM=1, VICTORY_COLD_WORKERS=1, VICTORY_COMMIT_RESCUE=1, VICTORY_RESIDENT_ASYNC=1, VICTORY_SHARED_POOL=1, VICTORY_SHARED_POOL_AHEAD=28, VICTORY_LOCK_ASIDE=1, VICTORY_LIST_URGENT=1, VICTORY_ALIAS_RUNS=1, VICTORY_UNMAP_LATER=1, VICTORY_FENCE_EARLY=3, VICTORY_VRAM_TRIM=1, VICTORY_VRAM_RELIEF=1, VICTORY_SAFE_READ=1 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN; SHARED_POOL_AHEAD counts blocks of 64 MiB and needs SHARED_POOL); off by default, =1 turns on: VICTORY_XMA_CHAIN=1"
         );
         let off = Defaults {
             heaps_early: false,
@@ -958,9 +964,10 @@ mod tests {
             fence_early: 0,
             vram_trim: false,
             vram_relief: false,
+            safe_read: false,
             ..on
         };
-        assert!(defaults_text(&off).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0, VICTORY_HEAP_PRIVATE=0, VICTORY_UPLOAD_LEVELS=0, VICTORY_TEX_ONSCREEN=0, VICTORY_ROOM_PRIO=0, VICTORY_TEX_RECHECK_LATE=0, VICTORY_DLSS_ROOM=0, VICTORY_COLD_WORKERS=0, VICTORY_COMMIT_RESCUE=0, VICTORY_RESIDENT_ASYNC=0, VICTORY_SHARED_POOL=0, VICTORY_SHARED_POOL_AHEAD=0, VICTORY_LOCK_ASIDE=0, VICTORY_LIST_URGENT=0, VICTORY_ALIAS_RUNS=0, VICTORY_UNMAP_LATER=0, VICTORY_FENCE_EARLY=0, VICTORY_VRAM_TRIM=0, VICTORY_VRAM_RELIEF=0 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN; SHARED_POOL_AHEAD counts blocks of 64 MiB and needs SHARED_POOL); off by default, =1 turns on: VICTORY_XMA_CHAIN=0"));
+        assert!(defaults_text(&off).contains("VICTORY_HEAPS_EARLY=0, VICTORY_LAND_UNWATCH=1, VICTORY_PAGE_REFRESH=0, VICTORY_ROOM_GOVERN=0, VICTORY_HEAP_PRIVATE=0, VICTORY_UPLOAD_LEVELS=0, VICTORY_TEX_ONSCREEN=0, VICTORY_ROOM_PRIO=0, VICTORY_TEX_RECHECK_LATE=0, VICTORY_DLSS_ROOM=0, VICTORY_COLD_WORKERS=0, VICTORY_COMMIT_RESCUE=0, VICTORY_RESIDENT_ASYNC=0, VICTORY_SHARED_POOL=0, VICTORY_SHARED_POOL_AHEAD=0, VICTORY_LOCK_ASIDE=0, VICTORY_LIST_URGENT=0, VICTORY_ALIAS_RUNS=0, VICTORY_UNMAP_LATER=0, VICTORY_FENCE_EARLY=0, VICTORY_VRAM_TRIM=0, VICTORY_VRAM_RELIEF=0, VICTORY_SAFE_READ=0 (as read; =0 turns each off; ROOM_PRIO implies TEX_ONSCREEN; SHARED_POOL_AHEAD counts blocks of 64 MiB and needs SHARED_POOL); off by default, =1 turns on: VICTORY_XMA_CHAIN=0"));
     }
 
     #[test]

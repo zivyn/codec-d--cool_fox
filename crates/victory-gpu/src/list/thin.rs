@@ -554,6 +554,9 @@ pub(crate) fn line(frames: f64) {
     );
     crate::descriptor::host::view_cache_line(frames);
     crate::descriptor::persist::line(frames);
+    // (Before the runs' line, which clears the counts it shares.)
+    let ring = crate::descriptor::with_view_heap(|host| host.ring_stats()).flatten();
+    crate::descriptor::ring::line(frames, ring, crate::descriptor::runs::peek());
     let (held, size) = crate::descriptor::with_view_heap(|host| host.run_arena_stats()).flatten().unwrap_or((0, 0));
     crate::descriptor::runs::line(frames, held, size);
     crate::descriptor::window::line(frames);

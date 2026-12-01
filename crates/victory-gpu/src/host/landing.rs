@@ -639,6 +639,43 @@ pub(super) fn declared_writes_summarized<L: onepass::StepList>(runs: &[L]) -> Ve
     back
 }
 
+/// [`declared_writes`] for a reader that needs the ranges and not the copies they are in (`VICTORY_LANE_LEAN`, the join test of
+/// [`join_refusal`](super::join_refusal)): the ranges `runs` declare, each once, pushed onto `out` as `(from, to)`. The same
+/// ranges as [`declared_writes`] gives, without a hold on each copy, the table of places and the vector of each. (The order
+/// is the order they are met in, not grouped by copy: whoever reads them sorts and joins them.)
+pub(super) fn declared_flat(runs: &[&HostList], out: &mut Vec<(usize, usize)>) {
+    if summarized() { declared_flat_summarized(runs, out) } else { declared_flat_steps(runs, out) }
+}
+
+/// [`declared_flat`] over the steps.
+pub(super) fn declared_flat_steps<L: onepass::StepList>(runs: &[L], out: &mut Vec<(usize, usize)>) {
+    let mut seen = std::collections::HashSet::<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
+    for list in runs {
+        list.steps(|steps| {
+            for step in steps {
+                if let Step::GpuWrite(_, address, len) = step
+                    && seen.insert((*address, *address + *len))
+                {
+                    out.push((*address, *address + *len));
+                }
+            }
+        });
+    }
+}
+
+/// [`declared_flat`] from the summaries of the lists' steps.
+pub(super) fn declared_flat_summarized<L: onepass::StepList>(runs: &[L], out: &mut Vec<(usize, usize)>) {
+    let mut seen = std::collections::HashSet::<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
+    for list in runs {
+        let summary = list.summary();
+        for (_, from, to) in summary.written() {
+            if seen.insert((from, to)) {
+                out.push((from, to));
+            }
+        }
+    }
+}
+
 /// The walls trace (`VICTORY_WALLS_TRACE=1` or `2`; off by default): log
 /// lines that say what the title's CPU was given while it decided whether
 /// the camera is in a room. The values of the small read-backs
@@ -674,9 +711,7 @@ pub(super) fn read_backs(list: &HostList) {
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
+                land_rows(from, *at, [*row, *rows, *pitch]);
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
                 if walls_trace() && *rows == 1 && *row <= 96 {
@@ -696,9 +731,29 @@ pub(super) fn read_backs(list: &HostList) {
     }
     // The samples the occlusion queries of this list put in title memory.
     for &(at, count) in &list.deferred().occluded {
-        // SAFETY: the title's destination, which the read back above filled.
-        let counts = unsafe { std::slice::from_raw_parts(at as *const u64, count) };
-        crate::occlusion::landed(counts);
+        occlusion_landed(at, count);
+    }
+}
+
+/// The rows of a read-back buffer (`rows` rows of `row` bytes, 256-byte pitched, at `from`) into title memory at `at`,
+/// pitched `pitch`. The title may have unmapped the destination since the copy was recorded: a row that is not there
+/// is left (`crate::rawread` guards the write).
+///
+/// # Safety
+/// `from` holds the `rows` rows.
+unsafe fn land_rows(from: *const u8, at: usize, [row, rows, pitch]: [usize; 3]) {
+    for line in 0..rows {
+        // SAFETY: by the caller.
+        let source = unsafe { std::slice::from_raw_parts(from.add(line * row.next_multiple_of(256)), row) };
+        crate::rawread::write(crate::rawread::Site::ReadBack, at + line * pitch, source);
+    }
+}
+
+/// The `count` occlusion samples the read back put in title memory at `at` are counted, unless the title has
+/// unmapped them since.
+fn occlusion_landed(at: usize, count: usize) {
+    if let Some(counts) = crate::rawread::read_array::<u64>(crate::rawread::Site::Occlusion, at, count) {
+        crate::occlusion::landed(&counts);
     }
 }
 
@@ -1674,5 +1729,48 @@ mod on_queue_tests {
         // A send with a lower number than the count (not the case of one lane, which is in order) does not lower it.
         with_send(&on, 0, || ());
         assert_eq!(fetch_after::<()>(&on, || Ok(())).unwrap(), 1);
+    }
+}
+
+/// The read-backs that land in title memory the title may have unmapped (a placeholder: reserved, never committed).
+#[cfg(test)]
+mod rawread_tests {
+    use super::*;
+    use crate::rawread::placeholder::{PAGE, Region};
+
+    #[test]
+    fn rows_land_in_what_is_there_and_not_in_a_placeholder() {
+        // Three rows of 16 bytes, 256-byte pitched in the buffer.
+        let mut buffer = vec![0u8; 3 * 256];
+        for (line, chunk) in buffer.chunks_mut(256).enumerate() {
+            chunk[..16].fill(line as u8 + 1);
+        }
+        let from = buffer.as_ptr();
+        let placeholder = Region::reserved(2);
+        // SAFETY: three rows of 256 bytes.
+        unsafe { land_rows(from, placeholder.0, [16, 3, 32]) };
+        // A destination of which the second page went since the copy was recorded: rows land up to it.
+        let memory = Region::committed(2, 0);
+        memory.decommit(1);
+        let at = memory.0 + PAGE - 40;
+        // SAFETY: three rows of 256 bytes.
+        unsafe { land_rows(from, at, [16, 3, 32]) };
+        let got = crate::rawread::read_array::<u8>(crate::rawread::Site::ReadBack, at, 16).unwrap();
+        assert_eq!(got, [1u8; 16]);
+        // And all there: all land.
+        let whole = Region::committed(1, 0);
+        // SAFETY: three rows of 256 bytes.
+        unsafe { land_rows(from, whole.0, [16, 3, 32]) };
+        assert_eq!(crate::rawread::read_array::<u8>(crate::rawread::Site::ReadBack, whole.0 + 64, 16).unwrap(), [3u8; 16]);
+    }
+
+    #[test]
+    fn occlusion_counts_of_a_placeholder_are_not_read() {
+        let before = crate::rawread::counts(crate::rawread::Site::Occlusion);
+        occlusion_landed(Region::reserved(1).0, 16);
+        let after = crate::rawread::counts(crate::rawread::Site::Occlusion);
+        assert!(after[0] > before[0] && after[2] > before[2]);
+        let memory = Region::committed(1, 0);
+        occlusion_landed(memory.0, 16);
     }
 }

@@ -192,15 +192,23 @@ impl Ledger {
             return false;
         }
         let mut dirty = self.dirty();
-        let old = dirty.insert(page, now);
-        let was = old.filter(|&w| w > now);
-        if let Some(w) = was {
-            // (Numbers only grow; an older note after a newer one keeps the newer.)
-            dirty.insert(page, w);
-        }
+        // (One search of the table, not an insert and, for a note older than the one held, a second insert to put the held one
+        // back: numbers only grow, an older note after a newer one keeps the newer.)
+        let new_page = match dirty.entry(page) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(now);
+                true
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                if *o.get() < now {
+                    *o.get_mut() = now;
+                }
+                false
+            }
+        };
         self.count.store(dirty.len(), Release);
         let slot = self.slot();
-        if old.is_none() && slot != crate::dirtylane::NONE {
+        if new_page && slot != crate::dirtylane::NONE {
             // (DLANE1: the bucket's bit is set before the copy's `DIRTY`, so a reader that sees the bit sees the mask.)
             let b = crate::dirtylane::bucket_of(self.first, self.shift, page);
             if self.buckets[b].fetch_add(1, Relaxed) == 0 {
@@ -321,8 +329,9 @@ pub(crate) struct Plane {
     noted: Mutex<Vec<(usize, u64)>>,
     /// Notes queued or being applied: a look that finds none may rely on the ledgers.
     held: AtomicUsize,
-    /// One thread applies notes at a time, and the others wait for it.
-    draining: Mutex<()>,
+    /// One thread applies notes at a time, and the others wait for it. What it holds is an empty buffer that keeps the room the
+    /// notes of an earlier drain needed (`VICTORY_LANE_LEAN`: [`Plane::drain_lean`] swaps it with the queue).
+    draining: Mutex<Vec<(usize, u64)>>,
     index: RwLock<Index>,
 }
 
@@ -334,7 +343,7 @@ impl Plane {
         Plane {
             noted: Mutex::new(Vec::new()),
             held: AtomicUsize::new(0),
-            draining: Mutex::new(()),
+            draining: Mutex::new(Vec::new()),
             index: RwLock::new(Index {
                 pages: HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
                 big: Vec::new(),
@@ -434,6 +443,56 @@ impl Plane {
         count(ALIASED, aliased);
     }
 
+    /// [`Plane::drain`] with what the lane's profile asked for (`VICTORY_LANE_LEAN`): `others` pushes the other views of a page onto the
+    /// buffer it is given (the views are read once for the whole batch by the caller), no vector is made for a note, and the buffer
+    /// the notes were queued in goes back to the queue emptied, so that the next notes do not grow one from nothing. The notes
+    /// are applied in the order they were queued, to the same ledgers, with the same counts.
+    pub(crate) fn drain_lean<O: FnMut(usize, &mut Vec<usize>)>(&self, begin: impl FnOnce() -> O) {
+        if self.held.load(Acquire) == 0 {
+            return;
+        }
+        let mut spare = self.draining.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut noted = self.noted.lock().unwrap_or_else(|e| e.into_inner());
+            if noted.is_empty() {
+                return;
+            }
+            // (`spare` is empty: it is cleared before this returns.)
+            std::mem::swap(&mut *noted, &mut *spare);
+        }
+        let (mut marks, mut aliased) = (0u64, 0u64);
+        let mut views: Vec<usize> = Vec::new();
+        {
+            // (`begin` reads the views, after the locks of the drain: a drain of the old way that waits for them while a
+            // thread that maps memory waits to write them would never let this one go.)
+            let mut others = begin();
+            let index = self.index.read().unwrap_or_else(|e| e.into_inner());
+            for &(page, now) in spare.iter() {
+                marks += index.mark(page, now);
+                views.clear();
+                others(page, &mut views);
+                for &other in &views {
+                    if other != page {
+                        let n = index.mark(other, now);
+                        marks += n;
+                        aliased += n;
+                    }
+                }
+            }
+        }
+        let applied = spare.len();
+        spare.clear();
+        // (A burst does not leave a big buffer behind for good.)
+        if spare.capacity() > 4 * HELD {
+            spare.shrink_to(HELD);
+        }
+        // Applied: a look that sees none held may rely on the ledgers.
+        self.held.fetch_sub(applied, Release);
+        count(NOTES, applied as u64);
+        count(MARKS, marks);
+        count(ALIASED, aliased);
+    }
+
     /// Whether a note is queued or being applied.
     pub(crate) fn queued(&self) -> bool {
         self.held.load(Acquire) != 0
@@ -486,6 +545,17 @@ pub(crate) fn drain() {
         return;
     }
     let aliases = crate::inplace::any_aliases();
+    if crate::lane14::lean() {
+        PLANE.drain_lean(|| {
+            let held = aliases.then(crate::inplace::aliases_held);
+            move |page: usize, out: &mut Vec<usize>| {
+                if let Some(held) = &held {
+                    held.others_of(page, out);
+                }
+            }
+        });
+        return;
+    }
     PLANE.drain(&|p| if aliases { views_of(p) } else { Vec::new() });
 }
 
@@ -1044,5 +1114,177 @@ mod tests {
         }
         plane.drain(&|_| Vec::new());
         assert_eq!(plane.gauge().0, 1);
+    }
+
+    /// A mark keeps the highest asking that noted the page, whatever the order the notes come in, and says whether the copy covers it.
+    #[test]
+    fn a_mark_keeps_the_newest_note_of_a_page() {
+        let ledger = Ledger::new(10, 20, 1);
+        assert!(!ledger.mark(9, 5) && !ledger.mark(20, 5), "outside the copy");
+        assert_eq!(ledger.len(), 0);
+        for (now, held) in [(10u64, 10u64), (7, 10), (10, 10), (12, 12), (3, 12), (u64::MAX, u64::MAX), (1, u64::MAX)] {
+            assert!(ledger.mark(15, now));
+            assert_eq!(ledger.noted(15), Some(held), "after a note of {now}");
+            assert_eq!(ledger.len(), 1);
+        }
+        assert!(ledger.mark(11, 4));
+        assert_eq!((ledger.len(), ledger.noted(11)), (2, Some(4)));
+    }
+
+    /// `VICTORY_LANE_LEAN`: the drain that reads the views once and keeps its buffer puts into every ledger what the old drain
+    /// puts, notes of many askings and other views of a page included, over many rounds that reuse the buffer.
+    #[test]
+    fn the_lean_drain_applies_what_the_old_drain_applies() {
+        let (old, lean) = (Plane::new(), Plane::new());
+        let shapes = [(0usize, 40usize), (10, 14), (30, 5000), (200, 204), (5, 9), (100, 101), (900, 1100)];
+        let make = |plane: &Plane| -> Vec<Arc<Ledger>> {
+            shapes
+                .iter()
+                .enumerate()
+                .map(|(i, &(a, b))| {
+                    let l = Ledger::new(a, b, i as u64 + 1);
+                    plane.register(&l);
+                    l
+                })
+                .collect()
+        };
+        let (a, b) = (make(&old), make(&lean));
+        // (Other views of a page, as `views_of` gives them: not the page itself, in a fixed order; one that includes
+        // the page itself checks the drain leaves it out.)
+        let alias = |p: usize| -> Vec<usize> {
+            match p % 6 {
+                0 => vec![p + 100, p + 7],
+                1 => vec![p, p + 3],
+                2 => Vec::new(),
+                3 => vec![p + 1, p + 2, p, 950],
+                4 => vec![p + 5000],
+                _ => vec![3],
+            }
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut now = 0u64;
+        for round in 0..300 {
+            let notes = 1 + random(&mut seed) % if round % 50 == 0 { 3000 } else { 40 };
+            for _ in 0..notes {
+                let page = random(&mut seed) % 1200;
+                // (Askings do not only grow within a drain: an older note after a newer one keeps the newer.)
+                now += (random(&mut seed) % 3) as u64;
+                let at = if random(&mut seed) % 5 == 0 { now.saturating_sub(2) } else { now };
+                old.note(page, at, &|_| Vec::new());
+                lean.note(page, at, &|_| Vec::new());
+            }
+            old.drain(&alias);
+            lean.drain_lean(|| {
+                let alias = &alias;
+                move |p: usize, out: &mut Vec<usize>| out.extend(alias(p))
+            });
+            assert!(!old.queued() && !lean.queued(), "a drain leaves nothing held");
+            if random(&mut seed) % 4 == 0 {
+                // (A ledger settled by a refresh in both: the pages a copy took.)
+                let i = random(&mut seed) % shapes.len();
+                let taken: Vec<(usize, u64)> = a[i].dirty_in(0, 5000).into_iter().step_by(2).map(|(p, w)| (p, w.saturating_sub(1))).collect();
+                a[i].settle(&taken);
+                b[i].settle(&taken);
+            }
+            for (x, y) in a.iter().zip(&b) {
+                assert_eq!(x.dirty_in(0, 10_000), y.dirty_in(0, 10_000), "round {round}: the ledgers differ");
+                assert_eq!(x.len(), y.len());
+            }
+        }
+        assert_eq!(old.gauge(), lean.gauge());
+        // (Nothing queued: both return at once.)
+        lean.drain_lean(|| |_: usize, _: &mut Vec<usize>| unreachable!("nothing is queued"));
+        a.iter().for_each(|l| old.retire(l));
+        b.iter().for_each(|l| lean.retire(l));
+    }
+
+    /// The drain of the notes with the title's real views behind it, as it was and with `VICTORY_LANE_LEAN`
+    /// (`cargo test --release -p victory-gpu --lib -- --ignored --nocapture refresh_bench_lane14_drain`): 4,500 copies, 2,400
+    /// notes a frame (the census of the dayroom), one page in eight shown at a second address.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn refresh_bench_lane14_drain() {
+        const K: usize = crate::watch::PAGE;
+        let (base, other) = (0x6_0000_0000usize, 0x6_4000_0000usize);
+        let pages = 20_000usize;
+        let mut views = Vec::new();
+        for k in 0..pages {
+            views.push((base + k * K, K, 6000 + k, 0u64));
+            if k % 8 == 0 {
+                views.push((other + k * K, K, 6000 + k, 0u64));
+            }
+        }
+        crate::inplace::title_memory_views(&views);
+        assert!(crate::inplace::any_aliases());
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let (old, lean) = (Plane::new(), Plane::new());
+        let make = |plane: &Plane| -> Vec<Arc<Ledger>> {
+            let mut s = 0x0bad_cafe_f00d_1234u64;
+            (0..4500u64)
+                .map(|i| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    let first = base / K + (s >> 9) as usize % pages;
+                    let l = Ledger::new(first, first + 1 + (s >> 3) as usize % 8, i + 1);
+                    plane.register(&l);
+                    l
+                })
+                .collect()
+        };
+        let (a, b) = (make(&old), make(&lean));
+        let clear = |ledgers: &[Arc<Ledger>]| {
+            for l in ledgers {
+                let all: Vec<(usize, u64)> = l.dirty_in(0, usize::MAX).into_iter().map(|(p, _)| (p, u64::MAX)).collect();
+                l.settle(&all);
+            }
+        };
+        let (mut was, mut is) = (Vec::new(), Vec::new());
+        for round in 0..60u64 {
+            let notes: Vec<usize> = (0..2400)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    base / K + (seed >> 11) as usize % pages
+                })
+                .collect();
+            for &n in &notes {
+                old.note(n, round + 1, &|_| Vec::new());
+                lean.note(n, round + 1, &|_| Vec::new());
+            }
+            let aliases = crate::inplace::any_aliases();
+            let t = std::time::Instant::now();
+            old.drain(&|p| if aliases { super::views_of(p) } else { Vec::new() });
+            was.push(t.elapsed().as_secs_f64() * 1e6);
+            let t = std::time::Instant::now();
+            lean.drain_lean(|| {
+                let held = crate::inplace::aliases_held();
+                move |p: usize, out: &mut Vec<usize>| held.others_of(p, out)
+            });
+            is.push(t.elapsed().as_secs_f64() * 1e6);
+            for (x, y) in a.iter().zip(&b) {
+                assert_eq!(x.len(), y.len());
+            }
+            clear(&a);
+            clear(&b);
+        }
+        // (The first rounds warm the allocator and the caches.)
+        let med = |v: &mut Vec<f64>| {
+            v.drain(..10);
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let (w, i) = (med(&mut was), med(&mut is));
+        println!(
+            "refresh_bench_lane14_drain: 2400 notes into 4500 copies, as it was {w:.0} us, lean {i:.0} us ({:+.1} %), {:.0} ns a note saved",
+            100.0 * (i / w - 1.0),
+            (w - i) * 1e3 / 2400.0
+        );
+        a.iter().for_each(|l| old.retire(l));
+        b.iter().for_each(|l| lean.retire(l));
+        crate::inplace::title_memory_views(&[]);
+        crate::inplace::views_gone(base, pages * K);
+        crate::inplace::views_gone(other, pages * K);
     }
 }

@@ -36,17 +36,18 @@ const MIN_DWORD: usize = 17;
 /// Bytes the constants must have for both.
 pub(crate) const NEEDS: u32 = 4 * (MIN_DWORD as u32 + 1);
 
-/// Writes `value` into both ends of the range of the constants at `address` (title memory of at least [`NEEDS`] bytes).
-///
-/// # Safety
-/// `address` must be committed, writable title memory of at least [`NEEDS`] bytes.
-pub(crate) unsafe fn force(address: u64, value: f32) {
-    let words = address as *mut u32;
-    // SAFETY: by the caller.
-    unsafe {
-        words.add(MAX_DWORD).write_unaligned(value.to_bits());
-        words.add(MIN_DWORD).write_unaligned(value.to_bits());
-    }
+/// Writes `value` into both ends of the range of the constants at `address` (title memory of at least [`NEEDS`]
+/// bytes, which the title may unmap at any moment: then nothing is written, `crate::rawread`); whether it did.
+pub(crate) fn force(address: u64, value: f32) -> bool {
+    const _: () = assert!(MIN_DWORD == MAX_DWORD + 1);
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&value.to_bits().to_le_bytes());
+    bytes[4..].copy_from_slice(&value.to_bits().to_le_bytes());
+    crate::rawread::write(
+        crate::rawread::Site::Lux,
+        address as usize + 4 * MAX_DWORD,
+        &bytes,
+    )
 }
 
 #[cfg(test)]
@@ -76,8 +77,7 @@ mod tests {
     #[test]
     fn both_ends_of_the_range_are_written_and_nothing_else() {
         let mut words = [7u32; 24];
-        // SAFETY: a buffer of 96 bytes.
-        unsafe { force(words.as_mut_ptr() as u64, 200.0) };
+        assert!(force(words.as_mut_ptr() as u64, 200.0));
         for (i, w) in words.iter().enumerate() {
             let want = if i == 16 || i == 17 {
                 200f32.to_bits()
@@ -86,5 +86,15 @@ mod tests {
             };
             assert_eq!(*w, want, "dword {i}");
         }
+    }
+
+    #[test]
+    fn a_placeholder_is_left_alone() {
+        use crate::rawread::placeholder::{PAGE, Region};
+        assert!(!force(Region::reserved(1).0 as u64, 200.0));
+        // The two dwords lie across a page that went since the check.
+        let memory = Region::committed(2, 5);
+        memory.decommit(1);
+        assert!(!force((memory.0 + PAGE - 4 * MAX_DWORD - 4) as u64, 200.0));
     }
 }

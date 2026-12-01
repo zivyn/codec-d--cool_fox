@@ -98,22 +98,22 @@ fn limits(memory: &mut Vec<Written>, address: u64, now: [u32; 2], bias: f32) -> 
 
 static MEMORY: Mutex<Vec<Written>> = Mutex::new(Vec::new());
 
-/// Moves both limits of the constants at `address` by `bias` stops from the title's own values; whether it did.
-///
-/// # Safety
-/// `address` must be committed, writable title memory of at least [`NEEDS`] bytes.
-pub(crate) unsafe fn apply(address: u64, bias: f32) -> bool {
-    let words = address as *mut u32;
-    // SAFETY: by the caller.
-    let (key, now) = unsafe {
-        (
-            f32::from_bits(words.add(KEY_DWORD).read_unaligned()),
-            [
-                words.add(MIN_DWORD).read_unaligned(),
-                words.add(MAX_DWORD).read_unaligned(),
-            ],
-        )
+/// Moves both limits of the constants at `address` by `bias` stops from the title's own values; whether it did. The
+/// constants are title memory at least [`NEEDS`] bytes long that the title may unmap at any moment: a page that is
+/// gone is a lever that does nothing (`crate::rawread`).
+pub(crate) fn apply(address: u64, bias: f32) -> bool {
+    use crate::rawread::{self, Site};
+    const _: () = assert!(MAX_DWORD == MIN_DWORD + 1 && MIN_DWORD > KEY_DWORD);
+    // The key to the highest limit, in one read.
+    let Some(words) = rawread::read_array::<u32>(
+        Site::Exposure,
+        address as usize + 4 * KEY_DWORD,
+        MAX_DWORD - KEY_DWORD + 1,
+    ) else {
+        return false;
     };
+    let key = f32::from_bits(words[0]);
+    let now = [words[MIN_DWORD - KEY_DWORD], words[MAX_DWORD - KEY_DWORD]];
     if !KEYS.contains(&key) {
         return false;
     }
@@ -122,12 +122,10 @@ pub(crate) unsafe fn apply(address: u64, bias: f32) -> bool {
         return false;
     };
     drop(memory);
-    // SAFETY: by the caller.
-    unsafe {
-        words.add(MIN_DWORD).write_unaligned(ours[0]);
-        words.add(MAX_DWORD).write_unaligned(ours[1]);
-    }
-    true
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&ours[0].to_le_bytes());
+    bytes[4..].copy_from_slice(&ours[1].to_le_bytes());
+    rawread::write(Site::Exposure, address as usize + 4 * MIN_DWORD, &bytes)
 }
 
 /// `VICTORY_EXPOSURE_RATE=<factor>|auto` (EXPO5): a number from 0.25 to 16 that multiplies the step of the title's
@@ -249,20 +247,18 @@ fn stepped(
 static STEPPED: Mutex<Vec<Stepped>> = Mutex::new(Vec::new());
 
 /// Multiplies the step of the adaptation in the constants at `address` by the rate's factor; whether it did (the constants are
-/// this pass's when their key is one).
-///
-/// # Safety
-/// `address` must be committed, writable title memory of at least [`RATE_NEEDS`] bytes.
-pub(crate) unsafe fn scale_rate(address: u64, rate: Rate) -> bool {
-    let words = address as *mut u32;
-    // SAFETY: by the caller.
-    let (key, now) = unsafe {
-        (
-            f32::from_bits(words.add(KEY_DWORD).read_unaligned()),
-            words.add(RATE_DWORD).read_unaligned(),
-        )
+/// this pass's when their key is one). Title memory of at least [`RATE_NEEDS`] bytes that the title may unmap at any
+/// moment: a page that is gone is a lever that does nothing (`crate::rawread`).
+pub(crate) fn scale_rate(address: u64, rate: Rate) -> bool {
+    use crate::rawread::{self, Site};
+    let at = |dword: usize| address as usize + 4 * dword;
+    let (Some(key), Some(now)) = (
+        rawread::read_u32(Site::ExposureRate, at(KEY_DWORD)),
+        rawread::read_u32(Site::ExposureRate, at(RATE_DWORD)),
+    ) else {
+        return false;
     };
-    if !KEYS.contains(&key) {
+    if !KEYS.contains(&f32::from_bits(key)) {
         return false;
     }
     let wall_s = if rate == Rate::Auto {
@@ -275,9 +271,7 @@ pub(crate) unsafe fn scale_rate(address: u64, rate: Rate) -> bool {
         return false;
     };
     drop(memory);
-    // SAFETY: by the caller.
-    unsafe { words.add(RATE_DWORD).write_unaligned(ours) };
-    true
+    rawread::write(Site::ExposureRate, at(RATE_DWORD), &ours.to_le_bytes())
 }
 
 /// The passes of the title's exposure chain that write its 1x1 exposure history, by the names their containers carry
@@ -321,14 +315,15 @@ const TRACED: [usize; 17] = [
 /// Bytes the constants must have for the trace.
 pub(crate) const TRACE_NEEDS: u32 = 4 * (339 + 1);
 
-/// The traced dwords of the constants at `address`.
-///
-/// # Safety
-/// `address` must be committed title memory of at least [`TRACE_NEEDS`] bytes.
-pub(crate) unsafe fn traced(address: u64) -> [u32; TRACED.len()] {
-    let words = address as *const u32;
-    // SAFETY: by the caller.
-    TRACED.map(|i| unsafe { words.add(i).read_unaligned() })
+/// The traced dwords of the constants at `address` (title memory of at least [`TRACE_NEEDS`] bytes); `None` if a
+/// page of them is gone.
+pub(crate) fn traced(address: u64) -> Option<[u32; TRACED.len()]> {
+    use crate::rawread::{self, Site};
+    let mut words = [0u32; TRACED.len()];
+    for (word, &i) in words.iter_mut().zip(&TRACED) {
+        *word = rawread::read_u32(Site::ExposureTrace, address as usize + 4 * i)?;
+    }
+    Some(words)
 }
 
 /// The dwords as `index=value`, a number as a float and a pattern no float of an exposure's constants would be
@@ -540,8 +535,7 @@ mod tests {
         let mut words = vec![7u32; 300];
         words[KEY_DWORD] = 0.18f32.to_bits();
         words[RATE_DWORD] = 0.066_666_69f32.to_bits();
-        // SAFETY: a buffer of 1200 bytes.
-        assert!(unsafe { scale_rate(words.as_mut_ptr() as u64, Rate::Fixed(3.0)) });
+        assert!(scale_rate(words.as_mut_ptr() as u64, Rate::Fixed(3.0)));
         for (i, w) in words.iter().enumerate() {
             let want = match i {
                 RATE_DWORD => (0.066_666_69f32 * 3.0).to_bits(),
@@ -554,8 +548,7 @@ mod tests {
         let mut other = vec![7u32; 300];
         other[RATE_DWORD] = 0.05f32.to_bits();
         let before = other.clone();
-        // SAFETY: a buffer of 1200 bytes.
-        assert!(!unsafe { scale_rate(other.as_mut_ptr() as u64, Rate::Fixed(3.0)) });
+        assert!(!scale_rate(other.as_mut_ptr() as u64, Rate::Fixed(3.0)));
         assert_eq!(other, before);
     }
 
@@ -581,8 +574,7 @@ mod tests {
         words[264] = (-5.5f32).to_bits();
         words[322] = 0x8000_0000;
         words[339] = 32;
-        // SAFETY: a buffer of 1360 bytes.
-        let read = unsafe { traced(words.as_ptr() as u64) };
+        let read = traced(words.as_ptr() as u64).unwrap();
         assert_eq!(read.len(), 17);
         let text = describe(&read);
         assert!(text.starts_with("233=0.06666669 234=0 "), "{text}");
@@ -719,8 +711,7 @@ mod tests {
         words[KEY_DWORD] = 0.18f32.to_bits();
         words[MIN_DWORD] = (-5.5f32).to_bits();
         words[MAX_DWORD] = (-5.5f32).to_bits();
-        // SAFETY: a buffer of 1200 bytes.
-        let did = unsafe { apply(words.as_mut_ptr() as u64, 1.0) };
+        let did = apply(words.as_mut_ptr() as u64, 1.0);
         assert!(did);
         for (i, w) in words.iter().enumerate() {
             let want = match i {
@@ -732,16 +723,46 @@ mod tests {
         }
         // A buffer with other numbers is not touched: no key, or a key and limits that are not an exposure's.
         let mut other = vec![7u32; 300];
-        // SAFETY: a buffer of 1200 bytes.
-        assert!(!unsafe { apply(other.as_mut_ptr() as u64, 1.0) });
+        assert!(!apply(other.as_mut_ptr() as u64, 1.0));
         assert!(other.iter().all(|&w| w == 7));
         let mut keyed = other.clone();
         keyed[KEY_DWORD] = 0.18f32.to_bits();
         keyed[MIN_DWORD] = (-2.0f32).to_bits();
         keyed[MAX_DWORD] = (-5.0f32).to_bits();
         let before = keyed.clone();
-        // SAFETY: a buffer of 1200 bytes.
-        assert!(!unsafe { apply(keyed.as_mut_ptr() as u64, 1.0) });
+        assert!(!apply(keyed.as_mut_ptr() as u64, 1.0));
         assert_eq!(keyed, before);
+    }
+
+    /// Title memory the title has let go of (a reserved placeholder; one page committed, the next gone): the levers do
+    /// nothing, the trace has nothing, and none of them faults.
+    #[test]
+    fn the_levers_leave_a_placeholder_alone() {
+        use crate::rawread::placeholder::{PAGE, Region};
+        let placeholder = Region::reserved(2);
+        assert!(!apply(placeholder.0 as u64, 1.0));
+        assert!(!scale_rate(placeholder.0 as u64, Rate::Fixed(3.0)));
+        assert!(traced(placeholder.0 as u64).is_none());
+        // The constants lie across two pages: the key's is there, the limits' went since the check.
+        let memory = Region::committed(2, 0);
+        let address = memory.0 + PAGE - 4 * KEY_DWORD - 4;
+        for (dword, value) in [(KEY_DWORD, 0.18f32), (MIN_DWORD, -5.5), (MAX_DWORD, -5.5)] {
+            assert!(crate::rawread::write(
+                crate::rawread::Site::Exposure,
+                address + 4 * dword,
+                &value.to_le_bytes()
+            ));
+        }
+        assert!(apply(address as u64, 1.0), "all there: the lever acts");
+        memory.decommit(1);
+        let before = crate::rawread::counts(crate::rawread::Site::Exposure);
+        assert!(
+            !apply(address as u64, 1.0),
+            "the limits' page is gone: nothing"
+        );
+        assert!(
+            crate::rawread::counts(crate::rawread::Site::Exposure)[2] > before[2],
+            "counted as a fault avoided"
+        );
     }
 }

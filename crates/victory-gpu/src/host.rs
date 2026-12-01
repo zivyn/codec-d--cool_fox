@@ -79,11 +79,11 @@ use self::batches::{
 };
 pub(crate) use self::landing::{relay, waiting, walls_trace};
 use self::landing::{
-    HELPER_UP, ON_QUEUE, QUEUE_ORDER, RELAY_MOVED, RELAY_STATS, declare_once, declared_writes, hand_back,
+    HELPER_UP, ON_QUEUE, QUEUE_ORDER, RELAY_MOVED, RELAY_STATS, declare_once, declared_flat, declared_writes, hand_back,
     land, late_threads, read_backs, relay_exact, relay_wait,
 };
 #[cfg(test)]
-use self::landing::{declared_writes_steps, declared_writes_summarized, flagged_pieces, relay_copy};
+use self::landing::{declared_flat_steps, declared_flat_summarized, declared_writes_steps, declared_writes_summarized, flagged_pieces, relay_copy};
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -2735,6 +2735,9 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// The call slots of the constant buffer ring the list's delta tables lie in (`VICTORY_BINDLESS_CBV`): leased until the
+    /// list is reset, as its scratch memory is (a list run again without a reset reads and fills its own slots again).
+    ring: Vec<crate::descriptor::ring::Lease>,
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
@@ -4039,16 +4042,18 @@ pub(crate) fn join_refusal<'a>(
     ahead: impl Iterator<Item = &'a HostList>,
     next: &[&HostList],
 ) -> Option<NoJoin> {
-    join_refusal_with(ahead, next, join_wide(), cfg!(feature = "diagnostics"))
+    join_refusal_with(ahead, next, join_wide(), cfg!(feature = "diagnostics"), crate::lane14::lean())
 }
 
 /// [`join_refusal`] with the size of the ranges that do not count for fills (`wide`, 0: all count) and whether a
-/// refusal that only they cause is told apart (`classify`: [`NoJoin::WideOnly`], else [`NoJoin::Written`]).
+/// refusal that only they cause is told apart (`classify`: [`NoJoin::WideOnly`], else [`NoJoin::Written`]); `lean` collects the
+/// declared ranges flat (`VICTORY_LANE_LEAN`: the same answer).
 fn join_refusal_with<'a>(
     ahead: impl Iterator<Item = &'a HostList>,
     next: &[&HostList],
     wide: usize,
     classify: bool,
+    lean: bool,
 ) -> Option<NoJoin> {
     if next.iter().any(|l| {
         l.deferred()
@@ -4061,10 +4066,17 @@ fn join_refusal_with<'a>(
     let ahead: Vec<&HostList> = ahead.collect();
     // What shaders may write (whole views), and what the lists write for sure when they are done (values, texture
     // read-backs): only the first can be wide by what it declares and not by what it does.
-    let declared: Vec<(usize, usize)> = declared_writes(&ahead)
-        .into_iter()
-        .flat_map(|(_, ranges)| ranges)
-        .collect();
+    let declared: Vec<(usize, usize)> = if lean {
+        // (`VICTORY_LANE_LEAN`: the ranges only, as they are met: no hold on the copies, no table of places.)
+        let mut flat = Vec::new();
+        declared_flat(&ahead, &mut flat);
+        flat
+    } else {
+        declared_writes(&ahead)
+            .into_iter()
+            .flat_map(|(_, ranges)| ranges)
+            .collect()
+    };
     let mut sure: Vec<(usize, usize)> = Vec::new();
     for list in &ahead {
         let deferred = list.deferred();
@@ -5710,6 +5722,18 @@ impl HostList {
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
+    }
+
+    /// A call slot of the constant buffer ring the list's delta table lies in: the list holds it until it is reset
+    /// (`VICTORY_BINDLESS_CBV`).
+    pub(crate) fn hold_ring(&self, lease: crate::descriptor::ring::Lease) {
+        self.deferred().ring.push(lease);
+    }
+
+    /// Whether the list has copies the title placed with the card (a constant buffer's bytes may be on the card, not in title
+    /// memory): the ring's fills read title memory and leave such a list to the delta tables made as before.
+    pub(crate) fn has_placed_copies(&self) -> bool {
+        self.has_placed.load(Ordering::Relaxed)
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is

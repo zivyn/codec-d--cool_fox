@@ -44,6 +44,7 @@ pub(crate) fn lane_sync() {
     // CPU1B: what the diagnostics build's own counters leave out (`VICTORY_DIAG_LEAN`, live in the A/B).
     #[cfg(feature = "diagnostics")]
     crate::copystat::set_lean(crate::ab::live_value!("VICTORY_DIAG_LEAN", u8, crate::copystat::lean_bits_of));
+    crate::lane14::sync();
     let on = crate::ab::live_flag!("VICTORY_LANE_ALLOC");
     if on != HEAP.is_on() {
         HEAP.set_on(on);

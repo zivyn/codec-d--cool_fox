@@ -377,6 +377,25 @@ impl<P> Table<P> {
     }
 }
 
+/// The tables of the frame so far, as [`line`] will count them (nothing is cleared): `reused` found already made in a run,
+/// `rebuilt` made afresh (kept for later lists or for the list only, with no room in the arena, or left plain), `deltas` the
+/// delta tables made. `ring::line` says them beside the constant buffer ring's counts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Peek {
+    pub reused: f64,
+    pub rebuilt: f64,
+    pub deltas: f64,
+}
+
+pub(crate) fn peek() -> Peek {
+    let c = |i: usize| COUNTS[i].load(Relaxed) as f64;
+    Peek {
+        reused: c(HIT),
+        rebuilt: c(BUILT) + c(UNKEPT) + c(NO_ROOM) + c(WITHIN) + c(NO_WORDS) + c(LONG) + c(OTHER),
+        deltas: c(DELTAS),
+    }
+}
+
 /// With the frame line: what the runs did per frame over `frames`.
 pub(crate) fn line(frames: f64, held: u32, size: u32) {
     let c: Vec<f64> = COUNTS.iter().map(|c| c.swap(0, Relaxed) as f64).collect();

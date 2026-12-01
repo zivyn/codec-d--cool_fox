@@ -24,6 +24,8 @@ pub(crate) mod lifetimes;
 #[cfg(windows)]
 pub(crate) mod persist;
 #[cfg(windows)]
+pub(crate) mod ring;
+#[cfg(windows)]
 pub(crate) mod runs;
 #[cfg(windows)]
 pub(crate) mod sparse;

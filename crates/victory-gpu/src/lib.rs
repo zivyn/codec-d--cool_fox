@@ -54,6 +54,7 @@ mod faultbook;
 #[cfg(windows)]
 mod cores;
 #[cfg(windows)]
+mod lane14;
 mod lane7;
 #[cfg(all(windows, any(test, feature = "diagnostics")))]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -121,6 +122,8 @@ pub mod replay;
 mod residency;
 pub mod resource;
 pub mod root;
+#[cfg(windows)]
+mod rawread;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]

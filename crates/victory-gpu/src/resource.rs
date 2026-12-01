@@ -3358,6 +3358,59 @@ pub(crate) struct TargetOverlay {
     pub(crate) shareable_bytes: u64,
     /// Not asked for by anything for 10, 30 and 60 seconds: how many and their bytes.
     pub(crate) idle: [(u64, u64); 3],
+    /// VRAMCUT1: the same textures by shape, biggest bytes first (see [`TargetShape`]).
+    pub(crate) shapes: Vec<TargetShape>,
+    /// VRAMCUT1: the same textures by pixels of one array slice: (count, bytes) of those with at least 3.5 M pixels (2560x1440 and
+    /// up), 2 M (1920x1080), 1.5 M (1706x960), 0.9 M (1280x720), 0.2 M, and fewer. MSAA ones (samples above one): (count, bytes).
+    pub(crate) by_pixels: [(u64, u64); 6],
+    pub(crate) msaa: (u64, u64),
+}
+
+/// One shape of target, depth or unordered access texture with memory of its own (VRAMCUT1, `VICTORY_VRAM_TARGETS=1`).
+#[cfg(any(windows, test))]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TargetShape {
+    /// `'T'` a render target, `'D'` depth, `'U'` unordered access only.
+    pub(crate) kind: char,
+    pub(crate) width: u64,
+    pub(crate) height: u32,
+    pub(crate) array: u16,
+    pub(crate) mips: u16,
+    pub(crate) format: u32,
+    pub(crate) samples: u32,
+    pub(crate) count: u64,
+    pub(crate) bytes: u64,
+    /// Not asked for by anything for 30 seconds: how many and their bytes.
+    pub(crate) idle30: (u64, u64),
+}
+
+/// Which row of [`TargetOverlay::by_pixels`] a texture of `pixels` (one slice of it) goes in.
+#[cfg(any(windows, test))]
+fn pixel_class(pixels: u64) -> usize {
+    const EDGES: [u64; 5] = [3_500_000, 2_000_000, 1_500_000, 900_000, 200_000];
+    EDGES.iter().position(|&e| pixels >= e).unwrap_or(EDGES.len())
+}
+
+/// Adds one texture to the shapes: the same `key` is the same row.
+#[cfg(any(windows, test))]
+fn add_shape(shapes: &mut Vec<TargetShape>, key: TargetShape, bytes: u64, idle30: bool) {
+    let row = match shapes.iter().position(|s| {
+        (s.kind, s.width, s.height, s.array, s.mips, s.format, s.samples)
+            == (key.kind, key.width, key.height, key.array, key.mips, key.format, key.samples)
+    }) {
+        Some(i) => i,
+        None => {
+            shapes.push(key);
+            shapes.len() - 1
+        }
+    };
+    let s = &mut shapes[row];
+    s.count += 1;
+    s.bytes += bytes;
+    if idle30 {
+        s.idle30.0 += 1;
+        s.idle30.1 += bytes;
+    }
 }
 
 /// Groups the extents `(start, end, bytes)` into clusters of overlapping ones (an overlap under `slack` bytes does not
@@ -3419,6 +3472,30 @@ pub(crate) fn target_overlay_census() -> TargetOverlay {
         let start = r.data() as u64;
         rows.push((start, start + bytes, bytes));
         let used = r.host.used.load(Relaxed);
+        let class = &mut out.by_pixels[pixel_class(r.desc.width * u64::from(r.desc.height))];
+        class.0 += 1;
+        class.1 += bytes;
+        if r.desc.sample_count > 1 {
+            out.msaa.0 += 1;
+            out.msaa.1 += bytes;
+        }
+        let key = TargetShape {
+            kind: if r.desc.flags & 0x2 != 0 {
+                'D'
+            } else if r.desc.flags & 0x1 != 0 {
+                'T'
+            } else {
+                'U'
+            },
+            width: r.desc.width,
+            height: r.desc.height,
+            array: r.desc.depth_or_array_size,
+            mips: r.desc.mip_levels,
+            format: r.desc.format,
+            samples: r.desc.sample_count,
+            ..TargetShape::default()
+        };
+        add_shape(&mut out.shapes, key, bytes, used != 0 && crate::host::long_ago(used, 30_000, 0));
         for (i, ms) in [10_000u64, 30_000, 60_000].into_iter().enumerate() {
             if used != 0 && crate::host::long_ago(used, ms, 0) {
                 out.idle[i].0 += 1;
@@ -3428,6 +3505,7 @@ pub(crate) fn target_overlay_census() -> TargetOverlay {
     }
     drop(all);
     (out.overlapping, out.overlap_bytes, out.shareable_bytes) = overlap_clusters(&mut rows, 64 << 10);
+    out.shapes.sort_by(|a, b| b.bytes.cmp(&a.bytes));
     out
 }
 

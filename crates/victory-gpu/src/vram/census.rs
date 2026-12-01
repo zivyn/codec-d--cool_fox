@@ -429,7 +429,65 @@ pub(crate) fn log(used: u64) {
             t.idle[2].0,
             t.idle[2].1 / MB,
         );
+        tracing::info!("{}", target_shapes_text(&t));
     }
+}
+
+/// A DXGI format number as a short name (the ones render targets, depth and unordered access textures use; any other as `fN`).
+fn format_name(f: u32) -> String {
+    let name = match f {
+        1..=4 => "R32G32B32A32",
+        9..=14 => "R16G16B16A16",
+        15..=18 => "R32G32",
+        19..=22 => "R32G8X24",
+        23..=25 => "R10G10B10A2",
+        26 => "R11G11B10F",
+        27..=32 => "R8G8B8A8",
+        33..=38 => "R16G16",
+        39..=43 => "R32",
+        44..=47 => "R24G8",
+        48..=52 => "R8G8",
+        53 | 54 | 56 => "R16",
+        55 => "D16",
+        60..=65 => "R8",
+        87 | 88 | 91 | 92 | 93 => "B8G8R8A8",
+        _ => return format!("f{f}"),
+    };
+    name.to_string()
+}
+
+/// The line that follows the targets line (VRAMCUT1): the same textures by pixels, the multisampled ones, and the shapes that hold
+/// the most bytes (kind T target, D depth, U unordered access; width x height x array, mips, format, samples; copies, MB, of which
+/// not asked for in 30 s). It says whether any target is made larger than the render size and whether history is kept unused.
+fn target_shapes_text(t: &crate::resource::TargetOverlay) -> String {
+    const CLASSES: [&str; 6] = ["2560x1440 and up", "1920x1080", "1706x960", "1280x720", "0.2 M pixels", "smaller"];
+    let mut out = String::from("vram census, target shapes (VICTORY_VRAM_TARGETS=1): by pixels of a slice: ");
+    for (name, (n, b)) in CLASSES.iter().zip(t.by_pixels) {
+        out += &format!("{name} {n} ({} MB), ", b / MB);
+    }
+    out += &format!("multisampled {} ({} MB); biggest shapes: ", t.msaa.0, t.msaa.1 / MB);
+    let rows: Vec<String> = t
+        .shapes
+        .iter()
+        .take(16)
+        .map(|s| {
+            format!(
+                "{} {}x{}x{} m{} {} s{} {} copies {} MB (idle 30 s {} / {} MB)",
+                s.kind,
+                s.width,
+                s.height,
+                s.array,
+                s.mips,
+                format_name(s.format),
+                s.samples,
+                s.count,
+                s.bytes / MB,
+                s.idle30.0,
+                s.idle30.1 / MB,
+            )
+        })
+        .collect();
+    out + &rows.join("; ") + &format!("; {} shapes in all", t.shapes.len())
 }
 
 /// `VICTORY_VRAM_TARGETS=1`: the census also walks the targets (a few milliseconds every five seconds).
@@ -490,5 +548,31 @@ mod tests {
         assert!(alive().into_iter().any(|s| mine(&s)), "a reference is left");
         drop(other);
         assert!(!alive().into_iter().any(|s| mine(&s)), "the last one went");
+    }
+
+    #[test]
+    fn the_target_shapes_are_written_biggest_first_with_their_pixel_classes() {
+        let mut t = crate::resource::TargetOverlay::default();
+        let shape = |kind, w, h, bytes| crate::resource::TargetShape {
+            kind,
+            width: w,
+            height: h,
+            array: 1,
+            mips: 1,
+            format: 28,
+            samples: 1,
+            count: 2,
+            bytes,
+            idle30: (1, bytes / 2),
+        };
+        t.shapes = vec![shape('T', 2560, 1440, 30 << 20), shape('D', 1280, 720, 7 << 20)];
+        t.by_pixels = [(1, 15 << 20), (0, 0), (0, 0), (1, 3 << 20), (0, 0), (0, 0)];
+        let text = target_shapes_text(&t);
+        assert!(text.contains("2560x1440 and up 1 (15 MB)"), "{text}");
+        assert!(text.contains("1280x720 1 (3 MB)"), "{text}");
+        assert!(text.contains("T 2560x1440x1 m1 R8G8B8A8 s1 2 copies 30 MB (idle 30 s 1 / 15 MB); D 1280x720x1"), "{text}");
+        assert!(text.ends_with("2 shapes in all"), "{text}");
+        assert_eq!(format_name(53), "R16");
+        assert_eq!(format_name(118), "f118");
     }
 }

@@ -4565,6 +4565,23 @@ impl Host {
         let _ = self.submit(&[list], &[], false);
     }
 
+    /// [`Host::execute_sync_internal`] for several closed lists in one submission, in the order given (the chunks of a
+    /// bake that waited in the line for the submitting thread, `VICTORY_BAKE_CHUNK`).
+    pub(crate) fn execute_sync_internal_many(&self, lists: &[&HostList]) {
+        let _ = self.submit(lists, &[], false);
+    }
+
+    /// Where the last submission waited for on this thread spent its time, in microseconds: before the plan, the
+    /// preparation, the call of `ExecuteCommandLists`, the card (the call included), the whole call.
+    pub(crate) fn last_sync_split() -> [u64; 5] {
+        prepare::last_sync_split()
+    }
+
+    /// Whether the last submission waited for on this thread was waited for to the end (its fence reached its number).
+    pub(crate) fn last_sync_waited() -> bool {
+        prepare::last_sync_waited()
+    }
+
     /// Moves the debug layer's messages into our log; returns the first
     /// error among them.
     pub(crate) fn log_messages(&self) -> Option<String> {

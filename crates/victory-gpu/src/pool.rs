@@ -553,6 +553,13 @@ impl<B: Clone + 'static> Pool<B> {
         self.resting.push_back((now + REST, piece));
     }
 
+    /// [`Pool::give`] of a piece no list of the card can still read (its submission has finished and was waited for):
+    /// it is free at the next ask, not after [`REST`]. In front of the resting ones: they are in the order they were
+    /// given, and a ripe piece must not wait behind one that is not.
+    fn give_ripe(&mut self, piece: Piece) {
+        self.resting.push_front((0, piece));
+    }
+
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
@@ -1100,8 +1107,35 @@ impl StagingPiece {
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        if RIPE.get() {
+            lock(&STAGING).give_ripe(self.0);
+        } else {
+            lock(&STAGING).give(self.0, now());
+        }
     }
+}
+
+thread_local! {
+    /// Whether the staging pieces this thread lets go of now are ripe ([`ripe_pieces`]).
+    static RIPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What [`ripe_pieces`] gives back.
+pub(crate) struct RipePieces;
+
+impl Drop for RipePieces {
+    fn drop(&mut self) {
+        RIPE.set(false);
+    }
+}
+
+/// For as long as the guard lives, the staging pieces this thread lets go of are free at once and do not rest
+/// [`REST`] first (`VICTORY_BAKE_CHUNK`: the reset of a chunk's list, after the fence of its submission was waited
+/// for, drops the last reference of its textures' staging; nothing can read it any more, so the next chunk's pass
+/// reuses the memory in place of making blocks). Only for a thread that has waited for the lists that held them.
+pub(crate) fn ripe_pieces() -> RipePieces {
+    RIPE.set(true);
+    RipePieces
 }
 
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
@@ -2051,6 +2085,26 @@ mod tests {
         assert!(cuts_while_making.load(Ordering::Relaxed) >= 120, "pieces were cut while blocks were being made");
         assert_eq!(not_resident.load(Ordering::Relaxed), 0, "a piece was cut from a block before it was resident and mapped");
         assert!(shared.blocks() >= model::READY as u32 + 3);
+    }
+
+    /// A ripe piece is free at the next ask, behind none of the resting ones; a given one is free after `REST`.
+    #[test]
+    fn a_ripe_piece_does_not_rest_and_does_not_wait_behind_one_that_does() {
+        let mut pool: Pool<u32> = Pool::new(STAGING_KEPT);
+        let (a, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        let (b, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(2)).unwrap();
+        assert_eq!(a.block, b.block);
+        assert_eq!(pool.blocks[a.block].as_ref().unwrap().free.free, 0);
+        pool.give(a, 100);
+        pool.give_ripe(b);
+        // At 101 the ripe one is free, the other rests until 100 + REST.
+        pool.rested(101);
+        assert_eq!(pool.resting.len(), 1);
+        assert_eq!(pool.blocks[a.block].as_ref().unwrap().free.free, BLOCK / 2);
+        pool.rested(100 + REST - 1);
+        assert_eq!(pool.resting.len(), 1);
+        pool.rested(100 + REST);
+        assert!(pool.resting.is_empty());
     }
 
     /// What the governor trims ([`crate::ram`]): empty blocks past the ones kept go at once even with a hold, the

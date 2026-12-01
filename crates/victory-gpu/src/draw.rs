@@ -1690,7 +1690,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // of now, so the slot is made again from its record, once.
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-            host.unmake(index);
+            host.remake(index);
             view = host.mirror(index, handle, true)?;
             (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
         }
@@ -1739,8 +1739,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // (What the pass found, by slot: the copy, and the range it shows.)
         let found_at = |slot: u32| ranges.0.get(slot as usize).and_then(|r| r.as_ref()).map(|(shadow, from, to)| (shadow.id(), *from, *to));
         let key_of = |slot: u32| heap.handle(slot).map_or(0, crate::descriptor::host::HostHeap::record_key);
-        let diff = early::compare(walk.seen(), &slots, key_of, found_at);
-        early::compared(walk, diff, HEAP_VIEWS_ELSEWHERE.load(Ordering::Relaxed));
+        let mut details = Vec::new();
+        let diff = early::compare_with(walk.seen(), &slots, key_of, found_at, &mut details);
+        early::compared(walk, diff, HEAP_VIEWS_ELSEWHERE.load(Ordering::Relaxed), &details);
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();

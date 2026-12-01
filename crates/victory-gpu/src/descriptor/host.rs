@@ -4550,10 +4550,9 @@ impl HostHeap {
 
     /// Slot `index` is to be made again by the next [`HostHeap::mirror`] of its record (its view is as it was, but what it
     /// shows is not what the pass brings up to date).
-    pub(crate) fn unmake(&self, index: u32) {
+    pub(crate) fn remake(&self, index: u32) {
         let _held = self.made.lock(index);
-        self.quick_is(index, 0);
-        self.made.set(index, 0);
+        self.unmake(index);
     }
 
     /// The key of the record at `handle` as [`HostHeap::mirror`] makes it (its view's generation and index); 0 if the

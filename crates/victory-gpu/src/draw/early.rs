@@ -78,10 +78,14 @@ struct Config {
     secs: u64,
     /// Most bytes of card copies the walk places.
     card_cap: u64,
+    /// How long a slot's record must have stayed as it is before the walk makes the slot (the title rewrites most of the
+    /// heap's records for a while: 47,000 of 56,000 slots the first pass found had another record than the walk's, and
+    /// 21,000 walked slots were no buffer slots by then).
+    settle_ms: u64,
 }
 
 /// The variables of [`Config`], in the order of [`Config::of`].
-const VARS: [&str; 9] = [
+const VARS: [&str; 10] = [
     "VICTORY_HEAP_EARLY_STEP_MS",
     "VICTORY_HEAP_EARLY_GAP_MS",
     "VICTORY_HEAP_EARLY_SLOTS",
@@ -91,6 +95,7 @@ const VARS: [&str; 9] = [
     "VICTORY_HEAP_EARLY_COMMIT_MB",
     "VICTORY_HEAP_EARLY_SECS",
     "VICTORY_HEAP_EARLY_CARD_MB",
+    "VICTORY_HEAP_EARLY_SETTLE_MS",
 ];
 
 impl Config {
@@ -99,7 +104,7 @@ impl Config {
         Config::of(texts.each_ref().map(Option::as_deref))
     }
 
-    fn of(v: [Option<&str>; 9]) -> Config {
+    fn of(v: [Option<&str>; 10]) -> Config {
         let n = |t: Option<&str>, default: u64, lo: u64, hi: u64| {
             t.and_then(|v| v.trim().parse::<u64>().ok())
                 .filter(|v| (lo..=hi).contains(v))
@@ -115,6 +120,7 @@ impl Config {
             commit_left: n(v[6], 8192, 0, 1 << 20) << 20,
             secs: n(v[7], 240, 10, 3600),
             card_cap: n(v[8], 2048, 0, 65536) << 20,
+            settle_ms: n(v[9], 3_000, 0, 600_000),
         }
     }
 }
@@ -159,6 +165,14 @@ pub(super) struct Walk {
     retry: Vec<u32>,
     looked: u64,
     skipped: u64,
+    /// With a settle time: by slot, a hash of the record seen last and when it was first seen (ms): a record is walked once it
+    /// has stayed as it is for `settle_ms`.
+    cand: Vec<u32>,
+    since: Vec<u32>,
+    pub(super) settle_ms: u32,
+    pub(super) now_ms: u32,
+    /// Slots left for later by the settle time, in all.
+    waited: u64,
 }
 
 impl Walk {
@@ -175,6 +189,11 @@ impl Walk {
             retry: Vec::new(),
             looked: 0,
             skipped: 0,
+            cand: Vec::new(),
+            since: Vec::new(),
+            settle_ms: 0,
+            now_ms: 0,
+            waited: 0,
         }
     }
 
@@ -217,6 +236,14 @@ impl Walk {
                 }
                 continue;
             }
+            if self.settle_ms > 0 && !self.settled(index, key) {
+                self.waited += 1;
+                passed += 1;
+                if passed.is_multiple_of(CLOCK_EVERY) && out_of_time() {
+                    return Ended::More;
+                }
+                continue;
+            }
             let made = look(index);
             // (The record may have been rewritten while the slot was made: then it is made from one of the two and the key
             // is not kept, so that the next cycle looks again.)
@@ -233,6 +260,22 @@ impl Walk {
             }
         }
         Ended::Cycle(self.cycle_looked)
+    }
+
+    /// Whether the record `key` of slot `index` has been there for the settle time (else it is noted, and the slot waits).
+    fn settled(&mut self, index: u32, key: u64) -> bool {
+        let i = index as usize;
+        if self.cand.len() <= i {
+            self.cand.resize(i + 1, 0);
+            self.since.resize(i + 1, 0);
+        }
+        let hash = (key ^ key >> 32) as u32 | 1;
+        if self.cand[i] != hash {
+            self.cand[i] = hash;
+            self.since[i] = self.now_ms;
+            return false;
+        }
+        self.now_ms.wrapping_sub(self.since[i]) >= self.settle_ms
     }
 
     fn record(&mut self, index: u32, key: u64, made: Option<(u64, u64, u64)>) {
@@ -283,13 +326,37 @@ pub(super) struct Diff {
     pub extra: u64,
 }
 
+/// A slot the walk saw at the same record and the pass found another copy or range for.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Detail {
+    slot: u32,
+    key: u64,
+    walked: Seen,
+    found: (u64, u64, u64),
+}
+
+/// The most differing slots [`compare_with`] keeps to say.
+const MOST_DETAILS: usize = 12;
+
 /// [`Diff`] of the walk's `seen` against the pass's `slots`: `key_of` the record a slot holds now, `pass` what the pass's
 /// look found for it.
+#[cfg(test)]
 pub(super) fn compare(
     seen: &[Option<Seen>],
     slots: &[u32],
     key_of: impl Fn(u32) -> u64,
     pass: impl Fn(u32) -> Option<(u64, u64, u64)>,
+) -> Diff {
+    compare_with(seen, slots, key_of, pass, &mut Vec::new())
+}
+
+/// [`compare`], with the first [`MOST_DETAILS`] slots that differ in `details`.
+pub(super) fn compare_with(
+    seen: &[Option<Seen>],
+    slots: &[u32],
+    key_of: impl Fn(u32) -> u64,
+    pass: impl Fn(u32) -> Option<(u64, u64, u64)>,
+    details: &mut Vec<Detail>,
 ) -> Diff {
     let mut diff = Diff {
         slots: slots.len() as u64,
@@ -311,7 +378,17 @@ pub(super) fn compare(
             }
             (Some(_), None) => diff.gone += 1,
             (Some(s), Some(f)) if f == (s.copy, s.from, s.to) => diff.same += 1,
-            (Some(_), Some(_)) => diff.differs += 1,
+            (Some(s), Some(f)) => {
+                diff.differs += 1;
+                if details.len() < MOST_DETAILS {
+                    details.push(Detail {
+                        slot,
+                        key: s.key,
+                        walked: s,
+                        found: f,
+                    });
+                }
+            }
         }
     }
     diff.extra = seen
@@ -368,6 +445,7 @@ pub(crate) fn start() {
             ram_free_mb = cfg.ram_free >> 20,
             commit_left_mb = cfg.commit_left >> 20,
             card_cap_mb = cfg.card_cap >> 20,
+            settle_ms = cfg.settle_ms,
             secs = cfg.secs,
             vram_pct = cfg.vram_pct,
             check = check(),
@@ -465,6 +543,8 @@ fn chunk(at: usize, cfg: &Config, began: Instant) -> Option<(Ended, u64)> {
             *guard = Some(Walk::new(host_at, check()));
         }
         let walk = guard.as_mut()?;
+        walk.settle_ms = cfg.settle_ms as u32;
+        walk.now_ms = BEGAN.get().map_or(0, |t| t.elapsed().as_millis() as u32);
         let frame = crate::frame::current();
         let (before, looked) = (crate::shadow::made_here(), walk.looked);
         priority(true);
@@ -627,7 +707,21 @@ pub(super) fn first_pass(host_at: usize) -> Option<Walk> {
 }
 
 /// The first pass has what it found: says the comparison with `walk`.
-pub(super) fn compared(walk: &Walk, diff: Diff, remade: u64) {
+pub(super) fn compared(walk: &Walk, diff: Diff, remade: u64, details: &[Detail]) {
+    for d in details {
+        tracing::warn!(
+            slot = d.slot,
+            key = format_args!("{:#x}", d.key),
+            walk_copy = d.walked.copy,
+            walk_from = format_args!("{:#x}", d.walked.from),
+            walk_to = format_args!("{:#x}", d.walked.to),
+            pass_copy = d.found.0,
+            pass_from = format_args!("{:#x}", d.found.1),
+            pass_to = format_args!("{:#x}", d.found.2),
+            same_range = (d.walked.from, d.walked.to) == (d.found.1, d.found.2),
+            "heap early differs: a slot at the same record, what the walk made and what the pass made (same range and another copy: an aliased buffer; the pass made the slot again if it showed the walk's)"
+        );
+    }
     tracing::info!(
         slots = diff.slots,
         same = diff.same,
@@ -638,6 +732,7 @@ pub(super) fn compared(walk: &Walk, diff: Diff, remade: u64) {
         extra = diff.extra,
         walked = walk.keys.iter().filter(|&&k| k != 0).count(),
         passed_without_a_look = walk.skipped,
+        left_to_settle = walk.waited,
         slots_made_again_by_the_pass = remade,
         "heap early: the first pass against the walk (same: made as the pass finds; unwalked + changed: the pass's own delta)"
     );
@@ -959,8 +1054,9 @@ mod tests {
             commit_left: 8192 << 20,
             secs: 240,
             card_cap: 2048 << 20,
+            settle_ms: 3_000,
         };
-        assert_eq!(Config::of([None; 9]), defaults);
+        assert_eq!(Config::of([None; 10]), defaults);
         let c = Config::of([
             Some("5"),
             Some("0"),
@@ -971,6 +1067,7 @@ mod tests {
             Some("1000"),
             Some("60"),
             Some("0"),
+            Some("50"),
         ]);
         assert_eq!(
             (
@@ -982,7 +1079,8 @@ mod tests {
                 c.vram_pct,
                 c.commit_left,
                 c.secs,
-                c.card_cap
+                c.card_cap,
+                c.settle_ms
             ),
             (
                 Duration::from_millis(5),
@@ -993,7 +1091,8 @@ mod tests {
                 90,
                 1000 << 20,
                 60,
-                0
+                0,
+                50
             )
         );
         // Out of range or not a number: the default.
@@ -1007,6 +1106,7 @@ mod tests {
             Some("y"),
             Some("5"),
             Some("-3"),
+            Some("z"),
         ];
         assert_eq!(Config::of(bad), defaults);
         assert_eq!(
@@ -1053,5 +1153,42 @@ mod tests {
         assert_eq!(looks.get(), 2);
         cycle(&mut walk);
         assert_eq!(looks.get(), 2);
+    }
+
+    /// With a settle time a slot is made only once its record has stayed as it is for that long: a slot rewritten meanwhile
+    /// starts again.
+    #[test]
+    fn a_slot_is_walked_only_after_its_record_settled() {
+        let mut walk = Walk::new(1, false);
+        walk.settle_ms = 100;
+        let key = std::cell::Cell::new(5u64);
+        let looks = std::cell::Cell::new(0);
+        let cycle = |walk: &mut Walk, now: u32| {
+            walk.now_ms = now;
+            walk.step(
+                10,
+                &mut || vec![0],
+                &|_| key.get(),
+                &|_| false,
+                &mut |_| {
+                    looks.set(looks.get() + 1);
+                    Some((1, 0, 1))
+                },
+                &mut || false,
+            )
+        };
+        cycle(&mut walk, 0);
+        cycle(&mut walk, 60);
+        assert_eq!(looks.get(), 0);
+        // Rewritten at 90: the 100 ms begin again from the first time the new record is seen.
+        key.set(6);
+        cycle(&mut walk, 90);
+        cycle(&mut walk, 150);
+        assert_eq!(looks.get(), 0);
+        cycle(&mut walk, 200);
+        assert_eq!(looks.get(), 1);
+        cycle(&mut walk, 400);
+        assert_eq!(looks.get(), 1);
+        assert_eq!(walk.waited, 4);
     }
 }

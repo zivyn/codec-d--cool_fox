@@ -171,6 +171,8 @@ pub(crate) struct Shadow {
     own_forced: std::sync::atomic::AtomicU32,
     /// What lists bound of the copy lately ([`crate::heat`], `VICTORY_HEAT=1`).
     heat: crate::heat::Cell,
+    /// Made by the early walk's thread (`VICTORY_HEAP_EARLY`): its refreshes are counted apart ([`REFRESHED`]).
+    early: bool,
     /// A pass of the heat thread put this copy's card side there ([`promote`]); its bytes are counted in
     /// [`crate::heat::promoted_bytes`], not in the first-come copies' own.
     promoted: bool,
@@ -3522,11 +3524,9 @@ pub(crate) fn copy_made() -> [u64; 3] {
     [0, 1, 2].map(|i| COPY_MADE[i].load(Ordering::Relaxed))
 }
 
-/// The live bytes of host copies of title memory (buffers' and windows'), all threads (HEAPPASS1's cap counts these, not
-/// what was made: a copy let go and made again counts once).
-pub(crate) fn live_bytes() -> u64 {
-    LIVE[1].load(Ordering::Relaxed)
-}
+/// Refreshes since the last frame line, by whether the copy was made by the early walk: calls and microseconds
+/// ([`Shadow::note_refresh_cost`]; HEAPPASS1: whether copies made early cost the frames after the entry more).
+static REFRESHED: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
 
 /// The copies the early walk gave a card side, and their bytes ([`mark_early_thread`]).
 static EARLY_CARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -3657,6 +3657,16 @@ static CAUSES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// The line of [`CAUSES`] for the frame-rate line, and the table of
 /// [`Shadow::nothing_new`]'s notes.
 pub(crate) fn causes_line(frames: f64) {
+    let [all, early] = [0, 1].map(|i| [0, 1].map(|j| REFRESHED[i][j].swap(0, Ordering::Relaxed) as f64));
+    if early[0] > 0.0 {
+        tracing::info!(
+            "refreshes per frame (VICTORY_HEAP_EARLY): of copies the early walk made {:.1} calls {:.2} ms; of the others {:.1} calls {:.2} ms",
+            early[0] / frames,
+            early[1] / 1000.0 / frames,
+            all[0] / frames,
+            all[1] / 1000.0 / frames
+        );
+    }
     let c: Vec<f64> = CAUSES.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -5317,6 +5327,7 @@ impl Shadow {
             place: None,
             own_forced: std::sync::atomic::AtomicU32::new(0),
             heat: crate::heat::Cell::new(),
+            early: EARLY_THREAD.with(std::cell::Cell::get),
             promoted: false,
             superseded: std::sync::atomic::AtomicBool::new(false),
             landed_taken: AtomicU64::new(0),
@@ -5328,6 +5339,9 @@ impl Shadow {
     /// follows. Not atomic as a whole (two refreshes of one copy at once may lose one): it only orders work.
     pub(crate) fn note_refresh_cost(&self, us: u64) {
         let us = us.min(u64::from(u32::MAX)) as u32;
+        let book = &REFRESHED[usize::from(self.early)];
+        book[0].fetch_add(1, Ordering::Relaxed);
+        book[1].fetch_add(u64::from(us), Ordering::Relaxed);
         let was = self.refresh_us.load(Ordering::Relaxed);
         let now = if was == 0 { us.max(1) } else { ((u64::from(was) * 3 + u64::from(us)) / 4).max(1) as u32 };
         self.refresh_us.store(now, Ordering::Relaxed);

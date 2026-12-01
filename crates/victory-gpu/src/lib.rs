@@ -95,6 +95,7 @@ mod picked;
 mod wide;
 #[cfg(windows)]
 mod pool;
+mod reaper;
 #[cfg(windows)]
 mod ram;
 pub mod rescue;

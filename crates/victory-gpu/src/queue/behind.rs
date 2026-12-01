@@ -178,6 +178,10 @@ pub(super) trait Work: Send {
     fn signal_of(&self) -> Option<(usize, u64)> {
         None
     }
+    /// For a submission whose lists are being translated: where each recording is (atomics only), for the STUCK dump.
+    fn lists_at(&self) -> Option<crate::list::thin::ListsAt> {
+        None
+    }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
 }
@@ -239,6 +243,11 @@ struct State<W> {
     /// the submission and this count, so that a look that finds the same is not made again.
     epoch: u64,
     refused: Option<(u64, u64)>,
+    /// Entries a lane thread has taken out of the line and is unfolding without the lane's lock (`VICTORY_UNFOLD_UNLOCKED`,
+    /// [`Lane::unfold_in`]): their number and queue. They are not in `items` meanwhile, so everything that looks at the line
+    /// to decide what may go, or whether the line is idle, reads this too: a queue with one of them is busy, the other lane
+    /// does not go past the oldest of them, and a drain waits for them.
+    unfolding: Vec<(u64, usize)>,
 }
 
 thread_local! {
@@ -473,6 +482,14 @@ pub(super) struct Lane<W: Work> {
     /// Steps in a row that took an entry of the path of a fence a title thread waits for before an older entry
     /// (`VICTORY_FENCE_PRIO`): after [`PRIO_MAX_JUMPS`] the oldest goes.
     prio_jumps: std::sync::atomic::AtomicU32,
+    /// The number (plus one; 0: none) of the entry the lane has taken out to unfold and when that began (ms of [`clock_ms`]):
+    /// read by the STUCK dump without the lane's lock, which the lane holds for as long as an unfold takes unless
+    /// `VICTORY_UNFOLD_UNLOCKED` is on.
+    unfolding_now: AtomicU64,
+    unfolding_since: AtomicU64,
+    /// Tests: 1 `VICTORY_UNFOLD_UNLOCKED` on for this lane, 2 off, 0 as the variable says.
+    #[cfg(test)]
+    unlocked_forced: std::sync::atomic::AtomicU8,
 }
 
 impl<W: Work> Lane<W> {
@@ -497,6 +514,7 @@ impl<W: Work> Lane<W> {
                 served_c: 0,
                 epoch: 0,
                 refused: None,
+                unfolding: Vec::new(),
             }),
             work: Condvar::new(),
             work_c: Condvar::new(),
@@ -504,7 +522,23 @@ impl<W: Work> Lane<W> {
             split: std::sync::atomic::AtomicBool::new(false),
             gate: std::sync::atomic::AtomicBool::new(false),
             prio_jumps: std::sync::atomic::AtomicU32::new(0),
+            unfolding_now: AtomicU64::new(0),
+            unfolding_since: AtomicU64::new(0),
+            #[cfg(test)]
+            unlocked_forced: std::sync::atomic::AtomicU8::new(0),
         }
+    }
+
+    /// Whether this unfold is made without the lane's lock (`VICTORY_UNFOLD_UNLOCKED`, off; live in the A/B). Read once for
+    /// each unfold: either way leaves the line as the other would.
+    fn unlocked(&self) -> bool {
+        #[cfg(test)]
+        match self.unlocked_forced.load(Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        unfold_unlocked()
     }
 
     /// Splits the line between the lanes (before any entry is put in it); `gate`: the compute lane's submissions are
@@ -574,6 +608,7 @@ impl<W: Work> Lane<W> {
         let busy = state.running == Some(queue)
             || state.held == Some(queue)
             || state.running_c.is_some_and(|(q, _)| q == queue)
+            || state.unfolding.iter().any(|&(_, q)| q == queue)
             || state.items.iter().any(|e| e.queue == queue);
         if always || busy {
             Self::put(&mut state, queue, what);
@@ -596,7 +631,20 @@ impl<W: Work> Lane<W> {
 
     /// Has the line looked at: something an entry stands at may have moved.
     pub(super) fn wake(&self) {
-        let mut state = self.lock();
+        let mut state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // (The translators call this when a recording ends: how often they found the lane's lock held, and for how long, is
+                // what `VICTORY_UNFOLD_UNLOCKED` is for.)
+                let began = Instant::now();
+                let state = self.lock();
+                UNFOLD[UNF_WAKE_HELD].fetch_add(1, Relaxed);
+                UNFOLD[UNF_WAKE_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+                state
+            }
+        };
+        UNFOLD[UNF_WAKES].fetch_add(1, Relaxed);
         if state.items.is_empty() {
             return;
         }
@@ -624,7 +672,12 @@ impl<W: Work> Lane<W> {
             self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
         folded.iter().for_each(W::settle);
         let mut state = self.lock();
-        if state.items.is_empty() && state.running.is_none() && state.held.is_none() && state.running_c.is_none() {
+        if state.items.is_empty()
+            && state.running.is_none()
+            && state.held.is_none()
+            && state.running_c.is_none()
+            && state.unfolding.is_empty()
+        {
             return false;
         }
         state.asked += 1;
@@ -765,7 +818,7 @@ impl<W: Work> Lane<W> {
         while self.step_role(limit, fast(), role) {}
     }
 
-    /// The parts of `entry`, which stands for them, in place `at`.
+    /// The parts of `entry`, which stands for them, in place `at`, made with the lane's lock held (`state` is its guard).
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
         let (number, queue, round, stamp, runs) = (entry.number, entry.queue, entry.round, entry.stamp, usize::from(entry.what.runs()));
         let parts = entry.what.unfold();
@@ -774,6 +827,73 @@ impl<W: Work> Lane<W> {
         for (i, what) in parts.into_iter().enumerate() {
             state.items.insert(at + i, Entry { number, queue, round, stamp, along: 0, prepared: false, foot: Foot::Unset, what });
         }
+    }
+
+    /// [`Lane::unfold`] for an entry that is out of the line (`at` is where it stood), given the lane's guard and giving it
+    /// back. With `VICTORY_UNFOLD_UNLOCKED` the lock is not held while [`Work::unfold`] runs, which makes the lists of ours in
+    /// the driver and can wait there for the card (PRIO1-DIAG: seven translators parked on this lock, at the end of a
+    /// recording, while the lane stood in `CreateCommandList`); it is taken again only to put the parts in.
+    ///
+    /// What keeps the line's order while the entry is in neither place (`State::unfolding` says so, and the caller's own
+    /// marks stay: `running`, `held`):
+    /// - the parts go where the entry stood, by number: before the first entry with a larger one (the line is in the order
+    ///   of the numbers, and the parts share the entry's), whatever came in or went meanwhile; what comes in gets a larger
+    ///   number and goes behind them;
+    /// - no thread puts a submission of its queue past it (`push_behind` finds the queue busy), the other lane of a split line
+    ///   does not take an entry past its number (`step_role`), and a drain does not find the line empty;
+    /// - the counts of runs are changed together with the parts, under the lock.
+    ///
+    /// `done`: the lane whose entry this was (`State::running` or `running_c` is cleared together with the parts going in:
+    /// the queue is busy until then).
+    fn unfold_in<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State<W>>,
+        at: usize,
+        entry: Entry<W>,
+        done: Option<Role>,
+    ) -> MutexGuard<'a, State<W>> {
+        let began = Instant::now();
+        self.unfolding_since.store(clock_ms(), Relaxed);
+        self.unfolding_now.store(entry.number + 1, Relaxed);
+        if !self.unlocked() {
+            if let Some(role) = done {
+                Self::not_running(&mut state, role);
+            }
+            Self::unfold(&mut state, at, entry);
+            self.unfolding_now.store(0, Relaxed);
+            unfold_counted(began.elapsed(), false, Duration::ZERO);
+            return state;
+        }
+        let (number, queue, round, stamp, runs) = (entry.number, entry.queue, entry.round, entry.stamp, usize::from(entry.what.runs()));
+        state.unfolding.push((number, queue));
+        drop(state);
+        let parts = entry.what.unfold();
+        let took = began.elapsed();
+        let relock = Instant::now();
+        let mut state = self.lock();
+        let waited = relock.elapsed();
+        if let Some(i) = state.unfolding.iter().position(|&u| u == (number, queue)) {
+            state.unfolding.swap_remove(i);
+        }
+        self.unfolding_now.store(0, Relaxed);
+        if let Some(role) = done {
+            Self::not_running(&mut state, role);
+        }
+        state.runs -= runs;
+        state.runs += parts.iter().filter(|p| p.runs()).count();
+        let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
+        for (i, what) in parts.into_iter().enumerate() {
+            state.items.insert(at + i, Entry { number, queue, round, stamp, along: 0, prepared: false, foot: Foot::Unset, what });
+        }
+        if self.split.load(Relaxed) {
+            // (The other lane did not go past this entry meanwhile: it looks again.)
+            state.asked += 1;
+            state.asked_c += 1;
+            self.work.notify_one();
+            self.work_c.notify_one();
+        }
+        unfold_counted(took, true, waited);
+        state
     }
 
     /// What follows `entry` in its queue, if that can go with it: taken along, as
@@ -800,7 +920,7 @@ impl<W: Work> Lane<W> {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
                 let mut state = self.lock();
                 if free {
-                    Self::unfold(&mut state, at, next);
+                    drop(self.unfold_in(state, at, next, None));
                     continue;
                 }
                 state.items.insert(at, next);
@@ -896,7 +1016,7 @@ impl<W: Work> Lane<W> {
                 }
                 let mut state = self.lock();
                 let entry = state.items.remove(at)?;
-                Self::unfold(&mut state, at, entry);
+                drop(self.unfold_in(state, at, entry, None));
                 continue;
             }
             if !first.what.runs() {
@@ -1017,7 +1137,7 @@ impl<W: Work> Lane<W> {
                 }
                 let mut state = self.lock();
                 let entry = state.items.remove(at)?;
-                Self::unfold(&mut state, at, entry);
+                drop(self.unfold_in(state, at, entry, None));
                 continue;
             }
             if !first.what.runs() || first.what.peek().is_none() {
@@ -1223,6 +1343,7 @@ impl<W: Work> Lane<W> {
 
     /// The lane `role` is does its next entry. `Role::All`: the one lane of a line that is not split.
     fn step_role(&self, limit: u64, bits: u64, role: Role) -> bool {
+        let mut limit = limit;
         let split = self.split.load(Relaxed);
         let role = if split { role } else { Role::All };
         let mut phase = crate::crit::phase(crate::crit::p::STEP);
@@ -1241,6 +1362,12 @@ impl<W: Work> Lane<W> {
         let doing_c: Option<u64>;
         {
             let mut state = self.lock();
+            if let Some(oldest) = state.unfolding.iter().map(|&(number, _)| number).min() {
+                // (The other lane is unfolding an entry without the lock, `VICTORY_UNFOLD_UNLOCKED`: it is not in the line, so
+                // nothing is done past its number, or it would be done before an entry that stood before it. The lane that
+                // unfolds asks this one to look again when its parts are in.)
+                limit = limit.min(oldest);
+            }
             if let Some(number) = state.pinned {
                 // (The pinned one is done, or was taken out of the line some other way: nothing is pinned.)
                 if state.items.iter().any(|e| e.number == number) {
@@ -1423,11 +1550,9 @@ impl<W: Work> Lane<W> {
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
             // is found first).
-            let mut state = self.lock();
-            Self::not_running(&mut state, role);
+            let state = self.lock();
             let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
-            Self::unfold(&mut state, at, entry);
-            drop(state);
+            drop(self.unfold_in(state, at, entry, Some(role)));
             self.moved.notify_all();
             return true;
         }
@@ -1714,6 +1839,13 @@ impl Work for Job {
     fn signal_of(&self) -> Option<(usize, u64)> {
         match self {
             &Job::Signal(fence, value) => Some((fence, value)),
+            _ => None,
+        }
+    }
+
+    fn lists_at(&self) -> Option<crate::list::thin::ListsAt> {
+        match self {
+            Job::Lists(_, recordings) => Some(crate::list::thin::ListsAt::of(recordings)),
             _ => None,
         }
     }
@@ -2161,18 +2293,36 @@ impl<W: Work> Lane<W> {
             runs: usize,
             presents: usize,
             first_open: Option<(u64, &'static str)>,
+            /// Where the recordings of the entry that is `first_open`, if it is lists not translated yet, are.
+            holder: Option<crate::list::thin::ListsAt>,
             behind: usize,
         }
         let mut seen: Vec<Seen> = Vec::new();
         let (len, running, running_c);
+        // The first entry of the line, if it is lists not translated yet: its number, queue and where its recordings are.
+        let head: Option<(u64, usize, crate::list::thin::ListsAt)>;
+        // Entries a lane thread has out of the line to unfold (`VICTORY_UNFOLD_UNLOCKED`).
+        let mut out: Vec<(u64, usize)> = Vec::new();
         {
             let state = match self.state.try_lock() {
                 Ok(state) => state,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    return "the line is locked at the moment (the lane is in a step): not read".to_string();
+                    return format!(
+                    "the line is locked at the moment (the lane is in a step): not read{}",
+                    match self.unfolding_now.load(Relaxed) {
+                        0 => String::new(),
+                        n => format!(
+                            "; the lane has been unfolding entry {} (it makes the lists of ours in the driver, with the lock held) for {} ms",
+                            n - 1,
+                            clock_ms().saturating_sub(self.unfolding_since.load(Relaxed))
+                        ),
+                    }
+                );
                 }
             };
+            out.extend(state.unfolding.iter().copied());
+            head = state.items.front().and_then(|e| e.what.lists_at().map(|l| (e.number, e.queue, l)));
             let value = cell.value.load(std::sync::atomic::Ordering::Acquire);
             for (at, e) in state.items.iter().enumerate() {
                 let Some((fence, v)) = e.what.signal_of() else { continue };
@@ -2194,6 +2344,7 @@ impl<W: Work> Lane<W> {
                     runs: 0,
                     presents: 0,
                     first_open: None,
+                    holder: None,
                     behind: 0,
                 };
                 for before in state.items.iter().take(at) {
@@ -2230,6 +2381,9 @@ impl<W: Work> Lane<W> {
                     };
                     if one.first_open.is_none() {
                         one.first_open = open.map(|what| (before.number, what));
+                        if open.is_some() {
+                            one.holder = before.what.lists_at();
+                        }
                     }
                 }
                 seen.push(one);
@@ -2252,13 +2406,14 @@ impl<W: Work> Lane<W> {
                 ),
                 _ => "the title has not handed us a signal above the value: it waits for a signal it has not made yet".to_string(),
             };
-            return format!("no signal above its value is in the line ({why}); {running}; {len} entries in the line");
+            return format!("no signal above its value is in the line ({why}); {running}; {len} entries in the line{}", self.extra_of(&out, head));
         }
         let said: Vec<String> = seen
             .iter()
             .map(|o| {
                 let holds = o.first_open.map_or("nothing of its queue holds it".to_string(), |(n, what)| {
-                    format!("the oldest thing that holds it is {what} (entry {n})")
+                    let at = o.holder.map_or(String::new(), |l| format!(": {}", l.say()));
+                    format!("the oldest thing that holds it is {what} (entry {n}){at}")
                 });
                 format!(
                     "signal of value {} (entry {} of queue {:#x}, place {} of {len} in the line) stands behind {} submissions not begun ({} of them translated, {} of {} recordings done), {} waits for fences ({} not met), {} waits for memory values (not read), {} submissions translated and queued, {} presents of its queue; {} entries of other queues are older; {holds}",
@@ -2266,7 +2421,23 @@ impl<W: Work> Lane<W> {
                 )
             })
             .collect();
-        format!("{}; {running}", said.join("; "))
+        format!("{}; {running}{}", said.join("; "), self.extra_of(&out, head))
+    }
+
+    /// What the dump adds to each fence: the entries a lane thread has out of the line to unfold, and the first entry of the
+    /// line if it is lists not translated yet, with where each of its recordings is.
+    fn extra_of(&self, out: &[(u64, usize)], head: Option<(u64, usize, crate::list::thin::ListsAt)>) -> String {
+        let mut text = String::new();
+        for &(number, queue) in out {
+            text += &format!(
+                "; entry {number} of queue {queue:#x} is out of the line, the lane is unfolding it without the lock (VICTORY_UNFOLD_UNLOCKED) and has for {} ms",
+                clock_ms().saturating_sub(self.unfolding_since.load(Relaxed))
+            );
+        }
+        if let Some((number, queue, lists)) = head {
+            text += &format!("; the first entry of the line (entry {number}, queue {queue:#x}): {}", lists.say());
+        }
+        text
     }
 }
 
@@ -2336,6 +2507,42 @@ const STOP_EMPTY: usize = 9;
 
 fn stopped(why: usize) {
     STOPS[why].fetch_add(1, Relaxed);
+}
+
+/// `VICTORY_UNFOLD_UNLOCKED` (off; live in the A/B): the lane's lock is not held while a folded entry's lists of ours are made
+/// ([`Lane::unfold_in`]). UNFOLD1.
+pub(super) fn unfold_unlocked() -> bool {
+    crate::ab::live_flag!("VICTORY_UNFOLD_UNLOCKED")
+}
+
+/// Since the last frame-rate line: entries unfolded, the nanoseconds [`Work::unfold`] took, the longest, how many of them were
+/// made without the lane's lock, the nanoseconds the lane waited to take the lock again, the calls of [`Lane::wake`] (a
+/// translator's recording ended), those that found the lock held and the nanoseconds they waited for it.
+static UNFOLD: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const UNF_CALLS: usize = 0;
+const UNF_NS: usize = 1;
+const UNF_MAX_NS: usize = 2;
+const UNF_UNLOCKED: usize = 3;
+const UNF_RELOCK_NS: usize = 4;
+const UNF_WAKES: usize = 5;
+const UNF_WAKE_HELD: usize = 6;
+const UNF_WAKE_NS: usize = 7;
+
+fn unfold_counted(took: Duration, unlocked: bool, relock: Duration) {
+    let ns = took.as_nanos() as u64;
+    UNFOLD[UNF_CALLS].fetch_add(1, Relaxed);
+    UNFOLD[UNF_NS].fetch_add(ns, Relaxed);
+    UNFOLD[UNF_MAX_NS].fetch_max(ns, Relaxed);
+    if unlocked {
+        UNFOLD[UNF_UNLOCKED].fetch_add(1, Relaxed);
+        UNFOLD[UNF_RELOCK_NS].fetch_add(relock.as_nanos() as u64, Relaxed);
+    }
+}
+
+/// Milliseconds since the first call (for what the dump says without the lane's lock).
+fn clock_ms() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 /// Submissions and presents in the line that have not been given to the host
@@ -2775,6 +2982,23 @@ pub(super) fn line(frames: f64) {
             s[LAG] / 1000.0 / s[PRESENTS]
         );
     }
+    let u: Vec<u64> = UNFOLD.iter().map(|c| c.swap(0, Relaxed)).collect();
+    if u[UNF_CALLS] != 0 || u[UNF_WAKES] != 0 {
+        let ms = |ns: u64| ns as f64 / 1e6;
+        tracing::info!(
+            "the lane's unfold of lists (VICTORY_UNFOLD_UNLOCKED={}), in this window: {} entries unfolded in {:.1} ms (the longest {:.1} ms), {} of them without the lane's lock (the lane waited {:.1} ms to take it again); the translators told the line {} times, {} found the lane's lock held and waited {:.1} ms in all",
+            u8::from(unfold_unlocked()),
+            u[UNF_CALLS],
+            ms(u[UNF_NS]),
+            ms(u[UNF_MAX_NS]),
+            u[UNF_UNLOCKED],
+            ms(u[UNF_RELOCK_NS]),
+            u[UNF_WAKES],
+            u[UNF_WAKE_HELD],
+            ms(u[UNF_WAKE_NS])
+        );
+    }
+    crate::reaper::line(frames);
     let p: Vec<u64> = PRIO.iter().map(|c| c.swap(0, Relaxed)).collect();
     if prio_on() || p.iter().any(|&n| n != 0) {
         tracing::info!(
@@ -2857,7 +3081,15 @@ mod tests {
         Writes(&'static str, Log, Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<(usize, u64)>),
         /// A submission whose lists are not known (the compute lane's gate holds back what it may touch).
         Unknown(&'static str, Log),
+        /// A submission that stands for others, which take its place once it is free to go ([`Work::folded`]): its parts are
+        /// plain submissions named so. `Hold` (if any) is what the unfold does first: it says it has begun and waits for the
+        /// gate to open, as the unfold does while the driver makes a list.
+        Fold(Vec<&'static str>, Log, Option<Hold>),
     }
+
+    /// What an unfold of a test waits for: a flag it sets when it has begun, and the gate it waits at.
+    #[derive(Clone)]
+    struct Hold(Arc<std::sync::atomic::AtomicBool>, Arc<(Mutex<bool>, Condvar)>);
 
     impl Work for T {
         type Ask = (usize, u64);
@@ -2882,7 +3114,26 @@ mod tests {
             }
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Round(..) | T::Peek(..) | T::Stamped(..) | T::Writes(..) | T::Unknown(..))
+            matches!(
+                self,
+                T::Run(..) | T::Slow(..) | T::Group(..) | T::Round(..) | T::Peek(..) | T::Stamped(..) | T::Writes(..) | T::Unknown(..) | T::Fold(..)
+            )
+        }
+        fn folded(&self) -> bool {
+            matches!(self, T::Fold(..))
+        }
+        fn unfold(self) -> Vec<T> {
+            let T::Fold(names, log, hold) = self else {
+                return vec![self];
+            };
+            if let Some(Hold(began, gate)) = hold {
+                began.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut open = gate.0.lock().unwrap();
+                while !*open {
+                    open = gate.1.wait(open).unwrap();
+                }
+            }
+            names.into_iter().map(|name| T::Run(name, log.clone())).collect()
         }
         fn waits(&self) -> bool {
             matches!(self, T::Wait(..))
@@ -3038,6 +3289,7 @@ mod tests {
                     // Asked once: it is gone.
                     assert!(take_ahead().is_none());
                 }
+                T::Fold(..) => unreachable!("a folded entry is unfolded, never done"),
                 T::Slow(name, log, gate) => {
                     let mut open = gate.0.lock().unwrap();
                     while !*open {
@@ -4632,5 +4884,203 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A lane that is served by a thread of its own, with `VICTORY_UNFOLD_UNLOCKED` on (`on`) or off for it.
+    fn served(on: bool) -> &'static Lane<T> {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        lane.unlocked_forced.store(if on { 1 } else { 2 }, Relaxed);
+        std::thread::spawn(|| lane.serve());
+        lane
+    }
+
+    fn hold() -> (Hold, Arc<std::sync::atomic::AtomicBool>, Arc<(Mutex<bool>, Condvar)>) {
+        let began = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        (Hold(began.clone(), gate.clone()), began, gate)
+    }
+
+    fn open(gate: &Arc<(Mutex<bool>, Condvar)>) {
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `VICTORY_UNFOLD_UNLOCKED`: the lane does what it does with the lock held, in the same order, and leaves the counts of
+    /// the line as it did: the parts of an entry go where it stood, whatever comes in meanwhile goes behind them, in a line
+    /// of any shape (a folded entry first of its queue, behind another of its queue that takes it along, in front of presents,
+    /// signals and the entries of other queues).
+    #[test]
+    fn an_unfold_without_the_lock_leaves_the_line_as_one_with_it_does() {
+        let one = |on: bool, seed: u64| {
+            let (log, f) = (Log::default(), fence());
+            let lane = Lane::new();
+            lane.unlocked_forced.store(if on { 1 } else { 2 }, Relaxed);
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move |n: u64| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng % n
+            };
+            const NAMES: [&str; 12] = ["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9", "n10", "n11"];
+            let mut name = 0;
+            let mut fresh = || {
+                name += 1;
+                NAMES[name % 12]
+            };
+            let mut value = 0;
+            for _ in 0..(3 + next(8)) {
+                let queue = 1 + next(2) as usize;
+                let job = match next(6) {
+                    0 | 1 => T::Fold((0..1 + next(3)).map(|_| fresh()).collect(), log.clone(), None),
+                    2 => T::Run(fresh(), log.clone()),
+                    3 => T::Group(vec![fresh()], log.clone(), Vec::new()),
+                    4 => {
+                        value += 1;
+                        T::Signal(f, value, log.clone())
+                    }
+                    _ => T::Present(fresh(), log.clone()),
+                };
+                lane.push(queue, [job]);
+            }
+            look(&lane);
+            let state = lane.lock();
+            assert!(state.unfolding.is_empty() && state.running.is_none(), "seed {seed}");
+            let counts = (state.presents, state.runs, state.items.len());
+            drop(state);
+            let said = log.lock().unwrap().clone();
+            (said, counts)
+        };
+        for seed in 1..=200 {
+            let (locked, a) = one(false, seed);
+            let (unlocked, b) = one(true, seed);
+            assert_eq!(locked, unlocked, "seed {seed}");
+            assert_eq!((a, b), ((0, 0, 0), (0, 0, 0)), "seed {seed}");
+        }
+        // The parts of an entry that the one before it in its queue takes along (the unfold in `gather`) and of one that stands
+        // among entries of other queues.
+        for on in [false, true] {
+            let log = Log::default();
+            let lane = Lane::new();
+            lane.unlocked_forced.store(if on { 1 } else { 2 }, Relaxed);
+            lane.push(1, [T::Group(vec!["g"], log.clone(), Vec::new())]);
+            lane.push(2, [T::Run("b1", log.clone())]);
+            lane.push(1, [T::Fold(vec!["a1", "a2"], log.clone(), None)]);
+            lane.push(2, [T::Fold(vec!["b2", "b3"], log.clone(), None)]);
+            lane.push(1, [T::Run("a3", log.clone())]);
+            look(&lane);
+            assert_eq!(*log.lock().unwrap(), ["g", "b1", "a1", "a2", "b2", "b3", "a3"], "unlocked {on}");
+        }
+    }
+
+    /// With the lock let go, a translator that finishes a recording (it tells the line, [`Lane::wake`]) does not wait for the
+    /// lane's unfold, the title's calls come in behind the entry that is being unfolded, and a queue with an entry out of the line
+    /// is busy: nothing of it is done on the spot, past it. With the lock held (the control) the translator waits.
+    #[test]
+    fn the_translators_do_not_wait_for_a_slow_unfold_and_the_title_cannot_go_past_it() {
+        // The control: held, the line's lock is the unfold's.
+        let lane = served(false);
+        let (hold_it, began, gate) = hold();
+        let log = Log::default();
+        lane.push(1, [T::Fold(vec!["a1", "a2"], log.clone(), Some(hold_it))]);
+        until("the unfold began", || began.load(std::sync::atomic::Ordering::SeqCst));
+        let told = std::thread::spawn(move || lane.wake());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!told.is_finished(), "with the lock held a translator's call waits for the unfold");
+        open(&gate);
+        told.join().unwrap();
+        lane.drain();
+        assert_eq!(*log.lock().unwrap(), ["a1", "a2"]);
+
+        // Without the lock.
+        let lane = served(true);
+        let (hold_it, began, gate) = hold();
+        let (log, f) = (Log::default(), fence());
+        lane.push(1, [T::Fold(vec!["a1", "a2"], log.clone(), Some(hold_it))]);
+        lane.push(1, [T::Run("a3", log.clone())]);
+        until("the unfold began", || began.load(std::sync::atomic::Ordering::SeqCst));
+        // (Many translators tell the line at once.)
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..8 {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                lane.wake();
+                tx.send(()).unwrap();
+            });
+        }
+        for _ in 0..8 {
+            rx.recv_timeout(Duration::from_secs(5)).expect("a translator's call waited for the unfold");
+        }
+        {
+            let state = lane.lock();
+            assert_eq!(state.unfolding, [(0, 1)], "the entry is marked as being unfolded");
+            assert_eq!(state.items.len(), 1, "and it is not in the line");
+            assert_eq!(state.running, Some(1), "its queue is the one being done");
+        }
+        // The title's calls: a signal behind the submission that is being unfolded is put in the line, not done on the spot
+        // (`now` would panic), and a submission goes behind it.
+        lane.push_behind(1, false, T::Signal(f, 1, log.clone()), || panic!("done past an entry that is being unfolded"));
+        lane.push(1, [T::Run("a4", log.clone())]);
+        // A queue that has nothing in the line or being done goes on the spot, as before.
+        let mut done = false;
+        lane.push_behind(2, false, T::Signal(f, 5, log.clone()), || done = true);
+        assert!(done);
+        assert_eq!(lane.lock().unfolding.len(), 1);
+        open(&gate);
+        lane.drain();
+        assert_eq!(*log.lock().unwrap(), ["a1", "a2", "a3", "signal 1", "a4"]);
+        let state = lane.lock();
+        assert_eq!((state.runs, state.presents, state.items.len(), state.unfolding.len()), (0, 0, 0, 0));
+    }
+
+    /// A drain does not find the line empty while an entry is out of it to be unfolded.
+    #[test]
+    fn a_drain_waits_for_an_entry_that_is_out_of_the_line() {
+        let lane = Lane::<T>::new();
+        let refused = || crate::degrade::Start::Refused;
+        // Nothing in the line, nothing out: there is nothing to wait for.
+        assert!(!lane.drain_with(refused));
+        lane.lock().unfolding.push((7, 1));
+        assert!(lane.drain_with(refused), "it stands and waits");
+        lane.lock().unfolding.clear();
+        assert!(!lane.drain_with(refused));
+    }
+
+    /// With two lanes, the other lane does not go past an entry that is out of the line to be unfolded (it was, with the lock
+    /// held, in the line, and the other lane's entries that go past it were held by its number all the same); when its parts
+    /// are in, it looks again.
+    #[test]
+    fn the_other_lane_does_not_go_past_an_entry_that_is_being_unfolded() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        lane.split(true, false);
+        lane.unlocked_forced.store(1, Relaxed);
+        let (hold_it, began, gate) = hold();
+        let log = Log::default();
+        lane.push(1, [T::Fold(vec!["a1", "a2"], log.clone(), Some(hold_it))]);
+        lane.push(9, [T::Run("c1", log.clone())]);
+        let limit = lane.lock().next;
+        let main = std::thread::spawn(move || lane.look_role(limit, Role::Main));
+        until("the unfold began", || began.load(std::sync::atomic::Ordering::SeqCst));
+        // (The compute lane looks while the graphics lane is in the driver: it must not do c1, which stands behind the entry.)
+        assert!(!lane.step_role(limit, 0, Role::Compute));
+        assert!(log.lock().unwrap().is_empty());
+        open(&gate);
+        main.join().unwrap();
+        // The parts are in, and the compute lane was asked to look again.
+        {
+            let state = lane.lock();
+            assert!(state.unfolding.is_empty());
+            assert!(state.asked_c > state.served_c, "the compute lane is asked to look again");
+        }
+        assert_eq!(lane_does(lane, Role::Compute), 1);
+        assert_eq!(*log.lock().unwrap(), ["a1", "a2", "c1"]);
     }
 }

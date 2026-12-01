@@ -312,7 +312,7 @@ struct Pool<B> {
     pinned: BTreeSet<usize>,
 }
 
-impl<B: Clone> Pool<B> {
+impl<B: Clone + 'static> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
         Pool {
             blocks: Vec::new(),
@@ -594,7 +594,11 @@ impl<B: Clone> Pool<B> {
                 if spare > most
                     && (self.hold == 0 || now.saturating_sub(b.empty_at) >= self.hold || spare > most + HOLD_MOST)
                 {
-                    *block = None;
+                    // (Its memory is released by a thread of its own with `VICTORY_DROP_REAPER`: the release is a kernel call, and
+                    // this runs under the pool's mutex, which the lane and the translators take.)
+                    if let Some(gone) = block.take() {
+                        crate::reaper::give(gone);
+                    }
                 }
             }
         }
@@ -830,7 +834,7 @@ static BLOCK_MAKING: crate::claims::Claims = crate::claims::Claims::new();
 /// asker that found few empty ones, if no other is making one. `None` after a few turns without a piece (or while the
 /// pool does not grow after a failure): the caller makes the texture on its own, as it does when the pool is not on.
 #[allow(clippy::too_many_arguments)]
-fn take_aside<B: Clone>(
+fn take_aside<B: Clone + 'static>(
     pool: &Mutex<Pool<B>>,
     making: &crate::claims::Claims,
     len: u64,
@@ -1213,7 +1217,7 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// The ask's way: a piece from a block that stands (never making one, no call to the system with the lock held), and
 /// whether fewer than `target` empty blocks stand now, so that the maker is to wake.
-fn cut_standing<B: Clone>(pool: &Mutex<Pool<B>>, len: u64, now: u64, target: usize) -> (Option<(Piece, B, bool)>, bool) {
+fn cut_standing<B: Clone + 'static>(pool: &Mutex<Pool<B>>, len: u64, now: u64, target: usize) -> (Option<(Piece, B, bool)>, bool) {
     let mut pool = locked(pool);
     let cut = pool.take_standing(len, PLACE, now);
     let low = pool.empty() < target;
@@ -1224,7 +1228,7 @@ fn cut_standing<B: Clone>(pool: &Mutex<Pool<B>>, len: u64, now: u64, target: usi
 /// `CreateHeap`, the `MakeResident` and the mapping), and added to the pool only when it returns, so that no piece is
 /// cut from a block before it is resident and mapped. Stops when `go_on` says so or `make` fails (then the second
 /// is true). How many blocks it made, and whether one failed.
-fn top_up<B: Clone>(
+fn top_up<B: Clone + 'static>(
     pool: &Mutex<Pool<B>>,
     target: usize,
     mut go_on: impl FnMut() -> bool,

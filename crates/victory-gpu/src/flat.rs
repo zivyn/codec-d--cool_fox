@@ -67,6 +67,91 @@ pub(crate) fn detect_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_FLAT_DETECT").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_BLANK27=1` (BLANK27, with `VICTORY_FLAT_DETECT=1`; adds to nothing but the log): the lines about a texture that
+/// stays blank also say what could have written that memory on the card (a title texture the host renders to or writes,
+/// a texture the host copied into, a copy of a buffer shaders write) and whether the shaders were ever seen sampling it
+/// (`VICTORY_LOD_FEEDBACK=1`), and count the classes.
+pub(crate) fn blank27_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BLANK27").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether `[a, a + a_len)` and `[b, b + b_len)` share a byte.
+pub(crate) fn overlaps(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    a_len > 0 && b_len > 0 && a < b.saturating_add(b_len) && b < a.saturating_add(a_len)
+}
+
+/// BLANK27 classes of the lines made: all, a host-written title texture overlaps, a texture the host copied into overlaps,
+/// a copy of a buffer covers the range, a copy of a buffer that is the card's alone (GPU-only) covers it, the shaders were
+/// seen sampling it, none of the writers and never seen sampled; and the bytes of the last.
+pub(crate) static BLANK27: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// The addresses the shaders were seen sampling (`VICTORY_LOD_FEEDBACK=1`), collected by [`note_sampled`].
+static SEEN_EVER: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Once per half second (at the sweep): the textures the last windows noted as sampled are added to [`SEEN_EVER`].
+fn note_sampled(now: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if !blank27_on() || now < LAST.load(Relaxed) + 500 {
+        return;
+    }
+    LAST.store(now, Relaxed);
+    let seen = crate::lodfeed::seen_starts(crate::lodfeed::HISTORY);
+    if !seen.is_empty() {
+        SEEN_EVER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(seen);
+    }
+}
+
+/// What could have written the memory `[at, at + len)` of a blank texture, for the line (BLANK27), counting the class.
+fn writers_of(at: u64, len: u64) -> String {
+    if !blank27_on() {
+        return String::new();
+    }
+    let targets = crate::resource::targets_overlapping(at, len);
+    let copied = crate::texture::host_written_overlapping(at, len);
+    let buffer = crate::shadow::peek(at, len).map(|shadow| shadow.unwatched_landing());
+    let seen = crate::lodfeed::on()
+        && SEEN_EVER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&at);
+    BLANK27[0].fetch_add(1, Relaxed);
+    BLANK27[1].fetch_add(u64::from(!targets.is_empty()), Relaxed);
+    BLANK27[2].fetch_add(u64::from(copied.is_some()), Relaxed);
+    BLANK27[3].fetch_add(u64::from(buffer.is_some()), Relaxed);
+    BLANK27[4].fetch_add(u64::from(buffer == Some(true)), Relaxed);
+    BLANK27[5].fetch_add(u64::from(seen), Relaxed);
+    if targets.is_empty() && copied.is_none() && buffer.is_none() && !seen {
+        BLANK27[6].fetch_add(1, Relaxed);
+        BLANK27[7].fetch_add(len, Relaxed);
+    }
+    format!(
+        "targets=[{}] copied_into={} buffer_copy={} sampled_by_shaders={} (lod feedback {}) so_far(all/target/copied/buffer/gpu_only_buffer/sampled/none/none_bytes)={}/{}/{}/{}/{}/{}/{}/{}",
+        targets,
+        copied.map_or("no".to_string(), |(start, bytes)| format!(
+            "{start:#x}+{bytes}"
+        )),
+        buffer.map_or("no", |gpu_only| if gpu_only { "gpu_only" } else { "yes" }),
+        seen,
+        if crate::lodfeed::on() {
+            "on"
+        } else {
+            "OFF: unknown"
+        },
+        BLANK27[0].load(Relaxed),
+        BLANK27[1].load(Relaxed),
+        BLANK27[2].load(Relaxed),
+        BLANK27[3].load(Relaxed),
+        BLANK27[4].load(Relaxed),
+        BLANK27[5].load(Relaxed),
+        BLANK27[6].load(Relaxed),
+        BLANK27[7].load(Relaxed),
+    )
+}
+
 /// `VICTORY_RELOOK_AT_S=<s>` (seconds, may have a fraction; 0 or anything else: off) as milliseconds on the clock of
 /// `crate::host::now_ms`.
 pub(crate) fn relook_at_ms() -> Option<u64> {
@@ -512,6 +597,7 @@ fn describe_line(
     now_reads: Source,
 ) {
     let info = info_of(track.at).unwrap_or_default();
+    let writers = writers_of(track.at, track.len);
     let follow = follow.map_or_else(|| "ended".to_string(), |looks| format!("on, {looks} looks"));
     let shown = match copy.first_shown {
         Some(Some(level)) => level.to_string(),
@@ -540,6 +626,7 @@ fn describe_line(
         on_screen = yes(copy.onscreen),
         tile_bytes_given = copy.given.map_or(-1, |g| g as i64),
         first_level_shown = %shown,
+        writers = %writers,
         "flat: {what}"
     );
 }
@@ -547,6 +634,7 @@ fn describe_line(
 /// A pass of the sweep (diagnostics: `VICTORY_FLAT_DETECT=1`).
 fn sweep(host: &crate::descriptor::host::HostHeap, now: u64) {
     let clock = crate::mosaic4::clock();
+    note_sampled(now);
     let picked = registry().pick(clock, PER_PASS, MIN_AGE_MS, EVERY_MS);
     for (slot, at, len) in picked {
         let mapped = len > 0 && crate::texture::mapped_bytes(at as *const u8, len as usize) >= len;
@@ -1039,6 +1127,24 @@ mod tests {
             classify(picture.as_ptr() as u64, LEN as u64),
             Source::Picture
         );
+    }
+
+    #[test]
+    fn ranges_overlap_by_a_byte_and_empty_ones_never() {
+        assert!(overlaps(100, 50, 149, 10));
+        assert!(!overlaps(100, 50, 150, 10));
+        assert!(overlaps(100, 50, 90, 11));
+        assert!(!overlaps(100, 50, 90, 10));
+        assert!(overlaps(0, u64::MAX, 5, 1));
+        assert!(!overlaps(100, 0, 100, 10));
+        assert!(!overlaps(100, 10, 100, 0));
+    }
+
+    #[test]
+    fn the_blank27_lines_say_nothing_and_count_nothing_while_the_switch_is_off() {
+        assert!(!blank27_on());
+        assert!(writers_of(0x1000, 4096).is_empty());
+        assert_eq!(BLANK27[0].load(Relaxed), 0);
     }
 
     #[test]

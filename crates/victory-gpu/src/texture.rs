@@ -759,6 +759,18 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     }
 }
 
+/// BLANK27 (`VICTORY_BLANK27=1`, a diagnostic): the start and bytes of a texture the host copied into whose memory overlaps
+/// `[at, at + len)`.
+pub(crate) fn host_written_overlapping(at: u64, len: u64) -> Option<(u64, u64)> {
+    let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    map.range(..at.saturating_add(len))
+        .rev()
+        .take(512)
+        .take_while(|(start, _)| **start + (1 << 30) >= at)
+        .find(|(start, d)| crate::flat::overlaps(**start, d.0, at, len))
+        .map(|(start, d)| (*start, d.0))
+}
+
 /// Whether the host GPU wrote `resource` by a copy or resolve
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.

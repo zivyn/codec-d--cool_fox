@@ -1500,6 +1500,30 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// BLANK27 (`VICTORY_BLANK27=1`, a diagnostic): the title textures the host renders to or writes (target, depth,
+/// unordered access) whose memory overlaps `[at, at + len)`, at most three, as `start/WxH/format/flags/bytes`, empty if
+/// none. [`alias_of`] looks at the exact start only: this one finds a texture that starts before or inside the range.
+#[cfg(windows)]
+pub(crate) fn targets_overlapping(at: u64, len: u64) -> String {
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut found = Vec::new();
+    for (&start, &this) in targets.range(..at.saturating_add(len)).rev().take(512) {
+        // (Sorted by start: nothing 1 GiB below can reach the range.)
+        if start + (1 << 30) < at {
+            break;
+        }
+        let r = resource(this as This);
+        let bytes = footprint(&r.desc).map_or(0, |f| f.size);
+        if crate::flat::overlaps(start, bytes, at, len) {
+            found.push(format!("{start:#x}/{}x{}/f{}/fl{:#x}/{bytes}", r.desc.width, r.desc.height, r.desc.format, r.desc.flags));
+            if found.len() == 3 {
+                break;
+            }
+        }
+    }
+    found.join(" ")
+}
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with

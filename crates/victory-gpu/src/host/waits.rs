@@ -260,6 +260,11 @@ pub(crate) fn note_who(what: Wait, who: Who, ns: u64) {
 /// `ns` of one wait for `who`, `count` of it being counted as a wait (a wait that was for the card and then for the
 /// relay is two parts, one of them counted).
 pub(crate) fn note_part(what: Wait, who: Who, ns: u64, count: u64) {
+    note_part_c(what, who, ns, count, 0);
+}
+
+/// [`note_part`] with the `c` of the wait's event in the trace (0: the who, as it always was).
+fn note_part_c(what: Wait, who: Who, ns: u64, count: u64, c: u64) {
     if !lane() {
         return;
     }
@@ -268,7 +273,7 @@ pub(crate) fn note_part(what: Wait, who: Who, ns: u64, count: u64) {
     NS[at].fetch_add(ns, Ordering::Relaxed);
     COUNT[at].fetch_add(count, Ordering::Relaxed);
     TOTAL[k].fetch_add(ns, Ordering::Relaxed);
-    crate::crit::lane_wait(k, who as usize, ns);
+    crate::crit::lane_wait_c(k, who as usize, ns, if c == 0 { who as u64 } else { c });
     if count > 0 {
         HIST[k * BUCKETS + bucket(ns)].fetch_add(count, Ordering::Relaxed);
         LONGEST[k].fetch_max(ns, Ordering::Relaxed);
@@ -286,6 +291,12 @@ pub(crate) fn flight(what: Wait, number: u64) {
 pub(crate) fn idle(what: Wait, ns: u64) {
     debug_assert!(what.idle());
     note(what, ns);
+}
+
+/// [`idle`] for the lane's time at a fence or a value, with what `crate::waittags` says of the value in the event's `c`.
+pub(crate) fn idle_c(what: Wait, ns: u64, c: u64) {
+    debug_assert!(what.idle());
+    note_part_c(what, DEFAULT_WHO[what as usize], ns, 1, c);
 }
 
 /// `f`, its time counted as the lane's wait for `what` (when the lane is the caller).

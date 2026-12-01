@@ -867,6 +867,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
     if hold(this, || Held::Signal(fence as usize, value)) {
+        crate::fence::tag(fence, value, crate::waittags::path::HELD);
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the

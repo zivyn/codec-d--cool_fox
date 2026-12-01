@@ -555,6 +555,8 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// The loops whose count is proven constant, by header: [`super::loop_bound`].
+    loop_trips: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// `VICTORY_HANG_GUARD`: its settings and the shared memory it uses ([`hang_guard`]).
@@ -1426,6 +1428,8 @@ thread_local! {
     pub(super) static TEST_LOCAL_EXIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A test's `VICTORY_LOCAL_EXIT=2`, for its thread only.
     pub(super) static TEST_LOCAL_EXIT_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A test's `VICTORY_LOOP_CONST` and its cap, for its thread only.
+    pub(super) static TEST_LOOP_CONST: std::cell::Cell<Option<(bool, u32)>> = const { std::cell::Cell::new(None) };
     /// A test's `VICTORY_LOOP_LIMITS`, for its thread only.
     pub(super) static TEST_LOOP_LIMITS: std::cell::RefCell<Option<super::LoopLimits>> = const { std::cell::RefCell::new(None) };
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -2163,6 +2167,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            loop_trips: HashMap::new(),
             abort: None,
             guard,
             guard_wave: None,
@@ -2820,6 +2825,9 @@ impl<'a> Lower<'a> {
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
             }
+        }
+        if !self.counters.is_empty() {
+            self.loop_trips = super::loop_bound::trips(p);
         }
         if super::loop_why() {
             self.list_loops(&order);
@@ -9827,8 +9835,9 @@ impl<'a> Lower<'a> {
             }
             let id = self.loop_number(h);
             let limit = self.loop_limit_of(h);
+            let trips = self.loop_trips.get(&h).map_or_else(|| "unproven".to_string(), |n| n.to_string());
             eprintln!(
-                "LOOP program={:07x} id={id} offset={:#x} stage={stage} limit={limit} bound={bound} loads={loads} glc={glc} blocks={}",
+                "LOOP program={:07x} id={id} offset={:#x} stage={stage} limit={limit} bound={bound} trips={trips} loads={loads} glc={glc} blocks={}",
                 PROGRAM_TAG.get() & 0x0FFF_FFFF,
                 p.blocks[h].offset,
                 body.len()
@@ -9856,7 +9865,12 @@ impl<'a> Lower<'a> {
 
     /// The iteration limit of the loop whose header is `to` ([`super::loop_limit_for`]).
     fn loop_limit_of(&self, to: usize) -> u32 {
-        super::loop_limit_for(self.loop_stage(), PROGRAM_TAG.get(), || self.loop_number(to))
+        super::loop_limit_for(
+            self.loop_stage(),
+            PROGRAM_TAG.get(),
+            || self.loop_number(to),
+            self.loop_trips.get(&to).copied(),
+        )
     }
 
     /// The number of loop header `to` among the program's (by the order of the blocks).

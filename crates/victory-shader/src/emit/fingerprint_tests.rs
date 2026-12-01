@@ -7,7 +7,7 @@
 //! The scan reads this crate's source files whose names do not hold `test` (the rule `build.rs`
 //! lists the switches by), so a test's own switches are not the translator's.
 
-use super::{KEYED_BY_VALUE, NOT_THE_TRANSLATION, switch_texts, translation_fingerprint};
+use super::{KEYED_BY_VALUE, KEYED_PER_PROGRAM, NOT_THE_TRANSLATION, switch_texts, translation_fingerprint};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -91,11 +91,14 @@ fn the_list_the_build_makes_is_the_one_the_guard_reads() {
 #[test]
 fn the_two_lists_name_switches_the_code_reads_and_do_not_overlap() {
     let read = all_names();
-    for name in NOT_THE_TRANSLATION.iter().chain(KEYED_BY_VALUE) {
+    for name in NOT_THE_TRANSLATION.iter().chain(KEYED_BY_VALUE).chain(KEYED_PER_PROGRAM) {
         assert!(
             read.contains(*name),
             "{name} is in a list of the key but nothing reads it any more"
         );
+    }
+    for name in NOT_THE_TRANSLATION.iter().chain(KEYED_BY_VALUE) {
+        assert!(!KEYED_PER_PROGRAM.contains(name), "{name} is in both lists");
     }
     for name in NOT_THE_TRANSLATION {
         assert!(!KEYED_BY_VALUE.contains(name), "{name} is in both lists");
@@ -110,7 +113,10 @@ fn every_other_switch_the_translator_names_changes_the_key() {
     let none = switch_texts(|_| None);
     let mut still = Vec::new();
     for name in all_names() {
-        if NOT_THE_TRANSLATION.contains(&name.as_str()) || KEYED_BY_VALUE.contains(&name.as_str()) {
+        if NOT_THE_TRANSLATION.contains(&name.as_str())
+            || KEYED_BY_VALUE.contains(&name.as_str())
+            || KEYED_PER_PROGRAM.contains(&name.as_str())
+        {
             continue;
         }
         let set = switch_texts(|n| (n == name).then(|| "x".into()));
@@ -123,7 +129,7 @@ fn every_other_switch_the_translator_names_changes_the_key() {
         "switches the key does not hold: {still:?}"
     );
     // And the listed ones are left out of it, or the lists would be no use.
-    for name in NOT_THE_TRANSLATION {
+    for name in NOT_THE_TRANSLATION.iter().chain(KEYED_PER_PROGRAM) {
         assert_eq!(
             switch_texts(|n| (n == *name).then(|| "x".into())),
             none,

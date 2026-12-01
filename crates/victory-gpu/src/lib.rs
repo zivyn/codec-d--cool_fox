@@ -242,6 +242,8 @@ mod texback;
 #[cfg(windows)]
 mod texwatch;
 #[cfg(windows)]
+mod bakewake;
+#[cfg(windows)]
 mod mosaic;
 #[cfg(windows)]
 mod mosaic4;

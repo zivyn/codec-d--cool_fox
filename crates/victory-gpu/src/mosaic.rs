@@ -231,6 +231,7 @@ pub(crate) const REUSE_YOUNG: usize = 11;
 /// An upload of the memory at `at` was scored (`score`, `None`: too few blocks to say), at millisecond `now`. Returns
 /// what to log: the upload is noise (first time), or the noise of before is gone and for how long it lasted.
 pub(crate) fn judge(at: u64, now: u64, score: Option<Noise>) -> Verdict {
+    crate::bakewake::scored(at, score);
     let Some(score) = score else {
         return Verdict::Quiet;
     };

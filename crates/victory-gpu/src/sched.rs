@@ -241,6 +241,14 @@ pub(crate) fn lane_high_on() -> bool {
     crate::ab::live_flag_bundle!("VICTORY_LANE_HIGH")
 }
 
+/// Whether the lane runs at the highest priority now: `VICTORY_LANE_HIGH`, or a mode of `VICTORY_PLACE` that sets it.
+pub(crate) fn lane_is_high() -> bool {
+    lane_high_on() || {
+        let place = crate::place::mode();
+        place >= 1 && place != crate::place::TITLE_FIRST
+    }
+}
+
 /// The lane looks at its switches (each submission it serves): sets its priority and its core as they say, and
 /// puts both back when they are off again. Nothing but a look at two words on any other thread.
 pub(crate) fn lane_sync() {
@@ -252,7 +260,7 @@ pub(crate) fn lane_sync() {
     // `VICTORY_PLACE` from mode 2 gives the lane its core itself (`place::Placer`), and from mode 1 the highest priority.
     let core = u8::from(crate::ab::live_flag!("VICTORY_LANE_CORE") && place < 2);
     // (Mode 7, title first, touches no priority: the lane keeps the one it has.)
-    let high = u8::from(lane_high_on() || (place >= 1 && place != crate::place::TITLE_FIRST));
+    let high = u8::from(lane_is_high());
     let want = core | (high << 1);
     let had = LANE_APPLIED.get();
     if want == had {

@@ -896,10 +896,47 @@ struct Placer {
     /// Mode 8 with `VICTORY_RESERVE_TC`: the title's TIME_CRITICAL thread that runs a core, and the processor it was given.
     tc: Option<u32>,
     tc_set: Option<u32>,
-    /// `VICTORY_TITLE_BOOST`: the title threads raised from normal priority, each with the level it had.
-    boosted: HashMap<u32, i32>,
+    /// `VICTORY_TITLE_BOOST`: the title threads raised from normal priority, each with the level it had and the one it was given.
+    boosted: HashMap<u32, Raised>,
     boost_said: u32,
     boost_level: i32,
+    /// The level asked for that was last said to be capped (or refused) because of the lane's priority; -1: none.
+    boost_capped_said: i32,
+}
+
+/// A title thread `VICTORY_TITLE_BOOST` raised: the priority it had and the one it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Raised {
+    was: i32,
+    level: i32,
+}
+
+/// The level `VICTORY_TITLE_BOOST` may raise the title's threads to, whatever was asked: always below the lane's own
+/// priority, so that a ready lane never shares a ready queue with a busy title thread (equal priorities round-robin, and
+/// a lane that is ready would wait out a quantum). With `VICTORY_LANE_HIGH` the lane is HIGHEST (2), so the most is
+/// ABOVE_NORMAL (1); without it the lane runs at normal priority and no raise is below it (0: refused).
+fn boost_cap(asked: i32, lane_high: bool) -> i32 {
+    let asked = asked.clamp(0, 2);
+    if lane_high {
+        asked.min(1)
+    } else {
+        0
+    }
+}
+
+/// Whether a thread raised to `raised` may be put back: it has to be at the level it was given (the title may have set
+/// another priority since; that one stays) and still a title thread (a thread of ours may have taken the tid).
+fn put_back_due(current: i32, raised: Raised, still_title: bool) -> bool {
+    still_title && current == raised.level
+}
+
+/// Puts `tid` back to the priority it had, if [`put_back_due`] says so. Whether the priority was written.
+fn put_back(tid: u32, raised: Raised, still_title: bool) -> bool {
+    if !still_title {
+        return false;
+    }
+    let Some(t) = Opened::new(tid) else { return false };
+    put_back_due(t.priority(), raised, true) && t.set_priority(raised.was)
 }
 
 impl Placer {
@@ -949,6 +986,7 @@ impl Placer {
             boosted: HashMap::new(),
             boost_said: u32::MAX,
             boost_level: 0,
+            boost_capped_said: -1,
         }
     }
 
@@ -980,18 +1018,34 @@ impl Placer {
     /// `VICTORY_TITLE_BOOST=<n>` (live in an A/B; 1: one level, 2: two): the title's threads at normal priority run `n`
     /// levels above it, so that on a machine with every processor busy they are not behind the threads of ours that run at
     /// the level above (the helpers at 11, the translators of lists at 10 like the title's render side) when they are
-    /// ready. The title's workers (12) and its TIME_CRITICAL thread are not touched; a thread the title gives another
-    /// priority later is left as the title set it. Off (0): every thread raised is put back.
+    /// ready. The level is capped below the lane's ([`boost_cap`]: with the lane HIGHEST, 2 is taken as 1, and said once).
+    /// The title's workers (12) and its TIME_CRITICAL thread are not touched; a thread the title gives another priority
+    /// later is left as the title set it, also when the boost is put back ([`put_back_due`]). Off (0): every thread
+    /// raised that is still at the level it was given is put back.
     fn boost_title(&mut self, rows: &[Row]) {
-        let level = crate::ab::live_value!("VICTORY_TITLE_BOOST", i32, |text| text
+        let asked = crate::ab::live_value!("VICTORY_TITLE_BOOST", i32, |text| text
             .and_then(|t| t.trim().parse::<i32>().ok())
             .map_or(0, |n| n.clamp(0, 2)));
+        let level = boost_cap(asked, crate::sched::lane_is_high());
+        if level != asked.clamp(0, 2) && self.boost_capped_said != asked {
+            self.boost_capped_said = asked;
+            tracing::warn!(
+                "VICTORY_TITLE_BOOST={asked} is taken as {level}: the lane's priority is {} and a title thread must stay below it",
+                if crate::sched::lane_is_high() { "HIGHEST" } else { "normal (VICTORY_LANE_HIGH is off)" }
+            );
+        }
         if level != self.boost_level {
-            // (Another level, or off: what was raised is put back, then raised again by the new level.)
-            for (tid, was) in self.boosted.drain() {
-                if let Some(t) = Opened::new(tid) {
-                    t.set_priority(was);
+            // (Another level, or off: what was raised is put back, then raised again by the new level. Only a thread that is
+            // still a title thread and still at the level it was given: the others have a priority that is not ours.)
+            let titles: HashSet<u32> = rows.iter().filter(|r| r.kind == Kind::Title).map(|r| r.tid).collect();
+            let mut kept = 0u32;
+            for (tid, raised) in self.boosted.drain() {
+                if !put_back(tid, raised, titles.contains(&tid)) {
+                    kept += 1;
                 }
+            }
+            if kept != 0 {
+                tracing::info!("title boost: {kept} threads were left as they are (not title threads any more, or their priority was changed after the boost)");
             }
             self.boost_level = level;
         }
@@ -1003,14 +1057,14 @@ impl Placer {
                 let Some(t) = Opened::new(r.tid) else { continue };
                 // (Only a thread at normal priority: the title's own choices above and below it stay.)
                 if t.priority() == 0 && t.set_priority(level) {
-                    self.boosted.insert(r.tid, 0);
+                    self.boosted.insert(r.tid, Raised { was: 0, level });
                 }
             }
         }
         let now = self.boosted.len() as u32;
         if now != self.boost_said {
             self.boost_said = now;
-            tracing::info!("title boost (VICTORY_TITLE_BOOST={level}): {now} title threads run {level} level(s) above normal");
+            tracing::info!("title boost (VICTORY_TITLE_BOOST={asked}, level {level}): {now} title threads run {level} level(s) above normal");
         }
     }
 
@@ -2243,6 +2297,67 @@ mod tests {
         done.send(()).unwrap();
         worker.join().unwrap();
         assert!(!set_eco(0, true), "no thread, no call");
+    }
+
+    #[test]
+    fn the_boost_stays_below_the_lane_whatever_is_asked() {
+        // The lane HIGHEST: two is taken as one; one stays; off stays off.
+        assert_eq!(boost_cap(2, true), 1);
+        assert_eq!(boost_cap(1, true), 1);
+        assert_eq!(boost_cap(0, true), 0);
+        // The lane at normal priority: nothing is below it, so nothing is raised.
+        assert_eq!(boost_cap(1, false), 0);
+        assert_eq!(boost_cap(2, false), 0);
+        // (Out of range is clamped first.)
+        assert_eq!(boost_cap(9, true), 1);
+        assert_eq!(boost_cap(-3, true), 0);
+    }
+
+    #[test]
+    fn a_boost_is_put_back_only_to_a_title_thread_still_at_the_level_it_was_given() {
+        let raised = Raised { was: 0, level: 1 };
+        assert!(put_back_due(1, raised, true));
+        // The title changed it after the boost: it stays as the title set it.
+        assert!(!put_back_due(-1, raised, true));
+        assert!(!put_back_due(0, raised, true));
+        assert!(!put_back_due(2, raised, true));
+        // The tid is a thread of ours now (not a title thread in the census): never written.
+        assert!(!put_back_due(1, raised, false));
+    }
+
+    /// The same with real threads: the priority of a thread is written back only when it is still the boosted one.
+    #[test]
+    fn put_back_writes_only_the_priority_it_gave() {
+        use std::sync::mpsc;
+        let (tid_tx, tid_rx) = mpsc::channel();
+        let (done, stop) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: a plain query.
+            tid_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            let _ = stop.recv();
+        });
+        let tid: u32 = tid_rx.recv().unwrap();
+        let t = Opened::new(tid).expect("a thread of this process opens");
+        let raised = Raised { was: 0, level: 1 };
+
+        // Raised by us, still ours: put back to what it was.
+        assert!(t.set_priority(1));
+        assert!(put_back(tid, raised, true));
+        assert_eq!(t.priority(), 0);
+
+        // Raised by us, then given another priority: it stays.
+        assert!(t.set_priority(1));
+        assert!(t.set_priority(-1));
+        assert!(!put_back(tid, raised, true));
+        assert_eq!(t.priority(), -1, "a priority set after the boost is not clobbered");
+
+        // At the boosted level but no longer a title thread (the tid was reused): nothing is written.
+        assert!(t.set_priority(1));
+        assert!(!put_back(tid, raised, false));
+        assert_eq!(t.priority(), 1);
+
+        done.send(()).unwrap();
+        worker.join().unwrap();
     }
 
     #[test]

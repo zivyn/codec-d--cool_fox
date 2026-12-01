@@ -240,6 +240,25 @@ pub(crate) fn texq_walk(pieces: u64, ns: u64, longest: u64, gave: u64) {
 const WHO: [&str; 6] = ["nobody", "a title thread", "a list translator", "the lane", "another thread of ours", "another"];
 static HELD_BY: [[AtomicU64; 3]; 6] = [const { [const { AtomicU64::new(0) }; 3] }; 6];
 
+/// Waits of title threads for a slot's lock by who held it and by the waiter's own priority at the time (`VICTORY_TITLE_BOOST`
+/// raises it: the pilot reads whether the waits behind the translators and the lane grow when the waiter is above them):
+/// count and ticks. The priority is -2 to +2 (beyond: the nearest), then one more for a read that failed.
+static HELD_PRIO: [[[AtomicU64; 2]; 6]; 6] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 6] }; 6];
+const PRIO_NAMES: [&str; 6] = ["<=-2", "-1", "normal", "+1", ">=+2", "unknown"];
+
+/// The calling thread's priority as an index of [`HELD_PRIO`]'s second level.
+fn priority_slot() -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+    // SAFETY: a plain query on the pseudo handle of the calling thread.
+    let p = unsafe { GetThreadPriority(GetCurrentThread()) };
+    prio_index(p)
+}
+
+fn prio_index(priority: i32) -> usize {
+    // (0x7fffffff is the call's error value.)
+    if priority == i32::MAX { 5 } else { (priority.clamp(-2, 2) + 2) as usize }
+}
+
 fn who_am_i() -> u8 {
     thread_local! {
         static WHO_AM_I: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -450,6 +469,10 @@ pub(crate) fn made_lock<'a>(
                 h[0].fetch_add(1, Relaxed);
                 h[1].fetch_add(waited, Relaxed);
                 h[2].fetch_max(waited, Relaxed);
+                // (After the wait: the read of the priority does not lengthen it.)
+                let hp = &HELD_PRIO[(by & 7).min(5) as usize][priority_slot()];
+                hp[0].fetch_add(1, Relaxed);
+                hp[1].fetch_add(waited, Relaxed);
                 if by & 7 != 0 {
                     let s = &BEHIND[((by >> 3) as usize).min(SITES.len() - 1)];
                     s[0].fetch_add(1, Relaxed);
@@ -511,6 +534,15 @@ fn hold_lines(frames: f64) -> Vec<String> {
             behind.push(format!("{name} {:.1} x {:.2} ms", n as f64 / frames, ms(t)));
         }
     }
+    let mut prio = Vec::new();
+    for (name, rows) in WHO.iter().zip(HELD_PRIO.iter()) {
+        for (level, c) in PRIO_NAMES.iter().zip(rows.iter()) {
+            let (n, t) = (c[0].swap(0, Relaxed), c[1].swap(0, Relaxed));
+            if n != 0 {
+                prio.push(format!("{name} / waiter {level}: {:.1} x {:.2} ms", n as f64 / frames, ms(t)));
+            }
+        }
+    }
     let a: Vec<u64> = ASIDE.iter().map(|c| c.swap(0, Relaxed)).collect();
     let aside = format!(
         "VICTORY_SLOT_ASIDE a frame: {:.1} views made ahead outside the lock ({:.2} ms), {:.2} writers that found their record changed by the time they had the lock (left to the newer writer), {:.1} retirements let go after the lock, {:.1} flips checked before the lock",
@@ -521,10 +553,11 @@ fn hold_lines(frames: f64) -> Vec<String> {
         a[4] as f64 / frames
     );
     vec![format!(
-        "slot lock (VICTORY_TITLE_OWN), a frame: holds by who held, thread-ms (all threads): {}; holds of 0.5 ms or more by entry point: {}; title waits by the entry point of who held: {}; {aside}",
+        "slot lock (VICTORY_TITLE_OWN), a frame: holds by who held, thread-ms (all threads): {}; holds of 0.5 ms or more by entry point: {}; title waits by the entry point of who held: {}; title waits by who held and the waiter's own priority (VICTORY_TITLE_BOOST; the lane is HIGHEST, a list translator normal or below): {}; {aside}",
         if by_who.is_empty() { String::from("none") } else { by_who.join("; ") },
         if long.is_empty() { String::from("none") } else { long.join("; ") },
-        if behind.is_empty() { String::from("none") } else { behind.join("; ") }
+        if behind.is_empty() { String::from("none") } else { behind.join("; ") },
+        if prio.is_empty() { String::from("none") } else { prio.join("; ") }
     )]
 }
 
@@ -620,6 +653,20 @@ mod tests {
         }
         assert!(lines(10.0).is_empty());
         assert!(lines(0.0).is_empty());
+    }
+
+    #[test]
+    fn the_priority_of_a_waiter_has_a_bucket() {
+        assert_eq!(prio_index(-15), 0);
+        assert_eq!(prio_index(-2), 0);
+        assert_eq!(prio_index(-1), 1);
+        assert_eq!(prio_index(0), 2);
+        assert_eq!(prio_index(1), 3);
+        assert_eq!(prio_index(2), 4);
+        assert_eq!(prio_index(15), 4);
+        assert_eq!(prio_index(i32::MAX), 5);
+        // (The thread running the test: any priority has a bucket.)
+        assert!(priority_slot() < PRIO_NAMES.len());
     }
 
     /// What a thread lets go while it holds slot locks is held back until the last is let go, and not before.

@@ -926,9 +926,10 @@ pub(crate) fn page_written(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
-/// `VICTORY_BAKE_WAKE=1` (`crate::bakewake`): the bytes of a fill the notice `kernel_will_write` names are in title memory
-/// `[at, at + len)`: kept for the wake-up of the next pass ([`HostHeap::texture_slots_bake_written`]), which until now was fed
-/// by `VICTORY_STREAM_NOTICE=0`'s path alone ([`page_written`]). Locks one mutex of its own and calls nothing.
+/// `VICTORY_BAKE_WAKE` (`crate::bakewake`): the bytes of a fill are in title memory `[at, at + len)` (told by
+/// `crate::watch::wrote`, from the callers that say it AFTER the bytes): kept for the wake-up of the next pass
+/// ([`HostHeap::texture_slots_bake_written`]), which until now was fed by `VICTORY_STREAM_NOTICE=0`'s path alone
+/// ([`page_written`]). At its cap the list loses its oldest half, counted. Locks one mutex of its own and calls nothing.
 pub(crate) fn bake_noted(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
@@ -938,7 +939,10 @@ pub(crate) fn bake_noted(at: usize, len: usize) {
         return;
     }
     let mut ranges = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    crate::bakewake::keep(&mut ranges, start, end, MOST);
+    let dropped = crate::bakewake::keep(&mut ranges, start, end, MOST);
+    if dropped != 0 {
+        crate::bakewake::WAKE[crate::bakewake::DROPPED].fetch_add(dropped as u64, Relaxed);
+    }
 }
 
 /// Title memory the runtime mapped, unmapped or is about to write since a
@@ -2821,12 +2825,14 @@ impl HostHeap {
     /// writes (DirectStorage completions) immediately (`due = frame`) right
     /// before a one-shot ped/decoration bake draw.
     ///
-    /// `VICTORY_BAKE_WAKE=1` (`crate::bakewake`): the list holds the ranges of every fill notice
+    /// `VICTORY_BAKE_WAKE` (`crate::bakewake`): the list holds the ranges of every fill notice after its bytes
     /// ([`bake_noted`]), not only those of `VICTORY_STREAM_NOTICE=0`; the slot a notice already made due for the next
     /// frame (the notices' own pass, `texture_slots_remapped`, takes the ranges from the next list and makes them due
-    /// at `frame + 1`) is made due now, and one that is due already is told apart (it is walked at the front all the
-    /// same); the pass runs this first, before that look resets the slots' state. The slots are counted, and kept to say
-    /// whether the pass found their copy changed. `bake`: this is the pass ahead of a bake.
+    /// at `frame + 1`) is made due now, and one that is due already is told apart and not touched here; the pass runs
+    /// this first, before that look resets the slots' state. (The notices' look that follows calls `changed` for the
+    /// slots of the same notice again, as it always did: a slot due already stays due, `changed` keeps the earlier due,
+    /// and the state it resets is what that look has always reset.) The slots made due NOW are named, to say whether the
+    /// pass found their copy changed, once they are compared. `bake`: this is the pass ahead of a bake.
     pub(crate) fn texture_slots_bake_written(&self, frame: u64, bake: bool) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let wake = crate::bakewake::wake_on();
@@ -2867,12 +2873,12 @@ impl HostHeap {
         let mut made = 0usize;
         for &slot in &slots {
             if wake {
-                woken.push(slot);
                 if textures.slots.get(&slot).is_some_and(|w| w.due <= frame) {
-                    // Due and walked at the front: its state (what an upload in part left) is the pass's to use.
+                    // Due and walked at the front with or without the wake-up: told apart, not named (it says nothing of it).
                     already += 1;
                     continue;
                 }
+                woken.push(slot);
             }
             textures.changed(slot, frame, frame);
             made += 1;
@@ -7468,17 +7474,21 @@ mod tests {
         assert_eq!(slots(u64::MAX), [2]);
     }
 
-    /// `VICTORY_BAKE_WAKE=1` (`crate::bakewake`): a fill notice (the default `VICTORY_STREAM_NOTICE`'s path: `written` and
-    /// `bake_noted`, as `crate::watch::writing` calls them) fills the wake-up's list, which was empty under that notice;
-    /// the pass's wake-up makes the slot due now, whether the notices' own look has made it due for the next frame
-    /// already (it resets the state) or has not, and the counters say what it found.
+    /// `VICTORY_BAKE_WAKE` (`crate::bakewake`): a fill notice after its bytes (`written` and `bake_noted`, as
+    /// `crate::watch::wrote` calls them under the default `VICTORY_STREAM_NOTICE`) fills the wake-up's list, which was empty
+    /// under that notice; the pass's wake-up makes the slot due now, whether the notices' own look has made it due for the
+    /// next frame already (it resets the state) or has not, and the counters say what it found. The mode is forced for
+    /// this thread alone (`bakewake::ForceWake`): the tests that run beside it do not see it.
     #[test]
     fn a_fill_notice_wakes_the_slot_of_its_texture_for_the_pass() {
-        use crate::bakewake::{ALREADY, CHANGED, HELD, REFRESHED, WAKE, WAKES_BAKE};
-        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        use crate::bakewake::{ALREADY, CHANGED, ForceWake, HELD, REFRESHED, WAKE, WAKES_BAKE, WAKES_OTHER};
+        use std::sync::atomic::Ordering::Relaxed;
         let _one = REMAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some(heap) = HostHeap::new(false, 8) else {
-            return; // no host GPU
+            // The adapter is WARP on the CI runner (the other tests of this file that need the host run there): a runner
+            // that has none fails this test, so that a skipped test is seen and not taken for a passed one.
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no host GPU on the runner: this test cannot run here");
+            return;
         };
         let slots = |at: u64| -> Vec<u32> { heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect() };
         let at = 0x7fed_0000_0000u64;
@@ -7497,24 +7507,27 @@ mod tests {
         let _ = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
         let count = |i: usize| WAKE[i].load(Relaxed);
         crate::bakewake::woken_begin(&[]);
-        crate::bakewake::TEST_WAKE.store(2, SeqCst);
-        // Off: the notice does not reach the wake-up's list (the switch is read by the caller: `bake_noted` is told only
-        // with it on), and with it off the wake-up finds nothing.
-        written(at as usize, 0x1000);
-        assert_eq!(heap.texture_slots_bake_written(50, true), 0);
-        let _ = heap.texture_slots_remapped(50);
-        for (slot, write) in heap.texture_slots_due(u64::MAX, 8).0 {
-            heap.texture_slot_done(slot, write, None);
+        // Off: a notice that nobody tells the wake-up of finds nothing, and the wake-up with the switch off finds nothing.
+        {
+            let _off = ForceWake::new(0);
+            written(at as usize, 0x1000);
+            assert_eq!(heap.texture_slots_bake_written(50, true), 0);
+            let _ = heap.texture_slots_remapped(50);
+            for (slot, write) in heap.texture_slots_due(u64::MAX, 8).0 {
+                heap.texture_slot_done(slot, write, None);
+            }
         }
-        crate::bakewake::TEST_WAKE.store(1, SeqCst);
-        let (wakes, refreshed, held, changed) = (count(WAKES_BAKE), count(REFRESHED), count(HELD), count(CHANGED));
-        // On, the wake-up first: the slot is due at this very frame, not the next.
+        let _on = ForceWake::new(1);
+        let (wakes, others, refreshed, held, changed) =
+            (count(WAKES_BAKE), count(WAKES_OTHER), count(REFRESHED), count(HELD), count(CHANGED));
+        // On, the wake-up first: the slot is due at this very frame, not the next, and it is named for the comparison.
         written(at as usize, 0x1000);
         bake_noted(at as usize, 0x1000);
         assert_eq!(heap.texture_slots_bake_written(60, true), 1);
         assert_eq!(slots(60), [1]);
-        assert!(crate::bakewake::woken_result(1, true), "named for the pass's comparison");
         assert_eq!((count(WAKES_BAKE) - wakes, count(REFRESHED) - refreshed, count(HELD) - held), (1, 1, 1));
+        // (It had an upload and its copy differed: counted as changed. Without a copy it would be a first upload.)
+        assert_eq!(crate::bakewake::woken_result(1, true, || true), Some(true));
         assert_eq!(count(CHANGED) - changed, 1);
         // The notices' own look first, as the passes ran before: it made the slot due for the next frame, and reset its
         // state; the wake-up then makes it due now and does not lose it.
@@ -7525,19 +7538,24 @@ mod tests {
         assert_eq!(heap.texture_slots_remapped(70), 1);
         assert_eq!(slots(70), []);
         assert_eq!(slots(71), [1]);
-        assert_eq!(heap.texture_slots_bake_written(70, true), 1);
+        assert_eq!(heap.texture_slots_bake_written(70, false), 1);
         assert_eq!(slots(70), [1]);
         assert_eq!(count(REFRESHED) - refreshed, 2);
-        // A slot already due is told apart and left as it is.
+        assert_eq!(count(WAKES_OTHER) - others, 1, "a pass that is not a bake's");
+        // A slot already due is told apart and not named; the notices' look right after it (the same notice is in its
+        // list) does not push it to the next frame: `changed` keeps the earlier due.
         let (already, refreshed) = (count(ALREADY), count(REFRESHED));
+        written(at as usize, 0x1000);
         bake_noted(at as usize, 0x1000);
         assert_eq!(heap.texture_slots_bake_written(70, true), 1);
         assert_eq!((count(ALREADY) - already, count(REFRESHED) - refreshed), (1, 0));
+        assert_eq!(crate::bakewake::woken_result(1, true, || true), None, "not named: due with or without the wake-up");
+        assert_eq!(heap.texture_slots_remapped(70), 1);
+        assert_eq!(slots(70), [1], "still due at this frame");
         // A write elsewhere wakes nothing.
         bake_noted((at + 0x10_0000) as usize, 0x1000);
         assert_eq!(heap.texture_slots_bake_written(70, true), 0);
         crate::bakewake::woken_begin(&[]);
-        crate::bakewake::TEST_WAKE.store(0, SeqCst);
     }
 
     /// The notes of memory the runtime maps or writes are one list for the whole process: the tests that take them

@@ -18,34 +18,74 @@
 //! samples it). It changes no upload.
 
 use std::collections::{HashMap, HashSet};
-#[cfg(test)]
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use crate::mosaic::Noise;
 
-/// `VICTORY_BAKE_WAKE=1`, `VICTORY_BAKE_INPUT_DIAG=1`: on only for `1`.
+/// `VICTORY_BAKE_INPUT_DIAG=1`: on only for `1`.
 fn flag(text: Option<&str>) -> bool {
     text.map(str::trim) == Some("1")
 }
 
-/// Tests force the switch: 0 the environment's word, 1 on, 2 off.
-#[cfg(test)]
-pub(crate) static TEST_WAKE: AtomicU8 = AtomicU8::new(0);
+/// What `VICTORY_BAKE_WAKE` says: 0 off, 1 the wake-up runs in every pass, 2 in the passes ahead of a bake only.
+fn mode_of(text: Option<&str>) -> u8 {
+    match text.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
 
-/// Whether the notices' ranges are kept for the wake-up under every notice mode (`VICTORY_BAKE_WAKE=1`).
-pub(crate) fn wake_on() -> bool {
+#[cfg(test)]
+thread_local! {
+    /// A test forces the mode for ITS thread alone (the other tests of the process run beside it): [`ForceWake`].
+    static FORCED: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Forces `VICTORY_BAKE_WAKE`'s mode on the thread of a test until it is dropped.
+#[cfg(test)]
+pub(crate) struct ForceWake(Option<u8>);
+
+#[cfg(test)]
+impl ForceWake {
+    pub(crate) fn new(mode: u8) -> ForceWake {
+        ForceWake(FORCED.with(|f| f.replace(Some(mode))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceWake {
+    fn drop(&mut self) {
+        FORCED.with(|f| f.set(self.0));
+    }
+}
+
+/// `VICTORY_BAKE_WAKE`: 0 off (the default), 1 the wake-up of the notices' slots runs in every pass, 2 in the passes ahead
+/// of a bake only. Read once.
+pub(crate) fn wake_mode() -> u8 {
     #[cfg(test)]
     {
-        match TEST_WAKE.load(Relaxed) {
-            1 => return true,
-            2 => return false,
-            _ => {}
+        if let Some(mode) = FORCED.with(|f| f.get()) {
+            return mode;
         }
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| flag(std::env::var("VICTORY_BAKE_WAKE").ok().as_deref()))
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| mode_of(std::env::var("VICTORY_BAKE_WAKE").ok().as_deref()))
+}
+
+/// Whether the notices' ranges are kept for the wake-up under every notice mode (`VICTORY_BAKE_WAKE` 1 or 2).
+pub(crate) fn wake_on() -> bool {
+    wake_mode() != 0
+}
+
+/// Whether the pass runs the wake-up: every pass with mode 1, a pass ahead of a bake with mode 2.
+pub(crate) fn wake_in(bake: bool) -> bool {
+    match wake_mode() {
+        0 => false,
+        1 => true,
+        _ => bake,
+    }
 }
 
 /// Whether the bake inputs are looked at and counted (`VICTORY_BAKE_INPUT_DIAG=1`).
@@ -67,7 +107,7 @@ pub(crate) fn used() -> bool {
 /// read them through a table lately (its own look brings them up to date); slots found changed (the card's copy was not
 /// what memory held) and found the same when the pass compared them; slots the pass never compared (past its budget, its
 /// memory not mapped, ...).
-pub(crate) static WAKE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub(crate) static WAKE: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 pub(crate) const WAKES_BAKE: usize = 0;
 pub(crate) const WAKES_OTHER: usize = 1;
 pub(crate) const RANGES: usize = 2;
@@ -78,6 +118,10 @@ pub(crate) const TABLED: usize = 6;
 pub(crate) const CHANGED: usize = 7;
 pub(crate) const SAME: usize = 8;
 pub(crate) const NOT_COMPARED: usize = 9;
+/// Woken slots whose first upload the pass made (no copy to compare).
+pub(crate) const FIRST: usize = 10;
+/// Ranges the list dropped at its cap.
+pub(crate) const DROPPED: usize = 11;
 
 /// The slots the last wake-up named and no look has judged yet.
 static WOKEN: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
@@ -91,18 +135,33 @@ pub(crate) fn woken_begin(slots: &[u32]) {
     set.extend(slots.iter().copied());
 }
 
-/// The pass compared slot `index` with its memory: `differs` when the card's copy was not what memory held. Only a slot
-/// the last wake-up named counts, once.
-pub(crate) fn woken_result(index: u32, differs: bool) -> bool {
+/// The pass compared slot `index` with its memory: `differs` when the card's copy was not what memory held; `had_upload`
+/// (asked only for a slot the wake-up named) whether there was a copy of an earlier upload to compare with: without one
+/// the slot is a first upload, counted apart (it is "changed" by definition and says nothing of the notices). Only a slot
+/// the last wake-up made due now counts, once. Returns `None` for a slot it did not name, else whether it had a copy.
+pub(crate) fn woken_result(
+    index: u32,
+    differs: bool,
+    had_upload: impl FnOnce() -> bool,
+) -> Option<bool> {
     let named = WOKEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .is_some_and(|set| set.remove(&index));
-    if named {
-        WAKE[if differs { CHANGED } else { SAME }].fetch_add(1, Relaxed);
+    if !named {
+        return None;
     }
-    named
+    let had = had_upload();
+    let counter = if !had {
+        FIRST
+    } else if differs {
+        CHANGED
+    } else {
+        SAME
+    };
+    WAKE[counter].fetch_add(1, Relaxed);
+    Some(had)
 }
 
 /// Whether `index` is a slot of the last wake-up that no look has judged yet.
@@ -115,8 +174,9 @@ fn is_woken(index: u32) -> bool {
         .is_some_and(|set| set.contains(&index))
 }
 
-/// Appends `[start, end)` to the ranges kept for the wake-up: joined with the last one when they touch, the list cut to
-/// its newest `most` when it is longer. Returns how many it dropped.
+/// Appends `[start, end)` to the ranges kept for the wake-up: joined with the last one when they touch; a list that holds
+/// `most` loses its oldest half first (one move of the rest per `most / 2` notices, not one per notice, as the sibling
+/// lists do). Returns how many it dropped.
 pub(crate) fn keep(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64, most: usize) -> usize {
     if let Some(last) = ranges.last_mut()
         && last.1 == start
@@ -124,13 +184,13 @@ pub(crate) fn keep(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64, most: usi
         last.1 = end;
         return 0;
     }
-    ranges.push((start, end));
-    if ranges.len() > most {
-        let drop_n = ranges.len() - most;
-        ranges.drain(..drop_n);
-        return drop_n;
+    let mut dropped = 0;
+    if ranges.len() >= most {
+        dropped = (most / 2).max(1).min(ranges.len());
+        ranges.drain(..dropped);
     }
-    0
+    ranges.push((start, end));
+    dropped
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -441,6 +501,52 @@ pub(crate) fn bake_end(frame: u64) {
     );
 }
 
+/// Uploads and megabytes a second between two readings of the uploads' counters (count, bytes) taken `ms` apart; zeros for
+/// no time between them.
+fn rates(before: (u64, u64), now: (u64, u64), ms: u64) -> (f64, f64) {
+    if ms == 0 {
+        return (0.0, 0.0);
+    }
+    let seconds = ms as f64 / 1000.0;
+    (
+        now.0.saturating_sub(before.0) as f64 / seconds,
+        now.1.saturating_sub(before.1) as f64 / seconds / (1 << 20) as f64,
+    )
+}
+
+/// The uploads' counters and the moment of the last line, for the rates.
+static LAST: Mutex<Option<((u64, u64), std::time::Instant)>> = Mutex::new(None);
+
+/// The text of the rates since the last line: textures uploaded and bytes in all (`HEAP_TEXTURES`,
+/// `HEAP_TEXTURE_BYTES`: the title's textures, every pass), so that two arms compare what the wake costs.
+fn upload_rates() -> String {
+    let now = (
+        crate::draw::HEAP_TEXTURES.load(Relaxed),
+        crate::draw::HEAP_TEXTURE_BYTES.load(Relaxed),
+    );
+    let at = std::time::Instant::now();
+    let last = LAST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace((now, at));
+    match last {
+        Some((before, then)) => {
+            let ms = at.duration_since(then).as_millis() as u64;
+            let (uploads, megabytes) = rates(before, now, ms);
+            format!(
+                "uploads {} ({} MiB) in all, {uploads:.1}/s and {megabytes:.1} MiB/s over the last {ms} ms",
+                now.0,
+                now.1 >> 20
+            )
+        }
+        None => format!(
+            "uploads {} ({} MiB) in all, rates from the next line",
+            now.0,
+            now.1 >> 20
+        ),
+    }
+}
+
 /// The line of the memory report: the wake-up's counters and the inputs' total.
 pub(crate) fn line() -> String {
     let w: Vec<u64> = WAKE.iter().map(|c| c.load(Relaxed)).collect();
@@ -452,10 +558,11 @@ pub(crate) fn line() -> String {
     let (total, bakes, full) = with_book(|book| (book.total, book.bakes, book.full));
     format!(
         "bake wake (VICTORY_BAKE_WAKE={}): {} wakes in a bake's pass, {} in another pass; {} ranges taken, {} slots held bytes of them, \
-         {} made due now, {} due already, {} skipped as read through a table lately; of the woken, {} found changed (the copy was not \
-         what memory held), {} found the same, {} never compared ({} still waiting); notices' slots skipped as tabled in all {}. \
+         {} made due now, {} due already, {} skipped as read through a table lately; of the slots made due now, {} had an upload and were found changed (the copy was not \
+         what memory held), {} had one and were found the same, {} were first uploads, {} never compared ({} still waiting); \
+         {} ranges dropped at the cap; notices' slots skipped as tabled in all {}; {}. \
          Bake inputs (VICTORY_BAKE_INPUT_DIAG={}, scores forgotten {} times): {} bakes: {}",
-        u8::from(wake_on()),
+        wake_mode(),
         w[WAKES_BAKE],
         w[WAKES_OTHER],
         w[RANGES],
@@ -465,9 +572,12 @@ pub(crate) fn line() -> String {
         w[TABLED],
         w[CHANGED],
         w[SAME],
+        w[FIRST],
         w[NOT_COMPARED] + left,
         left,
+        w[DROPPED],
         TABLED_SKIPPED.load(Relaxed),
+        upload_rates(),
         u8::from(diag_on()),
         full,
         bakes,
@@ -505,22 +615,70 @@ mod tests {
     }
 
     #[test]
+    fn the_wake_mode_is_one_two_or_off() {
+        assert_eq!(mode_of(Some("1")), 1);
+        assert_eq!(mode_of(Some(" 2 ")), 2);
+        assert_eq!(mode_of(Some("0")), 0);
+        assert_eq!(mode_of(Some("3")), 0);
+        assert_eq!(mode_of(None), 0);
+    }
+
+    #[test]
+    fn a_forced_mode_is_the_thread_of_the_test_alone_and_ends_with_it() {
+        let base = wake_mode();
+        {
+            let _one = ForceWake::new(1);
+            assert!(wake_on() && wake_in(false) && wake_in(true));
+            // Another thread (another test) does not see it.
+            assert_eq!(std::thread::spawn(wake_mode).join().unwrap(), base);
+            {
+                let _two = ForceWake::new(2);
+                assert!(wake_on() && !wake_in(false) && wake_in(true));
+            }
+            assert!(wake_in(false), "the outer one is back");
+            let _off = ForceWake::new(0);
+            assert!(!wake_on() && !wake_in(true));
+        }
+        assert_eq!(wake_mode(), base);
+    }
+
+    #[test]
     fn ranges_kept_for_the_wake_join_when_they_touch_and_are_cut_to_the_newest() {
         let mut ranges = Vec::new();
         assert_eq!(keep(&mut ranges, 0x1000, 0x2000, 4), 0);
         assert_eq!(keep(&mut ranges, 0x2000, 0x3000, 4), 0);
         assert_eq!(ranges, [(0x1000, 0x3000)]);
-        for n in 1..=5u64 {
-            keep(&mut ranges, 0x10_0000 * n, 0x10_0000 * n + 0x1000, 4);
+        // Three more fill it (4); the next drops the oldest half (2) and adds itself: one move per half, not per notice.
+        for n in 1..=3u64 {
+            assert_eq!(
+                keep(&mut ranges, 0x10_0000 * n, 0x10_0000 * n + 0x1000, 4),
+                0
+            );
         }
         assert_eq!(ranges.len(), 4);
-        assert_eq!(ranges.last(), Some(&(0x50_0000, 0x50_1000)));
-        assert_eq!(ranges.first(), Some(&(0x20_0000, 0x20_1000)));
-        let mut full: Vec<(u64, u64)> = (0..4u64)
-            .map(|n| (n * 0x10_0000, n * 0x10_0000 + 1))
-            .collect();
-        assert_eq!(keep(&mut full, 0x90_0000, 0x90_0001, 4), 1);
-        assert_eq!(full[0].0, 0x10_0000);
+        assert_eq!(keep(&mut ranges, 0x40_0000, 0x40_1000, 4), 2);
+        assert_eq!(
+            ranges,
+            [
+                (0x20_0000, 0x20_1000),
+                (0x30_0000, 0x30_1000),
+                (0x40_0000, 0x40_1000)
+            ]
+        );
+        // The drops add up: a long run of separate notices holds between half and all of the cap, and says what it dropped.
+        let mut many = Vec::new();
+        let dropped: usize = (0..1000u64)
+            .map(|n| keep(&mut many, n * 0x10_0000, n * 0x10_0000 + 1, 16))
+            .sum();
+        assert!((8..=16).contains(&many.len()));
+        assert_eq!(many.len() + dropped, 1000);
+        assert_eq!(many.last().map(|r| r.0), Some(999 * 0x10_0000));
+        // Never more than the cap.
+        assert!(many.len() <= 16);
+        let mut one = Vec::new();
+        keep(&mut one, 0, 1, 1);
+        assert_eq!(keep(&mut one, 0x10, 0x11, 1), 1);
+        assert_eq!(one, [(0x10, 0x11)]);
     }
 
     #[test]
@@ -530,15 +688,23 @@ mod tests {
         let base: Vec<u64> = WAKE.iter().map(|c| c.load(Relaxed)).collect();
         woken_begin(&[3, 4, 5]);
         assert!(is_woken(3));
-        assert!(woken_result(3, true));
-        assert!(!woken_result(3, true), "once");
-        assert!(woken_result(4, false));
-        assert!(!woken_result(9, true), "a slot nobody woke is not counted");
+        assert_eq!(woken_result(3, true, || true), Some(true));
+        assert_eq!(woken_result(3, true, || true), None, "once");
+        assert_eq!(woken_result(4, false, || true), Some(true));
+        assert_eq!(
+            woken_result(9, true, || true),
+            None,
+            "a slot nobody woke is not counted"
+        );
+        // A first upload (no copy to compare with) is not "changed": counted apart, whatever the compare said.
+        woken_begin(&[11, 12]);
+        assert_eq!(woken_result(11, true, || false), Some(false));
         assert_eq!(WAKE[CHANGED].load(Relaxed) - base[CHANGED], 1);
         assert_eq!(WAKE[SAME].load(Relaxed) - base[SAME], 1);
-        // The next wake-up counts the one that was never compared.
+        assert_eq!(WAKE[FIRST].load(Relaxed) - base[FIRST], 1);
+        // The next wake-ups count the ones that were never compared (5, then 12).
         woken_begin(&[7]);
-        assert_eq!(WAKE[NOT_COMPARED].load(Relaxed) - base[NOT_COMPARED], 1);
+        assert_eq!(WAKE[NOT_COMPARED].load(Relaxed) - base[NOT_COMPARED], 2);
         assert!(!is_woken(5));
         woken_begin(&[]);
     }
@@ -631,6 +797,15 @@ mod tests {
         // A known address is replaced, not a reason to start over.
         book.scored(0xdead_0000, noise(NOISE));
         assert_eq!((book.scores.len(), book.full), (1, 1));
+    }
+
+    #[test]
+    fn the_rates_are_per_second_between_two_readings() {
+        assert_eq!(rates((0, 0), (10, 10 << 20), 2000), (5.0, 5.0));
+        assert_eq!(rates((10, 4 << 20), (10, 4 << 20), 500), (0.0, 0.0));
+        assert_eq!(rates((5, 0), (10, 0), 0), (0.0, 0.0), "no time, no rate");
+        // A counter that went back (it cannot) is not a negative rate.
+        assert_eq!(rates((9, 9), (3, 3), 1000), (0.0, 0.0));
     }
 
     #[test]

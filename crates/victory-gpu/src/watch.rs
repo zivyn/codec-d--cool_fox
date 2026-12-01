@@ -3761,7 +3761,13 @@ pub fn writing(at: usize, len: usize) {
     crate::land::owed::land_range_for(at, len, crate::pagetrap::Cause::KernelWrite);
     quiet_touched(at, len);
     open_for_writing(at, len);
-    // `VICTORY_BAKE_WAKE=1`: the pass ahead of a bake wakes the slots this names (`crate::bakewake`).
+}
+
+/// The bytes the runtime wrote into title memory `[at, at + len)` are there: told after [`writing`] by the callers that
+/// say it AFTER the bytes (DirectStorage's fill, `xmem::pages_written`), as `kernel_wrote`. `VICTORY_BAKE_WAKE`: the pass
+/// ahead of a bake wakes the slots this names (`crate::bakewake`). [`writing`] itself is also a note BEFORE a write
+/// (`copy_mapped`, `rawread`, a read's retries), which must not wake a slot for bytes that are not there yet.
+pub fn wrote(at: usize, len: usize) {
     if crate::bakewake::wake_on() {
         crate::descriptor::host::bake_noted(at, len);
     }

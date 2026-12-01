@@ -3841,14 +3841,16 @@ impl State {
         // `VICTORY_BAKE_WAKE=1`: the slots a fill notice names are made due now, first of all (the look below would make
         // them due at the next frame, and reset what the wake-up needs to find), in every pass: a bake draw that is not
         // recognised has no pass of its own.
+        // (`VICTORY_BAKE_WAKE=2`: in the passes ahead of a bake alone.)
         let wake = crate::bakewake::wake_on();
-        if wake {
+        let wake_here = crate::bakewake::wake_in(baking);
+        if wake_here {
             host.texture_slots_bake_written(frame, baking);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
         host.texture_slots_remapped(frame);
-        if baking && !wake {
+        if baking && !wake_here {
             host.texture_slots_bake_written(frame, true);
         }
         host.texture_slots_short(frame);
@@ -4034,7 +4036,8 @@ impl State {
                 if now == print {
                     changed::baseline(index, parts);
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    let woke = wake && crate::bakewake::woken_result(index, false);
+                    // (A look: the slot had an upload, and it is the same.)
+                    let woke = wake && crate::bakewake::woken_result(index, false, || true).is_some();
                     if input_diag {
                         crate::bakewake::input(at as u64, crate::bakewake::Class::SameLook, woke);
                     }
@@ -4374,7 +4377,9 @@ impl State {
                 };
             // The pass compared the copy with memory: the woken slots told apart, and what the bake's input is.
             if !tabled {
-                let woke = wake && crate::bakewake::woken_result(index, !same);
+                let woke = wake
+                    && crate::bakewake::woken_result(index, !same, || crate::texture::uploaded_before(resource))
+                        == Some(true);
                 if input_diag && let Some((memory, _)) = crate::resource::texture_memory(resource) {
                     let class = if same { crate::bakewake::Class::Same } else { crate::bakewake::Class::Differs };
                     crate::bakewake::input(memory as u64, class, woke);

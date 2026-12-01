@@ -1313,6 +1313,8 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     for (at, bytes) in shown_at(pages, offset, len) {
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
+            // (The bytes are there: `VICTORY_BAKE_WAKE`'s list.)
+            victory_gpu::kernel_wrote(at, bytes);
         } else {
             victory_gpu::title_memory_written(at, bytes, true);
         }

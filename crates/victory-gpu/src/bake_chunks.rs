@@ -66,6 +66,23 @@ pub(crate) fn chunk_bytes() -> Option<u64> {
     *ON.get_or_init(|| chunk_of(std::env::var("VICTORY_BAKE_CHUNK").ok().as_deref()))
 }
 
+/// Whether `VICTORY_BAKE_NOWAIT` is on: a chunk's submission is not waited for by the submission itself when that is
+/// safe (`Host::allow_no_wait`: the lists only copy into textures, one queue); the chunk thread answers the pass as soon
+/// as the lists are on the queue, so the slots are published then, and waits for the card by itself before it resets the
+/// lists. Only has an effect with `VICTORY_BAKE_CHUNK`. Read once.
+pub(crate) fn no_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| no_wait_of(std::env::var("VICTORY_BAKE_NOWAIT").ok().as_deref()))
+}
+
+/// [`no_wait`] by the text of the variable: `1` or `on`.
+pub(crate) fn no_wait_of(text: Option<&str>) -> bool {
+    text.is_some_and(|t| {
+        let t = t.trim();
+        t == "1" || t.eq_ignore_ascii_case("on")
+    })
+}
+
 /// A slot whose upload is in a chunk: its index, the handle it had and the key of its view (`publish_uploaded_slot`).
 pub(crate) type Slot = (u32, u64, u64);
 
@@ -126,6 +143,7 @@ impl<P> Tracker<P> {
 
     /// Whether the next chunk has no list: the ring's other lists (the one the pass records into is one) are all sealed
     /// ones in flight.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn must_wait(&self) -> bool {
         self.in_flight() + 1 >= self.ring
     }
@@ -239,6 +257,13 @@ pub(crate) trait Driver<L>: Send + Sync + 'static {
     fn staging_mb(&self) -> [u64; 2] {
         [0, 0]
     }
+    /// Waits for the card to reach the submission `number` that [`Submitted::ordered`] named; false if that cannot be
+    /// known (the list is then never reset).
+    fn wait(&self, _number: u64) -> bool {
+        true
+    }
+    /// A list that came back after its bake was over (the pass is gone): keeps it for the next bake, or drops it.
+    fn stash(&self, _list: L) {}
 }
 
 /// What a submission says of itself.
@@ -248,6 +273,10 @@ pub(crate) struct Submitted {
     pub(crate) split: [u64; 5],
     /// The wait for its fence ran and the fence reached its number.
     pub(crate) waited: bool,
+    /// `VICTORY_BAKE_NOWAIT`: not 0 = the submission was sent and signalled with this number and NOT waited for; the
+    /// card runs it behind everything sent before it and before everything sent after it, and the lists must not be
+    /// reset before [`Driver::wait`] of the number.
+    pub(crate) ordered: u64,
 }
 
 struct Job<L> {
@@ -255,6 +284,8 @@ struct Job<L> {
     seq: u64,
     sent: Instant,
     reply: Sender<Done<L>>,
+    /// The textures that must live until the card has run the list: the thread lets them go after its reset.
+    keep: Vec<Arc<HostTexture>>,
 }
 
 struct Done<L> {
@@ -268,11 +299,29 @@ struct Done<L> {
     batch: usize,
     /// The submission panicked on the thread (the list is not given back: its state is not known).
     failed: bool,
+    /// `VICTORY_BAKE_NOWAIT`: the submission is on the queue and not waited for. The slots of this chunk may be
+    /// published (the copies run before anything that is sent after them); its list is NOT in this answer: it comes in
+    /// another, `returned`, when the thread has waited for the card and reset it.
+    ordered: bool,
+    /// The second answer of an `ordered` chunk: its list, reset after the card was waited for.
+    returned: bool,
+}
+
+/// What one submission of a batch came to.
+struct Outcome {
+    split: Option<[u64; 5]>,
+    /// Not 0: sent and not waited for ([`Submitted::ordered`]); the lists are not reset.
+    ordered: u64,
 }
 
 /// The thread that submits: takes what is waiting, submits it in one call, resets the lists, answers each job. A panic
 /// in the driver is caught and answered as a failure (the pass that waits for it fails with a message, and the thread
 /// goes on for the next bake); an answer nobody waits for any more is dropped.
+///
+/// With a submission that was sent and not waited for (`VICTORY_BAKE_NOWAIT`) each job is answered at once as `ordered`
+/// (its slots may be published: the copies are on the queue ahead of anything sent later), and then the thread waits
+/// for the card, resets the lists and gives each back in a second answer (`returned`); a pass that is over by then
+/// leaves the list to [`Driver::stash`].
 fn serve<L: Send + 'static>(rx: Receiver<Job<L>>, driver: Arc<dyn Driver<L>>) {
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
@@ -287,34 +336,83 @@ fn serve<L: Send + 'static>(rx: Receiver<Job<L>>, driver: Arc<dyn Driver<L>>) {
                 return None;
             }
             let submitted = driver.submit(&runs);
-            let waited = submitted.is_some_and(|s| s.waited);
-            for list in &runs {
-                driver.reset(list, waited);
+            let ordered = submitted.map_or(0, |s| s.ordered);
+            if ordered == 0 {
+                let waited = submitted.is_some_and(|s| s.waited);
+                for list in &runs {
+                    driver.reset(list, waited);
+                }
             }
-            submitted.map(|s| s.split)
+            Some(Outcome { split: submitted.map(|s| s.split), ordered })
         }));
-        let (split, failed) = match result {
-            Ok(split) => (split, false),
+        let (split, ordered, failed) = match result {
+            Ok(outcome) => (outcome.as_ref().and_then(|o| o.split), outcome.map_or(0, |o| o.ordered), false),
             Err(_) => {
-                tracing::error!(
-                    "a submission of a decoration bake's chunks panicked (VICTORY_BAKE_CHUNK)"
-                );
-                (None, true)
+                tracing::error!("a submission of a decoration bake's chunks panicked (VICTORY_BAKE_CHUNK)");
+                (None, 0, true)
             }
         };
         let submit_us = picked.elapsed().as_micros() as u64;
         let n = batch.len();
+        // What the thread still holds for the card (ordered): where to answer, the chunk, its list, its textures.
+        let mut held: Vec<(Sender<Done<L>>, u64, L, Vec<Arc<HostTexture>>)> = Vec::new();
         for (i, job) in batch.into_iter().enumerate() {
+            let hold = ordered != 0 && !failed && job.list.is_some();
             let done = Done {
-                list: if failed { None } else { job.list },
+                list: None,
                 seq: job.seq,
                 queued_us: picked.saturating_duration_since(job.sent).as_micros() as u64,
                 submit_us,
                 split: if i == 0 { split } else { None },
                 batch: n,
                 failed,
+                ordered: hold,
+                returned: false,
             };
-            let _ = job.reply.send(done);
+            if hold {
+                let _ = job.reply.send(done);
+                if let Some(list) = job.list {
+                    held.push((job.reply, job.seq, list, job.keep));
+                }
+            } else {
+                let list = if failed { None } else { job.list };
+                let _ = job.reply.send(Done { list, ..done });
+            }
+        }
+        if held.is_empty() {
+            continue;
+        }
+        // The card must have run the lists before they are reset: the staging they hold is free only then.
+        let reached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driver.wait(ordered))).unwrap_or(false);
+        for (reply, seq, list, keep) in held {
+            let answer = |list: Option<L>, failed: bool| Done {
+                list,
+                seq,
+                queued_us: 0,
+                submit_us,
+                split: None,
+                batch: 1,
+                failed,
+                ordered: false,
+                returned: true,
+            };
+            if !reached {
+                // The card's progress is not known (the device is gone): the list is left as it is, not reset and not
+                // given back, so nothing the card may still read is freed.
+                tracing::error!("the card could not be waited for after a decoration bake's chunk (VICTORY_BAKE_NOWAIT)");
+                std::mem::forget(list);
+                std::mem::forget(keep);
+                let _ = reply.send(answer(None, true));
+                continue;
+            }
+            let reset = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driver.reset(&list, true)));
+            drop(keep);
+            let back = if reset.is_ok() { answer(Some(list), false) } else { answer(None, true) };
+            if let Err(gone) = reply.send(back)
+                && let Some(list) = gone.0.list
+            {
+                driver.stash(list);
+            }
         }
     }
 }
@@ -360,6 +458,8 @@ pub(crate) struct Summary {
     /// Summed over the submissions: before, prepare, the call, the card (the call in it), the whole call, in ms.
     pub(crate) split_ms: [f64; 5],
     pub(crate) lists_made: usize,
+    /// Chunks answered `ordered` (`VICTORY_BAKE_NOWAIT`): published without the pass having waited for the card.
+    pub(crate) unwaited: u64,
 }
 
 fn list_of(values: impl Iterator<Item = f64>) -> String {
@@ -377,7 +477,9 @@ pub(crate) struct Chunker<L: Send + 'static> {
     tracker: Tracker<Slot>,
     ring: Ring<L>,
     cur: Option<L>,
-    keeps: Vec<(u64, Vec<Arc<HostTexture>>)>,
+    /// Lists with the submitting thread (sent, not given back yet): with `VICTORY_BAKE_NOWAIT` a chunk can be done
+    /// (its slots published) while its list is not back.
+    with_thread: usize,
     stats: Vec<ChunkStat>,
     opened: Instant,
     summary: Summary,
@@ -408,7 +510,7 @@ impl<L: Send + 'static> Chunker<L> {
             tracker: Tracker::new(chunk, RING),
             ring,
             cur: Some(cur),
-            keeps: Vec::new(),
+            with_thread: 0,
             stats: Vec::new(),
             opened: Instant::now(),
             summary: Summary::default(),
@@ -458,12 +560,13 @@ impl<L: Send + 'static> Chunker<L> {
                 pass_us,
                 ..ChunkStat::default()
             });
-            self.keeps.push((seq, keep));
+            self.with_thread += 1;
             self.send(Job {
                 list: Some(list),
                 seq,
                 sent: Instant::now(),
                 reply: self.reply.clone(),
+                keep,
             });
             self.cur = next;
         } else {
@@ -480,12 +583,12 @@ impl<L: Send + 'static> Chunker<L> {
                     pass_us,
                     ..ChunkStat::default()
                 });
-                self.keeps.push((seq, keep));
                 self.send(Job {
                     list: None,
                     seq,
                     sent: Instant::now(),
                     reply: self.reply.clone(),
+                    keep,
                 });
             }
         }
@@ -508,6 +611,17 @@ impl<L: Send + 'static> Chunker<L> {
                 done.seq
             );
         }
+        if done.returned {
+            // The second answer of a chunk that was published at its first: its list, reset after the card was waited for.
+            self.with_thread = self.with_thread.saturating_sub(1);
+            if let Some(list) = done.list {
+                self.ring.give(list);
+            }
+            return;
+        }
+        if done.ordered {
+            self.summary.unwaited += 1;
+        }
         self.tracker.done(done.seq);
         if let Some(stat) = self.stats.get_mut(done.seq as usize) {
             stat.queued_us = done.queued_us;
@@ -523,6 +637,7 @@ impl<L: Send + 'static> Chunker<L> {
             self.summary.submissions += 1;
         }
         if let Some(list) = done.list {
+            self.with_thread = self.with_thread.saturating_sub(1);
             self.ring.give(list);
         }
     }
@@ -564,7 +679,6 @@ impl<L: Send + 'static> Chunker<L> {
     fn ready(&mut self) -> Vec<Slot> {
         let mut out = Vec::new();
         for (seq, slots) in self.tracker.publishable() {
-            self.keeps.retain(|(s, _)| *s != seq);
             out.extend(slots);
         }
         out
@@ -578,10 +692,10 @@ impl<L: Send + 'static> Chunker<L> {
             if let Some(list) = self.ring.take(|| driver.make()) {
                 return Some(list);
             }
-            if self.tracker.in_flight() == 0 {
+            // (A list can be with the thread after its chunk is done: `VICTORY_BAKE_NOWAIT`.)
+            if self.with_thread == 0 {
                 return None;
             }
-            debug_assert!(self.tracker.must_wait() || self.ring.made() < RING);
             self.wait_one();
         }
     }
@@ -687,11 +801,27 @@ impl Driver<Box<ChunkList>> for Real {
     fn submit(&self, lists: &[&Box<ChunkList>]) -> Option<Submitted> {
         let gpu = crate::host::host()?;
         let runs: Vec<&HostList> = lists.iter().map(|l| &l.0).collect();
+        // `VICTORY_BAKE_NOWAIT`: the submission may leave its wait out (`prepare::no_wait_ok` says when that is safe: if
+        // it is not, it waits as always and `ordered` is 0).
+        crate::host::Host::allow_no_wait(no_wait());
         gpu.execute_sync_internal_many(&runs);
+        crate::host::Host::allow_no_wait(false);
         Some(Submitted {
             split: crate::host::Host::last_sync_split(),
             waited: crate::host::Host::last_sync_waited(),
+            ordered: crate::host::Host::last_sync_ordered(),
         })
+    }
+
+    fn wait(&self, number: u64) -> bool {
+        crate::host::host().is_some_and(|gpu| gpu.wait_number(number))
+    }
+
+    fn stash(&self, list: Box<ChunkList>) {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() < RING {
+            kept.push(list);
+        }
     }
 
     fn settle(&self) {
@@ -731,7 +861,10 @@ pub(crate) fn begin(chunk: u64) -> Option<Chunker<Box<ChunkList>>> {
 
 /// Keeps the lists of a bake that is over.
 pub(crate) fn keep(lists: Vec<Box<ChunkList>>) {
-    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = lists;
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    // (Lists that came back late, after their bake, were stashed here by the thread: `VICTORY_BAKE_NOWAIT`.)
+    kept.extend(lists);
+    kept.truncate(RING);
 }
 
 impl Chunker<Box<ChunkList>> {
@@ -745,7 +878,7 @@ impl Chunker<Box<ChunkList>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     const MB: u64 = 1 << 20;
 
@@ -897,6 +1030,16 @@ mod tests {
         make_until: AtomicUsize,
         /// The next submission panics.
         panic_next: AtomicBool,
+        /// The number the submission says it was sent with and not waited for (0: it waited).
+        ordered: AtomicU64,
+        /// The numbers waited for, and the lists stashed after their bake.
+        waits: Mutex<Vec<u64>>,
+        stashed: Mutex<Vec<u32>>,
+        /// How long `wait` takes, and how long a slow submission takes.
+        wait_ms: AtomicU64,
+        delay_ms: AtomicU64,
+        /// The order of events: `s<lists>` submitted, `w` waited, `r<list>` reset.
+        events: Mutex<Vec<String>>,
     }
 
     impl Driver<u32> for Fake {
@@ -915,22 +1058,34 @@ mod tests {
                 panic!("a submission that fails");
             }
             if self.slow.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(self.delay_ms.load(Ordering::SeqCst)));
             }
             self.submissions
                 .lock()
                 .unwrap()
                 .push(lists.iter().map(|l| **l).collect());
+            self.events.lock().unwrap().push(format!("s{}", lists.len()));
             Some(Submitted {
                 split: [1, 2, 3, 4, 5],
                 waited: self.waited.load(Ordering::SeqCst),
+                ordered: self.ordered.load(Ordering::SeqCst),
             })
+        }
+        fn wait(&self, number: u64) -> bool {
+            std::thread::sleep(Duration::from_millis(self.wait_ms.load(Ordering::SeqCst)));
+            self.waits.lock().unwrap().push(number);
+            self.events.lock().unwrap().push("w".into());
+            true
+        }
+        fn stash(&self, list: u32) {
+            self.stashed.lock().unwrap().push(list);
         }
         fn settle(&self) {
             self.settled.fetch_add(1, Ordering::SeqCst);
         }
         fn reset(&self, list: &u32, waited: bool) {
             self.reset.lock().unwrap().push((*list, waited));
+            self.events.lock().unwrap().push(format!("r{list}"));
         }
     }
 
@@ -944,6 +1099,12 @@ mod tests {
             waited: AtomicBool::new(true),
             make_until: AtomicUsize::new(usize::MAX),
             panic_next: AtomicBool::new(false),
+            ordered: AtomicU64::new(0),
+            waits: Mutex::new(Vec::new()),
+            stashed: Mutex::new(Vec::new()),
+            wait_ms: AtomicU64::new(0),
+            delay_ms: AtomicU64::new(20),
+            events: Mutex::new(Vec::new()),
         })
     }
 
@@ -1146,6 +1307,8 @@ mod tests {
     #[test]
     fn a_chunk_that_never_comes_back_ends_the_wait_with_a_failure() {
         let host = fake(true);
+        // (Far longer than a timer's granularity on a busy machine: the wait gives up at its first poll.)
+        host.delay_ms.store(400, Ordering::SeqCst);
         let mut c = chunker(&host, 10);
         c.poll = Duration::from_millis(10);
         c.limit = Duration::from_millis(5);
@@ -1172,5 +1335,129 @@ mod tests {
             c.finish(vec![(1, 0, 0)], Vec::new());
         }));
         assert!(failed.is_err());
+    }
+
+    #[test]
+    fn the_nowait_switch_reads_its_text() {
+        assert!(!no_wait_of(None));
+        assert!(!no_wait_of(Some("")));
+        assert!(!no_wait_of(Some("0")));
+        assert!(!no_wait_of(Some("yes")));
+        assert!(no_wait_of(Some("1")));
+        assert!(no_wait_of(Some(" ON ")));
+    }
+
+    /// Ordering for `VICTORY_BAKE_NOWAIT`: the slots of a chunk come out when its submission is on the queue (before
+    /// the card has been waited for), but its list is reset only after the thread has waited for the submission's
+    /// number, and the list is not lost.
+    #[test]
+    fn a_chunk_is_published_when_it_is_on_the_queue_and_its_list_is_reset_only_after_the_card_was_waited_for() {
+        let host = fake(false);
+        host.ordered.store(7, Ordering::SeqCst);
+        // The card takes 300 ms: far longer than the pass needs to see the answer.
+        host.wait_ms.store(300, Ordering::SeqCst);
+        let mut c = chunker(&host, 1000);
+        c.note(10);
+        let began = Instant::now();
+        let out = c.finish(vec![(5, 1, 2), (6, 1, 2)], Vec::new());
+        let took = began.elapsed();
+        assert_eq!(out, vec![(5, 1, 2), (6, 1, 2)]);
+        assert!(took < Duration::from_millis(250), "the pass waited {took:?} for a card that takes 300 ms");
+        // Nothing was reset when the slots came out: the card had not been waited for.
+        assert!(host.reset.lock().unwrap().is_empty(), "a list was reset before the card was waited for");
+        let s = c.summary();
+        assert_eq!(s.unwaited, 1);
+        // (The pass is gone: the answer with the list has nobody to go to.)
+        drop(c);
+        // The pass is over: the list comes back to the host's stash after the wait and the reset.
+        for _ in 0..400 {
+            if !host.stashed.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let events = host.events.lock().unwrap().clone();
+        assert_eq!(events, vec!["s1".to_string(), "w".to_string(), "r0".to_string()], "{events:?}");
+        assert_eq!(*host.waits.lock().unwrap(), vec![7]);
+        assert_eq!(host.reset.lock().unwrap().clone(), vec![(0, true)]);
+        assert_eq!(*host.stashed.lock().unwrap(), vec![0]);
+    }
+
+    /// With the card behind (each wait 15 ms) a long pass never has more lists than the ring, a list is submitted
+    /// again only after it was waited for and reset, and every slot comes out once and in order.
+    #[test]
+    fn a_pass_in_nowait_mode_reuses_only_lists_that_were_waited_for() {
+        let host = fake(false);
+        host.ordered.store(3, Ordering::SeqCst);
+        host.wait_ms.store(15, Ordering::SeqCst);
+        let mut c = chunker(&host, 100);
+        let mut publish: Vec<Slot> = Vec::new();
+        let mut got = Vec::new();
+        let mut want = Vec::new();
+        for i in 0..40u32 {
+            if c.full() {
+                got.extend(c.rotate(&mut publish, &mut Vec::new()));
+            }
+            c.note(30);
+            publish.push((i, 0, 0));
+            want.push(i);
+        }
+        got.extend(c.finish(publish, Vec::new()));
+        assert_eq!(got.iter().map(|s| s.0).collect::<Vec<_>>(), want);
+        // RING lists made at most, however many chunks.
+        assert!(host.made.load(Ordering::SeqCst) <= RING, "{} lists made", host.made.load(Ordering::SeqCst));
+        let made = host.made.load(Ordering::SeqCst);
+        // Every list is reset after its submission and before it is submitted again: of the events of one list's number
+        // (the fake says `s<count>` of lists, so the check is on the totals): a submission of k lists is followed by k
+        // resets before the (k + 1)-th list-submission beyond the ring could happen. In sum: at any time the lists
+        // submitted and not yet reset are at most RING - 1 (one is the pass's own).
+        let events = host.events.lock().unwrap().clone();
+        let mut out = 0usize;
+        let mut most = 0usize;
+        for e in &events {
+            if let Some(n) = e.strip_prefix('s') {
+                out += n.parse::<usize>().unwrap();
+                most = most.max(out);
+            } else if e.starts_with('r') {
+                out -= 1;
+            }
+        }
+        // (The last chunk is sealed with no list after it: all RING lists can be with the thread at the end.)
+        assert!(most <= RING, "{most} lists were with the card at once: {events:?}");
+        // The lists that were with the thread at the end come back through the stash or are in the chunker.
+        for _ in 0..400 {
+            if host.stashed.lock().unwrap().len() + c.ring.free.len() + usize::from(c.cur.is_some()) >= made {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            c.drain();
+        }
+        c.drain();
+        let stashed = host.stashed.lock().unwrap().len();
+        let mine = c.into_lists().len();
+        assert_eq!(stashed + mine, made, "a list was lost");
+    }
+
+    /// A ring of two lists in this mode still gets through: the pass waits for a list that the thread gives back after
+    /// the card was waited for.
+    #[test]
+    fn a_ring_of_two_lists_in_nowait_mode_gets_through() {
+        let host = fake(false);
+        host.ordered.store(9, Ordering::SeqCst);
+        host.wait_ms.store(10, Ordering::SeqCst);
+        host.make_until.store(2, Ordering::SeqCst);
+        let mut c = chunker(&host, 10);
+        let mut publish: Vec<Slot> = Vec::new();
+        let mut got = Vec::new();
+        for i in 0..6u32 {
+            if c.full() {
+                got.extend(c.rotate(&mut publish, &mut Vec::new()));
+            }
+            c.note(10);
+            publish.push((i, 0, 0));
+        }
+        got.extend(c.finish(publish, Vec::new()));
+        assert_eq!(got.iter().map(|s| s.0).collect::<Vec<_>>(), (0..6).collect::<Vec<_>>());
+        assert_eq!(host.made.load(Ordering::SeqCst), 2);
     }
 }

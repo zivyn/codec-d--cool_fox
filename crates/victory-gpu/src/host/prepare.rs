@@ -40,6 +40,42 @@ thread_local! {
     /// every submission, and left false by one that returned early or whose wait did not run ("host submission not
     /// waited for").
     static SYNC_WAITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `VICTORY_BAKE_NOWAIT`: this thread allows the next submission that is waited for to leave its fence unwaited
+    /// when that is safe ([`no_wait_ok`]); the caller of such a submission then waits for the number itself
+    /// ([`Host::wait_number`]) before it resets the lists.
+    static NO_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The number of the last submission on this thread that was sent and signalled but not waited for ([`NO_WAIT`]);
+    /// 0: none (the submission was waited for, or returned early).
+    static SYNC_ORDERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Lets the next submission waited for on this thread leave its fence unwaited if it may ([`no_wait_ok`]).
+pub(super) fn allow_no_wait(on: bool) {
+    NO_WAIT.set(on);
+}
+
+/// [`SYNC_ORDERED`] of the last submission on this thread.
+pub(super) fn last_sync_ordered() -> u64 {
+    SYNC_ORDERED.get()
+}
+
+/// Whether a submission that is waited for may leave its wait out ([`NO_WAIT`]), which is the case only when nothing
+/// the wait is there for could be lost: the submission's lists are sent to the host's own queue behind everything
+/// sent before it (`sendq::barrier`), no second queue exists that a list could run on beside it (the compute queue of
+/// `VICTORY_ASYNC_COMPUTE=2`), the lists only copy into textures (no shader write to give back to title memory, no
+/// copy in the card's memory to fetch, no read-back, no value to write when the card is done). What is left to do after
+/// the card's wait is then the bookkeeping of numbers (`FINISHED`, the burying), which a later submission that is
+/// waited for does for this one too: its number is higher.
+fn no_wait_ok(runs: &[&HostList], routed: bool, declared_none: bool, card_none: bool) -> bool {
+    NO_WAIT.get()
+        && !routed
+        && declared_none
+        && card_none
+        && !super::lanes::lists_compute()
+        && runs.iter().all(|list| {
+            let deferred = list.deferred();
+            deferred.writes.is_empty() && deferred.backs.is_empty() && deferred.texture_backs.is_empty()
+        })
 }
 
 /// [`SYNC_WAITED`] of the last submission on this thread.
@@ -52,7 +88,45 @@ pub(super) fn last_sync_split() -> [u64; 5] {
     SYNC_SPLIT.get()
 }
 
+thread_local! {
+    /// The event this thread waits for fence numbers with ([`Host::wait_number`]): not the host's, which belongs to
+    /// whoever holds the submission lock.
+    static OWN_EVENT: std::cell::Cell<Option<HANDLE>> = const { std::cell::Cell::new(None) };
+}
+
 impl Host {
+    /// Waits, on this thread's own event and without the submission lock, until the host's fence has reached `number`
+    /// (a submission that was sent and not waited for, [`last_sync_ordered`]). False if the device went away or no event
+    /// could be made: the caller then must not reset what the card may still read.
+    pub(crate) fn wait_number(&self, number: u64) -> bool {
+        // SAFETY: plain queries and waits on our fence and an event this thread made.
+        unsafe {
+            if self.fence.GetCompletedValue() >= number {
+                return true;
+            }
+            let event = match OWN_EVENT.get() {
+                Some(event) => event,
+                None => match CreateEventW(None, false, false, None) {
+                    Ok(event) => {
+                        OWN_EVENT.set(Some(event));
+                        event
+                    }
+                    Err(_) => return false,
+                },
+            };
+            while self.fence.GetCompletedValue() < number {
+                if self.fence.SetEventOnCompletion(number, event).is_err() {
+                    return false;
+                }
+                WaitForSingleObject(event, 1000);
+                if self.device.GetDeviceRemovedReason().is_err() {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
     /// They join the line of flights and are settled, with the others in
@@ -453,6 +527,7 @@ impl Host {
         // (What a reader of the last submission's numbers finds if this one returns early is nothing, not another's.)
         SYNC_SPLIT.set([0; 5]);
         SYNC_WAITED.set(false);
+        SYNC_ORDERED.set(0);
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -1283,6 +1358,8 @@ impl Host {
         sendq::barrier();
         let mut ecl_us = 0u64;
         let mut all_waited = true;
+        // `VICTORY_BAKE_NOWAIT`: sent and signalled, not waited for here ([`no_wait_ok`]).
+        let unwaited = no_wait_ok(runs, route.is_some(), declared.is_empty(), card.is_none());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -1302,6 +1379,16 @@ impl Host {
                     Some(route) => route.signal(self, *submitted),
                     None => self.queue.Signal(&self.fence, *submitted),
                 };
+                if unwaited && signalled.is_ok() {
+                    // The card runs it behind everything sent before and before anything sent after: the caller waits for
+                    // the number when it needs the lists back.
+                    all_waited = false;
+                    SYNC_ORDERED.set(*submitted);
+                    #[cfg(feature = "diagnostics")]
+                    crate::timeline::sent(sending, *submitted, stamp);
+                    let _ = (i, started);
+                    continue;
+                }
                 let waited = signalled.and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
@@ -1356,8 +1443,10 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
-        FINISHED.store(this_submission, Ordering::Release);
-        bury(this_submission);
+        if SYNC_ORDERED.get() == 0 {
+            FINISHED.store(this_submission, Ordering::Release);
+            bury(this_submission);
+        }
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);

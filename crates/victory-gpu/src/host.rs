@@ -4577,6 +4577,17 @@ impl Host {
         prepare::last_sync_split()
     }
 
+    /// `VICTORY_BAKE_NOWAIT`: the next submission waited for on this thread may leave the wait out when it is safe
+    /// (`prepare::no_wait_ok`); [`Host::last_sync_ordered`] then says its number, and [`Host::wait_number`] waits for it.
+    pub(crate) fn allow_no_wait(on: bool) {
+        prepare::allow_no_wait(on);
+    }
+
+    /// The number of the last submission on this thread that was sent and not waited for (0: none).
+    pub(crate) fn last_sync_ordered() -> u64 {
+        prepare::last_sync_ordered()
+    }
+
     /// Whether the last submission waited for on this thread was waited for to the end (its fence reached its number).
     pub(crate) fn last_sync_waited() -> bool {
         prepare::last_sync_waited()

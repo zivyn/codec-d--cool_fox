@@ -3439,8 +3439,16 @@ void main() {
                     unsafe { args_ptr.cast::<u32>().add(k * (batch::SLOT as usize / 4) + w).write_volatile(word) };
                 }
             }
-            let folded = crate::draw::fold::make_signature_cbv(&warp.device, &worker.root, 2, &varying, &ranges)
-                .expect("a signature that sets a root CBV");
+            let folded = crate::draw::fold::make_signature_why(&warp.device, &worker.root, 2, &varying, &ranges);
+            if let Err(e) = &folded {
+                // (What this device takes: the failure says which of the arguments it refuses.)
+                for (name, cbvs, rs) in [("one CBV", vec![2u32], vec![]), ("constants", vec![], vec![(0u32, 0u32, 1u32)]), ("a CBV and constants", vec![2], vec![(0, 0, 1)])] {
+                    let got = crate::draw::fold::make_signature_why(&warp.device, &worker.root, 2, &cbvs, &rs);
+                    eprintln!("{name}: {:?}", got.as_ref().err());
+                }
+                panic!("a signature that sets a root CBV: {e:?}");
+            }
+            let folded = folded.unwrap();
             let single = warp.signature(2, 12);
             let (one, one_ptr, _) = warp.shared_buffer(16);
             for (w, v) in [1u32, 1, 1].into_iter().enumerate() {

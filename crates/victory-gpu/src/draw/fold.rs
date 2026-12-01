@@ -383,15 +383,14 @@ pub(crate) fn make_signature(
     make_signature_cbv(device, root, kind, &[], ranges)
 }
 
-/// [`signature`] on `device`: the root CBVs first (a GPU address of 8 bytes each, at the start of the command, which is
-/// 8-byte aligned), then the root constants, then the execution.
-pub(crate) fn make_signature_cbv(
+/// [`make_signature_cbv`] with the reason it was refused.
+pub(crate) fn make_signature_why(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     kind: u32,
     cbvs: &[u32],
     ranges: &[(u32, u32, u32)],
-) -> Option<ID3D12CommandSignature> {
+) -> windows::core::Result<ID3D12CommandSignature> {
     let mut arguments: Vec<D3D12_INDIRECT_ARGUMENT_DESC> = cbvs
         .iter()
         .map(|&param| D3D12_INDIRECT_ARGUMENT_DESC {
@@ -421,14 +420,28 @@ pub(crate) fn make_signature_cbv(
     let mut made: Option<ID3D12CommandSignature> = None;
     // SAFETY: a description of arguments that live through the call, and a live root signature
     // (none is needed where the commands set no root arguments).
-    let result = unsafe {
-        device.CreateCommandSignature(&desc, if ranges.is_empty() && cbvs.is_empty() { None } else { Some(root) }, &mut made)
-    };
-    if let Err(e) = result {
-        once!(error = %e, kind, "host command signature of folded executions refused");
-        return None;
+    unsafe {
+        device.CreateCommandSignature(&desc, if ranges.is_empty() && cbvs.is_empty() { None } else { Some(root) }, &mut made)?;
     }
-    made
+    made.ok_or_else(windows::core::Error::empty)
+}
+
+/// [`signature`] on `device`: the root CBVs first (a GPU address of 8 bytes each, at the start of the command, which is
+/// 8-byte aligned), then the root constants, then the execution.
+pub(crate) fn make_signature_cbv(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    kind: u32,
+    cbvs: &[u32],
+    ranges: &[(u32, u32, u32)],
+) -> Option<ID3D12CommandSignature> {
+    match make_signature_why(device, root, kind, cbvs, ranges) {
+        Ok(made) => Some(made),
+        Err(e) => {
+            once!(error = %e, kind, "host command signature of folded executions refused");
+            None
+        }
+    }
 }
 
 /// Whether the executions of pipeline `p` may be folded: draws or mesh

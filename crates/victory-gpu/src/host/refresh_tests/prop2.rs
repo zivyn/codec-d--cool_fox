@@ -795,3 +795,117 @@ fn landings_title_writes_and_propagating_refreshes_at_once_with_a_twin_over_part
 fn landings_title_writes_and_propagating_refreshes_at_once_with_a_twin_at_another_view() {
     stress(Layout::View);
 }
+
+/// REVIEW85 S2-1: the sync list moves the source of a pair COMMON -> COPY_SOURCE -> COMMON, so the route books it as WRITTEN (a reader of
+/// it on the other queue is waited for) unless `VICTORY_LAND_PROPAGATE_SRC_READ=1` asks for the cheaper booking; a copy that is a
+/// destination of any pair, or that the call sends to as well, is written in either case.
+#[test]
+fn a_propagation_books_its_source_as_written_unless_asked_to_read_it() {
+    use crate::host::lanes::Footprint;
+    let (a, b, c) = (
+        Carded::new(title(4 * PAGE, false), 4 * PAGE, 0),
+        Carded::new(title(4 * PAGE, false), 4 * PAGE, 0),
+        Carded::new(title(4 * PAGE, false), 4 * PAGE, 0),
+    );
+    let pair = |s: &Carded, d: &Carded| prop::Given { src: s.shadow.clone(), dst: d.shadow.clone(), src_at: 0, at: 0, len: PAGE as u64, alias: false };
+    // What a flight of the other queue that reads the source's card side books.
+    let reader = |c: &Carded| {
+        let mut fp = Footprint::default();
+        fp.card_read(c.shadow.id(), 0, u32::MAX);
+        fp.sealed()
+    };
+    let booked = |only_read: &[u64], c: &Carded| {
+        let mut fp = Footprint::default();
+        fp.synced(c.shadow.id(), only_read);
+        fp.sealed()
+    };
+    // Default: both copies are named in the call (so the plan keeps them), none is only read: the other queue's reader of the source
+    // is waited for, and so is its writer; the destination is written.
+    let given = vec![pair(&a, &b)];
+    let mut dirty: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
+    let only_read = prop::book(&mut dirty, &given, false);
+    assert!(only_read.is_empty(), "the default books the source written");
+    assert_eq!(dirty.len(), 2, "both copies are named in the call");
+    assert!(booked(&only_read, &a).conflicts(&reader(&a)), "a reader of the source on the other queue is waited for");
+    assert!(booked(&only_read, &b).conflicts(&reader(&b)));
+    // The switch: the source is only read, the flights that write it are waited for and the readers are not; the destination is written.
+    let mut dirty: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
+    let only_read = prop::book(&mut dirty, &given, true);
+    assert_eq!(only_read, vec![a.shadow.id()]);
+    assert!(!booked(&only_read, &a).conflicts(&reader(&a)));
+    let mut writer = Footprint::default();
+    writer.card_write(a.shadow.id(), 0, u32::MAX);
+    assert!(booked(&only_read, &a).conflicts(&writer.sealed()), "a flight that writes the source is still waited for");
+    assert!(booked(&only_read, &b).conflicts(&reader(&b)), "the destination is written");
+    // A source that is the destination of another pair, or that the call sends to as well, is written even with the switch.
+    let chain = vec![pair(&a, &b), pair(&c, &a)];
+    let mut dirty: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
+    let only_read = prop::book(&mut dirty, &chain, true);
+    assert_eq!(only_read, vec![c.shadow.id()], "a is a destination too: written");
+    let mut dirty = vec![(a.shadow.clone(), vec![(0usize, 16usize)])];
+    let only_read = prop::book(&mut dirty, &given, true);
+    assert!(only_read.is_empty(), "the call sends to the source: written");
+    assert_eq!(dirty.len(), 2);
+    assert_eq!(dirty[0].1, vec![(0, 16)], "what the call sends is not touched");
+}
+
+/// `VICTORY_PROP_READBACK=1`: the card's bytes of a pair, read back right after the copy, are compared with the source's CPU bytes
+/// taken when the list was recorded (`crate::host::propcheck`). The card is played as in the other tests here (vectors): a copy at
+/// the right place passes, the same copy at a shifted offset of the twin, over the wrong bytes or never made is a MISMATCH at the first
+/// byte that is another, and a source that moved on since the list was recorded says nothing.
+#[test]
+fn the_readback_of_a_propagated_block_finds_a_copy_that_went_to_the_wrong_place() {
+    use crate::host::propcheck::{Verdict, judge};
+    // A source whose CPU side holds the landed bytes (a pattern with no repeats within a block), and the twin over part of it (starts
+    // 5 pages into a 8-page source, so the offsets of the two differ).
+    let region = title(12 * PAGE, false);
+    let a = Carded::new(region, 8 * PAGE, 0);
+    let b = Carded::new(region + 5 * PAGE, 6 * PAGE, 0);
+    let pattern = |i: usize| (i.wrapping_mul(2_654_435_761) >> 13) as u8;
+    for i in 0..a.len {
+        // SAFETY: the test's own memory.
+        unsafe { *(a.data as *mut u8).add(i) = pattern(i) };
+    }
+    a.card.lock().unwrap().2.iter_mut().enumerate().for_each(|(i, x)| *x = pattern(i));
+    // The pair the landing queued for block 6 of the source: the twin's block 1.
+    let g = prop::Given { src: a.shadow.clone(), dst: b.shadow.clone(), src_at: (6 * PAGE) as u64, at: PAGE as u64, len: PAGE as u64, alias: false };
+    let expect = g.src.cpu_bytes(g.src_at, g.len).expect("inside the source");
+    assert_eq!(expect[..16], (0..16).map(|i| pattern(6 * PAGE + i)).collect::<Vec<u8>>()[..]);
+    let copy = |at: usize| {
+        // The card: the source's card bytes over the twin's, `at` bytes from where the pair says.
+        let from = a.card.lock().unwrap().2[g.src_at as usize..(g.src_at + g.len) as usize].to_vec();
+        let mut card = b.card.lock().unwrap();
+        let n = from.len().min(card.2.len() - g.at as usize - at);
+        card.2[g.at as usize + at..g.at as usize + at + n].copy_from_slice(&from[..n]);
+    };
+    let window = |c: &Carded, at: u64| c.card.lock().unwrap().2[at as usize..(at + g.len) as usize].to_vec();
+    let now = g.src.cpu_bytes(g.src_at, g.len).unwrap();
+    // The copy as the pair says: equal.
+    copy(0);
+    assert_eq!(judge(&expect, &now, &window(&a, g.src_at), &window(&b, g.at)), Verdict::Equal);
+    // The same copy 64 bytes late in the twin: the first byte of the window is the twin's own (older) byte.
+    b.card.lock().unwrap().2[g.at as usize..(g.at + g.len) as usize].fill(0xEE);
+    copy(64);
+    assert!(matches!(judge(&expect, &now, &window(&a, g.src_at), &window(&b, g.at)), Verdict::Mismatch(0)));
+    // The copy never made (the card is given the block by nobody): a mismatch where the pattern is not 0xEE.
+    b.card.lock().unwrap().2[g.at as usize..(g.at + g.len) as usize].fill(0xEE);
+    let Verdict::Mismatch(k) = judge(&expect, &now, &window(&a, g.src_at), &window(&b, g.at)) else {
+        panic!("a block the card was never given is a mismatch");
+    };
+    assert_eq!(k, expect.iter().position(|&x| x != 0xEE).unwrap());
+    // A flight wrote the source's card again after the landing and the pair took it along: the twin has what the source's card has.
+    {
+        let mut card = a.card.lock().unwrap();
+        card.2[g.src_at as usize + 10..g.src_at as usize + 20].fill(0x11);
+    }
+    copy(0);
+    assert_eq!(judge(&expect, &now, &window(&a, g.src_at), &window(&b, g.at)), Verdict::SourceAhead);
+    // ... and a refresh took the source's block again (its CPU side is not what it was): nothing is said of a block that differs.
+    // SAFETY: the test's own memory.
+    unsafe { *(a.data as *mut u8).add(g.src_at as usize + 3) ^= 0xff };
+    let later = g.src.cpu_bytes(g.src_at, g.len).unwrap();
+    b.card.lock().unwrap().2[g.at as usize..(g.at + g.len) as usize].fill(0xEE);
+    assert_eq!(judge(&expect, &later, &window(&a, g.src_at), &window(&b, g.at)), Verdict::SourceChanged);
+    // The window is bounded by the copy: a read past its end is no bytes.
+    assert!(g.src.cpu_bytes(a.len as u64 - 8, 16).is_none());
+}

@@ -2708,6 +2708,8 @@ struct CardPlan {
     sent_as: u64,
     /// With [`upcheck`]: the look at what it sent up.
     looks: Option<upcheck::Looks>,
+    /// With `VICTORY_PROP_READBACK=1` ([`propcheck`]): the card's bytes of a sample of the pairs the list copied.
+    reads: Option<propcheck::Reads>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
     /// With `VICTORY_SYNC_FOLD`: the list that brings the copies up to date, recorded and closed but not given to the queue: it
@@ -4351,6 +4353,7 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod upcheck;
+pub(crate) mod propcheck;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]

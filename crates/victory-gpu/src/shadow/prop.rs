@@ -66,6 +66,14 @@ pub(crate) fn alias_on() -> bool {
     crate::ab::live_flag!("VICTORY_LAND_PROPAGATE_ALIAS")
 }
 
+/// Whether the source of a pair is booked as only READ by the route (`VICTORY_LAND_PROPAGATE_SRC_READ=1`, off). Off, the source is
+/// booked as written like every copy the sync list touches: the list moves it COMMON -> COPY_SOURCE -> COMMON, a state change that
+/// another queue's reader of it must not overlap (REVIEW85 S2-1). On, only the flights that WRITE the source are waited for: a
+/// reader of it on the other queue may overlap the state change (the risk, and what the switch buys, are for the A/B to say).
+pub(crate) fn src_read() -> bool {
+    crate::ab::live_flag!("VICTORY_LAND_PROPAGATE_SRC_READ")
+}
+
 /// The bits of the mode of `Notes::flush_with` that ask for the twins at the title's address and for those at other views.
 pub(crate) const MODE_BIT: u8 = 4;
 pub(crate) const ALIAS_BIT: u8 = 8;
@@ -414,6 +422,40 @@ fn drain_with(mine: impl Fn(&Arc<Shadow>) -> bool) -> Vec<Given> {
         }
     }
     out
+}
+
+/// What the sync list of a call touches for `given`: both copies of each pair are named in `dirty` (with no ranges, unless the
+/// call sends to them too), so the route books them and the plan keeps them alive. Returns the ids of the copies that the route
+/// is to book as only READ (the source of a pair, not sent to in this call, not the destination of any pair), which is none unless
+/// `src_read` (REVIEW85 S2-1: the list changes the source's state, so by default it is booked written, like the destination).
+pub(crate) fn book(dirty: &mut Vec<(Arc<Shadow>, Vec<(usize, usize)>)>, given: &[Given], src_read: bool) -> Vec<u64> {
+    let mut only_read: Vec<u64> = Vec::new();
+    for g in given {
+        for (shadow, reads) in [(&g.src, true), (&g.dst, false)] {
+            if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                dirty.push((shadow.clone(), Vec::new()));
+                if reads && src_read {
+                    only_read.push(shadow.id());
+                }
+            }
+        }
+    }
+    // (A copy that is the destination of any pair is written.)
+    only_read.retain(|id| !given.iter().any(|g| g.dst.id() == *id));
+    only_read
+}
+
+impl Shadow {
+    /// A copy of `len` bytes of this copy's CPU side at offset `at` (`None` if they are not all inside it): what the card-side
+    /// readback of a propagated block is compared with (`crate::host::propcheck`, `VICTORY_PROP_READBACK=1`).
+    pub(crate) fn cpu_bytes(&self, at: u64, len: u64) -> Option<Vec<u8>> {
+        if at.checked_add(len)? > self.len {
+            return None;
+        }
+        // SAFETY: inside the mapping of this copy (checked above), read only; a refresh may be writing it (the caller treats a
+        // difference that a later look does not confirm as no finding).
+        Some(unsafe { std::slice::from_raw_parts(self.data.add(at as usize).cast_const(), len as usize) }.to_vec())
+    }
 }
 
 /// The copies of a drain (as pairs of the identity of the source's buffer and of the destination's) in passes, in order, as lists of
@@ -793,4 +835,48 @@ pub(crate) fn line(frames: f64) {
         AHEAD_NOW.load(Ordering::Relaxed),
         c[US] / 1000.0,
     );
+}
+
+#[cfg(test)]
+impl Shadow {
+    /// For tests: block `block` of this copy is noted ahead, given bytes from `source` (the whole block, no copy waiting).
+    pub(crate) fn ahead_mark_for_test(&self, block: usize, source: &Arc<Shadow>) {
+        let mut blocks = self.ahead.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        blocks.insert(
+            block,
+            Entry { serial: 0, source: Arc::downgrade(source), waiting: None, src_block: block, lo: 0, hi: PAGE, alias: false, frame: 0 },
+        );
+        AHEAD_NOW.fetch_add(1, Ordering::Relaxed);
+        self.ahead.n.store(blocks.len(), Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod strict_skip_tests {
+    use super::*;
+
+    /// REVIEW85 S2-3, the merge trap: the strict whole-block check (`VICTORY_REFRESH_CHECK=1`, `shadow::strict`) must leave a block
+    /// that is ahead to `look_ahead_blocks`. Its CPU side is stale by design, so the strong check would say CONFIRMED STALE for every
+    /// ahead block the title does not rewrite. The check takes such a block as looked at (true, nothing compared, nothing counted); a
+    /// block that is not ahead, in memory the guards do not hold, is left to the sampled look (false).
+    #[test]
+    fn the_strict_check_leaves_a_block_that_is_ahead_to_its_own_look() {
+        let mem = vec![0u8; 12 * PAGE].leak();
+        let base = (mem.as_ptr() as usize).next_multiple_of(PAGE);
+        let (twin, source) = (
+            Shadow::unbacked(base as u64, base as *mut u8, 4 * PAGE as u64, true),
+            Shadow::unbacked((base + 6 * PAGE) as u64, (base + 6 * PAGE) as *mut u8, 4 * PAGE as u64, true),
+        );
+        let block = base / PAGE + 1;
+        twin.ahead_mark_for_test(block, &source);
+        assert!(twin.is_ahead(block) && !twin.is_ahead(block - 1));
+        // (The counters are shared with the tests that run at the same time: the look is judged by what it answers.)
+        assert!(twin.strict_block(block * PAGE, (block + 1) * PAGE, u64::MAX, "test"), "an ahead block is left to its own look");
+        assert!(!twin.strict_block((block - 1) * PAGE, block * PAGE, u64::MAX, "test"), "a block that is not ahead goes to the sampled look");
+        assert!(!twin.strict_block((block + 1) * PAGE, (block + 2) * PAGE, u64::MAX, "test"));
+        // A block that stops being ahead is looked at like any other.
+        twin.ahead_clear(block * PAGE, (block + 1) * PAGE);
+        assert!(!twin.is_ahead(block));
+        assert!(!twin.strict_block(block * PAGE, (block + 1) * PAGE, u64::MAX, "test"));
+    }
 }

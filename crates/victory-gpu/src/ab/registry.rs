@@ -136,6 +136,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_LAND_PATCH", Kind::Modes(&["1", "2"])),
     ("VICTORY_LAND_PROPAGATE", Kind::Flag),
     ("VICTORY_LAND_PROPAGATE_ALIAS", Kind::Flag),
+    ("VICTORY_LAND_PROPAGATE_SRC_READ", Kind::Flag),
     ("VICTORY_LAND_TAIL_THREADS", Kind::Count),
     ("VICTORY_LAND_UNWATCH", Kind::Flag),
     ("VICTORY_LAND_URGENT", Kind::Flag),

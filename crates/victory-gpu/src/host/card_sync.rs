@@ -73,7 +73,7 @@ impl CardPlan {
 ///
 /// # Safety
 /// An open list of ours, which the card's buffers of the copies start in the common state in.
-unsafe fn record_given(list: &ID3D12GraphicsCommandList, given: &[crate::shadow::prop::Given]) {
+unsafe fn record_given(list: &ID3D12GraphicsCommandList, given: &[crate::shadow::prop::Given], reads: Option<&propcheck::Reads>) {
     let common = D3D12_RESOURCE_STATE_COMMON;
     // (In passes: a buffer is never the source of one copy and the destination of another within one barrier call, which
     // would name it in two states: `crate::shadow::prop::passes`, REVIEW79 S2.1. One pass in all but a freak case.)
@@ -113,6 +113,14 @@ unsafe fn record_given(list: &ID3D12GraphicsCommandList, given: &[crate::shadow:
             crate::drvcall::count(crate::drvcall::K::BarrierCall, 2);
             crate::drvcall::count(crate::drvcall::K::Barrier, 1 + back.len() as u64);
             list.ResourceBarrier(&back);
+            // (`VICTORY_PROP_READBACK=1`: the card's bytes of a sample of the pairs, read now that the copies are done and the
+            // buffers are back in the common state.)
+            if let Some(reads) = reads {
+                for &i in &pass {
+                    // SAFETY: the caller's; the reads hold the copies.
+                    unsafe { reads.record(list, i) };
+                }
+            }
         }
     }
 }
@@ -317,23 +325,13 @@ impl Host {
             return None;
         }
         let given = crate::shadow::prop::drain();
+        // (`VICTORY_PROP_READBACK=1`: a sample of the pairs, with the source's CPU bytes as they are now.)
+        let reads = propcheck::prepare(self, &given);
         let (mut dirty, mut recorded) = crate::shadow::card_dirty(sent_as);
-        // (The copies are in the plan, which keeps them until the submission has run, and the route knows what they touch. A source
-        // that only the pairs read is booked as read, not as written: the flights that write it are waited for, the other readers
-        // are not; REVIEW79 S2.2.)
-        let mut only_read: Vec<u64> = Vec::new();
-        for g in &given {
-            for (shadow, reads) in [(&g.src, true), (&g.dst, false)] {
-                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    dirty.push((shadow.clone(), Vec::new()));
-                    if reads {
-                        only_read.push(shadow.id());
-                    }
-                }
-            }
-        }
-        // (A copy that is the destination of any pair is written.)
-        only_read.retain(|id| !given.iter().any(|g| g.dst.id() == *id));
+        // (The copies are in the plan, which keeps them until the submission has run, and the route knows what they touch. The
+        // source of a pair is booked as written, as the destination is: the list moves it between states, which no reader of it on
+        // the other queue may overlap. Only with `VICTORY_LAND_PROPAGATE_SRC_READ=1` is it booked as read: REVIEW85 S2-1.)
+        let only_read = crate::shadow::prop::book(&mut dirty, &given, crate::shadow::prop::src_read());
         gathering.end();
         pipe::lap(pipe::step::DIRTY, &mut lap_at);
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
@@ -417,7 +415,7 @@ impl Host {
                     sync_lap(0, &mut lap);
                     self.pass_stamp(list, stamps, 0);
                     if !given.is_empty() {
-                        record_given(list, &given);
+                        record_given(list, &given, reads.as_ref());
                     }
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
@@ -582,6 +580,7 @@ impl Host {
             lists: used,
             sent_as,
             looks,
+            reads,
             sends: own.map(send::Own::memory),
             sync: folded,
             stamps,
@@ -723,6 +722,9 @@ impl Host {
     pub(super) fn card_done(&self, plan: CardPlan) {
         if let Some(looks) = plan.looks {
             looks.read();
+        }
+        if let Some(reads) = plan.reads {
+            reads.read();
         }
         if let Some(memory) = plan.sends {
             send::give_back(memory);

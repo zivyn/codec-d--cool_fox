@@ -185,6 +185,17 @@ impl Footprint {
         self.writes.push((id + 1, u64::from(first), u64::from(end)));
     }
 
+    /// A copy in the card's memory that the sync list touches (`Route::card`): written, unless it is one that a card-side
+    /// propagation only reads (`crate::shadow::prop::book`, `VICTORY_LAND_PROPAGATE_SRC_READ=1` only): then the flights that
+    /// write it come first and the readers of it on the other queue are not waited for.
+    pub(super) fn synced(&mut self, id: u64, only_read: &[u64]) {
+        if only_read.contains(&id) {
+            self.card_read(id, 0, u32::MAX);
+        } else {
+            self.card_write(id, 0, u32::MAX);
+        }
+    }
+
     /// A texture (by its host copy's address) is used: whole, and exclusively (its states are changed by
     /// the lists that name it).
     pub(super) fn texture(&mut self, at: usize) {
@@ -670,12 +681,7 @@ impl Route {
         only_read: &[u64],
     ) {
         for (shadow, _) in dirty {
-            // (A copy that a card-side propagation only reads, `crate::shadow::prop`: the flights that write it come first.)
-            if only_read.contains(&shadow.id()) {
-                self.fp.card_read(shadow.id(), 0, u32::MAX);
-            } else {
-                self.fp.card_write(shadow.id(), 0, u32::MAX);
-            }
+            self.fp.synced(shadow.id(), only_read);
         }
         for (shadow, ranges) in declared {
             self.fp.card_write(shadow.id(), 0, u32::MAX);

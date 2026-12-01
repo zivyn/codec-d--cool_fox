@@ -795,7 +795,7 @@ mod copying_tests {
         for round in 0..60 {
             let (sides, ranges) = scene(&mut random);
             let held: Vec<Cow<'_, [(usize, usize)]>> = ranges.iter().map(|r| Cow::Borrowed(r.as_slice())).collect();
-            let (copies, size) = layout(&held, vec![Vec::new(); held.len()]);
+            let (copies, size) = layout(&held, (0..held.len()).map(|_| Vec::new()).collect());
             let size = size as usize + 64;
             let sources: Vec<usize> = sides.iter().map(|s| s.as_ptr() as usize).collect();
             let want = expected(&sides, &held, &copies, size);
@@ -832,7 +832,7 @@ mod copying_tests {
         for _ in 0..100 {
             let (_, ranges) = scene(&mut random);
             let held: Vec<Cow<'_, [(usize, usize)]>> = ranges.iter().map(|r| Cow::Borrowed(r.as_slice())).collect();
-            let (copies, size) = layout(&held, vec![Vec::new(); held.len()]);
+            let (copies, size) = layout(&held, (0..held.len()).map(|_| Vec::new()).collect());
             let mut spans: Vec<(u64, u64)> = Vec::new();
             for copy in &copies {
                 spans.extend(copy.runs.iter().map(|r| (r.from, r.from + r.n as u64)));

@@ -3732,19 +3732,22 @@ mod tests {
     #[test]
     fn producers_never_overlap_or_reuse_a_piece_before_it_rested() {
         let lanes = Lanes::<u32>::new();
-        let clock = AtomicU64::new(1_000);
+        // The clock is the same for all four threads in a step (a barrier begins each): a thread that is slow does not ask with
+        // a time other threads have gone past, which no caller of the pool does (it reads the time as it asks).
+        let barrier = std::sync::Barrier::new(4);
         let blocks = AtomicU32::new(0);
         let bad = AtomicU32::new(0);
         // (lane, block, start, len, free at): live pieces have u64::MAX.
         let books: Mutex<Vec<(usize, u32, u64, u64, u64)>> = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             for t in 0..4u64 {
-                let (lanes, clock, blocks, bad, books) = (&lanes, &clock, &blocks, &bad, &books);
+                let (lanes, barrier, blocks, bad, books) = (&lanes, &barrier, &blocks, &bad, &books);
                 scope.spawn(move || {
                     let mut rng = 11 + t;
                     let mut held: VecDeque<(usize, u32, Piece, u64)> = VecDeque::new();
                     for step in 0..2500u64 {
-                        let now = clock.fetch_add(40, Ordering::Relaxed);
+                        barrier.wait();
+                        let now = 1_000 + step * 40;
                         // The pieces whose time has come are given back (the book first: they rest from now).
                         while held.front().is_some_and(|&(_, _, _, due)| due <= step) {
                             let (lane, block, piece, _) = held.pop_front().unwrap();
@@ -3781,7 +3784,7 @@ mod tests {
                             lanes.sweep(now, 2);
                         }
                     }
-                    let now = clock.load(Ordering::Relaxed);
+                    let now = 1_000 + 2500 * 40;
                     for (lane, _, piece, _) in held {
                         lanes.give(lane, piece, now);
                     }
@@ -3789,7 +3792,7 @@ mod tests {
             }
         });
         assert_eq!(bad.load(Ordering::Relaxed), 0, "overlap, a piece out of its block, or one cut again too soon");
-        let now = clock.load(Ordering::Relaxed) + 2 * REST + PACK2_BURST_MS;
+        let now = 1_000 + 2500 * 40 + 2 * REST + PACK2_BURST_MS;
         lanes.sweep(now, 2);
         let report = lanes.report();
         assert_eq!(report.in_use, [0; LANES_N]);

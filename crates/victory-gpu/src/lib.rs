@@ -159,6 +159,7 @@ mod placedcache;
 mod propcount;
 #[cfg(windows)]
 mod shadow;
+mod shelf;
 #[cfg(windows)]
 mod standin;
 #[cfg(windows)]

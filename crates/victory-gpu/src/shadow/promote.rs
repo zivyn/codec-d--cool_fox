@@ -74,7 +74,7 @@ static STATE: Mutex<State> = Mutex::new(State {
 });
 
 /// Whether a shader's write to the copy makes it unfit to move (see the module).
-fn movable(shadow: &Shadow) -> bool {
+pub(super) fn movable(shadow: &Shadow) -> bool {
     !shadow.written()
         && !shadow.changes_only.load(Ordering::Relaxed)
         && !shadow.superseded.load(Ordering::Relaxed)

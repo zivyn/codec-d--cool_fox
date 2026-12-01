@@ -665,6 +665,12 @@ pub(crate) fn resq_catch_up(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// What [`resident`] has waited for since the start: calls, microseconds, the longest (microseconds). A reader that wants
+/// a span's share takes it before and after (the calls of every thread count).
+pub(crate) fn resident_totals() -> [u64; 3] {
+    [0, 1, 2].map(|i| RESIDENT[i].load(Ordering::Relaxed))
+}
+
 /// Of those, the calls for the PC-side buffer of a copy of a title buffer made as an allocation of its own
 /// ([`Host::shared_buffer`]) and for a buffer in the card's memory ([`Host::uav_buffer`]): times and microseconds each
 /// (the line of [`resident`] says them, so that a row says which of the calls the `VICTORY_SHARED_POOL` takes away).

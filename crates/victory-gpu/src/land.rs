@@ -640,6 +640,14 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
         .each(count, f);
 }
 
+/// [`each_view`] on a pool of its own with `threads` threads (this one among them), made on the first call and kept at
+/// the size of that call: the first pass over the heap's buffer views (`VICTORY_HEAP_PASS_PAR=<n>`) is chunks that wait
+/// on the card driver's one allocation lock, and a wider pool is for the seconds in which that lock is free.
+pub(crate) fn each_par(threads: usize, count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new("victory-heap-par", threads.clamp(1, 32))).each(count, f);
+}
+
 /// A piece to land: the copy's number, the title address, its bytes.
 pub(crate) type Piece = (u64, usize, usize);
 

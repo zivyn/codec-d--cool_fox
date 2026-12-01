@@ -1083,7 +1083,6 @@ type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 /// (diagnostics; for the memory line). It stays 0 while the pass and the
 /// slots agree; with `VICTORY_VIEW_EXTENT=0` it counts the views that were
 /// read stale.
-#[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
@@ -1624,6 +1623,7 @@ pub(crate) mod access;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod bufnan;
 pub(crate) mod changed;
+pub(crate) mod early;
 pub(crate) mod fold;
 pub(crate) mod fuse;
 pub(crate) mod known;
@@ -1682,6 +1682,10 @@ fn throttled(
 /// they show are to be refreshed.
 fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
     let started = std::time::Instant::now();
+    let resident_before = crate::host::resident_totals();
+    let copies_before = crate::shadow::copy_made();
+    let placed_before = crate::shadow::placed_stats();
+    let shelf_before = crate::shelf::stats();
     // What the title wrote and a round has not made yet (`VICTORY_BINDLESS_LAZY`) is noted first: the pass looks at
     // the slots written since the last one.
     heap.flush_lazy();
@@ -1696,6 +1700,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let changed = host.buffer_changes();
     let round = heap_round();
     let all = *passes == 0 || (*passes % round == 0 && !heap_spread());
+    // The first pass of the process: the early walk over the heap's buffer views (`VICTORY_HEAP_EARLY`) stops, says what
+    // it made, and with the check hands over what it saw.
+    let heap_at = std::ptr::from_ref(host) as usize;
+    let early_walk = if *passes == 0 { early::first_pass(heap_at) } else { None };
     let slots = if all {
         ranges.0.clear();
         host.buffer_slots()
@@ -1733,13 +1741,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let handle = heap.handle(index)?;
+        let mut view = host.mirror(index, handle, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
-        #[cfg(feature = "diagnostics")]
+        let (mut shadow, mut address, mut len) = crate::descriptor::host::buffer_copy(&view)?;
+        // A slot made some time ago (by the early walk, minutes before) may show a copy that is not the one the registry
+        // answers with now (a buffer released, another registered at the same place): the pass brings up to date the answer
+        // of now, so the slot is made again from its record, once.
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+            host.remake(index);
+            view = host.mirror(index, handle, true)?;
+            (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
@@ -1748,7 +1762,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     const AT_A_TIME: usize = 256;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
-    crate::land::each_view(false, parts.len(), &|n| {
+    let work = |n: usize| {
         let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
         // (After each piece while the device lives: a cheap query.)
         if alive
@@ -1764,7 +1778,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             crate::host::log_removal_context();
         }
         let _ = found[n].set(looked);
-    });
+    };
+    // (`VICTORY_HEAP_PASS_PAR=<n>`: the first pass's chunks on a pool of n threads of their own.)
+    match early::pass_par() {
+        par if par > 0 && all => crate::land::each_par(par, parts.len(), &work),
+        _ => crate::land::each_view(false, parts.len(), &work),
+    }
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
@@ -1776,6 +1795,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
+    }
+    if let Some(walk) = &early_walk {
+        // (What the pass found, by slot: the copy, and the range it shows.)
+        let found_at = |slot: u32| ranges.0.get(slot as usize).and_then(|r| r.as_ref()).map(|(shadow, from, to)| (shadow.origin_id(), *from, *to));
+        let key_of = |slot: u32| heap.handle(slot).map_or(0, crate::descriptor::host::HostHeap::record_key);
+        let mut details = Vec::new();
+        let diff = early::compare_with(walk.seen(), &slots, key_of, found_at, &mut details);
+        early::compared(walk, diff, HEAP_VIEWS_ELSEWHERE.load(Ordering::Relaxed), &details);
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
@@ -1822,8 +1849,23 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             copies = spans.len(),
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
+            // (Every thread's MakeResident answers while the pass ran: what share of `ms` the card's memory took, which
+            // the fluid mode's settings change; HEAPPASS1.)
+            // (HEAPPASS1d: the early walk's copies the pass gave a card side to, as its own making would have, the ones it left
+            // in the PC's memory, and the time that took, all threads.)
+            promoted = crate::shadow::placed_stats()[0].saturating_sub(placed_before[0]),
+            promoted_mb = crate::shadow::placed_stats()[1].saturating_sub(placed_before[1]) >> 20,
+            left_in_pc = crate::shadow::placed_stats()[2].saturating_sub(placed_before[2]),
+            promote_ms = crate::shadow::placed_stats()[3].saturating_sub(placed_before[3]) / 1000,
+            copies_made = crate::shadow::copy_made()[0].saturating_sub(copies_before[0]),
+            copies_pc_ms = crate::shadow::copy_made()[1].saturating_sub(copies_before[1]) / 1000,
+            copies_card_ms = crate::shadow::copy_made()[2].saturating_sub(copies_before[2]) / 1000,
+            resident_calls = crate::host::resident_totals()[0] - resident_before[0].min(crate::host::resident_totals()[0]),
+            resident_ms = (crate::host::resident_totals()[1] - resident_before[1].min(crate::host::resident_totals()[1])) / 1000,
             "buffer views of the heap made ready for shaders that pick them by index"
         );
+        // (SHELF1: what the pass took from the card's shelf; nothing with the switch off.)
+        crate::shelf::pass_line(shelf_before, started.elapsed().as_millis() as u64, crate::shadow::copy_made()[2].saturating_sub(copies_before[2]) / 1000);
     }
     found
 }

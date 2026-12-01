@@ -31,6 +31,7 @@ mod overlap;
 mod own;
 pub(crate) mod patch;
 mod prefetch;
+mod place;
 mod promote;
 mod rearm;
 mod small;
@@ -171,6 +172,14 @@ pub(crate) struct Shadow {
     own_forced: std::sync::atomic::AtomicU32,
     /// What lists bound of the copy lately ([`crate::heat`], `VICTORY_HEAT=1`).
     heat: crate::heat::Cell,
+    /// Made by the early walk's thread (`VICTORY_HEAP_EARLY`): its refreshes are counted apart ([`REFRESHED`]), and it
+    /// has no side in the card's memory until something asks for it ([`placed`]).
+    early: bool,
+    /// For an early copy: what [`place::place`] made of it when first asked for, once: the copy with a card side that takes
+    /// its place in the tables, or `None` (it stays as it is).
+    card_placed_as: std::sync::OnceLock<Option<Arc<Shadow>>>,
+    /// The id of the early copy this one took the place of (0: none).
+    origin: u64,
     /// A pass of the heat thread put this copy's card side there ([`promote`]); its bytes are counted in
     /// [`crate::heat::promoted_bytes`], not in the first-come copies' own.
     promoted: bool,
@@ -567,7 +576,18 @@ pub(crate) fn card_room_kept() -> u64 {
         kept
     };
     // (`VICTORY_PLACE_AUTO`: what is left of the windows' pool is kept as well, so that the textures do not fill it first.)
-    kept + window_reserve()
+    // (`VICTORY_CARD_SHELF`: what the shelf holds for these copies is in the card's use already: not kept twice.)
+    (kept + window_reserve()).saturating_sub(crate::shelf::free_bytes())
+}
+
+/// What the shelf (`VICTORY_CARD_SHELF`) is planned by: the most bytes of copies the card takes (big copies go half as much
+/// again over the cap) and the bytes the copies made so far hold. `None` without card copies.
+pub(crate) fn shelf_plan() -> Option<(u64, u64)> {
+    if !cards() {
+        return None;
+    }
+    let most = card_limits().1 + small::limits().most;
+    (most > 0).then(|| (most, CARD_BYTES[0].load(Ordering::Relaxed)))
 }
 
 /// The bytes of the windows' pool of `VICTORY_PLACE_AUTO` that no copy holds yet (0 with the switch off).
@@ -714,7 +734,11 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     let hundredths = copy_line(size, card_room_kept_on(), big_first());
     // (And, while the layer's budget is lowered, `crate::room`: nothing new that takes the card past it. The buffer is
     // served from its copy in the PC's memory, which the card reads over the bus.)
-    let memory = host.video_memory();
+    // (`VICTORY_CARD_SHELF`: the blocks of the card's memory made ahead for these copies are in the card's use already, and
+    // the copy takes its buffer out of them: they are no one's use here, so the decision is the one it was without the shelf.)
+    let memory = host
+        .video_memory()
+        .map(|[budget, used, a, b]| [budget, used.saturating_sub(crate::shelf::free_bytes()), a, b]);
     if let Some([budget, used, ..]) = memory
         && (used + size > budget / 100 * hundredths
             || crate::room::denies(memory, size, crate::room::Kind::CardCopy))
@@ -797,7 +821,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    let buffer = host.uav_buffer(size);
+    // (`VICTORY_CARD_SHELF`: a buffer placed in a block made ahead, of the width asked for; none: made as before.)
+    let buffer = crate::shelf::take(host, size).or_else(|| host.uav_buffer(size));
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         if is_small {
@@ -3513,6 +3538,45 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// The copies of title buffers made so far, all threads: how many, the microseconds of making the PC's side
+/// (`shared_buffer`) and of the card's side (`card_for`): what a pass's `ms` is made of (HEAPPASS1).
+static COPY_MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`COPY_MADE`]: calls, PC-side microseconds, card-side microseconds.
+pub(crate) fn copy_made() -> [u64; 3] {
+    [0, 1, 2].map(|i| COPY_MADE[i].load(Ordering::Relaxed))
+}
+
+/// Refreshes since the last frame line, by whether the copy was made by the early walk: calls and microseconds
+/// ([`Shadow::note_refresh_cost`]; HEAPPASS1: whether copies made early cost the frames after the entry more).
+static REFRESHED: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+/// The copies the early walk gave a card side, and their bytes ([`mark_early_thread`]).
+static EARLY_CARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`EARLY_CARD`]: copies, bytes.
+pub(crate) fn early_card() -> [u64; 2] {
+    [0, 1].map(|i| EARLY_CARD[i].load(Ordering::Relaxed))
+}
+
+/// The calling thread is the early walk's (`VICTORY_HEAP_EARLY`): the copies it makes that have a side in the card's memory
+/// are counted in [`early_card`].
+pub(crate) fn mark_early_thread() {
+    EARLY_THREAD.with(|e| e.set(true));
+}
+
+thread_local! {
+    static EARLY_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The bytes of the copies this thread made so far ([`made_here`]).
+    static MADE_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes of host copies (buffers' and windows') that the calling thread has made so far: a thread that makes some
+/// on purpose reads it before and after (`VICTORY_HEAP_EARLY` counts what its walk made).
+pub(crate) fn made_here() -> u64 {
+    MADE_HERE.with(std::cell::Cell::get)
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         crate::pagedrive::retire(&self.ledger);
@@ -3616,6 +3680,16 @@ static CAUSES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// The line of [`CAUSES`] for the frame-rate line, and the table of
 /// [`Shadow::nothing_new`]'s notes.
 pub(crate) fn causes_line(frames: f64) {
+    let [all, early] = [0, 1].map(|i| [0, 1].map(|j| REFRESHED[i][j].swap(0, Ordering::Relaxed) as f64));
+    if early[0] > 0.0 {
+        tracing::info!(
+            "refreshes per frame (VICTORY_HEAP_EARLY): of copies the early walk made {:.1} calls {:.2} ms; of the others {:.1} calls {:.2} ms",
+            early[0] / frames,
+            early[1] / 1000.0 / frames,
+            all[0] / frames,
+            all[1] / 1000.0 / frames
+        );
+    }
     let c: Vec<f64> = CAUSES.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -5093,6 +5167,11 @@ impl Shadow {
         self.id
     }
 
+    /// The number of the early copy this one took the place of, else its own (what the early walk's check compares).
+    pub(crate) fn origin_id(&self) -> u64 {
+        if self.origin != 0 { self.origin } else { self.id }
+    }
+
     /// The number the view heap gave the copy for windows (0: none yet).
     pub(crate) fn copy_number(&self) -> u32 {
         self.copy_number.load(Ordering::Acquire)
@@ -5203,6 +5282,7 @@ impl Shadow {
         // title wrote there.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        MADE_HERE.with(|n| n.set(n.get().saturating_sub(len)));
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
@@ -5229,6 +5309,7 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        MADE_HERE.with(|n| n.set(n.get() + len));
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         Shadow {
@@ -5274,6 +5355,9 @@ impl Shadow {
             place: None,
             own_forced: std::sync::atomic::AtomicU32::new(0),
             heat: crate::heat::Cell::new(),
+            early: EARLY_THREAD.with(std::cell::Cell::get),
+            card_placed_as: std::sync::OnceLock::new(),
+            origin: 0,
             promoted: false,
             superseded: std::sync::atomic::AtomicBool::new(false),
             landed_taken: AtomicU64::new(0),
@@ -5285,6 +5369,9 @@ impl Shadow {
     /// follows. Not atomic as a whole (two refreshes of one copy at once may lose one): it only orders work.
     pub(crate) fn note_refresh_cost(&self, us: u64) {
         let us = us.min(u64::from(u32::MAX)) as u32;
+        let book = &REFRESHED[usize::from(self.early)];
+        book[0].fetch_add(1, Ordering::Relaxed);
+        book[1].fetch_add(u64::from(us), Ordering::Relaxed);
         let was = self.refresh_us.load(Ordering::Relaxed);
         let now = if was == 0 { us.max(1) } else { ((u64::from(was) * 3 + u64::from(us)) / 4).max(1) as u32 };
         self.refresh_us.store(now, Ordering::Relaxed);
@@ -8813,7 +8900,34 @@ pub(crate) fn zero_observe(shadow: &Shadow, ranges: &[(usize, usize)]) {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, false).map(card_placed)
+}
+
+/// What an ask gets for `shadow`: itself, or, for a copy the early walk made (PC side only), the copy that took its place
+/// when the first ask after the walk had it placed as its making would have ([`place::place`]: the card's side, if the
+/// card's rules give it one). The walk's own asks get the copy as it is.
+fn card_placed(shadow: Arc<Shadow>) -> Arc<Shadow> {
+    if !shadow.early || shadow.window || shadow.card.is_some() || EARLY_THREAD.with(std::cell::Cell::get) {
+        return shadow;
+    }
+    match shadow.card_placed_as.get_or_init(|| place::place(&shadow)) {
+        Some(new) => new.clone(),
+        None => shadow,
+    }
+}
+
+/// The copies the early walk made, and their bytes: PC sides only ([`EARLY_HOST`] counts what [`placed`] has not yet
+/// placed or declined too).
+static EARLY_HOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`EARLY_HOST`]: copies, bytes.
+pub(crate) fn early_host() -> [u64; 2] {
+    [0, 1].map(|i| EARLY_HOST[i].load(Ordering::Relaxed))
+}
+
+/// What [`place::place`] did, in all: copies given a card side, their bytes, copies left as they were, microseconds.
+pub(crate) fn placed_stats() -> [u64; 4] {
+    place::stats()
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -8838,7 +8952,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true).map(card_placed)
 }
 
 /// What the copy of a title buffer is, in a few words (diagnostics).
@@ -9091,11 +9205,28 @@ fn keep_quiet(shadow: &Shadow, gpu_only: bool) {
 /// rounded up to 64 KiB in the PC's memory), in the PC's memory and, when
 /// [`card_for`] gives one, in the card's.
 fn make_copy(start: u64, len: u64, size: u64, gpu_only: bool) -> Option<Arc<Shadow>> {
+    let timed = std::time::Instant::now();
     let (buffer, data) = host()?.shared_buffer(size)?;
+    let pc_us = timed.elapsed().as_micros() as u64;
     crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", start));
     // A big one, with `cards`: shaders get a buffer in the card's own
     // memory, and the one just made is the CPU's side.
-    let (buffer, card) = match card_for(size) {
+    // (The early walk makes the PC's side only: where the card's side goes is for whoever asks for the copy first after it, in
+    // the pass's own order: [`placed`].)
+    let early = EARLY_THREAD.with(std::cell::Cell::get);
+    let on_card = if early { None } else { card_for(size) };
+    if early {
+        EARLY_HOST[0].fetch_add(1, Ordering::Relaxed);
+        EARLY_HOST[1].fetch_add(size, Ordering::Relaxed);
+    }
+    COPY_MADE[0].fetch_add(1, Ordering::Relaxed);
+    COPY_MADE[1].fetch_add(pc_us, Ordering::Relaxed);
+    COPY_MADE[2].fetch_add(timed.elapsed().as_micros() as u64 - pc_us, Ordering::Relaxed);
+    if on_card.is_some() && EARLY_THREAD.with(std::cell::Cell::get) {
+        EARLY_CARD[0].fetch_add(1, Ordering::Relaxed);
+        EARLY_CARD[1].fetch_add(size, Ordering::Relaxed);
+    }
+    let (buffer, card) = match on_card {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", start));
             // (A count a second: ~700 lines a process otherwise, FIRSTBIND1; `VICTORY_LOG_EACH=1` for a line each.)
@@ -9524,7 +9655,8 @@ static LOOSE_MAKING: crate::claims::Claims = crate::claims::Claims::new();
 /// A window `[start, start + len)` of title memory outside buffers, made but not put in [`LOOSE`].
 fn make_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
+    let early = EARLY_THREAD.with(std::cell::Cell::get);
+    if !early && let Some((buffer, data)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -9537,7 +9669,7 @@ fn make_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    let (buffer, card) = match if early { None } else { window_card_for(len) } {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {

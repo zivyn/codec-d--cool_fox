@@ -121,9 +121,22 @@ impl Heap {
                 for i in pending.drain(..) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
+                if !self.samplers() {
+                    // The heap is known: with `VICTORY_HEAP_EARLY=1` a helper begins to make what the first pass over its
+                    // buffer views would make.
+                    crate::draw::early::start();
+                    // (`VICTORY_CARD_SHELF=1`: the card's side of the copies the first pass will make is made ahead, in blocks.)
+                    crate::shelf::start();
+                }
                 Some(h)
             })
             .as_ref()
+    }
+
+    /// The host heap if it was made already (never makes it: its commit is what a boot needs for its page pool).
+    #[cfg(windows)]
+    pub(crate) fn host_made(&self) -> Option<&host::HostHeap> {
+        self.host.get()?.as_ref()
     }
 
     /// The handle of descriptor `index` of this heap.

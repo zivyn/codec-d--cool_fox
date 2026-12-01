@@ -5023,6 +5023,18 @@ impl<'a> Lower<'a> {
         // what this half wrote before is in LDS before the count says so
         self.lds_fence(at);
         let count = self.s.m.load(at, mine);
+        // (In the audited kept skips' form every lane of the half takes the first lane's count: the
+        // lanes of a host wave read, add and store with no wave operation in between, and lanes
+        // that do not go in step (the model's, or a device's that splits a warp there) would each
+        // add one to what the others already stored, so that a lane waits for a count its partner
+        // never makes. One value for the wave, whatever the lanes' order.)
+        let count = if super::hang::audited_pair_spins().is_some() {
+            self.s.flags |= flags::WAVE_OPS;
+            let i32t = self.s.t.i32;
+            self.s.op(at, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[count])
+        } else {
+            count
+        };
         let count = self.s.m.bin(at, Bin::Add, count, k1);
         self.s.m.store(at, mine, count);
         // Everything made so far moves to a block of its own, ahead of the wait, and `at` goes

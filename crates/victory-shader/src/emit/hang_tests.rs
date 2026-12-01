@@ -985,7 +985,6 @@ fn a_program_the_list_does_not_name_is_not_tried_with_the_gate_on_either() {
 /// lanes that have work, in every interleaving tried, and the waits of the host waves of a console wave
 /// give up on no one.
 #[test]
-#[ignore = "the model runs 20 million steps (a wait that does not end) on 128 threads with no lane in the branch and no round: open, see defrag4.md"]
 fn the_audited_form_in_groups_of_several_console_waves_passes_every_barrier_alike() {
     for threads in [128u32, 256] {
         for body in [Body::Serial, Body::SerialNested] {
@@ -1058,7 +1057,6 @@ fn a_half_whose_partner_is_gone_waits_once_in_the_audited_form() {
 /// `VICTORY_LOOP_NOTES`, and no wait gives up. The model says the barrier was reached by fewer threads
 /// than the group: that is the line the card has to answer ([`on_the_card`]).
 #[test]
-#[ignore = "the model runs 20 million steps at 128 threads with a group barrier after the spin loop (as the ignored test above): open, see defrag4.md"]
 fn a_console_wave_cut_at_its_loop_limit_before_a_group_barrier_is_noted_and_the_others_pass_it() {
     for threads in [128u32, 256] {
         let native = lane_branch_with(Over::Skip, Body::Spin, threads, false, true);

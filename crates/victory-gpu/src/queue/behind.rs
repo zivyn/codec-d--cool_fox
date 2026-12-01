@@ -470,6 +470,9 @@ pub(super) struct Lane<W: Work> {
     split: std::sync::atomic::AtomicBool,
     /// The compute lane's submissions are held behind older entries of the graphics lane they conflict with.
     gate: std::sync::atomic::AtomicBool,
+    /// Steps in a row that took an entry of the path of a fence a title thread waits for before an older entry
+    /// (`VICTORY_FENCE_PRIO`): after [`PRIO_MAX_JUMPS`] the oldest goes.
+    prio_jumps: std::sync::atomic::AtomicU32,
 }
 
 impl<W: Work> Lane<W> {
@@ -500,6 +503,7 @@ impl<W: Work> Lane<W> {
             moved: Condvar::new(),
             split: std::sync::atomic::AtomicBool::new(false),
             gate: std::sync::atomic::AtomicBool::new(false),
+            prio_jumps: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -1248,16 +1252,7 @@ impl<W: Work> Lane<W> {
             let only = state.pinned;
             doing_c = state.running_c.map(|(_, number)| number);
             if bits & FAST_PRIO != 0 && crate::fence::polling_active() {
-                let now = crate::fence::poll_ms();
-                let nodes: Vec<prio::Node> = state
-                    .items
-                    .iter()
-                    .take_while(|e| e.number < limit)
-                    .map(|e| prio::Node { number: e.number, queue: e.queue, kind: e.what.path_kind(now) })
-                    .collect();
-                if prio::worth(&nodes) {
-                    path = prio::path(&nodes);
-                }
+                path = self.path_of(&state, limit, crate::fence::poll_ms());
             }
             for e in state.items.iter().take_while(|e| e.number < limit) {
                 let of_compute = split && W::compute_queue(e.queue);
@@ -1279,7 +1274,10 @@ impl<W: Work> Lane<W> {
                         e.what.shows(),
                         held,
                         e.what.early(e.queue, bits),
-                        path.has(e.queue, e.number),
+                        // (On the path, and of the kinds `VICTORY_FENCE_FAST` bits 2, 4 and 8 already move ahead of older entries:
+                        // signals, waits, the compute queue's entries, lists not translated yet that only unfold.)
+                        path.has(e.queue, e.number)
+                            && (e.what.early(e.queue, FAST_CHEAP | FAST_COMPUTE | FAST_VALUE) != 0 || e.what.folded()),
                     ));
                     folded |= e.what.folded();
                 }
@@ -1313,7 +1311,25 @@ impl<W: Work> Lane<W> {
             if bits != 0 && heads.iter().any(|h| h.5 != 0) { heads.iter().find(|h| h.5 != 0 && free(*h, true)) } else { None };
         // (`VICTORY_FENCE_PRIO`: before any of those, the oldest first entry that is on the path of the fence the title waits for
         // and is free to go without a wait for the card; never a present.)
-        let on_path = if path.is_empty() { None } else { heads.iter().find(|h| h.6 && !h.3 && free(*h, true)) };
+        let mut on_path = if path.is_empty() { None } else { heads.iter().find(|h| h.6 && !h.3 && free(*h, true)) };
+        if let Some(head) = on_path
+            && head.0 != first
+        {
+            // (Not over an older present, and not more than a few steps in a row: what stands before it goes then.)
+            if heads.iter().any(|o| o.3 && o.0 < head.0) || self.prio_jumps.load(Relaxed) >= PRIO_MAX_JUMPS {
+                on_path = None;
+            }
+        }
+        match on_path {
+            Some(head) if head.0 != first => {
+                self.prio_jumps.fetch_add(1, Relaxed);
+            }
+            _ => {
+                if self.prio_jumps.load(Relaxed) != 0 {
+                    self.prio_jumps.store(0, Relaxed);
+                }
+            }
+        }
         let ready = on_path.or(ahead).or_else(|| heads.iter().find(|h| free(*h, false)));
         if let Some(head) = on_path {
             if head.0 != first {
@@ -1685,7 +1701,8 @@ impl Work for Job {
             Job::Signal(..) => prio::Stage::Signal,
             // (What the fence or the memory holds now, nothing that takes a lock: the STUCK dump reads this.)
             &Job::Wait(fence, value) => prio::Stage::Wait { met: crate::fence::completed(fence as This) >= value },
-            Job::Value(wait) => prio::Stage::Value { met: wait.met() },
+            // (Not read: the memory value is read through the landing, which can wait; the STUCK dump reads atomics only.)
+            Job::Value(_) => prio::Stage::Value,
             Job::Lists(_, recordings) => {
                 prio::Stage::Lists { done: recordings.iter().filter(|r| r.done()).count(), total: recordings.len() }
             }
@@ -2019,6 +2036,8 @@ const FAST_COMPUTE: u64 = 4;
 const FAST_VALUE: u64 = 8;
 /// Not a bit of `VICTORY_FENCE_FAST`: `VICTORY_FENCE_PRIO` is on (the steps of the lane read it with the bits).
 const FAST_PRIO: u64 = 16;
+/// Steps in a row that may take an entry of the path before an older one (`VICTORY_FENCE_PRIO`); then the oldest goes.
+const PRIO_MAX_JUMPS: u32 = 4;
 
 fn fast() -> u64 {
     fn of(text: Option<&str>) -> u64 {
@@ -2042,16 +2061,71 @@ const PRIO_SCANS: usize = 1;
 const PRIO_PATHS: usize = 2;
 const PRIO_LISTS: usize = 3;
 
+/// The line's entries as the path sees them, in `out`. A signal is marked as polled only if it is the oldest one above the
+/// value of its fence: the title waits for the lowest pending value first, and the signals of later waits queued behind it are
+/// not the path of this one (`VICTORY_FENCE_PRIO`).
+fn path_nodes<W: Work>(items: &VecDeque<Entry<W>>, limit: u64, now: u32, out: &mut Vec<prio::Node>) {
+    out.clear();
+    let mut seen: Vec<usize> = Vec::new();
+    for e in items.iter().take_while(|e| e.number < limit) {
+        let mut kind = e.what.path_kind(now);
+        if kind == (prio::Kind::Signal { polled: true }) {
+            let fence = e.what.signal_of().map_or(0, |(fence, _)| fence);
+            if seen.contains(&fence) {
+                kind = prio::Kind::Signal { polled: false };
+            } else {
+                seen.push(fence);
+            }
+        }
+        out.push(prio::Node { number: e.number, queue: e.queue, kind });
+    }
+}
+
+/// What a lane's last path was made from: the lane, the limit, the numbers of the line (the next entry's, how many entries,
+/// the oldest's), the time in 8 ms steps (the marks of a wait go out within tens of ms) and the last pass of a wait (which
+/// moves every ms while one goes on).
+type PathKey = (usize, u64, u64, usize, u64, u32, u32);
+
+thread_local! {
+    /// The path the lane's thread made last, with its key and the buffer it was made in.
+    static PATH_CACHE: std::cell::RefCell<(PathKey, prio::Path, Vec<prio::Node>)> =
+        const { std::cell::RefCell::new(((0, 0, 0, 0, 0, 0, 0), prio::Path::none(), Vec::new())) };
+}
+
 impl<W: Work> Lane<W> {
+    /// The path of the fence a title thread waits for, for the entries before `limit`: made again only when the line or the
+    /// clock's 8 ms step changed since this thread made it last (no per-step list of the whole line).
+    fn path_of(&self, state: &State<W>, limit: u64, now: u32) -> prio::Path {
+        let key: PathKey = (
+            std::ptr::from_ref(self) as usize,
+            limit,
+            state.next,
+            state.items.len(),
+            state.items.front().map_or(0, |e| e.number),
+            now / 8,
+            crate::fence::last_poll_ms(),
+        );
+        PATH_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.0 != key {
+                let (_, path, nodes) = &mut *cache;
+                path_nodes(&state.items, limit, now, nodes);
+                *path = if prio::worth(nodes) { prio::path(nodes) } else { prio::Path::none() };
+                cache.0 = key;
+            }
+            cache.1.clone()
+        })
+    }
+
     /// The lists of the submissions on the path of the fence a title thread waits for go to the front of the translators'
-    /// queue, the oldest first (`VICTORY_FENCE_PRIO`; asked by the waiting thread every few ms, and when its wait begins).
-    /// How many entries were asked to go first.
+    /// queue, the oldest first (`VICTORY_FENCE_PRIO`; asked by the waiting thread every few ms of its wait). The line's lock is
+    /// tried, not waited for: a lane that is busy is looked at next time. How many entries were asked to go first.
     fn hurry_path(&self) -> usize {
-        let state = self.lock();
+        let Ok(state) = self.state.try_lock() else { return 0 };
         let now = crate::fence::poll_ms();
-        let nodes: Vec<prio::Node> =
-            state.items.iter().map(|e| prio::Node { number: e.number, queue: e.queue, kind: e.what.path_kind(now) }).collect();
         PRIO[PRIO_SCANS].fetch_add(1, Relaxed);
+        let mut nodes = Vec::new();
+        path_nodes(&state.items, u64::MAX, now, &mut nodes);
         if !prio::worth(&nodes) {
             return 0;
         }
@@ -2068,87 +2142,131 @@ impl<W: Work> Lane<W> {
     }
 
     /// What the line says of the signals that set `cell`'s fence, for the STUCK dump: where each stands and how far along what
-    /// stands before it in its queue is. The line's lock is tried, not waited for (the lane may be inside a long step).
+    /// stands before it in its queue is. The line's lock is tried, not waited for (the lane may be inside a long step), and
+    /// held only to count: nothing is read from title memory, nothing allocates or formats under it.
     fn account_of(&self, cell: &crate::fence::Cell) -> String {
-        let state = match self.state.try_lock() {
-            Ok(state) => state,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return "the line is locked at the moment (the lane is in a step): not read".to_string();
-            }
-        };
-        let value = cell.value.load(std::sync::atomic::Ordering::Acquire);
-        let mut out = Vec::new();
-        for (at, e) in state.items.iter().enumerate() {
-            let Some((fence, v)) = e.what.signal_of() else { continue };
-            if !std::ptr::eq(crate::fence::cell_of(fence as This), cell) || v <= value {
-                continue;
-            }
-            let (mut lists, mut lists_done, mut recordings, mut recordings_done) = (0, 0, 0, 0);
-            let (mut waits, mut waits_open, mut runs, mut presents) = (0, 0, 0, 0);
-            let mut first_open: Option<(u64, &'static str)> = None;
-            for before in state.items.iter().take(at).filter(|b| b.queue == e.queue) {
-                let open = match before.what.stage() {
-                    prio::Stage::Lists { done, total } => {
-                        lists += 1;
-                        recordings += total;
-                        recordings_done += done;
-                        lists_done += usize::from(done == total);
-                        (done < total).then_some("lists not translated yet")
-                    }
-                    prio::Stage::Wait { met } => {
-                        waits += 1;
-                        waits_open += usize::from(!met);
-                        (!met).then_some("a wait for a fence")
-                    }
-                    prio::Stage::Value { met } => {
-                        waits += 1;
-                        waits_open += usize::from(!met);
-                        (!met).then_some("a wait for a memory value")
-                    }
-                    prio::Stage::Run => {
-                        runs += 1;
-                        None
-                    }
-                    prio::Stage::Present => {
-                        presents += 1;
-                        None
-                    }
-                    prio::Stage::Signal | prio::Stage::Other => None,
-                };
-                if first_open.is_none() {
-                    first_open = open.map(|what| (before.number, what));
-                }
-            }
-            let behind = state.items.iter().take(at).filter(|b| b.queue != e.queue).count();
-            out.push(format!(
-                "signal of value {v} (entry {} of queue {:#x}, place {} of {} in the line) stands behind {lists} submissions not begun ({lists_done} of them translated, {recordings_done} of {recordings} recordings done), {waits} waits ({waits_open} not met), {runs} submissions translated and queued, {presents} presents of its queue; {behind} entries of other queues are older; {}",
-                e.number,
-                e.queue,
-                at + 1,
-                state.items.len(),
-                first_open.map_or("nothing of its queue holds it".to_string(), |(n, what)| format!("the oldest thing that holds it is {what} (entry {n})"))
-            ));
+        /// What was seen of one signal, counted under the lock and said after it.
+        struct Seen {
+            number: u64,
+            queue: usize,
+            value: u64,
+            place: usize,
+            lists: usize,
+            lists_done: usize,
+            recordings: usize,
+            recordings_done: usize,
+            waits: usize,
+            waits_open: usize,
+            values: usize,
+            runs: usize,
+            presents: usize,
+            first_open: Option<(u64, &'static str)>,
+            behind: usize,
         }
+        let mut seen: Vec<Seen> = Vec::new();
+        let (len, running, running_c);
+        {
+            let state = match self.state.try_lock() {
+                Ok(state) => state,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return "the line is locked at the moment (the lane is in a step): not read".to_string();
+                }
+            };
+            let value = cell.value.load(std::sync::atomic::Ordering::Acquire);
+            for (at, e) in state.items.iter().enumerate() {
+                let Some((fence, v)) = e.what.signal_of() else { continue };
+                if !std::ptr::eq(crate::fence::cell_of(fence as This), cell) || v <= value {
+                    continue;
+                }
+                let mut one = Seen {
+                    number: e.number,
+                    queue: e.queue,
+                    value: v,
+                    place: at + 1,
+                    lists: 0,
+                    lists_done: 0,
+                    recordings: 0,
+                    recordings_done: 0,
+                    waits: 0,
+                    waits_open: 0,
+                    values: 0,
+                    runs: 0,
+                    presents: 0,
+                    first_open: None,
+                    behind: 0,
+                };
+                for before in state.items.iter().take(at) {
+                    if before.queue != e.queue {
+                        one.behind += 1;
+                        continue;
+                    }
+                    let open = match before.what.stage() {
+                        prio::Stage::Lists { done, total } => {
+                            one.lists += 1;
+                            one.recordings += total;
+                            one.recordings_done += done;
+                            one.lists_done += usize::from(done == total);
+                            (done < total).then_some("lists not translated yet")
+                        }
+                        prio::Stage::Wait { met } => {
+                            one.waits += 1;
+                            one.waits_open += usize::from(!met);
+                            (!met).then_some("a wait for a fence")
+                        }
+                        prio::Stage::Value => {
+                            one.values += 1;
+                            None
+                        }
+                        prio::Stage::Run => {
+                            one.runs += 1;
+                            None
+                        }
+                        prio::Stage::Present => {
+                            one.presents += 1;
+                            None
+                        }
+                        prio::Stage::Signal | prio::Stage::Other => None,
+                    };
+                    if one.first_open.is_none() {
+                        one.first_open = open.map(|what| (before.number, what));
+                    }
+                }
+                seen.push(one);
+            }
+            len = state.items.len();
+            running = state.running;
+            running_c = state.running_c.map(|(q, _)| q);
+        }
+        let value = cell.value.load(std::sync::atomic::Ordering::Acquire);
         let doing = |q: Option<usize>| q.map_or("none".to_string(), |q| format!("{q:#x}"));
         let running = format!(
             "the lane is doing an entry of queue {} (the compute lane: {})",
-            doing(state.running),
-            doing(state.running_c.map(|(q, _)| q))
+            doing(running),
+            doing(running_c)
         );
-        if out.is_empty() {
-            let last = cell.last_signal();
-            format!(
-                "no signal above its value is in the line ({}); {running}; {} entries in the line",
-                match last {
-                    Some(l) if l > value => format!("the title handed us the signal of {l}: it was taken out of the line, so it is being done or was sent and waits for the card or its landing"),
-                    _ => "the title has not handed us a signal above the value: it waits for a signal it has not made yet".to_string(),
-                },
-                state.items.len()
-            )
-        } else {
-            format!("{}; {running}", out.join("; "))
+        if seen.is_empty() {
+            let why = match cell.last_signal() {
+                Some(l) if l > value => format!(
+                    "the title handed us the signal of {l}: it was taken out of the line, so it is being done or was sent and waits for the card or its landing"
+                ),
+                _ => "the title has not handed us a signal above the value: it waits for a signal it has not made yet".to_string(),
+            };
+            return format!("no signal above its value is in the line ({why}); {running}; {len} entries in the line");
         }
+        let said: Vec<String> = seen
+            .iter()
+            .map(|o| {
+                let holds = o.first_open.map_or("nothing of its queue holds it".to_string(), |(n, what)| {
+                    format!("the oldest thing that holds it is {what} (entry {n})")
+                });
+                format!(
+                    "signal of value {} (entry {} of queue {:#x}, place {} of {len} in the line) stands behind {} submissions not begun ({} of them translated, {} of {} recordings done), {} waits for fences ({} not met), {} waits for memory values (not read), {} submissions translated and queued, {} presents of its queue; {} entries of other queues are older; {holds}",
+                    o.value, o.number, o.queue, o.place, o.lists, o.lists_done, o.recordings_done, o.recordings, o.waits, o.waits_open, o.values, o.runs, o.presents, o.behind
+                )
+            })
+            .collect();
+        format!("{}; {running}", said.join("; "))
     }
 }
 
@@ -2960,6 +3078,13 @@ mod tests {
         lane.look(limit);
     }
 
+    /// A title thread has waited on `fence` for a few ms and is still at it: the fence is marked as waited for.
+    fn wait_on(fence: usize) {
+        crate::fence::poll_begins(crate::fence::cell_of(fence as This));
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        crate::fence::poll_pass(false);
+    }
+
     fn look_bits(lane: &Lane<T>, bits: u64) {
         let limit = lane.lock().next;
         while lane.step_with(limit, bits) {}
@@ -2995,9 +3120,11 @@ mod tests {
         let (log, f, fs) = (Log::default(), fence(), fence());
         crate::fence::set(f as This, 1);
         let lane = build(&log, f, fs);
-        crate::fence::poll_begins(crate::fence::cell_of(fs as This));
+        wait_on(fs);
         look_bits(&lane, FAST_PRIO);
-        assert_eq!(*log.lock().unwrap(), ["g1", "c1", "signal 1", "g2"]);
+        // (g1 is a submission of the graphics queue: it is not one of the kinds that go ahead, nor does it have to; the compute
+        // queue's entries, which the path puts first, go before it.)
+        assert_eq!(*log.lock().unwrap(), ["c1", "signal 1", "g1", "g2"]);
         assert_eq!(value(fs), 1);
     }
 
@@ -3011,7 +3138,7 @@ mod tests {
         lane.push(1, [run("g1", &log)]);
         lane.push(9, [T::Wait(f, 1), run("c1", &log), T::Signal(fs, 1, log.clone())]);
         lane.push(1, [run("g2", &log)]);
-        crate::fence::poll_begins(crate::fence::cell_of(fs as This));
+        wait_on(fs);
         look_bits(&lane, FAST_PRIO);
         // (The wait is not met: the compute queue stands still, the graphics queue goes on.)
         assert_eq!(*log.lock().unwrap(), ["g1", "g2"]);
@@ -3030,7 +3157,7 @@ mod tests {
         let lane = Lane::new();
         lane.push(1, [run("g1", &log), T::Present("p1", log.clone()), run("g2", &log)]);
         lane.push(9, [run("c1", &log), T::Signal(fs, 1, log.clone())]);
-        crate::fence::poll_begins(crate::fence::cell_of(fs as This));
+        wait_on(fs);
         look_bits(&lane, FAST_PRIO);
         let order = log.lock().unwrap().clone();
         let at = |name: &str| order.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name} not done: {order:?}"));
@@ -3038,6 +3165,69 @@ mod tests {
         assert!(at("g1") < at("p1") && at("p1") < at("g2"), "{order:?}");
         // (The compute queue's path goes first.)
         assert_eq!(order[0], "c1", "{order:?}");
+    }
+
+    /// Only the oldest signal above the value of a fence is the one the title waits for: the signals of later waits queued behind
+    /// it are not on the path, so what stands before them does not jump.
+    #[test]
+    fn only_the_oldest_pending_signal_of_a_polled_fence_starts_the_path() {
+        let run = |name, log: &Log| T::Run(name, log.clone());
+        let (log, fs) = (Log::default(), fence());
+        let lane = Lane::new();
+        lane.push(1, [run("g1", &log)]);
+        lane.push(9, [run("c1", &log), T::Signal(fs, 1, log.clone()), run("c2", &log), T::Signal(fs, 2, log.clone())]);
+        wait_on(fs);
+        {
+            let state = lane.lock();
+            let mut nodes = Vec::new();
+            path_nodes(&state.items, u64::MAX, crate::fence::poll_ms(), &mut nodes);
+            let polled: Vec<bool> =
+                nodes.iter().filter_map(|n| if let prio::Kind::Signal { polled } = n.kind { Some(polled) } else { None }).collect();
+            assert_eq!(polled, [true, false]);
+        }
+        look_bits(&lane, FAST_PRIO);
+        // (The path moves on as the signals are set: the second becomes the oldest pending one, within the bound of jumps.)
+        assert_eq!(*log.lock().unwrap(), ["c1", "signal 1", "c2", "signal 2", "g1"]);
+    }
+
+    /// A wait that has just begun is not one the lever acts on (most are over in a few passes): the order is the line's.
+    #[test]
+    fn a_wait_that_has_just_begun_does_not_change_the_order() {
+        let run = |name, log: &Log| T::Run(name, log.clone());
+        let (log, fs) = (Log::default(), fence());
+        let lane = Lane::new();
+        lane.push(1, [run("g1", &log)]);
+        lane.push(9, [run("c1", &log), T::Signal(fs, 1, log.clone())]);
+        crate::fence::poll_begins(crate::fence::cell_of(fs as This));
+        look_bits(&lane, FAST_PRIO);
+        assert_eq!(*log.lock().unwrap(), ["g1", "c1", "signal 1"]);
+    }
+
+    /// An entry that is not a present of its own queue never goes before an older present of another queue.
+    #[test]
+    fn the_path_does_not_go_before_an_older_present() {
+        let run = |name, log: &Log| T::Run(name, log.clone());
+        let (log, fs) = (Log::default(), fence());
+        let lane = Lane::new();
+        lane.push(1, [T::Present("p1", log.clone())]);
+        lane.push(9, [run("c1", &log), T::Signal(fs, 1, log.clone())]);
+        wait_on(fs);
+        look_bits(&lane, FAST_PRIO);
+        assert_eq!(*log.lock().unwrap(), ["p1", "c1", "signal 1"]);
+    }
+
+    /// The jumps in a row are bounded: after a few entries of the path went before an older one, the older one goes.
+    #[test]
+    fn the_older_entry_goes_after_a_few_jumps_in_a_row() {
+        let run = |name, log: &Log| T::Run(name, log.clone());
+        let (log, fs) = (Log::default(), fence());
+        let lane = Lane::new();
+        lane.push(1, [run("g1", &log)]);
+        lane.push(9, [run("c1", &log), run("c2", &log), run("c3", &log), run("c4", &log), run("c5", &log), run("c6", &log)]);
+        lane.push(9, [T::Signal(fs, 1, log.clone())]);
+        wait_on(fs);
+        look_bits(&lane, FAST_PRIO);
+        assert_eq!(*log.lock().unwrap(), ["c1", "c2", "c3", "c4", "g1", "c5", "c6", "signal 1"]);
     }
 
     /// The account of a fence wait that the STUCK dump gives: the signal's place in the line, what stands before it in its
@@ -3052,7 +3242,7 @@ mod tests {
         let account = lane.account_of(cell);
         assert!(account.contains("signal of value 3"), "{account}");
         assert!(account.contains("place 4 of 4"), "{account}");
-        assert!(account.contains("1 submissions translated and queued") && account.contains("1 waits (1 not met)"), "{account}");
+        assert!(account.contains("1 submissions translated and queued") && account.contains("1 waits for fences (1 not met)"), "{account}");
         assert!(account.contains("a wait for a fence"), "{account}");
         assert!(account.contains("1 entries of other queues are older"), "{account}");
         // No signal in the line: why.
@@ -3062,7 +3252,7 @@ mod tests {
         crate::fence::note_signaller(fs as This, 2, 7);
         let account = lane.account_of(cell);
         assert!(account.contains("handed us the signal of 7"), "{account}");
-        // The dump line itself names the thread's fence.
+        // The dump line itself names the thread's fence, however short its wait is.
         crate::fence::poll_begins(cell);
         let line = polled_report();
         assert!(line.contains("has waited for it") && line.contains("fence at 0x"), "{line}");

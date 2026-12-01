@@ -39,9 +39,8 @@ pub(super) enum Stage {
     Wait {
         met: bool,
     },
-    Value {
-        met: bool,
-    },
+    /// (Whether its value is in memory is not read: that goes through the landing.)
+    Value,
     /// A submission being translated: recordings done of all.
     Lists {
         done: usize,
@@ -63,10 +62,15 @@ pub(super) struct Node {
 
 /// The path: for each queue that has entries on it, the number of the last of them (an entry is on the path when its queue
 /// is here and its number is at most this one). Empty when no signal is polled.
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(super) struct Path(Vec<(usize, u64)>);
 
 impl Path {
+    /// No path (const, for the thread-local cache).
+    pub(super) const fn none() -> Path {
+        Path(Vec::new())
+    }
+
     /// Whether the entry of `queue` with `number` is on the path.
     pub(super) fn has(&self, queue: usize, number: u64) -> bool {
         self.0.iter().any(|&(q, last)| q == queue && number <= last)
@@ -132,8 +136,7 @@ pub(super) fn path(nodes: &[Node]) -> Path {
     )
 }
 
-/// Whether the entries `nodes` of one look at the line are worth the lane's trouble: a signal is polled and something
-/// stands before it.
+/// Whether the line has a polled signal at all (without one there is no path).
 pub(super) fn worth(nodes: &[Node]) -> bool {
     nodes
         .iter()

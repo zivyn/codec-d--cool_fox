@@ -249,8 +249,12 @@ pub(crate) fn poll_ms() -> u32 {
     (pool_clock() / 1000) as u32 + 1
 }
 
-/// How long after its last look a fence still counts as one the title waits for (ms).
-pub(crate) const POLL_WINDOW_MS: u32 = 1000;
+/// How long after its last pass a fence still counts as one a title thread waits for now (ms): a wait that is going on makes a
+/// pass every few µs, so this is a little more than a thread's quantum on a busy machine, not the memory of last frame's wait.
+pub(crate) const POLL_WINDOW_MS: u32 = 50;
+/// A wait is one that is going on when it has lasted this long (µs): the title asks for a fence's address at every wait it
+/// begins, and most are over in a few passes.
+const WAIT_MIN_US: u64 = 2_000;
 /// A thread that polls a fence and makes no pass for this long (µs) is not in the wait any more.
 const POLL_GAP_US: u64 = 250_000;
 /// How often (µs) the spinning thread has the line looked at while its wait goes on (`VICTORY_FENCE_PRIO`).
@@ -262,14 +266,20 @@ const STAMP_US: u64 = 1_000;
 /// when no title thread waits for one.
 static LAST_POLL_MS: AtomicU32 = AtomicU32::new(0);
 
-/// Whether a title thread looked at a fence in the last [`POLL_WINDOW_MS`].
+/// The [`poll_ms`] reading of the last pass of a wait that has lasted [`WAIT_MIN_US`] (0: none yet).
+pub(crate) fn last_poll_ms() -> u32 {
+    LAST_POLL_MS.load(Ordering::Relaxed)
+}
+
+/// Whether a title thread was in a wait that has lasted [`WAIT_MIN_US`] in the last [`POLL_WINDOW_MS`].
 pub(crate) fn polling_active() -> bool {
     let at = LAST_POLL_MS.load(Ordering::Relaxed);
     at != 0 && poll_ms().saturating_sub(at) <= POLL_WINDOW_MS
 }
 
-/// Whether the signal of `value` on `fence` is one a title thread waits for now: the fence was looked at in the last
-/// [`POLL_WINDOW_MS`] (`now`: a [`poll_ms`] reading) and its value is not there yet.
+/// Whether the signal of `value` on `fence` is one a title thread may wait for now: a thread has waited on the fence for at
+/// least [`WAIT_MIN_US`] and made a pass in the last [`POLL_WINDOW_MS`] (`now`: a [`poll_ms`] reading), and its value is not
+/// there yet. (Which value the title waits for is not known to us: the line marks only the oldest signal above the value.)
 pub(crate) fn polled_pending(fence: This, value: u64, now: u32) -> bool {
     if fence.is_null() {
         return false;
@@ -292,7 +302,7 @@ struct Poller {
     last_us: AtomicU64,
 }
 
-const POLLERS: usize = 8;
+const POLLERS: usize = 16;
 static POLLER: [Poller; POLLERS] = [const {
     Poller { tid: AtomicU32::new(0), cell: AtomicUsize::new(0), began_us: AtomicU64::new(0), last_us: AtomicU64::new(0) }
 }; POLLERS];
@@ -303,14 +313,15 @@ static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 struct Pass {
     cell: Option<&'static Cell>,
     slot: usize,
-    /// The last pass, the last time the line was asked to look, the last time the stamps were written (µs).
+    /// When the wait began, the last pass, the last time the line was asked to look, the last time the stamps were written (µs).
+    began_us: u64,
     last_us: u64,
     scanned_us: u64,
     stamped_us: u64,
 }
 
 impl Pass {
-    const NONE: Pass = Pass { cell: None, slot: 0, last_us: 0, scanned_us: 0, stamped_us: 0 };
+    const NONE: Pass = Pass { cell: None, slot: 0, began_us: 0, last_us: 0, scanned_us: 0, stamped_us: 0 };
 }
 
 thread_local! {
@@ -326,13 +337,10 @@ fn thread_number() -> u32 {
     0
 }
 
-/// The calling thread begins a wait on `cell`'s fence (the title asked for its address): the fence is one the title looks
-/// at now, and the thread's passes ([`poll_pass`]) keep it so.
+/// The calling thread begins a wait on `cell`'s fence (the title asked for its address). The fence is not marked yet: most
+/// waits are over in a few passes; the passes ([`poll_pass`]) mark it once the wait has lasted [`WAIT_MIN_US`].
 pub(crate) fn poll_begins(cell: &'static Cell) {
     let now = pool_clock();
-    let ms = (now / 1000) as u32 + 1;
-    cell.poll(ms);
-    LAST_POLL_MS.store(ms, Ordering::Relaxed);
     let slot = SLOT.with(|s| {
         if s.get() == usize::MAX {
             s.set(NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % POLLERS);
@@ -344,12 +352,12 @@ pub(crate) fn poll_begins(cell: &'static Cell) {
     p.cell.store(std::ptr::from_ref(cell) as usize, Ordering::Relaxed);
     p.began_us.store(now, Ordering::Relaxed);
     p.last_us.store(now, Ordering::Relaxed);
-    PASS.with(|c| c.set(Pass { cell: Some(cell), slot, last_us: now, scanned_us: now, stamped_us: now }));
+    PASS.with(|c| c.set(Pass { cell: Some(cell), slot, began_us: now, last_us: now, scanned_us: now, stamped_us: 0 }));
 }
 
 /// The calling thread, if it is in a wait begun by [`poll_begins`], made a pass (the `Sleep(0)` of the title's wait loop).
-/// Keeps the fence marked as looked at (a stamp a millisecond) and says, if `scan`, whether the line is due to be looked at
-/// for what the wait stands behind (every [`SCAN_US`]).
+/// Once the wait has lasted [`WAIT_MIN_US`] keeps the fence marked as waited for (a stamp a millisecond) and says, if `scan`,
+/// whether the line is due to be looked at for what the wait stands behind (every [`SCAN_US`]).
 pub(crate) fn poll_pass(scan: bool) -> bool {
     let mut p = PASS.with(std::cell::Cell::get);
     let Some(cell) = p.cell else { return false };
@@ -359,6 +367,10 @@ pub(crate) fn poll_pass(scan: bool) -> bool {
         return false;
     }
     p.last_us = now;
+    if now.saturating_sub(p.began_us) < WAIT_MIN_US {
+        PASS.with(|c| c.set(p));
+        return false;
+    }
     if now.saturating_sub(p.stamped_us) >= STAMP_US {
         let ms = (now / 1000) as u32 + 1;
         cell.poll(ms);
@@ -784,6 +796,10 @@ mod tests {
         // A pass of a thread that is in no wait does nothing and asks for nothing.
         assert!(!poll_pass(true));
         poll_begins(cell);
+        // A wait that has just begun is not marked: most are over in a few passes.
+        assert!(!polled_pending(f, 5, poll_ms()));
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        assert!(!poll_pass(false));
         assert!(polling_active());
         assert!(polled_pending(f, 5, poll_ms()));
         // Not above the value: not pending. Null fence: not pending.
@@ -795,6 +811,8 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(4));
         assert!(!poll_pass(false));
         assert!(poll_pass(true));
+        // The mark goes out a window after the last pass.
+        assert!(!cell.polled_within(poll_ms() + POLL_WINDOW_MS + 2, POLL_WINDOW_MS));
         // The wait is seen in the table of waits, with its cell.
         let seen = pollers(10_000_000);
         assert!(seen.iter().any(|p| std::ptr::eq(p.cell, cell)));

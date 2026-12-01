@@ -243,12 +243,8 @@ const FW_QUEUED: usize = 5;
 
 /// The title asks `cell`'s fence for its GPU address: a wait for its value begins (and the one this thread was in is over).
 pub(crate) fn fence_wait_begins(cell: &'static crate::fence::Cell) {
-    // (The fence is one the title looks at now: the STUCK dump names it, and `VICTORY_FENCE_PRIO` has what its signal stands
-    // behind go first.)
+    // (The STUCK dump names the fence; once the wait has lasted a few ms its passes mark it, for `VICTORY_FENCE_PRIO`.)
     crate::fence::poll_begins(cell);
-    if crate::queue::fence_prio() {
-        crate::queue::prio_scan();
-    }
     if !BOUND.load(Relaxed) {
         return;
     }
@@ -997,7 +993,7 @@ fn lane_split(r: &[u64; 9]) -> String {
     let ms = |us: u64| us as f64 / r[0].max(1) as f64 / 1000.0;
     let idle = r[6] + r[7] + r[8];
     format!(
-        "{:.1} ms = idle {:.1} (lists not translated {:.1}, fence or memory value {:.1}, nothing in the line {:.1}) + in phases {:.1}",
+        "{:.1} ms = idle {:.1} (lists not translated {:.1}, fence or memory value {:.1}, nothing in the line or other {:.1}) + in phases {:.1}",
         ms(r[1]),
         ms(idle),
         ms(r[6]),
@@ -1583,7 +1579,7 @@ mod tests {
         let line = told_text(&rows, 1.0, true, 3).expect("a line");
         assert!(
             line.contains(
-                "the lane part 2000.0 ms = idle 1000.0 (lists not translated 750.0, fence or memory value 250.0, nothing in the line 0.0) + in phases 1000.0"
+                "the lane part 2000.0 ms = idle 1000.0 (lists not translated 750.0, fence or memory value 250.0, nothing in the line or other 0.0) + in phases 1000.0"
             ),
             "{line}"
         );

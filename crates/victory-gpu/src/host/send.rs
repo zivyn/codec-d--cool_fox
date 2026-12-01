@@ -289,12 +289,145 @@ fn pieces(moves: Vec<(usize, usize, usize)>, piece: usize) -> (Vec<(usize, usize
     (cuts, ends)
 }
 
-/// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(
+/// A piece of work of pairs: the words of the copy's runs `ranges` that are whole words, as pairs of offset and value from
+/// `to` on.
+struct PairWork {
+    /// The copy's CPU side.
+    from: usize,
+    /// Which copy's ranges (an index of `Copying::held`) and which of them.
+    copy: usize,
+    ranges: std::ops::Range<usize>,
+    to: usize,
+}
+
+/// What a submission's take puts into its memory: the pairs (one piece of work each) and the moves cut in pieces, as the
+/// numbers of one batch of threads. It owns what the pieces read (the ranges), and the addresses it holds are the
+/// copies' CPU sides and the memory of the submission, which the caller keeps until the batch is joined.
+struct Copying<'a> {
+    held: Vec<std::borrow::Cow<'a, [(usize, usize)]>>,
+    work: Vec<PairWork>,
+    /// All the moves in order (from, to, bytes), and where each piece of work of them ends in it.
+    cuts: Vec<(usize, usize, usize)>,
+    ends: Vec<usize>,
+}
+
+impl Copying<'_> {
+    /// The numbers of the batch: the pairs first, then the pieces of moves.
+    fn count(&self) -> usize {
+        self.work.len() + self.ends.len()
+    }
+
+    /// Number `i` of the batch.
+    fn run(&self, i: usize) {
+        let pairs = self.work.len();
+        if i < pairs {
+            return self.pair(i);
+        }
+        let k = i - pairs;
+        let from = if k == 0 { 0 } else { self.ends[k - 1] };
+        for &(src, dst, len) in &self.cuts[from..self.ends[k]] {
+            // SAFETY: as `crate::shadow::copy_all`: ranges of a copy's mapping and of the memory, which do not overlap.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+    }
+
+    /// The pairs of piece of work `i`.
+    fn pair(&self, i: usize) {
+        let w = &self.work[i];
+        let mut to = w.to as *mut [u32; 2];
+        for &(a, b) in self.held[w.copy][w.ranges.clone()].iter().filter(|r| short(r.0, r.1 - r.0)) {
+            for offset in (a..b).step_by(4) {
+                // SAFETY: inside the copy's mapping (its CPU side, which the thread that asked, and waits for the join,
+                // alone writes in these ranges) and inside the memory, which has room for every pair, a piece of work's
+                // behind the last one's.
+                unsafe {
+                    let word = ((w.from + offset) as *const u32).read_unaligned();
+                    to.write([offset as u32, word]);
+                    to = to.add(1);
+                }
+            }
+        }
+    }
+}
+
+/// Where each copy's bytes go in the submission's memory: per copy its runs (those of the records first, then one for each
+/// range that is not a few words) and where its pairs begin and how many there are; and the memory's size in all.
+fn layout(held: &[std::borrow::Cow<'_, [(usize, usize)]>], ring: Vec<Vec<Run>>) -> (Vec<Copy>, u64) {
+    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let mut at = 0u64;
+    let mut copies = Vec::with_capacity(held.len());
+    for (ranges, mut runs) in held.iter().zip(ring) {
+        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
+            runs.push(Run { at: a, source: 0, from: at, n: b - a });
+            at += ((b - a) as u64).next_multiple_of(16);
+        }
+        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        copies.push(Copy { runs, pairs: (at, words as u32) });
+        at += (words as u64 * 8).next_multiple_of(16);
+    }
+    (copies, at)
+}
+
+/// What is to be copied, from `layout`: the moves (from, to, bytes: the runs that are read from the copies' CPU sides,
+/// `sources[i]` being copy `i`'s) and the pieces of work of pairs; `memory` is the address of the submission's memory.
+fn copy_work(
+    held: &[std::borrow::Cow<'_, [(usize, usize)]>],
+    copies: &[Copy],
+    sources: &[usize],
+    memory: usize,
+) -> (Vec<(usize, usize, usize)>, Vec<PairWork>) {
+    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+    let mut work: Vec<PairWork> = Vec::new();
+    for (i, ((ranges, copy), &from)) in held.iter().zip(copies).zip(sources).enumerate() {
+        moves.extend(copy.runs.iter().filter(|r| r.source == 0).map(|r| (from + r.at, memory + r.from as usize, r.n)));
+        // (80,000 runs of some words a frame: in pieces of work.)
+        let mut to = memory + copy.pairs.0 as usize;
+        for (k, part) in ranges.chunks(RUNS_AT_A_TIME).enumerate() {
+            let words: usize = part.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+            if words > 0 {
+                let first = k * RUNS_AT_A_TIME;
+                work.push(PairWork { from, copy: i, ranges: first..first + part.len(), to });
+                to += words * 8;
+            }
+        }
+    }
+    (moves, work)
+}
+
+/// A take whose copying is begun and not joined (`VICTORY_CARD_BEFORE_PIPE`): the caller records the list that sends the
+/// bytes meanwhile, and [`Taking::finish`] before the list goes anywhere and before anything may write the copies again.
+pub(super) struct Taking<'a> {
+    // (Dropped in this order: the join first, then what the pool calls.)
+    begun: Option<crate::land::Begun>,
+    _call: Box<dyn Fn(usize) + Sync + 'a>,
+    _job: Box<Copying<'a>>,
+    began: std::time::Instant,
+}
+
+impl Taking<'_> {
+    /// The copying is done when this returns: every byte of the take is in the submission's memory.
+    pub(super) fn finish(mut self) {
+        let site = crate::host::waits::at(crate::host::waits::Site::Send);
+        let waited = std::time::Instant::now();
+        if let Some(begun) = self.begun.take() {
+            let joined = begun.finish();
+            drop(site);
+            let us = |d: std::time::Duration| d.as_micros() as u64;
+            super::pipe::finished(joined.by_caller, joined.waited_ns / 1000, us(waited.elapsed()), us(self.began.elapsed()));
+        }
+    }
+}
+
+/// Takes what `dirty` sends up out of the CPU sides. With `pipe` (`VICTORY_CARD_BEFORE_PIPE`), the copying of a take that
+/// is more than a few bytes goes to the threads and is given back as a [`Taking`]: the bytes are in the memory only
+/// after its `finish`, and the layout (what `Own` says of where each run lies) is the same.
+pub(super) fn take<'a>(
     host: &Host,
-    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    dirty: &'a [(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
     mut recorded: Vec<Vec<direct::Rec>>,
-) -> Option<Own> {
+    pipe: bool,
+) -> Option<(Own, Option<Taking<'a>>)> {
     let began = std::time::Instant::now();
     pass(host)?;
     // (Read once: a submission whose bytes cross on the copy queue, or are in the card's memory, reads them as one buffer.)
@@ -306,7 +439,7 @@ pub(super) fn take(
     // What each copy sends from its CPU side (the ranges of its dirty list that no record holds), and the runs that are read
     // from the records of upload memory the refreshes wrote ([`direct`]).
     let mut chunks: Vec<std::sync::Arc<direct::Chunk>> = Vec::new();
-    let mut held: Vec<std::borrow::Cow<[(usize, usize)]>> = Vec::with_capacity(dirty.len());
+    let mut held: Vec<std::borrow::Cow<'a, [(usize, usize)]>> = Vec::with_capacity(dirty.len());
     let mut ring: Vec<Vec<Run>> = Vec::with_capacity(dirty.len());
     let (mut ring_bytes, mut ring_runs) = (0u64, 0u64);
     for (i, (_, ranges)) in dirty.iter().enumerate() {
@@ -329,53 +462,13 @@ pub(super) fn take(
     for rec in recorded.into_iter().flatten() {
         direct::pool().release(rec.chunk);
     }
-    let mut at = 0u64;
-    let mut copies = Vec::with_capacity(dirty.len());
-    for (ranges, mut runs) in held.iter().zip(ring) {
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push(Run { at: a, source: 0, from: at, n: b - a });
-            at += ((b - a) as u64).next_multiple_of(16);
-        }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
-    }
+    let (copies, at) = layout(&held, ring);
     if at == 0 && ring_runs == 0 {
         return None;
     }
     let memory = memory(host, at.max(16))?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for (((shadow, _), ranges), copy) in dirty.iter().zip(&held).zip(&copies) {
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().filter(|r| r.source == 0).map(|r| (from + r.at, memory.data + r.from as usize, r.n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
-            }
-        }
-    }
-    let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
-                }
-            }
-        }
-    };
+    let sources: Vec<usize> = dirty.iter().map(|(shadow, _)| shadow.card_data() as usize).collect();
+    let (moves, work) = copy_work(&held, &copies, &sources, memory.data);
     let (bytes, runs) = (moves.iter().map(|m| m.2 as u64).sum::<u64>(), moves.len() as u64);
     let site = crate::host::waits::at(crate::host::waits::Site::Send);
     STATS[0].fetch_add(bytes + ring_bytes, Ordering::Relaxed);
@@ -383,27 +476,34 @@ pub(super) fn take(
     direct::STATS[2].fetch_add(ring_runs, Ordering::Relaxed);
     direct::STATS[3].fetch_add(ring_bytes, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    let mut taking = None;
     if lean_card() && bytes > LEAN_MOVES {
         // The pairs and the copies in one batch of the threads that write the pairs: a submission sends up some
         // 3 MB (44 MB a frame, 15 submissions), under what went to threads (4 MB), so it was the
         // submitting thread's own, into memory the card reads and the bus is written through.
         let (cuts, ends) = pieces(moves, MOVE_PIECE);
-        let pairs = work.len();
-        crate::host::waits::units(pairs, ends.len(), bytes);
-        let begins = |k: usize| if k == 0 { 0 } else { ends[k - 1] };
-        crate::land::each_under(pairs + ends.len(), &|i| {
-            if i < pairs {
-                return one(i);
-            }
-            let k = i - pairs;
-            for &(src, dst, len) in &cuts[begins(k)..ends[k]] {
-                // SAFETY: as `crate::shadow::copy_all`: ranges of a copy's mapping and of the memory, which do not overlap.
-                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        crate::host::waits::units(work.len(), ends.len(), bytes);
+        let job = Box::new(Copying { held, work, cuts, ends });
+        if pipe && !staging {
+            // Begun here and joined by the caller after it has recorded the list. (The batch calls `run` through the
+            // address of the boxed job, which does not move; `Taking` drops the join before the job.)
+            let at = &*job as *const Copying<'a> as usize;
+            let call: Box<dyn Fn(usize) + Sync + 'a> = Box::new(move |i| {
+                // SAFETY: the job is alive until the batch is joined (`Taking`'s fields drop in that order).
+                unsafe { (*(at as *const Copying<'a>)).run(i) }
+            });
+            // SAFETY: `call` and the job live in the returned `Taking`, past the join, and are not moved (boxes).
+            let begun = unsafe { crate::land::begin_send(job.count(), &*call) };
+            taking = Some(Taking { begun: Some(begun), _call: call, _job: job, began: std::time::Instant::now() });
+            super::pipe::begun();
+        } else {
+            crate::land::each_under(job.count(), &|i| job.run(i));
+        }
     } else {
-        crate::host::waits::units(work.len(), moves.len(), bytes);
-        crate::land::each_under(work.len(), &one);
+        // (The moves are copied by `copy_all`: on threads of the wide pool if they are many.)
+        let job = Copying { held, work, cuts: Vec::new(), ends: Vec::new() };
+        crate::host::waits::units(job.work.len(), moves.len(), bytes);
+        crate::land::each_under(job.work.len(), &|i| job.pair(i));
         crate::shadow::copy_all(moves);
     }
     drop(site);
@@ -412,7 +512,7 @@ pub(super) fn take(
     // while the bytes cross (read once, so that each submission decides
     // alone: `VICTORY_AB`). Not for memory in the card's own (`on_card`).
     let staged = if staging { stage::stage(&host.device, &memory.buffer, at) } else { None };
-    Some(Own { memory, copies, staged, chunks })
+    Some((Own { memory, copies, staged, chunks }, taking))
 }
 
 /// The move that a copy's buffer is given at the end of the sends, from `state` (what the sends left it in, `None` if they did
@@ -624,5 +724,124 @@ mod leave_tests {
         assert_eq!(leave(Some(WRITE), false, true, true), None);
         assert_eq!(leave(None, false, true, true), None);
         assert_eq!(leave(Some(WRITE), true, true, true), Some((WRITE, READ)));
+    }
+}
+
+#[cfg(test)]
+mod copying_tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % n.max(1)
+        }
+    }
+
+    /// Copies' CPU sides and, for each, ranges (offsets, in order, apart, whole words): runs of a few words (pairs) and long
+    /// ones (moves), as the dirty ranges of a frame are.
+    fn scene(random: &mut Random) -> (Vec<Vec<u8>>, Vec<Vec<(usize, usize)>>) {
+        let copies = 1 + random.next(4);
+        let mut sides = Vec::new();
+        let mut ranges = Vec::new();
+        for _ in 0..copies {
+            let len = 4096 * (1 + random.next(200));
+            sides.push((0..len).map(|_| random.next(256) as u8).collect::<Vec<u8>>());
+            let mut at = 4 * random.next(64);
+            let mut list = Vec::new();
+            while at + 8 < len && list.len() < 6000 {
+                let n = if random.next(10) < 7 { 4 * (1 + random.next(64)) } else { 4 * (1 + random.next(40_000)) };
+                let to = (at + n).min(len);
+                if to > at {
+                    list.push((at, to));
+                }
+                at = to + 4 * (1 + random.next(300));
+            }
+            ranges.push(list);
+        }
+        (sides, ranges)
+    }
+
+    /// What the take puts in the memory, by the model: each long range's bytes where its run says, and each whole-word run as
+    /// pairs of offset and value, in order, where the copy's pairs begin.
+    fn expected(sides: &[Vec<u8>], held: &[Cow<'_, [(usize, usize)]>], copies: &[Copy], size: usize) -> Vec<u8> {
+        let mut memory = vec![0u8; size];
+        for ((side, ranges), copy) in sides.iter().zip(held).zip(copies) {
+            for run in copy.runs.iter().filter(|r| r.source == 0) {
+                memory[run.from as usize..run.from as usize + run.n].copy_from_slice(&side[run.at..run.at + run.n]);
+            }
+            let mut to = copy.pairs.0 as usize;
+            for &(a, b) in ranges.iter().filter(|r| short(r.0, r.1 - r.0)) {
+                for offset in (a..b).step_by(4) {
+                    memory[to..to + 4].copy_from_slice(&(offset as u32).to_le_bytes());
+                    memory[to + 4..to + 8].copy_from_slice(&side[offset..offset + 4]);
+                    to += 8;
+                }
+            }
+        }
+        memory
+    }
+
+    /// The copying begun on the threads and joined after the caller's own work makes the bytes the model says, those the
+    /// copying done in place makes, whatever the number of copies, runs and pieces.
+    #[test]
+    fn the_begun_copying_makes_the_bytes_of_the_one_done_in_place() {
+        let mut random = Random(0x5eed_cafe_1234_5678);
+        for round in 0..60 {
+            let (sides, ranges) = scene(&mut random);
+            let held: Vec<Cow<'_, [(usize, usize)]>> = ranges.iter().map(|r| Cow::Borrowed(r.as_slice())).collect();
+            let (copies, size) = layout(&held, vec![Vec::new(); held.len()]);
+            let size = size as usize + 64;
+            let sources: Vec<usize> = sides.iter().map(|s| s.as_ptr() as usize).collect();
+            let want = expected(&sides, &held, &copies, size);
+            let piece = [1usize << 10, 8 << 10, MOVE_PIECE][random.next(3)];
+            for begun in [false, true] {
+                // (Words: the pairs are written as `[u32; 2]`, which the memory of a submission is aligned for.)
+                let mut words = vec![0u64; size.div_ceil(8)];
+                let base = words.as_mut_ptr() as usize;
+                let (moves, work) = copy_work(&held, &copies, &sources, base);
+                let (cuts, ends) = pieces(moves, piece);
+                let job = Copying { held: held.clone(), work, cuts, ends };
+                if begun {
+                    let call = |i: usize| job.run(i);
+                    // SAFETY: `call` and `job` live past the join.
+                    let batch = unsafe { crate::land::begin_send(job.count(), &call) };
+                    // (The caller's own work: it writes nowhere the pool does.)
+                    std::thread::yield_now();
+                    batch.finish();
+                } else {
+                    (0..job.count()).for_each(|i| job.run(i));
+                }
+                // SAFETY: `words` holds `size` bytes and nothing writes them any more (the join is over).
+                let memory = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
+                assert!(memory == want.as_slice(), "round {round} begun {begun}: the bytes differ from the model");
+            }
+        }
+    }
+
+    /// The layout is the same for the same ranges whoever copies (the list that sends the bytes is recorded from it before
+    /// the copying is joined): every run lies inside the memory, the runs and pairs of the copies do not overlap.
+    #[test]
+    fn the_runs_and_pairs_of_the_copies_lie_apart_inside_the_memory() {
+        let mut random = Random(0x1234_9876_abcd_ef01);
+        for _ in 0..100 {
+            let (_, ranges) = scene(&mut random);
+            let held: Vec<Cow<'_, [(usize, usize)]>> = ranges.iter().map(|r| Cow::Borrowed(r.as_slice())).collect();
+            let (copies, size) = layout(&held, vec![Vec::new(); held.len()]);
+            let mut spans: Vec<(u64, u64)> = Vec::new();
+            for copy in &copies {
+                spans.extend(copy.runs.iter().map(|r| (r.from, r.from + r.n as u64)));
+                spans.push((copy.pairs.0, copy.pairs.0 + u64::from(copy.pairs.1) * 8));
+            }
+            spans.retain(|s| s.0 != s.1);
+            spans.sort_unstable();
+            assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "two runs overlap in the memory");
+            assert!(spans.last().is_none_or(|s| s.1 <= size));
+        }
     }
 }

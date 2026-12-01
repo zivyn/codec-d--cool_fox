@@ -1850,20 +1850,24 @@ impl<'a> Lower<'a> {
                                 // more dwords per console wave and one every other thread
                                 // zeroes, not at a group barrier the other console waves would
                                 // have to reach too.
+                                // (the audited form's halves also count their give-ups, a dword
+                                // each, past the counters: [`Self::pair_wait`])
+                                let given = if super::hang::audited_pair_spins().is_some() { 2 * (group / 64) } else { 0 };
                                 if group > 64
                                     && group % 64 == 0
                                     && !x.st.wide.is_empty()
-                                    && s.lds_dwords + 4 * (group / 64) + 2 <= host_lds_bytes() / 4
+                                    && s.lds_dwords + 4 * (group / 64) + given + 2 <= host_lds_bytes() / 4
                                     && pair_meet_on()
                                 {
                                     pair_meet = true;
                                     // (`VICTORY_PAIR_CLAMP=0` leaves the clamp out)
                                     if std::env::var_os("VICTORY_PAIR_CLAMP").is_none_or(|v| v != "0") {
-                                        lds_bound = Some((cs.lds_bytes() / 4, s.lds_dwords + 4 * (group / 64)));
+                                        lds_bound = Some((cs.lds_bytes() / 4, s.lds_dwords + 4 * (group / 64) + given));
                                     }
-                                    // (two buffers for the exchange, two counters, one dword that
-                                    // takes what is dropped)
-                                    s.lds_dwords += 4 * (group / 64) + 1;
+                                    // (two buffers for the exchange, two counters, with the audited
+                                    // form two more dwords for the give-ups, one dword that takes
+                                    // what is dropped)
+                                    s.lds_dwords += 4 * (group / 64) + given + 1;
                                     lean = pair_lean_on();
                                     if lean && let Some(all) = exchange.as_ref().map(|e| &e.2) {
                                         lds_skip = lds_elisions(p, x.st, all, lds_meet.as_ref().map(|m| &m.1));
@@ -4861,7 +4865,9 @@ impl<'a> Lower<'a> {
             let slot = self.exchange.as_ref().map_or(0, |x| x.0);
             let waves = self.s.threads.map_or(1, |t| t.iter().product::<u32>() / 64);
             let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
-            let n = self.s.m.i32(2 * waves);
+            // (with the audited form the give-up counts follow the meeting counters)
+            let given = if super::hang::audited_pair_spins().is_some() { 2 * waves } else { 0 };
+            let n = self.s.m.i32(2 * waves + given);
             let mine = self.s.m.cmp(e, pred::IULT, flat, n);
             let spare = self.s.m.select(e, mine, flat, n);
             let first = self.s.m.i32(slot + 4 * waves);
@@ -5000,7 +5006,12 @@ impl<'a> Lower<'a> {
     /// before are seen by the other after. Each half counts its meetings in a dword of its own
     /// (zeroed at the start, `wave_base`), publishes the count after a fence and waits until
     /// the other half's reaches it. The counts only grow, so a half that is ahead of the other
-    /// by any number of meetings does not hold it up. Both halves run the same meetings (they
+    /// by any number of meetings does not hold it up. A wait gives up after a bound (audited form
+    /// only: [`super::hang::PAIR_SPINS_AUDITED`]) and goes on without the other half's data, leaving
+    /// the other half's count alone, so that a half that was only late makes its own count when it
+    /// comes and finds itself in phase (only the meeting that gave up is wrong); a half counts its
+    /// give-ups, and after [`super::hang::PAIR_GIVE_UPS_AUDITED`] of them its waits look once and go
+    /// on, so that a partner that is gone for good cannot cost a bound at every meeting. Both halves run the same meetings (they
     /// take every branch together, [`Self::wave_wide`]), and the waves of a thread group are
     /// all on the host at once, so the wait ends. Starts a loop: what the current block holds
     /// moves to a block ahead of it (`Module::split_before`), and it goes on after the wait.
@@ -5017,12 +5028,19 @@ impl<'a> Lower<'a> {
         let first = self.s.m.bin(at, Bin::Add, pair, counters);
         let mine = self.s.m.bin(at, Bin::Add, first, half);
         let theirs = self.s.m.bin(at, Bin::Add, first, other);
+        let audited = super::hang::audited_pair_spins();
+        // (the audited form: this half's count of its give-ups, a dword in the counters' own
+        // run of them, after the meeting counters of the group's halves)
+        let given = audited.map(|_| {
+            let past = self.s.m.i32(2 * waves);
+            self.s.m.bin(at, Bin::Add, mine, past)
+        });
         let lds = self.s.lds();
+        let given = given.map(|g| self.s.m.element(at, lds, g));
         let mine = self.s.m.element(at, lds, mine);
         let theirs = self.s.m.element(at, lds, theirs);
         // what this half wrote before is in LDS before the count says so
         self.lds_fence(at);
-        let audited = super::hang::audited_pair_spins();
         let count = self.s.m.load(at, mine);
         // (In the audited kept skips' form every lane of the half takes the first lane's count: the
         // lanes of a host wave read, add and store with no wave operation in between, and lanes
@@ -5039,12 +5057,31 @@ impl<'a> Lower<'a> {
         let count = self.s.m.bin(at, Bin::Add, count, k1);
         if audited.is_some() {
             // (the publish is an atomic, as the read of it is: a compiler may not move it below the
-            // wait. A maximum and not an exchange: the other half may have raised this count when it
-            // gave up waiting (below), and a late store of an older number must not take that back)
+            // wait. A maximum: the count only grows, and a late store of an older number must not
+            // take it back)
             self.s.m.atomic(at, Rmw::UMax, mine, count);
         } else {
             self.s.m.store(at, mine, count);
         }
+        // (the bound of this wait; with the guard the wait is as short as the guard's, which the card
+        // survives; in the audited kept skips' form it is short as well, `hang::PAIR_SPINS_AUDITED`)
+        let bound = audited.unwrap_or(PAIR_SPINS);
+        let limit = self.s.m.i32(super::hang::guard().map_or(bound, |g| g.spins.min(bound)));
+        // (the audited form: a half that has given up `PAIR_GIVE_UPS_AUDITED` times in this dispatch
+        // looks once, so that a partner that is gone costs those bounds and no more. The count read
+        // is the first lane's: the whole host wave takes the same bound)
+        let (limit, gave) = match given {
+            Some(ptr) => {
+                let count = self.s.m.load(at, ptr);
+                self.s.flags |= flags::WAVE_OPS;
+                let i32t = self.s.t.i32;
+                let gave = self.s.op(at, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[count]);
+                let cap = self.s.m.i32(super::hang::PAIR_GIVE_UPS_AUDITED);
+                let spent = self.s.m.cmp(at, pred::IUGE, gave, cap);
+                (self.s.m.select(at, spent, k1, limit), Some((ptr, gave)))
+            }
+            None => (limit, None),
+        };
         // Everything made so far moves to a block of its own, ahead of the wait, and `at` goes
         // on after it: no code that holds `at` is left behind the wait.
         let head = self.s.m.split_before(at);
@@ -5067,23 +5104,22 @@ impl<'a> Lower<'a> {
         // A half whose other half is gone (it left where this one did not) does not hang the
         // card: the wait gives up after a while, with what is there, and says so.
         let next = self.s.m.bin(wait, Bin::Add, spins, k1);
-        // (with the guard the wait is as short as the guard's, which the card survives; in the
-        // audited kept skips' form it is short as well, `hang::PAIR_SPINS_AUDITED`)
-        let bound = audited.unwrap_or(PAIR_SPINS);
-        let limit = self.s.m.i32(super::hang::guard().map_or(bound, |g| g.spins.min(bound)));
         let early = self.s.m.cmp(wait, pred::IULT, next, limit);
         let again = self.s.m.bin(wait, Bin::And, behind, early);
         self.s.m.set_phi(spins, vec![(z, head), (next, wait)]);
         let (gave_up, note) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(wait, Term::CondBr(again, wait, gave_up));
         self.s.m.terminate(gave_up, Term::CondBr(behind, note, at));
-        if audited.is_some() {
-            // (the other half did not come in the bound: its count is taken up to this half's own, so
-            // that when it does come it finds itself level, makes no second wait and the two stay in
-            // step, with the same parity of the exchange buffers [`Self::pair_buffer`]; a number far
-            // ahead would have put the halves out of phase for the rest of the dispatch. A partner
-            // that is gone for good costs one bounded wait at each meeting that is left)
-            self.s.m.atomic(note, Rmw::UMax, theirs, count);
+        if let Some((ptr, gave)) = gave {
+            // (the other half did not come in the bound: this half goes on without its data and
+            // counts the give-up. The other half's count is left alone: when it does come it makes
+            // its own count, finds this half's at or past it and passes, in phase, with the same
+            // parity of the exchange buffers [`Self::pair_buffer`]; raising it to this half's own
+            // would have it publish one more than its meetings and pair one meeting off for the
+            // rest of the dispatch. The give-up costs the bound; after
+            // `PAIR_GIVE_UPS_AUDITED` of them this half's waits look once)
+            let more = self.s.m.bin(note, Bin::Add, gave, k1);
+            self.s.m.store(note, ptr, more);
         }
         let tag = PROGRAM_TAG.get();
         if tag != 0 {

@@ -96,6 +96,9 @@ enum Body {
     /// exchange early and waits for the lower half for as long as the walk takes: the half that is
     /// late, with a time that the test sets by `s1` and measures.
     Delay,
+    /// [`Body::Delay`]'s walk, then two exchanges (a half that comes late to the first has the second
+    /// to be in phase for).
+    Late,
 }
 
 /// A loop of the counter `s<counter>` against the root constant `s<limit>`, round `body`.
@@ -195,7 +198,7 @@ fn region(body: Body) -> Vec<u32> {
             w.push(0xBF85_0001); // s_cbranch_scc1 past the jump
             w.push(0xBF82_0000 | (-(round.len() as i32 + 3) as u16 as u32)); // s_branch back to the round: a loop closed by a jump, whose thread the limit cuts out of the program
         }
-        Body::Delay => {
+        Body::Delay | Body::Late => {
             w.push(0x3A14_0684); // v_xor_b32 v10, 4, v3: the next thread's dword
             let round = [
                 0x4A0E_0E81, // v_add_nc_u32 v7, 1, v7
@@ -207,6 +210,9 @@ fn region(body: Body) -> Vec<u32> {
             ];
             w.extend(counted_or_none(23, 1, &round));
             w.extend(exchange_words());
+            if body == Body::Late {
+                w.extend(exchange_words());
+            }
         }
         Body::Counted => {
             w.push(0xBE95_0380); // s_mov_b32 s21, 0
@@ -1037,10 +1043,10 @@ fn the_audited_form_in_groups_of_several_console_waves_passes_every_barrier_alik
 }
 
 /// A console wave whose half is gone (here: a host wave that never takes a place, or leaves) costs the
-/// half that is left one bounded wait at each meeting that is left (it takes the partner's count up to
-/// its own when it gives up, so that a partner that is only late finds itself level and the halves stay
-/// in step; a number far ahead put them out of phase for the rest of the dispatch). Nothing hangs, and
-/// every give-up leaves its note, one for each lane of the half.
+/// half that is left whole bounds only for its first `PAIR_GIVE_UPS_AUDITED` meetings: after that many
+/// give-ups its waits look once and go on, so that the dispatch costs those bounds and not one for each
+/// meeting that is left (78 in the biggest program of the form: with a bound of ms, over the watchdog).
+/// Nothing hangs, and every give-up leaves its note, one for each lane of the half.
 #[test]
 fn a_half_whose_partner_is_gone_waits_at_each_meeting_that_is_left_in_the_audited_form() {
     // (128 only: the model's step limit)
@@ -1062,6 +1068,73 @@ fn a_half_whose_partner_is_gone_waits_at_each_meeting_that_is_left_in_the_audite
             // (the half whose partner left gives up at each of its meetings: whole host waves, 32 lanes each;
             // a host wave that is only late in the model may give up as well)
             assert!(gave_up >= 32 && gave_up % 32 == 0, "{threads} seed={seed}: {gave_up} lanes gave up in 5 rounds of waits");
+        }
+    }
+}
+
+/// The cost of a half that is gone for good does not grow with the meetings that are left: a dispatch of 30
+/// rounds of waits costs about the bounds of the first `PAIR_GIVE_UPS_AUDITED` of them, not 30 (one bound is
+/// ms on a card, the watchdog 2 s: a program with 78 waits must not be able to cost 78 bounds).
+#[test]
+fn a_half_whose_partner_is_gone_costs_a_few_bounds_and_not_one_for_each_meeting_in_the_audited_form() {
+    let threads = 128u32;
+    let native = lane_branch_with(Over::Skip, Body::Serial, threads, false, false);
+    super::hang::TEST_PAIR_SPINS.set(Some(2000));
+    let (result, form, module) = gated(true, || lowered(&native, Mode::Audited, None));
+    super::hang::TEST_PAIR_SPINS.set(None);
+    assert!(result.is_ok(), "{:?}", result.err());
+    let module = module.expect("a module");
+    assert_eq!(form, Form::KeptSkipsWide, "{}", module.audit_barriers().describe());
+    let steps = |rounds: u32| {
+        let r = sim::run_with(&module, threads as usize, &[threads, rounds, 2, 0], 1, Some((1, 32..64))).unwrap_or_else(|e| panic!("{rounds} rounds: {e}"));
+        assert!(!r.problems.iter().any(|p| p.contains("hang") || p.contains("million")), "{rounds} rounds: {:?}", r.problems);
+        r.steps
+    };
+    let (one, many) = (steps(1), steps(30));
+    eprintln!("a gone half: {one} steps for 1 round of waits, {many} for 30");
+    assert!(many < 8 * one, "30 meetings cost {many} steps, one meeting {one}: the waits after the first give-ups are not cut short");
+}
+
+/// A half that is late to a meeting by more than the bound (here: the upper half of a console wave whose
+/// lower half walks thousands of rounds of memory round trips that it does not, with two meetings after
+/// the walk) makes the other half give up, and then comes in phase: the give-up leaves its count alone,
+/// so it makes its own count at each meeting and finds the other half's at or past it. At the end of
+/// the dispatch both halves of every console wave have counted the same meetings as in a run where no one
+/// is late. (A give-up that raised the late half's count to the waiting half's own made it publish one
+/// more than its meetings: it paired each of its meetings with the other half's next one for the rest
+/// of the dispatch, and its last waited for one that did not come.)
+#[test]
+fn a_half_that_is_late_by_more_than_the_bound_comes_in_phase_in_the_audited_form() {
+    for threads in [128u32, 256] {
+        let native = lane_branch_with(Over::Skip, Body::Late, threads, false, true);
+        super::hang::TEST_PAIR_SPINS.set(Some(1024));
+        lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = Some(super::LoopLimits::parse("cs=1048576")));
+        let (result, form, module) = gated(true, || lowered(&native, Mode::Audited, None));
+        lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = None);
+        super::hang::TEST_PAIR_SPINS.set(None);
+        assert!(result.is_ok(), "{threads}: {:?}", result.err());
+        let module = module.expect("a module");
+        assert_eq!(form, Form::KeptSkipsWide, "{threads}: {}", module.audit_barriers().describe());
+        let (waves, slot) = (threads as usize / 64, threads as usize);
+        // (the meeting counters of the halves: past the program's dwords and the two exchange buffers)
+        let counters = |r: &sim::Report| -> Vec<u64> {
+            let lds = r.globals.values().max_by_key(|g| g.len()).expect("the shared memory");
+            assert!(lds.len() >= slot + 8 * waves + 1, "{threads}: {} dwords of shared memory", lds.len());
+            lds[slot + 4 * waves..slot + 6 * waves].to_vec()
+        };
+        for seed in 1..=3 {
+            let on_time = sim::run(&module, threads as usize, &[32, 0, 0, 0], seed).unwrap_or_else(|e| panic!("{threads} seed={seed}: {e}"));
+            assert!(on_time.problems.is_empty() && on_time.alike(), "{threads} seed={seed}: {:?}", on_time.problems);
+            assert!(!on_time.placed.iter().any(|&n| n >= u64::from(lower::PAIR_NOTE)), "{threads} seed={seed}: a wait gave up with no walk");
+            let met = counters(&on_time);
+            assert!(met[0] > 0 && met[0] == met[1], "{threads} seed={seed}: the halves of the first console wave met {met:?}");
+            let late = sim::run(&module, threads as usize, &[32, 4000, 0, 0], seed).unwrap_or_else(|e| panic!("{threads} seed={seed}: {e}"));
+            assert!(late.problems.is_empty() && late.alike(), "{threads} seed={seed}: {:?}", late.problems);
+            let gave_up = late.placed.iter().filter(|&&n| n >= u64::from(lower::PAIR_NOTE)).count();
+            assert!(gave_up >= 32 && gave_up % 32 == 0, "{threads} seed={seed}: {gave_up} lanes gave up on a half that is late by 4000 rounds");
+            assert_eq!(counters(&late), met, "{threads} seed={seed}: after the give-up the halves count other meetings than the ones they made");
+            let after = late.stores.values().filter(|&&v| v == u64::from(AFTER_THE_BARRIER)).count();
+            assert_eq!(after, threads as usize, "{threads} seed={seed}: {after} threads came past the barrier");
         }
     }
 }
@@ -1416,19 +1489,32 @@ mod on_the_card {
                 } else if first_give_up.is_none() {
                     first_give_up = Some((n, walk));
                 }
+                // (the verdict needs no more once a wait has given up past the margin, and a card must not
+                // be asked for dispatches of more than half a second)
+                if (first_give_up.is_some() && longest_ok_ms >= 8.0 * REAL_STRETCH_MS) || ms > 500.0 {
+                    break;
+                }
             }
             match first_give_up {
-                Some((n, walk)) => eprintln!(
-                    "pair bound {threads} threads: no give-up up to a walk of {longest_ok_ms:.3} ms, the first give-up at {n} rounds ({walk:.3} ms): the bound of {} spins is between the two ({:.0} to {:.0} ns a spin)",
-                    hang::pair_spins(),
-                    longest_ok_ms * 1e6 / f64::from(hang::pair_spins()),
-                    walk * 1e6 / f64::from(hang::pair_spins())
-                ),
+                Some((n, walk)) => {
+                    let spins = f64::from(hang::pair_spins());
+                    let gone = f64::from(hang::PAIR_GIVE_UPS_AUDITED);
+                    eprintln!(
+                        "pair bound {threads} threads: no give-up up to a walk of {longest_ok_ms:.3} ms, the first give-up at {n} rounds ({walk:.3} ms): the bound of {} spins is between the two ({:.0} to {:.0} ns a spin); a dispatch whose partner is gone costs at most {} bounds, {:.1} to {:.1} ms",
+                        hang::pair_spins(),
+                        longest_ok_ms * 1e6 / spins,
+                        walk * 1e6 / spins,
+                        hang::PAIR_GIVE_UPS_AUDITED,
+                        gone * longest_ok_ms,
+                        gone * walk
+                    );
+                }
                 None => eprintln!("pair bound {threads} threads: no give-up up to a walk of {longest_ok_ms:.3} ms"),
             }
             assert!(
                 first_give_up.is_none() || longest_ok_ms >= 8.0 * REAL_STRETCH_MS,
-                "{threads} threads: the pair wait gives up after a walk of {longest_ok_ms:.3} ms, under 8 times the {REAL_STRETCH_MS} ms of a real half's walk: raise VICTORY_KEPT_SKIPS_PAIR_SPINS"
+                "{threads} threads: the pair wait gives up after a walk of {longest_ok_ms:.3} ms, under 8 times the {REAL_STRETCH_MS} ms of a real half's walk: raise VICTORY_KEPT_SKIPS_PAIR_SPINS in proportion (a half that is gone for good costs {} bounds of it in a dispatch: keep that under ~0.5 s, never near the 2 s watchdog), and send the table",
+                hang::PAIR_GIVE_UPS_AUDITED
             );
         }
     }

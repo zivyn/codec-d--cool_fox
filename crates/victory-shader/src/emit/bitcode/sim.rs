@@ -71,6 +71,11 @@ pub(crate) struct Report {
     /// The notes that were left at a place of their own (not the sink's, dword 0): the ones a
     /// thread meant to leave (a loop cut at its limit, a wait that gave up), as the host reads them.
     pub placed: Vec<u64>,
+    /// The instructions the threads ran in all (the cost of a run, for the tests that compare two).
+    pub steps: u64,
+    /// The arrays the threads left in the end, by global number (the group's shared memory is the
+    /// one of the most dwords).
+    pub globals: HashMap<u32, Vec<u64>>,
 }
 
 impl Report {
@@ -137,6 +142,8 @@ pub(crate) fn run_with(
         }
     }
     sim.report.barriers = ts.into_iter().map(|t| t.barriers).collect();
+    sim.report.steps = steps;
+    sim.report.globals = std::mem::take(&mut sim.mem);
     Ok(sim.report)
 }
 

@@ -124,9 +124,18 @@ pub fn nested_loop_limit(threads: u32) -> u32 {
 /// the audited kept skips' form (`VICTORY_KEPT_SKIPS_PAIR_SPINS` names another number). A turn is an
 /// LDS atomic and a wave vote; the time of the bound is what CT-a1 measures (`defrag5b.md`), not a
 /// guess. It has to beat the longest stretch one half is away from a meeting while the other waits
-/// (a walk of up to 4096 rounds) by a wide margin, and stay far under the driver's watchdog (2 s)
-/// even when every wait of a program gives up: 78 waits in the biggest program of the form.
+/// (a walk of up to 4096 rounds) by a wide margin. What one dispatch can cost is
+/// [`PAIR_GIVE_UPS_AUDITED`] bounds at the very most, not one bound for each meeting (78 waits in the
+/// biggest program of the form), so the watchdog (2 s) is far if one bound takes ms: the worst case of
+/// a dispatch is that many bounds in time, which is what to compute before naming a bigger number.
 pub const PAIR_SPINS_AUDITED: u32 = 1 << 17;
+
+/// How many waits of a half of a console wave may run their whole bound ([`PAIR_SPINS_AUDITED`]) and
+/// give up in one dispatch, in the audited kept skips' form. After that many, each of its later
+/// waits looks once and goes on (a partner that is gone for good then costs this many bounds and
+/// one look for each meeting that is left, not a bound for each). A half that is only late comes
+/// through the first of them with the meetings in phase: the give-up leaves the partner's count alone.
+pub const PAIR_GIVE_UPS_AUDITED: u32 = 4;
 
 /// The bound `VICTORY_KEPT_SKIPS_PAIR_SPINS` names (decimal or `0x` hex, 1024 to 2^24); the default
 /// when it is unset or not a number. Pure, for testing.
@@ -141,7 +150,8 @@ pub(super) fn parse_pair_spins(value: Option<&str>) -> u32 {
 thread_local! {
     /// Whether the audited kept skips' form is being made on this thread: its nested loops with a
     /// group barrier are bounded ([`NESTED_LOOP_LIMIT`]), the waits of its host waves have the bound
-    /// [`PAIR_SPINS_AUDITED`] and, when they give up, leave the partner's count at least as far as their own, and every loop it
+    /// [`PAIR_SPINS_AUDITED`] (at most [`PAIR_GIVE_UPS_AUDITED`] of them run the whole bound in a dispatch; a give-up leaves the
+    /// partner's count alone), and every loop it
     /// cuts at its limit leaves a note (as with `VICTORY_LOOP_NOTES=1`, whatever the environment says).
     static AUDITED_FORM: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread lowers as if the guard were off: the audit looks at the program's own

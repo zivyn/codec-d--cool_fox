@@ -5267,6 +5267,11 @@ pub(crate) fn refresh_check_line(frames: f64) {
 
 /// Whether `VICTORY_REFRESH_CHECK=1` (see [`Shadow::refresh_check`]).
 fn refresh_check_on() -> bool {
+    // (A test that runs the check inside the refresh on its own thread.)
+    #[cfg(test)]
+    if strict::CHECK_IN_TEST.with(|c| c.get()) {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1"))
 }
@@ -7505,7 +7510,7 @@ impl Shadow {
             let at = &mut copied[page - base];
             let taken = (*at).max(ranged);
             let whole = (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to;
-            if taken == 0 || write > taken {
+            if (taken == 0 || write > taken) && !strict::left_out(page) {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 if whole {
@@ -7552,6 +7557,11 @@ impl Shadow {
                     runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
                 }
             }
+        }
+        // (`VICTORY_REFRESH_CHECK`: the copy must hold every note of the journal up to this asking, for each whole block of the range:
+        // no bytes, so it sees the blocks the title rewrites every frame as well. `ranged` is what the range held before this refresh.)
+        if refresh_check_on() {
+            self.behind_the_journal(from, to, now, &copied, ranged, since, "the refresh");
         }
         if mode > 0 {
             if mode == 1 {

@@ -909,6 +909,24 @@ fn ask_into(ranges: &[(usize, usize)], more: bool, since: u64) {
     j.ahead = held;
 }
 
+/// The blocks of `[first, last)` that the guards would report written now: neither clean (with nothing put beside) nor known absent,
+/// by their bits alone (no lock), at most `limit` of them. What the refresh check records before an asking (`Shadow::open_blocks`).
+pub(crate) fn blocks_open(first: usize, last: usize, limit: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    if !light() || first >= last {
+        return out;
+    }
+    for word in first / 64..last.div_ceil(64) {
+        let known = SETS.clean.word(word) & !BESIDE.word(word) | SETS.absent.word(word);
+        out.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
+        if out.len() >= limit {
+            out.truncate(limit);
+            break;
+        }
+    }
+    out
+}
+
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)]) {

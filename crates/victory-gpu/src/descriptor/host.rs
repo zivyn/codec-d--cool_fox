@@ -90,6 +90,8 @@ impl Slots {
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
     locks: [Mutex<()>; Self::LOCKS],
+    /// Who took each lock last (`cost::made_lock`; a diagnostic of `VICTORY_TITLE_OWN`).
+    holders: [std::sync::atomic::AtomicU8; Self::LOCKS],
 }
 
 impl Made {
@@ -97,12 +99,13 @@ impl Made {
 
     fn new(count: usize, sparse: bool) -> Self {
         let keys = super::sparse::words64(count, sparse);
-        Made { keys, locks: [const { Mutex::new(()) }; Self::LOCKS] }
+        Made { keys, locks: [const { Mutex::new(()) }; Self::LOCKS], holders: [const { std::sync::atomic::AtomicU8::new(0) }; Self::LOCKS] }
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones.
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        super::cost::lock(&self.locks[index as usize % Self::LOCKS], super::cost::Stage::MadeWait)
+        let at = index as usize % Self::LOCKS;
+        super::cost::made_lock(&self.locks[at], &self.holders[at])
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -1167,6 +1170,26 @@ pub(crate) enum Defer {
     AsIs,
 }
 
+/// How many entries of the queue of textures one piece of the walk over it takes under the lock (`VICTORY_TEXQ_CHUNK=<n>`;
+/// no value is 256; unset or 0: the whole walk under one hold, as before; live in an A/B, read at each walk).
+fn texq_chunk() -> usize {
+    crate::ab::live_value!("VICTORY_TEXQ_CHUNK", usize, |text| match text.and_then(|t| t.trim().parse::<usize>().ok()) {
+        Some(1) => 256,
+        Some(n) => n,
+        None => 0,
+    })
+}
+
+/// What a walk of the queue finds ([`TextureQueue::scan`]): the slots due (looked at before, and not), the looks due by
+/// the clock, and the census of the queue's entries ([`TextureQueue::census`]'s five numbers).
+#[derive(Default)]
+pub(crate) struct Scan {
+    again: Vec<(u64, u32, u64)>,
+    fresh: Vec<(u64, u32, u64)>,
+    timed: Vec<(u8, u64, u32, u64)>,
+    pub(crate) census: [u64; 5],
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -1240,17 +1263,53 @@ impl TextureQueue {
     /// `frame` (`VICTORY_RECHECK_MS`; clock 0: none), at most `budget` of them, as [`pick_timed`] chooses: with their write
     /// numbers, how many the budget left for a later pass, and how many ms overdue the oldest of those was.
     fn due_timed(&self, frame: u64, clock: u64, max: usize, budget: usize) -> (Vec<(u32, u64)>, Vec<(u32, u64)>, usize, u64) {
-        let mut again: Vec<(u64, u32, u64)> = Vec::new();
-        let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
-        let mut timed: Vec<(u8, u64, u32, u64)> = Vec::new();
-        for (&index, w) in self.slots.iter() {
+        let mut found = Scan::default();
+        self.scan(None, usize::MAX, frame, clock, true, &mut found);
+        Self::finish(found, max, clock, budget)
+    }
+
+    /// Looks at up to `limit` entries of the queue after slot `after` (the first ones if `None`), in slot order: the
+    /// slots due at `frame` and the looks due by `clock` go into `found` (`collect`), and every entry is counted for the
+    /// census. Returns the slot to go on after when entries may be left, `None` at the end. A walk made in pieces, the
+    /// lock let go between them (`VICTORY_TEXQ_CHUNK`), sees each slot as it was when its piece was taken; the entries it
+    /// hands out carry their write numbers, which every later call checks ([`TextureQueue::same`]).
+    fn scan(&self, after: Option<u32>, limit: usize, frame: u64, clock: u64, collect: bool, found: &mut Scan) -> Option<u32> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let range = match after {
+            Some(slot) => self.slots.range((Excluded(slot), Unbounded)),
+            None => self.slots.range(..),
+        };
+        let mut seen = 0usize;
+        let mut last = None;
+        for (&index, w) in range {
+            if seen == limit {
+                return last;
+            }
+            seen += 1;
+            last = Some(index);
+            found.census[0] += 1;
+            if w.mapped > 0 {
+                found.census[3] += 1;
+            } else if w.looks > 0 {
+                found.census[2] += 1;
+            }
             if w.due <= frame {
-                let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
-                class.push((w.written, index, w.write));
-            } else if clock != 0 && w.due_ms != 0 && w.due_ms <= clock {
-                timed.push((w.checked.3, w.due_ms, index, w.write));
+                found.census[1] += 1;
+                found.census[4] = found.census[4].max(frame.saturating_sub(w.written));
+                if collect {
+                    let class = if w.looks > 0 || w.mapped > 0 { &mut found.again } else { &mut found.fresh };
+                    class.push((w.written, index, w.write));
+                }
+            } else if collect && clock != 0 && w.due_ms != 0 && w.due_ms <= clock {
+                found.timed.push((w.checked.3, w.due_ms, index, w.write));
             }
         }
+        None
+    }
+
+    /// What a walk found, put in the order to serve it (no lock needed): [`TextureQueue::due_timed`]'s result.
+    fn finish(found: Scan, max: usize, clock: u64, budget: usize) -> (Vec<(u32, u64)>, Vec<(u32, u64)>, usize, u64) {
+        let Scan { mut again, mut fresh, timed, .. } = found;
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
         again.sort_unstable_by(newest_first);
@@ -2485,13 +2544,27 @@ impl HostHeap {
     pub(crate) fn texture_slots_due_at(&self, frame: u64, clock: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5], usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let budget = if clock == 0 { 0 } else { crate::mosaic4::budget_now(clock) };
-        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        let census = textures.census(frame);
-        if max == 0 {
-            return (Vec::new(), census, 0);
-        }
-        let (rest, mut due, left, oldest) = textures.due_timed(frame, clock, max, budget);
-        drop(textures);
+        let chunk = texq_chunk();
+        let (census, rest, mut due, left, oldest) = if chunk == 0 {
+            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            let census = textures.census(frame);
+            if max == 0 {
+                return (Vec::new(), census, 0);
+            }
+            let (rest, due, left, oldest) = textures.due_timed(frame, clock, max, budget);
+            drop(textures);
+            (census, rest, due, left, oldest)
+        } else {
+            // In pieces, the lock let go between them, and the census made in the same walk: a title thread's write
+            // waits for one piece (some microseconds), not for the walk of the whole queue (`VICTORY_TEXQ_CHUNK`).
+            let found = self.scan_textures(frame, clock, max != 0, chunk);
+            let census = found.census;
+            if max == 0 {
+                return (Vec::new(), census, 0);
+            }
+            let (rest, due, left, oldest) = TextureQueue::finish(found, max, clock, budget);
+            (census, rest, due, left, oldest)
+        };
         let timed = due.len();
         if timed != 0 || left != 0 {
             crate::mosaic4::LOOKS[0].fetch_add(timed as u64, Relaxed);
@@ -2501,6 +2574,37 @@ impl HostHeap {
         }
         due.extend(rest);
         (due, census, timed)
+    }
+
+    /// The walk of the queue of [`HostHeap::texture_slots_due_at`] made in pieces of `chunk` entries: the lock is taken
+    /// for one piece at a time, and between pieces the walk waits while a thread is blocked on the lock
+    /// ([`super::cost::textures_wanted`], at most 200 us), so the thread that waited gets it and does its short work
+    /// before the next piece (a lock let go and taken again at once is taken by the thread that let it go).
+    fn scan_textures(&self, frame: u64, clock: u64, collect: bool, chunk: usize) -> Scan {
+        use std::time::{Duration, Instant};
+        let mut found = Scan::default();
+        let mut after = None;
+        let (mut pieces, mut longest, mut gave) = (0u64, 0u64, 0u64);
+        let began = Instant::now();
+        loop {
+            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            let held = Instant::now();
+            let next = textures.scan(after, chunk, frame, clock, collect, &mut found);
+            drop(textures);
+            longest = longest.max(held.elapsed().as_nanos() as u64);
+            pieces += 1;
+            let Some(next) = next else { break };
+            after = Some(next);
+            if super::cost::textures_wanted() {
+                let waited = Instant::now();
+                while super::cost::textures_wanted() && waited.elapsed() < Duration::from_micros(200) {
+                    std::hint::spin_loop();
+                }
+                gave += waited.elapsed().as_nanos() as u64;
+            }
+        }
+        super::cost::texq_walk(pieces, began.elapsed().as_nanos() as u64, longest, gave);
+        found
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -3522,7 +3626,7 @@ impl HostHeap {
             super::cost::count(super::cost::Stage::Lean);
             return;
         }
-        let mut textures = super::cost::lock(&self.textures, super::cost::Stage::TexturesWait);
+        let mut textures = super::cost::textures_lock(&self.textures);
         if queues {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6973,6 +7077,50 @@ mod tests {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    /// A walk of the queue made in pieces of any size finds what the walk under one hold finds, and counts the same
+    /// census (`VICTORY_TEXQ_CHUNK`).
+    #[test]
+    fn a_walk_of_the_texture_queue_in_pieces_finds_what_the_whole_walk_finds() {
+        let mut q = TextureQueue::default();
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for i in 0..700u32 {
+            let slot = (next() % 5000) as u32 + i % 3;
+            q.written(slot, next() % 40, next() % 50, false);
+            if i % 5 == 0 {
+                q.later(slot, q.writes, 3, 8);
+            }
+            if i % 7 == 0 {
+                q.partly(slot, q.writes, 20, 1 + next() % 100);
+            }
+        }
+        let whole = q.due_timed(30, 0, 400, 0);
+        for chunk in [1usize, 2, 7, 64, 256, 699, 700, 701, 100_000] {
+            let mut found = Scan::default();
+            let (mut after, mut pieces) = (None, 0);
+            loop {
+                pieces += 1;
+                match q.scan(after, chunk, 30, 0, true, &mut found) {
+                    Some(n) => after = Some(n),
+                    None => break,
+                }
+            }
+            assert!(pieces >= q.slots.len().div_ceil(chunk), "chunk {chunk}: {pieces} pieces");
+            assert_eq!(found.census, q.census(30), "chunk {chunk}");
+            assert_eq!(TextureQueue::finish(found, 400, 0, 0), whole, "chunk {chunk}");
+        }
+        // Counting only: nothing collected, the same census.
+        let mut found = Scan::default();
+        assert_eq!(q.scan(None, usize::MAX, 30, 0, false, &mut found), None);
+        assert_eq!(found.census, q.census(30));
+        assert!(found.again.is_empty() && found.fresh.is_empty());
     }
 
     /// The queue of textures picked by index serves the slots looked at

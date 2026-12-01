@@ -192,6 +192,105 @@ pub(crate) fn lock<'a, T>(lock: &'a std::sync::Mutex<T>, stage: Stage) -> std::s
     }
 }
 
+/// Threads blocked on the lock of the queue of textures now ([`textures_lock`]): the walk over the queue made in pieces
+/// (`VICTORY_TEXQ_CHUNK`) waits for them between its pieces.
+static TEXTURES_WANTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether a thread is blocked on the lock of the queue of textures.
+#[inline]
+pub(crate) fn textures_wanted() -> bool {
+    TEXTURES_WANTED.load(Relaxed) != 0
+}
+
+/// Takes the lock of the queue of textures: as [`lock`] for a title thread (a wait is booked to the stage), and a thread
+/// of any kind that has to wait is counted while it does.
+#[inline]
+pub(crate) fn textures_lock<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            TEXTURES_WANTED.fetch_add(1, Relaxed);
+            let title = crate::crit::own::title_thread();
+            let began = if title { crate::crit::ticks() } else { 0 };
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            TEXTURES_WANTED.fetch_sub(1, Relaxed);
+            if title {
+                add(Stage::TexturesWait as usize, crate::crit::ticks().saturating_sub(began));
+            }
+            guard
+        }
+    }
+}
+
+/// The walks of the queue of textures made in pieces: walks, pieces, nanoseconds in all, the longest piece held, and
+/// the nanoseconds the walk gave to a thread that was blocked (`VICTORY_TEXQ_CHUNK`).
+static TEXQ: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub(crate) fn texq_walk(pieces: u64, ns: u64, longest: u64, gave: u64) {
+    TEXQ[0].fetch_add(1, Relaxed);
+    TEXQ[1].fetch_add(pieces, Relaxed);
+    TEXQ[2].fetch_add(ns, Relaxed);
+    TEXQ[3].fetch_max(longest, Relaxed);
+    TEXQ[4].fetch_add(gave, Relaxed);
+}
+
+/// Who held a slot's lock when a title thread had to wait for it: title threads, list translators, the lane, other
+/// threads of ours, other threads (0: nobody had it by the time it was looked at).
+const WHO: [&str; 6] = ["nobody", "a title thread", "a list translator", "the lane", "another thread of ours", "another"];
+static HELD_BY: [[AtomicU64; 3]; 6] = [const { [const { AtomicU64::new(0) }; 3] }; 6];
+
+fn who_am_i() -> u8 {
+    thread_local! {
+        static WHO_AM_I: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    WHO_AM_I.with(|c| {
+        if c.get() == 0 {
+            let class = if crate::crit::own::title_thread() {
+                1
+            } else {
+                match std::thread::current().name() {
+                    Some(n) if n.starts_with("victory-list") => 2,
+                    Some("victory-submit") => 3,
+                    Some(n) if n.starts_with("victory-") => 4,
+                    _ => 5,
+                }
+            };
+            c.set(class);
+        }
+        c.get()
+    })
+}
+
+/// Takes a slot's lock; `holder` says who took it last (set after the lock is taken, with `VICTORY_TITLE_OWN`), and a
+/// wait of a title thread is booked to the stage and to the holder it found.
+#[inline]
+pub(crate) fn made_lock<'a>(lock: &'a std::sync::Mutex<()>, holder: &std::sync::atomic::AtomicU8) -> std::sync::MutexGuard<'a, ()> {
+    if !crate::crit::own::on() {
+        return lock.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    let guard = match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let title = crate::crit::own::title_thread();
+            let (began, by) = if title { (crate::crit::ticks(), holder.load(Relaxed).min(5)) } else { (0, 0) };
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if title {
+                let waited = crate::crit::ticks().saturating_sub(began);
+                add(Stage::MadeWait as usize, waited);
+                let h = &HELD_BY[by as usize];
+                h[0].fetch_add(1, Relaxed);
+                h[1].fetch_add(waited, Relaxed);
+                h[2].fetch_max(waited, Relaxed);
+            }
+            guard
+        }
+    };
+    holder.store(who_am_i(), Relaxed);
+    guard
+}
+
 /// The 5 s lines: per call and per stage, a frame, over all numbered title threads.
 pub(crate) fn lines(frames: f64) -> Vec<String> {
     if !crate::crit::own::on() || frames < 1.0 {
@@ -226,7 +325,37 @@ pub(crate) fn lines(frames: f64) -> Vec<String> {
     if calls.is_empty() && stages.is_empty() {
         return Vec::new();
     }
-    vec![format!(
+    let mut held = Vec::new();
+    for (name, h) in WHO.iter().zip(HELD_BY.iter()) {
+        let (n, t, longest) = (h[0].swap(0, Relaxed), h[1].swap(0, Relaxed), h[2].swap(0, Relaxed));
+        if n != 0 {
+            held.push(format!("{name} {:.1} x {:.2} ms (longest {:.2})", n as f64 / frames, ms(t), crate::crit::own::ticks_us(longest) as f64 / 1000.0));
+        }
+    }
+    let (walks, pieces, ns, longest, gave) = (
+        TEXQ[0].swap(0, Relaxed),
+        TEXQ[1].swap(0, Relaxed),
+        TEXQ[2].swap(0, Relaxed),
+        TEXQ[3].swap(0, Relaxed),
+        TEXQ[4].swap(0, Relaxed),
+    );
+    let walked = if walks == 0 {
+        String::from("none made in pieces")
+    } else {
+        format!(
+            "{:.2} walks, {:.1} pieces a walk, {:.0} us a walk, the longest piece held {:.0} us, {:.0} us a walk given to a blocked thread",
+            walks as f64 / frames,
+            pieces as f64 / walks as f64,
+            ns as f64 / 1000.0 / walks as f64,
+            longest as f64 / 1000.0,
+            gave as f64 / 1000.0 / walks as f64
+        )
+    };
+    let lock_line = format!(
+        "title threads, waits for a slot's lock by who held it, a frame (VICTORY_TITLE_OWN): {}; the walk over the queue of textures (VICTORY_TEXQ_CHUNK): {walked}",
+        if held.is_empty() { String::from("none") } else { held.join("; ") }
+    );
+    vec![lock_line, format!(
         "title threads, descriptor calls by kind, a frame over {frames:.0} frames (VICTORY_TITLE_OWN; wall thread-ms, a call that holds another counts it too): {}; and by stage (count x thread-ms; a slot's mirror holds the stages below it, the lock waits are only the waits): {}",
         calls.join("; "),
         stages.join("; ")

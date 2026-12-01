@@ -570,15 +570,6 @@ pub fn group_sync() -> u8 {
     })
 }
 
-/// `VICTORY_WAVE_WHY` (a test may ask for it for its thread).
-fn wave_why() -> bool {
-    #[cfg(test)]
-    if lower::TEST_WAVE_WHY.get() {
-        return true;
-    }
-    crate::env_on("VICTORY_WAVE_WHY")
-}
-
 /// With `VICTORY_LOOP_NOTES=1` a translated loop that reaches its iteration limit
 /// (`loop_limit`) leaves a note in the faults buffer, which the host says once for each
 /// program and loop and counts by frames; off (the default) the translation is what it was.
@@ -1078,7 +1069,7 @@ fn emit_forms_in(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
-        let why = wave_why();
+        let why = crate::env_on("VICTORY_WAVE_WHY");
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if why {
                 match r {

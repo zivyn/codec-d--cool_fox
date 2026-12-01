@@ -1425,7 +1425,9 @@ impl Host {
             if !fast::bury_later(last) {
                 let n = bury(last);
                 fast::count(fast::stat::BURIED, n as u64);
+                let freeing = after;
                 after = fast::spent(fast::stat::BURY_HERE, after);
+                fast::note_bury_here(after.duration_since(freeing).as_micros() as u64);
             }
         }
         stage.next("landing: the rest");

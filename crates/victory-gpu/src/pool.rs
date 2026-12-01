@@ -692,7 +692,8 @@ impl<B: Clone> Pool<B> {
         self.capped = false;
         self.asking = len;
         let taken = self.take(len, align, now, make);
-        self.ended_ask(len, taken.is_some())
+        let capped = self.ended_ask(len, taken.is_some());
+        (taken, capped)
     }
 
     /// The end of an ask under a ceiling ([`Pool::take_capped`], [`take_capped_aside`]): clears it, ends the run of refusals

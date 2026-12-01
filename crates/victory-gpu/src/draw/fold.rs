@@ -33,6 +33,13 @@
 //! in a run (`VICTORY_FOLD_VIEWS=1`, flipped by the A/B: the views then end
 //! a run as the tables did, though the shaders are the same).
 //!
+//! Root CBVs (`VICTORY_FOLD_CBV=1`): a title root CBV is a root descriptor of the host's root signature (not a
+//! table), which a command signature can set (`CONSTANT_BUFFER_VIEW`, the GPU address in the command). With the
+//! switch the CBVs of a run's calls may differ: the addresses the head set stay on the host list, the later calls
+//! do not set theirs, and each command of the run sets the ones that differ from the head's, two dwords each, in
+//! front of the constants it sets ([`cbv_words`]). A call that sets another number of CBVs, or other root
+//! parameters, is of another shape and ends the run, as other user data does.
+//!
 //! Order: the run is made when it ends, so the host commands the calls after
 //! the first needed to be ready (a texture's transition to the state the
 //! shaders read it in, a copy) come before the execution of all of them. For
@@ -54,8 +61,13 @@ use crate::indirect::batch::{self, SLOT};
 /// with (pipeline, signature, roots, no room in the batch, its place),
 /// by more root arguments than a command holds, by a call that asks the
 /// depth target for another state, by another shape of user data; and,
-/// of those ended by the roots, the ones ended by a root view.
-pub(crate) static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// of those ended by the roots, the ones ended by a root view (8), and by
+/// what differs when it is (9 to 12: another pipeline or another number of
+/// views, a root CBV, a root SRV, a root UAV; counted once each when more
+/// than one differs), then the runs whose commands set a root CBV
+/// (`VICTORY_FOLD_CBV`, 13), the CBV arguments in their commands (14), and
+/// the runs that ended at a call of another pipeline, whatever else (15).
+pub(crate) static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 /// The line of what the folds came to, per frame (with the one of the
 /// executions: [`crate::list::runs_line`]).
@@ -66,7 +78,7 @@ pub(crate) fn line(frames: f64) {
     }
     let per = |v: u64| v as f64 / frames;
     tracing::info!(
-        "folded executions per frame (VICTORY_INDIRECT_FOLD): {:.0} runs of {:.1} executions on average, {:.0} executions made {:.0} fewer, {:.1} root-argument dwords a command; runs ended by {:.0} other roots or pipeline ({:.0} of them by a root view), {:.0} no place, {:.0} too many arguments, {:.0} depth state, {:.0} another shape",
+        "folded executions per frame (VICTORY_INDIRECT_FOLD): {:.0} runs of {:.1} executions on average, {:.0} executions made {:.0} fewer, {:.1} root-argument dwords a command; runs ended by {:.0} other roots or pipeline ({:.0} of them by a root view), {:.0} no place, {:.0} too many arguments, {:.0} depth state, {:.0} another shape; of the ones ended by the views, {:.0} by another pipeline or number of views, {:.0} by a root CBV, {:.0} by a root SRV, {:.0} by a root UAV (more than one counts in each), and {:.0} ended at a call of another pipeline in all; {:.0} runs set root CBVs (VICTORY_FOLD_CBV) in {:.1} arguments a command",
         per(c[0]),
         c[1] as f64 / c[0].max(1) as f64,
         per(c[1]),
@@ -78,6 +90,13 @@ pub(crate) fn line(frames: f64) {
         per(c[5]),
         per(c[6]),
         per(c[7]),
+        per(c[9]),
+        per(c[10]),
+        per(c[11]),
+        per(c[12]),
+        per(c[15]),
+        per(c[13]),
+        c[14] as f64 / c[1].max(1) as f64,
     );
 }
 
@@ -89,6 +108,39 @@ pub(crate) const MOST: u32 = 64;
 /// run, at its head ([`Run::views`]).
 fn views_on() -> bool {
     crate::ab::live_flag!("VICTORY_FOLD_VIEWS")
+}
+
+/// Whether the root CBVs may differ in a run (`VICTORY_FOLD_CBV=1`; the A/B flips it). Read once for each run, at its
+/// head ([`State::fold_step`]).
+fn cbv_on() -> bool {
+    crate::ab::live_flag!("VICTORY_FOLD_CBV")
+}
+
+/// The most root CBVs of one call a run keeps (more end it as another shape).
+const MOST_CBVS: usize = 8;
+
+/// The words a command of a run puts in front of the constants it sets: the GPU address of each root CBV that
+/// differs in the run (`vary`, bit i for CBV i), out of `call`'s addresses, low dword first (the command
+/// signature takes a root CBV as 8 bytes).
+pub(crate) fn cbv_words(call: &[u64], vary: u32) -> Vec<u32> {
+    let mut words = Vec::with_capacity(2 * vary.count_ones() as usize);
+    for (i, &at) in call.iter().enumerate() {
+        if vary >> i & 1 == 1 {
+            words.push(at as u32);
+            words.push((at >> 32) as u32);
+        }
+    }
+    words
+}
+
+/// The root parameters of the CBVs that differ (`vary`), out of those the head set.
+pub(crate) fn cbv_varying(params: &[u32], vary: u32) -> Vec<u32> {
+    params
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| vary >> i & 1 == 1)
+        .map(|(_, &p)| p)
+        .collect()
 }
 
 /// The title's root parameters of the root SRVs the shader of `t` reads
@@ -133,6 +185,16 @@ pub(super) struct Run {
     /// Whether the root views read through the view heap may differ in the
     /// run ([`views_on`] at its head); else `key` has them too.
     views: bool,
+    /// Whether the root CBVs may differ in the run ([`cbv_on`] at its head; a run of draws only); else `key` has them.
+    cbv: bool,
+    /// The root parameter of each root CBV the head set, in the order `bind` sets them, and the GPU addresses of
+    /// all the calls, one for each parameter, one call after the other.
+    cbv_params: Vec<u32>,
+    cbv_values: Vec<u64>,
+    /// Bit i: the address of CBV i differs between calls.
+    cbv_vary: u32,
+    /// The CBVs of the call being prepared: (root parameter, GPU address).
+    cbv_cur: Vec<(u32, u64)>,
     // Where its records are.
     scratch: Option<ID3D12Resource>,
     table: (usize, u32),
@@ -254,6 +316,11 @@ impl Run {
             root,
             key,
             views,
+            cbv: false,
+            cbv_params: Vec::new(),
+            cbv_values: Vec::new(),
+            cbv_vary: 0,
+            cbv_cur: Vec::new(),
             scratch: None,
             table: (0, 0),
             first: 0,
@@ -275,54 +342,75 @@ impl Run {
     /// A run of the same kind and pipeline whose head is the call being
     /// prepared.
     fn successor(&self, left: u32) -> Run {
-        Run::new(
+        let mut next = Run::new(
             left,
             (self.kind, self.stride),
             (self.compute, self.pso),
             self.root.clone(),
             self.key.clone(),
             self.views,
-        )
+        );
+        next.cbv = self.cbv;
+        next
     }
 }
 
-/// The command signature of a run of `kind` whose commands set `ranges`
-/// (root parameter, first dword, dwords) of the root signature `root` and
-/// then execute: a command is a place of the batch's scratch buffer.
-fn signature(root: &ID3D12RootSignature, kind: u32, ranges: &[(u32, u32, u32)]) -> Option<ID3D12CommandSignature> {
-    type Key = (usize, u32, Vec<(u32, u32, u32)>);
+/// The command signature of a run of `kind` whose commands set the root CBVs `cbvs` (root parameters), then `ranges`
+/// (root parameter, first dword, dwords) of the root signature `root` and then execute: a command is a place of the
+/// batch's scratch buffer.
+fn signature(root: &ID3D12RootSignature, kind: u32, cbvs: &[u32], ranges: &[(u32, u32, u32)]) -> Option<ID3D12CommandSignature> {
+    type Key = (usize, u32, Vec<u32>, Vec<(u32, u32, u32)>);
     static MADE: std::sync::Mutex<Vec<(Key, ID3D12RootSignature, ID3D12CommandSignature)>> = std::sync::Mutex::new(Vec::new());
-    let key: Key = (root.as_raw() as usize, kind, ranges.to_vec());
+    let key: Key = (root.as_raw() as usize, kind, cbvs.to_vec(), ranges.to_vec());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, _, s)) = made.iter().find(|(k, ..)| *k == key) {
         return Some(s.clone());
     }
-    let signature = make_signature(&crate::host::host()?.device, root, kind, ranges)?;
+    let signature = make_signature_cbv(&crate::host::host()?.device, root, kind, cbvs, ranges)?;
     // (Kept with the root signature it was made with.)
     made.push((key, root.clone(), signature.clone()));
     Some(signature)
 }
 
-/// [`signature`] on `device`.
+/// [`signature`] on `device`, with no root CBV.
+#[cfg(test)]
 pub(crate) fn make_signature(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     kind: u32,
     ranges: &[(u32, u32, u32)],
 ) -> Option<ID3D12CommandSignature> {
-    let mut arguments: Vec<D3D12_INDIRECT_ARGUMENT_DESC> = ranges
+    make_signature_cbv(device, root, kind, &[], ranges)
+}
+
+/// [`signature`] on `device`: the root CBVs first (a GPU address of 8 bytes each, at the start of the command, which is
+/// 8-byte aligned), then the root constants, then the execution.
+pub(crate) fn make_signature_cbv(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    kind: u32,
+    cbvs: &[u32],
+    ranges: &[(u32, u32, u32)],
+) -> Option<ID3D12CommandSignature> {
+    let mut arguments: Vec<D3D12_INDIRECT_ARGUMENT_DESC> = cbvs
         .iter()
-        .map(|&(param, first, count)| D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+        .map(|&param| D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
             Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
-                    RootParameterIndex: param,
-                    DestOffsetIn32BitValues: first,
-                    Num32BitValuesToSet: count,
-                },
+                ConstantBufferView: D3D12_INDIRECT_ARGUMENT_DESC_0_2 { RootParameterIndex: param },
             },
         })
         .collect();
+    arguments.extend(ranges.iter().map(|&(param, first, count)| D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+            Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                RootParameterIndex: param,
+                DestOffsetIn32BitValues: first,
+                Num32BitValuesToSet: count,
+            },
+        },
+    }));
     arguments.push(D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32), ..Default::default() });
     let desc = D3D12_COMMAND_SIGNATURE_DESC {
         ByteStride: SLOT,
@@ -334,7 +422,7 @@ pub(crate) fn make_signature(
     // SAFETY: a description of arguments that live through the call, and a live root signature
     // (none is needed where the commands set no root arguments).
     let result = unsafe {
-        device.CreateCommandSignature(&desc, if ranges.is_empty() { None } else { Some(root) }, &mut made)
+        device.CreateCommandSignature(&desc, if ranges.is_empty() && cbvs.is_empty() { None } else { Some(root) }, &mut made)
     };
     if let Err(e) = result {
         once!(error = %e, kind, "host command signature of folded executions refused");
@@ -375,8 +463,15 @@ impl State {
     /// of the host's root signature that hold them cannot change in a run),
     /// in the order of the stages; and, unless `views` (the run folds
     /// them), the root SRVs the shaders read through the view heap, which
-    /// are dwords of the user data and could differ.
-    fn fold_views<'a>(&'a self, p: &'a HostPipeline, views: bool) -> impl Iterator<Item = u64> + 'a {
+    /// are dwords of the user data and could differ. Not the root CBVs when
+    /// `cbv` (the run's commands set them: `VICTORY_FOLD_CBV`).
+    fn fold_views<'a>(&'a self, p: &'a HostPipeline, views: bool, cbv: bool) -> impl Iterator<Item = u64> + 'a {
+        self.fold_view_kinds(p, views, cbv).map(|(_, address)| address)
+    }
+
+    /// [`State::fold_views`] with what each is: 0 a root CBV, 1 a root SRV, 2 a root UAV, 3 an SRV read through the
+    /// view heap.
+    fn fold_view_kinds<'a>(&'a self, p: &'a HostPipeline, views: bool, cbv: bool) -> impl Iterator<Item = (u8, u64)> + 'a {
         let roots = self.roots_ref(p.compute);
         let address = move |slot: u8| match roots.get(usize::from(slot)) {
             Some(&Root::View(address)) => address,
@@ -385,15 +480,41 @@ impl State {
         let tables = p
             .stages
             .iter()
-            .flat_map(|s| s.root_cbvs.iter().chain(&s.root_srvs).chain(&s.root_uavs))
-            .map(move |&(slot, _)| address(slot));
+            .flat_map(move |s| {
+                let cbvs = s.root_cbvs.iter().filter(move |_| !cbv).map(|v| (0u8, v));
+                let srvs = s.root_srvs.iter().map(|v| (1u8, v));
+                let uavs = s.root_uavs.iter().map(|v| (2u8, v));
+                cbvs.chain(srvs).chain(uavs)
+            })
+            .map(move |(kind, &(slot, _))| (kind, address(slot)));
         let indexed = p
             .stages
             .iter()
             .filter(move |_| !views)
             .flat_map(|s| indexed_slots(s.translated()))
-            .map(move |slot| address(slot));
+            .map(move |slot| (3u8, address(slot)));
         tables.chain(indexed)
+    }
+
+    /// A run ended because the views of the call (`p`'s) are not the run's: counted by what differs ([`COUNTS`]).
+    fn fold_ended_by(&self, p: &HostPipeline, run: &Run) {
+        let now: Vec<(u8, u64)> = self.fold_view_kinds(p, run.views, run.cbv).collect();
+        if now.len() != run.key.len() || run.pso != p.pso.as_raw() as usize {
+            COUNTS[9].fetch_add(1, Relaxed);
+            return;
+        }
+        let mut seen = [false; 3];
+        for (&(kind, address), &was) in now.iter().zip(&run.key) {
+            if address != was {
+                // (A root SRV read through the view heap counts with the SRVs.)
+                seen[if kind == 3 { 1 } else { usize::from(kind) }] = true;
+            }
+        }
+        for (k, seen) in seen.iter().enumerate() {
+            if *seen {
+                COUNTS[10 + k].fetch_add(1, Relaxed);
+            }
+        }
     }
 
     /// An execution that may fold arrives (`kind`, the title's `stride`,
@@ -410,7 +531,7 @@ impl State {
                 let batched = self.batch.as_ref().is_some_and(|b| {
                     run.scratch.as_ref().is_some_and(|s| s.as_raw() == b.scratch.as_raw()) && b.table.room() > 0
                 }) && list.used(BATCH_USE);
-                let views_same = self.fold_views(p, run.views).eq(run.key.iter().copied());
+                let views_same = self.fold_views(p, run.views, run.cbv).eq(run.key.iter().copied());
                 let same = run.left > 0
                     && can
                     && batched
@@ -426,12 +547,17 @@ impl State {
                     run.capturing = true;
                     run.cur_layout.clear();
                     run.cur.clear();
+                    run.cbv_cur.clear();
                     self.fold = Mode::On(run);
                     return true;
                 }
                 COUNTS[3].fetch_add(1, Relaxed);
+                if run.pso != p.pso.as_raw() as usize {
+                    COUNTS[15].fetch_add(1, Relaxed);
+                }
                 if !views_same {
                     COUNTS[8].fetch_add(1, Relaxed);
+                    self.fold_ended_by(p, &run);
                 }
                 let left = run.left;
                 self.fold_make(list, *run);
@@ -448,14 +574,16 @@ impl State {
         }
         // (Read once, here: the run keeps what it began with.)
         let views = views_on();
+        let cbv = !p.compute && cbv_on();
         let mut run = Run::new(
             left - 1,
             (kind, stride),
             (p.compute, p.pso.as_raw() as usize),
             p.root.clone(),
-            self.fold_views(p, views).collect(),
+            self.fold_views(p, views, cbv).collect(),
             views,
         );
+        run.cbv = cbv;
         run.ats.reserve(8);
         self.fold = Mode::On(Box::new(run));
         true
@@ -504,6 +632,19 @@ impl State {
         run.calls > 0
     }
 
+    /// `bind` is about to set the root CBV of root parameter `param` to the GPU address `gpu` (`VICTORY_FOLD_CBV`):
+    /// noted for the call being prepared, and whether the host list is not to be told (a call after the head of a
+    /// run that folds CBVs: the commands of the run set the addresses that differ, and the ones that do not are the
+    /// head's, which the list holds).
+    pub(super) fn fold_cbv(&mut self, compute: bool, param: u32, gpu: u64) -> bool {
+        let Mode::On(run) = &mut self.fold else { return false };
+        if !run.cbv || !run.capturing || run.compute != compute {
+            return false;
+        }
+        run.cbv_cur.push((param, gpu));
+        run.calls > 0
+    }
+
     /// `prepare_for` is about to move the depth target to `state`: whether
     /// that waits, because the run holds draws that need another state
     /// (ended here, and moved after it).
@@ -549,25 +690,40 @@ impl State {
             run.layout = std::mem::take(&mut run.cur_layout);
             run.values = std::mem::take(&mut run.cur);
             run.vary = vec![0; run.layout.len()];
+            run.cbv_params = run.cbv_cur.iter().map(|c| c.0).collect();
+            run.cbv_values = run.cbv_cur.iter().map(|c| c.1).collect();
+            run.cbv_cur.clear();
+            run.cbv_vary = 0;
             run.ats.push(run.cur_at);
             run.calls = 1;
             self.fold = Mode::On(run);
             return None;
         }
-        // (A root signature holds 64 dwords: the masks of what differs are 64 bits.)
-        let shape = run.cur_layout == run.layout && run.layout.iter().all(|b| b.1 <= 64);
+        // (A root signature holds 64 dwords: the masks of what differs are 64 bits. A call that sets other root CBVs
+        // than the head did, or more than a run keeps, is of another shape.)
+        let cbv_shape = !run.cbv
+            || (run.cbv_cur.len() == run.cbv_params.len()
+                && run.cbv_cur.len() <= MOST_CBVS
+                && run.cbv_cur.iter().zip(&run.cbv_params).all(|(c, &param)| c.0 == param));
+        let shape = run.cur_layout == run.layout && run.layout.iter().all(|b| b.1 <= 64) && cbv_shape;
+        let mut next_cbv = run.cbv_vary;
         if shape {
             let total = run.total();
             let mut next = std::mem::take(&mut run.next_vary);
             varying_into(&run.layout, &run.values[..total], &run.vary, &run.cur, &mut next);
             run.next_vary = next;
+            for (i, c) in run.cbv_cur.iter().enumerate() {
+                if c.1 != run.cbv_values[i] {
+                    next_cbv |= 1 << i;
+                }
+            }
         }
         let host_same = self.host_pipeline == run.pso && self.host_roots[usize::from(run.compute)] == run.root.as_raw() as usize;
         let why = if run.late_depth.is_some() {
             6
         } else if !shape {
             7
-        } else if varying_width(&run.next_vary) > room(run.kind) {
+        } else if varying_width(&run.next_vary) + 2 * next_cbv.count_ones() > room(run.kind) {
             5
         } else if !host_same {
             3
@@ -579,6 +735,9 @@ impl State {
             let cur = std::mem::take(&mut run.cur);
             run.values.extend_from_slice(&cur);
             run.cur = cur;
+            run.cbv_vary = next_cbv;
+            let cbvs = std::mem::take(&mut run.cbv_cur);
+            run.cbv_values.extend(cbvs.iter().map(|c| c.1));
             run.ats.push(run.cur_at);
             run.calls += 1;
             self.fold = Mode::On(run);
@@ -590,6 +749,9 @@ impl State {
         next.layout = std::mem::take(&mut run.cur_layout);
         next.values = std::mem::take(&mut run.cur);
         next.vary = vec![0; next.layout.len()];
+        let cbvs = std::mem::take(&mut run.cbv_cur);
+        next.cbv_params = cbvs.iter().map(|c| c.0).collect();
+        next.cbv_values = cbvs.iter().map(|c| c.1).collect();
         next.ats.push(run.cur_at);
         next.scratch = run.scratch.clone();
         next.table = run.table;
@@ -607,7 +769,14 @@ impl State {
     fn fold_tell(&mut self, l: &ID3D12GraphicsCommandList) {
         let Mode::On(run) = &mut self.fold else { return };
         let (layout, values, compute) = (std::mem::take(&mut run.layout), std::mem::take(&mut run.values), run.compute);
+        // (The root CBVs of the head, which `bind` did not set either.)
+        let cbvs: Vec<(u32, u64)> = run.cbv_params.iter().copied().zip(run.cbv_values.iter().copied()).collect();
         self.fold_set(l, &layout, &values, compute);
+        for (param, gpu) in cbvs {
+            // SAFETY: an open list; the root parameter is a root CBV of the run's root signature, the address one `bind`
+            // got from `root_view` for the call.
+            unsafe { l.SetGraphicsRootConstantBufferView(param, gpu) };
+        }
         let mut at = 0usize;
         for &(param, dwords) in &layout {
             self.root_told(compute, param, &values[at..at + dwords as usize]);
@@ -644,23 +813,35 @@ impl State {
         // A run of one is the execution it always was.
         let single = n == 1;
         let ranges = if single { Vec::new() } else { ranges(&run.layout, &run.vary) };
+        // The root CBVs whose address differs between the calls: their addresses lead each command.
+        let cbvs = if single { Vec::new() } else { cbv_varying(&run.cbv_params, run.cbv_vary) };
         let sig = if single {
             host_signature(run.kind, run.stride)
         } else {
-            signature(&run.root, run.kind, &ranges)
+            signature(&run.root, run.kind, &cbvs, &ranges)
         };
         let Some(sig) = sig else { return };
         if !single {
             let total = run.total();
+            let held = run.cbv_params.len();
             for (k, &at) in run.ats.iter().enumerate() {
-                let words = command_words(&run.layout, &run.values[k * total..(k + 1) * total], &ranges);
+                let mut words = if cbvs.is_empty() {
+                    Vec::new()
+                } else {
+                    cbv_words(&run.cbv_values[k * held..(k + 1) * held], run.cbv_vary)
+                };
+                words.extend(command_words(&run.layout, &run.values[k * total..(k + 1) * total], &ranges));
                 // SAFETY: the table of the pass the records are in, live
                 // until the list is reset, which the pass has not run.
                 unsafe { batch::fold_words(run.table.0, run.table.1, at, &words) };
             }
             COUNTS[0].fetch_add(1, Relaxed);
             COUNTS[1].fetch_add(u64::from(n), Relaxed);
-            COUNTS[2].fetch_add(u64::from(width(&ranges)) * u64::from(n), Relaxed);
+            COUNTS[2].fetch_add((u64::from(width(&ranges)) + 2 * cbvs.len() as u64) * u64::from(n), Relaxed);
+            if !cbvs.is_empty() {
+                COUNTS[13].fetch_add(1, Relaxed);
+                COUNTS[14].fetch_add(cbvs.len() as u64 * u64::from(n), Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("indirect kind {} max {n} folded at {:#x}", run.kind, run.first));
@@ -874,6 +1055,28 @@ mod tests {
         // A call that is the head again marks nothing, and what was marked stays.
         assert_eq!(varying(&layout, &head, &second, &head), second);
         assert_eq!(ranges(&layout, &second), [(0, 1, 1), (1, 1, 1)]);
+    }
+
+    /// The addresses of the root CBVs that differ lead a command, the low dword first, two dwords each of the room a
+    /// command has before its record.
+    #[test]
+    fn root_cbv_addresses_are_two_dwords_each_and_only_the_ones_that_differ() {
+        let call = [0x1_0000_0100u64, 0x2_0000_0200, 0x3_0000_0300];
+        assert!(cbv_words(&call, 0).is_empty());
+        assert_eq!(cbv_words(&call, 0b001), [0x100, 0x1]);
+        assert_eq!(cbv_words(&call, 0b101), [0x100, 0x1, 0x300, 0x3]);
+        assert_eq!(cbv_words(&call, 0b111).len(), 6);
+        assert_eq!(cbv_varying(&[4, 5, 9], 0b110), [5, 9]);
+        assert!(cbv_varying(&[4, 5, 9], 0).is_empty());
+        // Three addresses and seven constants fill a mesh command's room, and are one too many for a draw's.
+        assert!(6 + 7 <= room(10));
+        assert!(6 + 7 > room(0));
+        // The words of a command are the addresses, then the constants: the order of the command signature's arguments.
+        let layout = [(0u32, 2u32)];
+        let ranges = ranges(&layout, &[0b11]);
+        let mut words = cbv_words(&call, 0b010);
+        words.extend(command_words(&layout, &[7, 8], &ranges));
+        assert_eq!(words, [0x200, 0x2, 7, 8]);
     }
 
     /// A command holds the root arguments and the record in its place.

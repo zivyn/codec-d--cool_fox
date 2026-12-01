@@ -3358,6 +3358,132 @@ void main(uint3 group : SV_GroupID) {
         }
     }
 
+    /// A run of executions whose root CBVs differ (`VICTORY_FOLD_CBV`) is one execution whose commands set the
+    /// addresses that differ, first in the command, then the constants that differ, then the dispatch: each call's
+    /// group sees the buffer its call had and the constants it set, as when the calls are made one by one. A second
+    /// CBV that is the same in every call is not set by the commands and is the head's.
+    #[test]
+    fn warp_folded_executions_with_changing_root_cbvs() {
+        const CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0), CBV(b1), CBV(b2)"
+cbuffer Call : register(b0) {
+    uint call;
+    uint extra;
+};
+cbuffer Own : register(b1) {
+    uint own;
+    uint tag;
+};
+cbuffer Shared : register(b2) {
+    uint common;
+};
+RWByteAddressBuffer seen : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    seen.Store(call * 32, own);
+    seen.Store(call * 32 + 4, tag);
+    seen.Store(call * 32 + 8, extra);
+    seen.Store(call * 32 + 12, common);
+    seen.Store(call * 32 + 16, 1);
+}
+"#;
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let worker = compile_cs(&warp.device, CS).expect("the worker must compile");
+        const CALLS: usize = 5;
+        // One buffer of 256-byte CBVs: the call's own, then the one all the calls share.
+        let (_cbvs, cbv_ptr, cbv_gpu) = warp.shared_buffer(256 * (CALLS as u64 + 1));
+        for k in 0..CALLS + 1 {
+            for (w, word) in [0x1000 + k as u32, 0x2000 + 3 * k as u32].into_iter().enumerate() {
+                // SAFETY: 256 bytes a slot in a mapped buffer nothing reads yet.
+                unsafe { cbv_ptr.cast::<u32>().add(k * 64 + w).write_volatile(word) };
+            }
+        }
+        let own = |k: usize| cbv_gpu + 256 * k as u64;
+        let shared = own(CALLS);
+        for (what, extra_varies) in [("addresses and constants", true), ("addresses only", false)] {
+            let seen = [warp.default_uav(4096), warp.default_uav(4096)];
+            let (back, back_ptr, _) = warp.shared_buffer(2 * 4096);
+            // The commands: the address of the own CBV, the dwords of the constants that differ, the dispatch.
+            let (args, args_ptr, _) = warp.shared_buffer(u64::from(batch::SLOT) * CALLS as u64);
+            let call = |k: usize| [k as u32, if extra_varies { 700 + 11 * k as u32 } else { 9 }];
+            let layout = [(0u32, 2u32)];
+            let head = call(0);
+            let mut vary = vec![0u64];
+            let mut values = head.to_vec();
+            let mut cbv_vary = 0u32;
+            let mut addresses = vec![];
+            for k in 0..CALLS {
+                addresses.extend([own(k), shared]);
+                if k > 0 {
+                    vary = crate::draw::fold::varying(&layout, &head, &vary, &call(k));
+                    values.extend_from_slice(&call(k));
+                    // (The own address differs from the head's; the shared one is the head's in every call.)
+                    cbv_vary |= 1;
+                }
+            }
+            assert_eq!(cbv_vary, 1, "only the own address differs");
+            let params = [2u32, 3];
+            let ranges = crate::draw::fold::ranges(&layout, &vary);
+            let varying = crate::draw::fold::cbv_varying(&params, cbv_vary);
+            assert_eq!(varying, [2]);
+            for k in 0..CALLS {
+                let mut words = crate::draw::fold::cbv_words(&addresses[k * 2..k * 2 + 2], cbv_vary);
+                assert_eq!(words, [own(k) as u32, (own(k) >> 32) as u32]);
+                words.extend(crate::draw::fold::command_words(&layout, &values[k * 2..k * 2 + 2], &ranges));
+                words.extend([1, 1, 1]);
+                for (w, word) in words.into_iter().enumerate() {
+                    // SAFETY: a slot of the command buffer, nothing reads it yet.
+                    unsafe { args_ptr.cast::<u32>().add(k * (batch::SLOT as usize / 4) + w).write_volatile(word) };
+                }
+            }
+            let folded = crate::draw::fold::make_signature_cbv(&warp.device, &worker.root, 2, &varying, &ranges)
+                .expect("a signature that sets a root CBV");
+            let single = warp.signature(2, 12);
+            let (one, one_ptr, _) = warp.shared_buffer(16);
+            for (w, v) in [1u32, 1, 1].into_iter().enumerate() {
+                // SAFETY: a mapped buffer of 16 bytes: one dispatch of one group.
+                unsafe { one_ptr.cast::<u32>().add(w).write_volatile(v) };
+            }
+            // SAFETY: an open list, our root signature and pipeline, live buffers.
+            unsafe {
+                warp.list.SetComputeRootSignature(&worker.root);
+                warp.list.SetPipelineState(&worker.pso);
+                // One by one.
+                warp.list.SetComputeRootUnorderedAccessView(1, seen[0].GetGPUVirtualAddress());
+                warp.list.SetComputeRootConstantBufferView(3, shared);
+                for k in 0..CALLS {
+                    warp.list.SetComputeRoot32BitConstants(0, 2, call(k).as_ptr().cast(), 0);
+                    warp.list.SetComputeRootConstantBufferView(2, own(k));
+                    warp.list.ExecuteIndirect(&single, 1, &one, 0, None, 0);
+                }
+                // Folded: the head's root arguments are on the list, the rest is in the commands.
+                warp.list.SetComputeRootUnorderedAccessView(1, seen[1].GetGPUVirtualAddress());
+                warp.list.SetComputeRoot32BitConstants(0, 2, head.as_ptr().cast(), 0);
+                warp.list.SetComputeRootConstantBufferView(2, own(0));
+                warp.list.SetComputeRootConstantBufferView(3, shared);
+                warp.list.ExecuteIndirect(&folded, CALLS as u32, &args, 0, None, 0);
+                warp.list.ResourceBarrier(&[uav_barrier()]);
+                for (i, s) in seen.iter().enumerate() {
+                    warp.list.ResourceBarrier(&[transition(s, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    warp.list.CopyBufferRegion(&back, 4096 * i as u64, s, 0, 4096);
+                }
+            }
+            warp.submit_and_wait();
+            // SAFETY: the list has run; mapped words.
+            let word = |at: usize| unsafe { back_ptr.cast::<u32>().add(at).read_volatile() };
+            for k in 0..CALLS {
+                let expected = [0x1000 + k as u32, 0x2000 + 3 * k as u32, call(k)[1], 0x1000 + CALLS as u32, 1];
+                for (i, way) in ["one by one", "folded"].into_iter().enumerate() {
+                    let got: Vec<u32> = (0..5).map(|w| word(i * 1024 + k * 8 + w)).collect();
+                    assert_eq!(got, expected, "{what}, {way}, call {k}");
+                }
+            }
+        }
+    }
+
     /// The title's R11G11B10_FLOAT texels, read from a buffer at an offset and a pitch of the title's (and a slice of
     /// two rows' height, as a footprint of a volume has), become 16-bit float RGBA rows of 256-byte pitch: each
     /// texel is `standin::texel` of its word, only what the region names is written, and the rest of the output

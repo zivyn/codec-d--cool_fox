@@ -2795,6 +2795,11 @@ impl State {
                             None,
                         ));
                     }
+                    // A root CBV a run of folded executions sets in its commands (`VICTORY_FOLD_CBV`): noted, and not set
+                    // on the host list for a call after the head of the run.
+                    if !srv && self.fold_cbv(compute, param, gpu) {
+                        continue;
+                    }
                     // SAFETY: an open list; the address is in live memory.
                     if self.root_changed(compute, param, 2, gpu) {
                         unsafe {

@@ -94,6 +94,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_FENCE_WAIT", Kind::Count),
     ("VICTORY_FG_MARKERS", Kind::Flag),
     ("VICTORY_FG_SYNC", Kind::Flag),
+    ("VICTORY_FOLD_CBV", Kind::Flag),
     ("VICTORY_FOLD_VIEWS", Kind::Flag),
     ("VICTORY_FRAMEGEN_HUDLESS", Kind::OnByDefault),
     ("VICTORY_FRAMEGEN_LIVE", Kind::Flag),

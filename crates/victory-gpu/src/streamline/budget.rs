@@ -158,6 +158,14 @@ pub(crate) fn sr_seen(evaluations: u64, output: [u32; 2]) {
     }
 }
 
+/// DLSS Super Resolution made its feature before its first upscaling (`VICTORY_DLSS_WARM`): its memory is held and in the system's
+/// count from now on, and no room is kept for it.
+pub(crate) fn sr_held() {
+    if on() {
+        SR_HELD.store(true, Relaxed);
+    }
+}
+
 /// The bytes to take from the budget: what frame generation (`fg`: it is part of the run) and DLSS
 /// Super Resolution (`sr`) will take and do not hold yet, and the back-off.
 pub(crate) fn reserved(fg: bool, sr: bool) -> u64 {

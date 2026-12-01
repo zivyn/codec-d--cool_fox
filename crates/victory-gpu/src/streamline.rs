@@ -47,6 +47,8 @@ mod diag;
 pub mod fluid;
 mod pacer;
 pub mod plan;
+mod steps;
+mod warm;
 
 pub use plan::Mode;
 
@@ -60,6 +62,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
 use crate::object::Object;
+use steps::step;
 
 const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
@@ -304,6 +307,8 @@ struct Sl {
     is_feature_supported: abi::SlIsFeatureSupported,
     evaluate_feature: abi::SlEvaluateFeature,
     free_resources: abi::SlFreeResources,
+    /// Optional: the warm start ([`warm`]) uses it for frame generation, and goes without where the library has none.
+    allocate_resources: Option<abi::SlAllocateResources>,
     set_tag_for_frame: abi::SlSetTagForFrame,
     get_feature_requirements: abi::SlGetFeatureRequirements,
     get_feature_version: abi::SlGetFeatureVersion,
@@ -774,8 +779,14 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
             asked.dir.display()
         ));
     }
-    verify_signature(&path)?;
-    let sl = load(&path)?;
+    {
+        let _step = step!("verify_signature (sl.interposer.dll)");
+        verify_signature(&path)?;
+    }
+    let sl = {
+        let _step = step!("load sl.interposer.dll (LoadLibraryExW, exports)");
+        load(&path)?
+    };
     let sl = SL.get_or_init(|| sl);
     let dir_wide: Vec<u16> = wide(&asked.dir);
     let paths = [dir_wide.as_ptr()];
@@ -826,7 +837,10 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         render_api: abi::RENDER_API_D3D12,
     };
     // SAFETY: a filled preferences structure; the library copies what it keeps.
-    let code = unsafe { (sl.init)(&preferences, abi::SDK_VERSION) };
+    let code = {
+        let _step = step!("slInit (loads the plugins asked for)");
+        unsafe { (sl.init)(&preferences, abi::SDK_VERSION) }
+    };
     if code != 0 {
         return Err(format!("slInit failed: {} ({code})", abi::result_name(code)));
     }
@@ -840,6 +854,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
             device_luid_size: size_of_val(&luid) as u32,
             vk_physical_device: std::ptr::null_mut(),
         };
+        let _step = step!("slIsFeatureSupported");
         // SAFETY: an adapter description that lives through the call.
         let code = unsafe { (sl.is_feature_supported)(feature, &info) };
         if code == 0 { Ok(()) } else { Err(format!("{} ({code})", abi::result_name(code))) }
@@ -1168,6 +1183,10 @@ fn load(path: &Path) -> Result<Sl, String> {
         is_feature_supported: get!(c"slIsFeatureSupported", abi::SlIsFeatureSupported),
         evaluate_feature: get!(c"slEvaluateFeature", abi::SlEvaluateFeature),
         free_resources: get!(c"slFreeResources", abi::SlFreeResources),
+        allocate_resources: find(c"slAllocateResources")
+            .ok()
+            // SAFETY: the export of that name has the header's signature.
+            .map(|f| unsafe { std::mem::transmute::<*const c_void, abi::SlAllocateResources>(f) }),
         set_tag_for_frame: get!(c"slSetTagForFrame", abi::SlSetTagForFrame),
         get_feature_requirements: get!(c"slGetFeatureRequirements", abi::SlGetFeatureRequirements),
         get_feature_version: get!(c"slGetFeatureVersion", abi::SlGetFeatureVersion),
@@ -1201,8 +1220,12 @@ pub fn upscaling() -> bool {
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let plan = PLAN.get()?;
     let sl = SL.get()?;
+    let _all = step!("device_made (slSetD3DDevice, feature functions, Reflex options, queue proxy)");
     // SAFETY: the native device.
-    let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
+    let code = {
+        let _step = step!("slSetD3DDevice");
+        unsafe { (sl.set_d3d_device)(device.as_raw()) }
+    };
     if code != 0 {
         tracing::warn!(
             "Streamline: slSetD3DDevice failed: {} ({code}); DLSS and frame generation stay off",
@@ -1211,6 +1234,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         return None;
     }
     let function = |feature: u32, name: &CStr| -> Option<*mut c_void> {
+        let _step = step!("slGetFeatureFunction");
         let mut f = std::ptr::null_mut();
         // SAFETY: a NUL-terminated name and an out pointer.
         let code = unsafe { (sl.get_feature_function)(feature, name.as_ptr(), &mut f) };
@@ -1264,11 +1288,15 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
                     virtual_key: 0,
                     id_thread: 0,
                 };
+                let _step = step!("slReflexSetOptions");
                 // SAFETY: filled options.
                 let code = unsafe { reflex(&options) };
                 tracing::info!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (needed by frame generation)");
             }
-            queue = proxied_queue(sl, device);
+            queue = {
+                let _step = step!("proxied_queue (slUpgradeInterface of the device, CreateCommandQueue, slGetNativeInterface)");
+                proxied_queue(sl, device)
+            };
         }
         FG_READY.store(have && queue.is_some(), Release);
         if !(have && queue.is_some()) {
@@ -1340,6 +1368,7 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
     let sl = SL.get()?;
     let queue = PROXIES.get()?.queue.clone();
     let mut raw = factory.as_raw();
+    let _step = step!("slUpgradeInterface (DXGI factory, for the swap chain's proxy)");
     // SAFETY: as for the device: a new proxy with its own reference.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
     if code != 0 || raw.is_null() || raw == factory.as_raw() {
@@ -1355,6 +1384,11 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
 /// The window our swap chain presents to (for `VICTORY_FRAMEGEN_FOCUS`, see `diag`).
 pub(crate) fn window_made(window: isize) {
     diag::window_made(window);
+}
+
+/// The creation of our swap chain through Streamline's proxy, timed (`host`: its `presenter`).
+pub(crate) fn swap_chain_step() -> steps::Step {
+    step!("CreateSwapChainForHwnd through Streamline's proxy (DLSS-G's hooks run inside)")
 }
 
 /// The swap chain was made through the proxy (or not, after all: then
@@ -1590,6 +1624,7 @@ pub(crate) fn submitted(id: u64) {
 /// title's list is now). Whether it recorded anything.
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
+    let _all = step!("evaluate (the recording of DLSS in the title's list, on the thread that translates it)");
     crate::hotkeys::ensure_started();
     let camera = up.camera;
     let fail = |why: &str| {
@@ -1629,6 +1664,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
+    if all == 1 {
+        warm::first_real(&warm::Shape::of(&camera, recorded.mode));
+    }
     budget::sr_seen(all, camera.output);
     crate::lowbudget::output_seen(camera.output);
     if all == 1 || recorded.changed {
@@ -1699,11 +1737,14 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // (Timed with frame generation: its present shares this lock and
     // Streamline with the upscaling.)
     let began = plan.framegen.then(std::time::Instant::now);
+    let _all = step!("record (lock, optimal sizes, options, constants, tags, slEvaluateFeature)");
+    let lock_step = step!("record: waiting for the lock of Streamline's calls");
     let Some(mut calls) = calls_within(CALLS_WAIT) else {
         // (The thread that holds it is in a call of Streamline's that does not come back: the title's frame goes on with the output as
         // it was, and the present's own bound says the same of its side.)
         return Err("the lock the present shares with the upscalings stood held for 2 s".into());
     };
+    drop(lock_step);
     if let Some(began) = began {
         spent(T_UPSCALE_LOCK, began);
     }
@@ -1714,6 +1755,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         }
         let options = abi::DlssOptions::new(mode, output, dlss_preset());
         let mut settings = abi::DlssOptimalSettings::default();
+        let _step = step!("slDLSSGetOptimalSettings (one mode, the first of each; 0 x 0 is a mode this output has none for)");
         // SAFETY: filled options and a structure to fill.
         let code = unsafe { optimal_of(&options, &mut settings) };
         let size = (code == 0 && settings.optimal_render_width > 0)
@@ -1730,8 +1772,10 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
+    let options_step = step!("slDLSSSetOptions");
     // SAFETY: filled options for our viewport.
     let code = unsafe { set_options(&viewport, &options) };
+    drop(options_step);
     if code != 0 {
         return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
     }
@@ -1739,8 +1783,10 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    let constants_step = step!("slSetConstants (DLSS)");
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+    drop(constants_step);
     if code != 0 {
         return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)));
     }
@@ -1764,8 +1810,10 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         .collect();
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
+    let evaluate_step = step!("slEvaluateFeature (DLSS; the first one with these sizes makes the feature, NGX and CUDA included)");
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+    drop(evaluate_step);
     if code != 0 {
         if code == OUT_OF_VRAM {
             // (The system's budget dipped under the card's use: the room is made for the next ones, `crate::lowbudget`.)
@@ -1781,11 +1829,20 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     Ok(Recorded { mode, optimal: optimal_of_mode(mode), changed, jitter: constants.jitter_offset, mvec_scale: constants.mvec_scale })
 }
 
+/// The title made its FidelityFX upscaler (`ffxCreateContext`), with `flags` (`FFX_*` of [`plan`]) for renders of up to `max_render`
+/// and outputs of up to `max_output`: the sizes and flags it will upscale with, known 100 s before its first upscale dispatch.
+/// `VICTORY_DLSS_WARM` ([`warm`]) makes what DLSS and frame generation make at their first use now, while the title loads.
+/// Called from the title's thread; nothing is waited for.
+pub fn upscaler_created(flags: u32, max_render: [u32; 2], max_output: [u32; 2]) {
+    warm::created(flags, max_render, max_output);
+}
+
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
 /// for it goes once submitted work has run.
 pub fn upscaler_destroyed(context: usize) {
     let (Some(sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else { return };
     let _ = context;
+    warm::lost();
     crate::external::finish_submitted();
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     let mut calls = calls();
@@ -2231,6 +2288,7 @@ fn framegen_estimate(get_state: abi::SlDlssgGetState, planes: &Planes<'_>, gener
     options.color_buffer_format = unsafe { planes.base.0.GetDesc() }.Format.0 as u32;
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let mut state = abi::DlssgState::default();
+    let _step = step!("slDLSSGGetState (the VRAM estimate for a size and amount)");
     // SAFETY: a structure to fill and options that live through the call.
     let code = unsafe { get_state(&viewport, &mut state, &options) };
     let own = (code == 0 && state.estimated_vram_usage_in_bytes > 0).then_some(state.estimated_vram_usage_in_bytes);
@@ -2268,6 +2326,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
     let (sl, functions) = (SL.get()?, FUNCTIONS.get()?);
     let (set_options, marker) = (functions.dlssg_set_options?, functions.pcl_set_marker?);
+    let _all = step!("present_begins (markers, constants, tags, options of frame generation, on the presenting thread)");
     let began = std::time::Instant::now();
     let frame = frame as u32;
     let token = frame_token(sl, frame)?;
@@ -2316,6 +2375,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    // (`VICTORY_DLSS_WARM`: frame generation's memory is made now, while the title loads, with it off.)
+    if warm::fg_due() {
+        warm::fg_run(sl, set_options, planes.size, framegen_wanted(), calls.framegen_on);
+    }
     diag::present(fresh.is_some());
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
@@ -2327,8 +2390,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         MVEC_DEPTH[0].store(depth_size[0].max(motion_size[0]), Relaxed);
         MVEC_DEPTH[1].store(depth_size[1].max(motion_size[1]), Relaxed);
         let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+        let constants_step = step!("slSetConstants (frame generation)");
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        drop(constants_step);
         diag::constants(code);
         if code != 0 {
             once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
@@ -2367,9 +2432,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             .iter_mut()
             .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*size)))
             .collect();
+        let tags_step = step!("slSetTagForFrame (frame generation: depth, motion vectors, interface planes)");
         // SAFETY: tags of live textures in the states they are in at the
         // present (the line of submissions sends the present after them).
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        drop(tags_step);
         diag::tags(tags.len(), code, false);
         if code != 0 {
             once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
@@ -2462,8 +2529,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
         let used_before = if on && budget::on() { crate::host::host().and_then(|h| h.video_memory_os()) } else { None };
+        let options_step = if on { step!("slDLSSGSetOptions (on)") } else { step!("slDLSSGSetOptions (off)") };
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
+        drop(options_step);
         diag::options(code);
         tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
         // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
@@ -2636,6 +2705,21 @@ pub(crate) fn present_returned(called: Option<std::time::Instant>) {
         let took = called.elapsed().as_micros() as u64;
         TIMES[T_PRESENT].fetch_add(took, Relaxed);
         TIMES[T_PRESENT_LONGEST].fetch_max(took, Relaxed);
+        // (The first presents of each kind and any slow one: the present that first has frame generation on is where it makes what
+        // it did not make before.)
+        static USES: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+        let on = FG_ON_ALL.load(Relaxed) > 0;
+        let nth = USES[usize::from(on)].fetch_add(1, Relaxed) + 1;
+        let took_ms = took as f64 / 1000.0;
+        if steps::said(nth, took_ms) {
+            let ended = crate::host::now_ms();
+            steps::say(
+                if on { "swap chain Present call (frame generation has been on)" } else { "swap chain Present call (frame generation not on yet)" },
+                ended.saturating_sub(took_ms.round() as u64),
+                took_ms,
+                nth,
+            );
+        }
     }
 }
 

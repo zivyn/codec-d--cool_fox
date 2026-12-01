@@ -557,6 +557,8 @@ pub type SlSetFeatureLoaded = unsafe extern "C" fn(u32, bool) -> i32;
 pub type SlEvaluateFeature =
     unsafe extern "C" fn(u32, *const FrameToken, *const *const BaseStructure, u32, *mut c_void) -> i32;
 pub type SlFreeResources = unsafe extern "C" fn(u32, *const ViewportHandle) -> i32;
+/// `slAllocateResources(feature, viewport)`: a feature that supports it makes its memory now (DLSS-G does).
+pub type SlAllocateResources = unsafe extern "C" fn(u32, *const ViewportHandle) -> i32;
 pub type SlSetTagForFrame =
     unsafe extern "C" fn(*const FrameToken, *const ViewportHandle, *const ResourceTag, u32, *mut c_void) -> i32;
 pub type SlGetFeatureRequirements = unsafe extern "C" fn(u32, *mut FeatureRequirements) -> i32;

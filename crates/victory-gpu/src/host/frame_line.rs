@@ -64,6 +64,7 @@ pub(super) fn late_line(frames: f64) {
     crate::watch::preask::line(frames);
     askaside::front_line(frames);
     crate::watch::guard_ahead_line(frames);
+    crate::shadow::refresh_check_line(frames);
     waits::line(frames);
     onepass::line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();

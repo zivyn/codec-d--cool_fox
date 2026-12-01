@@ -146,10 +146,11 @@ fn a_block_the_title_rewrites_after_each_asking_is_not_stale() {
     );
 }
 
-/// A store through a view the runtime does not know is noted nowhere: the copy stays behind it under every asking, and the
-/// look says so at the third, once.
+/// A store through a view the runtime does not know is noted nowhere and leaves the guard up: the copy stays behind it under
+/// every asking, and the look, which compares the whole block while the guard is up, says so at the FIRST look and at every
+/// one after (no streak of three, no 256-byte sample).
 #[test]
-fn a_write_nothing_notes_is_still_said_at_the_third_asking() {
+fn a_write_nothing_notes_is_said_at_the_first_look() {
     let _one = super::narrow_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -177,5 +178,108 @@ fn a_write_nothing_notes_is_still_said_at_the_third_asking() {
         );
         said.push(found);
     }
-    assert_eq!(said, [0, 0, 1, 0, 0, 0], "said once, at the third asking");
+    assert_eq!(said, [1; 6], "said at every look, the first included");
+}
+
+/// Far from the head of the block (the old look read its first 256 bytes), and in its last byte.
+#[test]
+fn a_write_nothing_notes_is_said_wherever_in_the_block_it_lies() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    for (offset, what) in [(40_000usize, "the middle"), (PAGE - 1, "the last byte"), (4096 + 8, "the second kernel page")] {
+        let (g, _, silent) = world(4);
+        let len = 4 * PAGE;
+        let mut side = vec![0u8; len];
+        let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+        let first = crate::watch::asked_so_far() + 1000;
+        let (_, found) = round(&copy, g, len, Some(first), || {
+            // SAFETY: a byte of the view.
+            unsafe { ((silent + PAGE + offset) as *mut u8).write_volatile(0x5A) };
+        });
+        assert_eq!(found, 1, "a store in {what} of a block whose guard is up is said at once");
+    }
+}
+
+/// The same place, through a view the runtime knows: the store opens the guard first, so the difference is the next asking's
+/// and is not said, wherever in the block it lies.
+#[test]
+fn a_write_through_a_known_view_far_from_the_head_of_the_block_is_not_said() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, alias, _) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    for i in 1..=5usize {
+        let first = crate::watch::asked_so_far() + 1000 + i as u64;
+        let (_, found) = round(&copy, g, len, Some(first), || {
+            // SAFETY: a byte of the view.
+            unsafe { ((alias + PAGE + 40_000 + i) as *mut u8).write_volatile(i as u8) };
+        });
+        assert_eq!(found, 0, "round {i}");
+    }
+}
+
+/// The whole-block look and its model on two more threads: a writer that stores through the known view (every store opens
+/// the guard first) and the asking beside the planning (`ask_once`, with and without `VICTORY_GUARD_AHEAD`) run while this
+/// thread refreshes as a lane does (the answer of `writes`, the blocks it tells written read into the copy, then the look
+/// under the asking the answer came with). No look may say a copy stale, and the whole-block look must have run.
+#[test]
+fn a_writer_and_the_asking_beside_the_planning_never_make_the_whole_block_look_say_stale() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    for ahead in [false] {
+        let (g, _, _) = world(16);
+        let blocks = 16;
+        let len = blocks * PAGE;
+        let mut side = vec![0u8; len];
+        let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+        let stop = AtomicBool::new(false);
+        let (before_equal, before_stale) = (super::STRICT[0].load(Relaxed), super::STRICT[1].load(Relaxed));
+        let mut taken = vec![0u64; blocks];
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut n = 0u64;
+                while !stop.load(Relaxed) {
+                    n += 1;
+                    let at = g + (n as usize * 7919 % blocks) * PAGE + (n as usize * 104_729 % (PAGE - 8) & !7);
+                    // SAFETY: eight bytes of the view; a store to a read-only block faults into the handler, which opens it.
+                    unsafe { (at as *mut u64).write_volatile(n) };
+                    std::thread::sleep(std::time::Duration::from_micros(300));
+                }
+            });
+            s.spawn(|| {
+                while !stop.load(Relaxed) {
+                    crate::watch::ask_once(&[(g, g + len)]);
+                    std::thread::yield_now();
+                    crate::watch::ask_once_end();
+                }
+            });
+            for round in 0..250 {
+                let (now, written) = crate::watch::writes(g, g + len, true).expect("guarded");
+                for block in 0..blocks {
+                    let page = g / PAGE + block;
+                    let write = written.iter().find(|w| w.0 == page).map_or(0, |w| w.1);
+                    if taken[block] == 0 || write > taken[block] {
+                        let at = block * PAGE;
+                        assert!(crate::host::read_into((g + at) as *const u8, &mut side[at..at + PAGE]));
+                        taken[block] = now;
+                    }
+                }
+                let found = copy.look_for_stale(g, g + len, now);
+                assert_eq!(found, 0, "round {round}, guard ahead {ahead}: a copy said stale under the asking {now}");
+                std::thread::yield_now();
+            }
+            stop.store(true, Relaxed);
+        });
+        assert_eq!(super::STRICT[1].load(Relaxed), before_stale, "no whole-block look found a difference");
+        assert!(super::STRICT[0].load(Relaxed) > before_equal, "the whole-block look ran (guard ahead {ahead})");
+    }
 }

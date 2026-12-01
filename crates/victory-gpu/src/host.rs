@@ -777,6 +777,7 @@ fn sweep() {
     if let Some(lowered) = crate::room::take_priority_change() {
         crate::tiles::set_priority(lowered);
     }
+    crate::stall::ensure_started();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     phase.next(p::SWEEP_LIBRARY);
     crate::pipeline::trim_library();
@@ -956,11 +957,13 @@ fn bury(finished: u64) -> usize {
     }
     // (Dropped with no queue's lock held.)
     let n = done.len();
+    let began = crate::stall::start();
     if fast::bury_stat() {
         bury_timed(done);
     } else {
         drop(done);
     }
+    crate::stall::end(crate::stall::call::BURY, began, n as u64);
     n
 }
 
@@ -969,15 +972,21 @@ fn bury_timed(done: Vec<(u64, Retired)>) {
     for (_, item) in done {
         let (kind, desc) = match &item {
             // SAFETY: a plain query of a resource we hold.
-            Retired::Resource(r) => (0, Some(unsafe { r.GetDesc() })),
+            Retired::Resource(r) => {
+                // (RAMSTALL1: the heap type of a committed resource, -1 for a placed or reserved one.)
+                let mut props = D3D12_HEAP_PROPERTIES::default();
+                // SAFETY: a plain query of a resource we hold.
+                let heap = if unsafe { r.GetHeapProperties(Some(&mut props), None) }.is_ok() { props.Type.0 } else { -1 };
+                (0, Some((unsafe { r.GetDesc() }, heap)))
+            }
             Retired::Any(_) => (1, None),
         };
         let began = std::time::Instant::now();
         drop(item);
         let us = began.elapsed().as_micros() as u64;
         fast::drop_noted(kind, us, || match desc {
-            Some(d) => format!(
-                "(resource, dimension {} {}x{}x{}, {} mips, format {}, flags {:#x})",
+            Some((d, heap)) => format!(
+                "(resource, dimension {} {}x{}x{}, {} mips, format {}, flags {:#x}, committed heap type {heap} (1 default, 2 upload, 3 readback, -1 reserved))",
                 d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0
             ),
             None => "(boxed object; its type is in the list after this line's totals if it took 0.2 ms or more)".to_string(),
@@ -6942,6 +6951,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let began = crate::stall::start();
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
             self.device
@@ -6959,6 +6969,7 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        crate::stall::end(crate::stall::call::MAKE, began, size >> 20);
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer

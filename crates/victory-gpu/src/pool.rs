@@ -310,6 +310,8 @@ struct Pool<B> {
     /// The owners that cannot be made again and so keep the block they lie in from ever being emptied
     /// (`VICTORY_TRIM_PIN`, [`Pool::pin`]); none with the switch off.
     pinned: BTreeSet<usize>,
+    /// Where a block let go is handed instead of dropped under the lock (`VICTORY_STAGING_ASIDE`, staging only).
+    grave: Option<fn(B)>,
 }
 
 impl<B: Clone> Pool<B> {
@@ -325,6 +327,7 @@ impl<B: Clone> Pool<B> {
             grown_at: 0,
             owners: BTreeMap::new(),
             pinned: BTreeSet::new(),
+            grave: None,
         }
     }
 
@@ -594,7 +597,15 @@ impl<B: Clone> Pool<B> {
                 if spare > most
                     && (self.hold == 0 || now.saturating_sub(b.empty_at) >= self.hold || spare > most + HOLD_MOST)
                 {
-                    *block = None;
+                    let gone = block.take();
+                    match (self.grave, gone) {
+                        (Some(grave), Some(gone)) => grave(gone),
+                        (_, gone) => {
+                            let began = crate::stall::start();
+                            drop(gone);
+                            crate::stall::end(crate::stall::call::LET_GO, began, BLOCK >> 20);
+                        }
+                    }
                 }
             }
         }
@@ -823,6 +834,51 @@ static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 /// The texture blocks being made ([`take_aside`]): one at a time, the key is the pool's.
 static BLOCK_MAKING: crate::claims::Claims = crate::claims::Claims::new();
+
+/// The staging blocks being made ([`take_aside`] with `VICTORY_STAGING_ASIDE`).
+static STAGING_MAKING: crate::claims::Claims = crate::claims::Claims::new();
+
+/// `VICTORY_STAGING_ASIDE=1` (RAMSTALL1, off): the staging pool's blocks are made with its lock let go, as the texture pool's
+/// are with `VICTORY_LOCK_ASIDE`, and the blocks it lets go are dropped by a thread of their own, not under the lock. Read once.
+fn staging_aside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_ASIDE").is_some_and(|v| v == "1"))
+}
+
+/// Blocks of staging let go, waiting for the thread that drops them.
+static GRAVE: (Mutex<Vec<Upload>>, std::sync::Condvar) = (Mutex::new(Vec::new()), std::sync::Condvar::new());
+static GRAVE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A block of staging let go: a thread of its own drops it (the release of 64 MiB of write-combined memory takes the
+/// system as long as its making), unless there is none.
+fn upload_grave(block: Upload) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-grave".into()).spawn(|| {
+            loop {
+                let dead: Vec<Upload> = {
+                    let mut waiting = GRAVE.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while waiting.is_empty() {
+                        waiting = GRAVE.1.wait(waiting).unwrap_or_else(|e| e.into_inner());
+                    }
+                    std::mem::take(&mut *waiting)
+                };
+                for block in dead {
+                    let began = crate::stall::start();
+                    drop(block);
+                    crate::stall::end(crate::stall::call::LET_GO, began, BLOCK >> 20);
+                }
+            }
+        });
+        GRAVE_UP.store(spawned.is_ok(), Ordering::Release);
+    });
+    if !GRAVE_UP.load(Ordering::Acquire) {
+        drop(block);
+        return;
+    }
+    GRAVE.0.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    GRAVE.1.notify_one();
+}
 
 /// [`Pool::take_ripe`] with the lock of the pool let go while a block is made (`VICTORY_LOCK_ASIDE`): a piece from a
 /// block that stands, cut under the lock; when none has room one thread makes a block (the others wait for it, with the
@@ -1097,8 +1153,8 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     // `VICTORY_RAM_GOVERN`: the blocks alive, to say whether the PC has room for one more ([`crate::ram`]).
-    let alive = if crate::ram::on() { lock(&STAGING).blocks() as u64 } else { 0 };
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let alive = if crate::ram::on() || crate::ram::floor_on() { lock(&STAGING).blocks() as u64 } else { 0 };
+    let mut make = || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -1112,7 +1168,25 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         let (buffer, data) = host.upload_buffer(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
-    })?;
+    };
+    let (piece, memory, again) = if staging_aside() {
+        // The block is made with the pool's lock let go (`VICTORY_STAGING_ASIDE`): a CreateCommittedResource of 64 MiB of
+        // write-combined memory and its residency call, tens to hundreds of ms with the PC's memory short, held every
+        // thread that gives a piece back (the retired textures' drops on the relay thread among them) at this lock.
+        {
+            let mut pool = lock(&STAGING);
+            if pool.grave.is_none() {
+                pool.grave = Some(upload_grave);
+            }
+        }
+        // (As `take` has it: a piece of nothing or of more than half a block is not pooled, and no block is made for it.)
+        if bytes > BLOCK / 2 {
+            return None;
+        }
+        take_aside(&STAGING, &STAGING_MAKING, bytes, 512, now, || Ripe::ALL, || false, &mut make)?
+    } else {
+        lock(&STAGING).take(bytes, 512, now(), &mut make)?
+    };
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
@@ -2035,6 +2109,26 @@ mod tests {
         assert!(cuts_while_making.load(Ordering::Relaxed) >= 120, "pieces were cut while blocks were being made");
         assert_eq!(not_resident.load(Ordering::Relaxed), 0, "a piece was cut from a block before it was resident and mapped");
         assert!(shared.blocks() >= model::READY as u32 + 3);
+    }
+
+    /// `VICTORY_STAGING_ASIDE`: a block the pool lets go is handed to its grave (a thread drops it, not the pool's
+    /// lock), once for each block, and the pool counts it gone at once.
+    #[test]
+    fn a_block_let_go_goes_to_the_grave_and_not_to_a_drop_under_the_lock() {
+        static HANDED: AtomicU64 = AtomicU64::new(0);
+        fn grave(block: u32) {
+            HANDED.fetch_add(u64::from(block), Ordering::Relaxed);
+        }
+        let mut pool: Pool<u32> = Pool::new(STAGING_KEPT);
+        pool.grave = Some(grave);
+        for i in 0..4 {
+            pool.add(10 + i, 0);
+        }
+        assert_eq!(pool.blocks(), 4);
+        pool.reclaim(1, 1, true);
+        assert_eq!(pool.blocks(), 1);
+        // The first block stays; the other three (11, 12, 13) were each handed once.
+        assert_eq!(HANDED.load(Ordering::Relaxed), 36);
     }
 
     /// What the governor trims ([`crate::ram`]): empty blocks past the ones kept go at once even with a hold, the

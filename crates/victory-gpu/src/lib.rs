@@ -32,6 +32,7 @@ pub mod defaults;
 mod degrade;
 mod room;
 mod relief;
+mod stall;
 pub mod lockstat;
 #[cfg(windows)]
 mod claims;

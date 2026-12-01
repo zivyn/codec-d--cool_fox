@@ -48,6 +48,29 @@ const GIB: u64 = 1 << 30;
 /// Blocks of staging that are always allowed, whatever the PC has free.
 pub(crate) const FREE_BLOCKS: u64 = 8;
 
+/// `VICTORY_RAM_FLOOR_MB` (RAMSTALL1; off, 0): the free physical memory, in bytes, that a new block of staging must leave
+/// (after the first `VICTORY_RAM_FLOOR_BLOCKS` blocks, 24). The PC's own stalls of 100 ms or more of the dayroom's
+/// streaming bursts came with 6-9 GB free (47 % of the windows with a block made or let go under 7 GB, 21 % at 7-9,
+/// 9 % over 12), a level the governor's reserve (1.5-5 GB) never reaches. A growth the floor refuses is the deferral
+/// of the texture's upload as the governor's own refusals are. Read once.
+pub(crate) fn floor_bytes() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_RAM_FLOOR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(32 * 1024) * MIB
+    })
+}
+
+/// Whether the floor is on.
+pub(crate) fn floor_on() -> bool {
+    floor_bytes() > 0
+}
+
+/// Blocks of staging the floor lets be made whatever the PC has free (`VICTORY_RAM_FLOOR_BLOCKS`, 24: RAM5's cap).
+fn floor_blocks() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_RAM_FLOOR_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(24))
+}
+
 /// Whether the governor runs (`VICTORY_RAM_GOVERN=1`, or `VICTORY_RAM_SMALL=2`).
 pub(crate) fn on() -> bool {
     crate::ab::live_flag!("VICTORY_RAM_GOVERN") || small() >= 2
@@ -426,18 +449,20 @@ static OS_LOW: AtomicBool = AtomicBool::new(false);
 /// for the texture it is for (bindless prefetch); `baking`: a bake samples its inputs at once and cannot wait (always).
 /// Always true with the governor off.
 pub(crate) fn admit_growth(blocks: u64, bytes: u64, speculative: bool, baking: bool) -> bool {
-    if baking || !on() {
+    let floor = floor_bytes();
+    if baking || !(on() || floor > 0) {
         return true;
     }
     let Some(avail) = crate::residency::avail_phys_fast() else {
         return true;
     };
-    let b = the_bounds();
-    if admits(avail, TAKEN.load(Relaxed), bytes, reserve(b, speculative)) {
+    // (`VICTORY_RAM_FLOOR_MB`: the free memory a block must leave is at least the floor, the governor on or not.)
+    let reserve = if on() { reserve(the_bounds(), speculative).max(floor) } else { floor };
+    if admits(avail, TAKEN.load(Relaxed), bytes, reserve) {
         TAKEN.fetch_add(bytes, Relaxed);
         return true;
     }
-    if blocks < FREE_BLOCKS {
+    if blocks < FREE_BLOCKS.max(if floor > 0 { floor_blocks() } else { 0 }) {
         FORCED.fetch_add(1, Relaxed);
         TAKEN.fetch_add(bytes, Relaxed);
         return true;
@@ -449,7 +474,7 @@ pub(crate) fn admit_growth(blocks: u64, bytes: u64, speculative: bool, baking: b
 /// The same for a buffer of its own that a staging upload makes when the pool does not serve it (one of more than half
 /// a block, or a block refused): with few blocks alive it goes in, as a block does.
 pub(crate) fn admit_buffer(bytes: u64, speculative: bool, baking: bool) -> bool {
-    if baking || !on() {
+    if baking || !(on() || floor_on()) {
         return true;
     }
     admit_growth(

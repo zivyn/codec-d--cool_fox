@@ -5443,21 +5443,41 @@ pub mod low_guards {
         #[test]
         fn a_released_guard_is_guarded_again_around_what_took_it() {
             let _one = TEST.lock().unwrap_or_else(|e| e.into_inner());
-            // A known hole of four granules, guarded.
-            let hole = a_guarded_hole(4 * GRANULE);
-            guards().push((hole, 4 * GRANULE));
-            let taken = retry(GRANULE, || {
-                // SAFETY: a reservation of the first granule at a known address.
-                unsafe { VirtualAlloc(hole as *const _, GRANULE, MEM_RESERVE, PAGE_NOACCESS) }
-            }) as usize;
-            assert_eq!(taken, hole);
-            assert!(guards().contains(&(hole + GRANULE, 3 * GRANULE)));
-            guards().retain(|&(b, _)| b != hole + GRANULE);
-            // SAFETY: ours.
-            unsafe {
-                VirtualFree(taken as *mut _, 0, MEM_RELEASE);
-                VirtualFree((hole + GRANULE) as *mut _, 0, MEM_RELEASE);
+            // (A thread of the process that reserves address space between the release of the guard and the retry's guarding
+            // of what is free takes part of the hole, and the answer is then smaller: another hole is tried; FLAKE8, it failed
+            // once in 120 runs on 16 threads.)
+            for _ in 0..50 {
+                // A known hole of four granules, guarded.
+                let hole = a_guarded_hole(4 * GRANULE);
+                guards().push((hole, 4 * GRANULE));
+                let taken = retry(GRANULE, || {
+                    // SAFETY: a reservation of the first granule at a known address.
+                    unsafe { VirtualAlloc(hole as *const _, GRANULE, MEM_RESERVE, PAGE_NOACCESS) }
+                }) as usize;
+                let whole = taken == hole && guards().contains(&(hole + GRANULE, 3 * GRANULE));
+                // Whatever the retry put back in the hole, and what it took, is let go.
+                let inside: Vec<(usize, usize)> = {
+                    let mut all = guards();
+                    let (inside, rest): (Vec<(usize, usize)>, Vec<(usize, usize)>) = all
+                        .iter()
+                        .copied()
+                        .partition(|&(base, _)| base >= hole && base < hole + 4 * GRANULE);
+                    *all = rest;
+                    inside
+                };
+                for (base, _) in inside {
+                    // SAFETY: a guard the retry put back, ours.
+                    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+                }
+                if taken != 0 {
+                    // SAFETY: the granule the retry reserved, ours.
+                    unsafe { VirtualFree(taken as *mut _, 0, MEM_RELEASE) };
+                }
+                if whole {
+                    return;
+                }
             }
+            panic!("the guard was not guarded again around the first granule in 50 tries");
         }
     }
 }

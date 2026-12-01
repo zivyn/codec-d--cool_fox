@@ -603,6 +603,7 @@ impl Host {
         // What the plan held and is let go of here (the look's two buffers, the copies it kept alive) is released by a thread of its
         // own with `VICTORY_DROP_REAPER`: the last holder's drop is a kernel call (`DestroyAllocation`) under the driver's
         // allocation lock, which the translators wait for, and this runs on the landing's worker.
+        crate::reaper::start();
         let looks = plan.looks.take();
         if let Some(looks) = &looks {
             looks.read();

@@ -234,7 +234,9 @@ pub(super) fn give_back(mut memory: Memory) {
     // (Past what is kept: released after the lock, and by the reaper's thread with `VICTORY_DROP_REAPER`; the buffers' release is a
     // kernel call under the driver's allocation lock.)
     if !over.is_empty() {
-        crate::reaper::give(over);
+        let bytes = over.iter().map(|m| m.size).sum::<u64>();
+        crate::reaper::start();
+        crate::reaper::give_sized(over, bytes);
     }
 }
 

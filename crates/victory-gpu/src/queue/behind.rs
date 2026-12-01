@@ -886,7 +886,10 @@ impl<W: Work> Lane<W> {
             state.items.insert(at + i, Entry { number, queue, round, stamp, along: 0, prepared: false, foot: Foot::Unset, what });
         }
         if self.split.load(Relaxed) {
-            // (The other lane did not go past this entry meanwhile: it looks again.)
+            // (The other lane did not go past this entry meanwhile: it looks again. And a refusal of the compute lane's gate, made
+            // while this entry was out of the line and its footprint was not known, is stale: it was kept for the epoch it
+            // was made in, which moves only when the graphics lane finishes an entry.)
+            state.epoch += 1;
             state.asked += 1;
             state.asked_c += 1;
             self.work.notify_one();
@@ -2301,8 +2304,10 @@ impl<W: Work> Lane<W> {
         let (len, running, running_c);
         // The first entry of the line, if it is lists not translated yet: its number, queue and where its recordings are.
         let head: Option<(u64, usize, crate::list::thin::ListsAt)>;
-        // Entries a lane thread has out of the line to unfold (`VICTORY_UNFOLD_UNLOCKED`).
-        let mut out: Vec<(u64, usize)> = Vec::new();
+        // Entries a lane thread has out of the line to unfold (`VICTORY_UNFOLD_UNLOCKED`): at most one a lane (no allocation under
+        // the line's lock).
+        let mut out = [(0u64, 0usize); 2];
+        let mut out_n = 0;
         {
             let state = match self.state.try_lock() {
                 Ok(state) => state,
@@ -2321,7 +2326,10 @@ impl<W: Work> Lane<W> {
                 );
                 }
             };
-            out.extend(state.unfolding.iter().copied());
+            for &u in state.unfolding.iter().take(out.len()) {
+                out[out_n] = u;
+                out_n += 1;
+            }
             head = state.items.front().and_then(|e| e.what.lists_at().map(|l| (e.number, e.queue, l)));
             let value = cell.value.load(std::sync::atomic::Ordering::Acquire);
             for (at, e) in state.items.iter().enumerate() {
@@ -2406,7 +2414,7 @@ impl<W: Work> Lane<W> {
                 ),
                 _ => "the title has not handed us a signal above the value: it waits for a signal it has not made yet".to_string(),
             };
-            return format!("no signal above its value is in the line ({why}); {running}; {len} entries in the line{}", self.extra_of(&out, head));
+            return format!("no signal above its value is in the line ({why}); {running}; {len} entries in the line{}", self.extra_of(&out[..out_n], head));
         }
         let said: Vec<String> = seen
             .iter()
@@ -2421,7 +2429,7 @@ impl<W: Work> Lane<W> {
                 )
             })
             .collect();
-        format!("{}; {running}{}", said.join("; "), self.extra_of(&out, head))
+        format!("{}; {running}{}", said.join("; "), self.extra_of(&out[..out_n], head))
     }
 
     /// What the dump adds to each fence: the entries a lane thread has out of the line to unfold, and the first entry of the
@@ -5079,6 +5087,7 @@ mod tests {
             let state = lane.lock();
             assert!(state.unfolding.is_empty());
             assert!(state.asked_c > state.served_c, "the compute lane is asked to look again");
+            assert!(state.epoch > 0, "and a refusal of its gate made while the entry was out is stale");
         }
         assert_eq!(lane_does(lane, Role::Compute), 1);
         assert_eq!(*log.lock().unwrap(), ["a1", "a2", "c1"]);

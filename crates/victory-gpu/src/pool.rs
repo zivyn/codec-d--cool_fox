@@ -70,6 +70,8 @@ fn staging_hold_ms(strict: bool) -> u64 {
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    // (Before any pool's lock: the thread of `VICTORY_DROP_REAPER` is made here, never inside a mutex.)
+    crate::reaper::start();
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     // VGROW2 (`VICTORY_VRAM_RELIEF`): while the card is pressed (the layer's budget lowered, or its use at the system's) the
@@ -82,7 +84,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
         let before = pool.blocks();
-        pool.reclaim(tick, textures, true);
+        pool.reclaim_with(tick, textures, true, true);
         if pressed {
             let went = before.saturating_sub(pool.blocks());
             crate::relief::STATS[crate::relief::SPARE_FREED].fetch_add(went as u64, Ordering::Relaxed);
@@ -100,7 +102,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         } else {
             limit
         };
-        pool.reclaim(tick, staging_limit, true);
+        pool.reclaim_with(tick, staging_limit, true, true);
     }
     if shared_on()
         && let Ok(mut pool) = SHARED.try_lock()
@@ -114,7 +116,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         } else {
             kept
         };
-        pool.reclaim(tick, limit, true);
+        pool.reclaim_with(tick, limit, true, true);
     }
     drain_staging(tick);
 }
@@ -554,10 +556,18 @@ impl<B: Clone + 'static> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        self.reclaim_with(now, SPARES.load(Ordering::Relaxed), false, true);
     }
 
+    /// [`Pool::reclaim_with`] that drops the blocks it lets go of where it is (what the memory rescue's `trim` does: it runs
+    /// on the thread whose allocation failed, wants the bytes back at once and may not wait or allocate on the way).
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        self.reclaim_with(now, limit, sweep, false);
+    }
+
+    /// With `defer` (the periodic paths: `room`, `rested`) the blocks let go of are given to the reaper (`VICTORY_DROP_REAPER`),
+    /// whose thread releases them; without, they are dropped here.
+    fn reclaim_with(&mut self, now: u64, limit: usize, sweep: bool, defer: bool) {
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -597,7 +607,9 @@ impl<B: Clone + 'static> Pool<B> {
                     // (Its memory is released by a thread of its own with `VICTORY_DROP_REAPER`: the release is a kernel call, and
                     // this runs under the pool's mutex, which the lane and the translators take.)
                     if let Some(gone) = block.take() {
-                        crate::reaper::give(gone);
+                        if defer {
+                            crate::reaper::give_sized(gone, BLOCK);
+                        }
                     }
                 }
             }

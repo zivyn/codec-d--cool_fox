@@ -1090,6 +1090,15 @@ fn tabled_out() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_TEXTURES").is_none_or(|v| v != "1"))
 }
 
+/// What the idle texture helper needs to know of a queued slot at moment `now`.
+fn textures_candidate(w: &Waiting, now: u64) -> crate::draw::idle_ahead::Candidate {
+    crate::draw::idle_ahead::Candidate {
+        age_ms: if w.since_ms == 0 { 0 } else { now.saturating_sub(w.since_ms) },
+        uploaded: w.checked.2 != 0 || w.mapped > 0,
+        blank: w.blank != 0,
+    }
+}
+
 /// What the queue of textures picked by index knows of a title slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Waiting {
@@ -1112,6 +1121,9 @@ struct Waiting {
     deferred: u64,
     /// The frame it was written in.
     written: u64,
+    /// The moment (`crate::host::coarse_ms`, plus one; 0: not kept, the switch is off) its view was written or the memory
+    /// under it was last mapped, unmapped or written: how long the title has left it alone (`VICTORY_TEX_AHEAD_IDLE`).
+    since_ms: u64,
     /// Which write of the queue put it here: the pass hands it back with
     /// what it did, so a slot written again meanwhile stays as written.
     write: u64,
@@ -1199,7 +1211,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         self.bits.put(index);
-        let old = self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, stable: (0, 0, 0), streaming: (0, 0), deferred: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        let old = self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, stable: (0, 0, 0), streaming: (0, 0), deferred: 0, written: frame, since_ms: crate::draw::idle_ahead::stamp(), write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
         self.forget_deferred(old);
     }
 
@@ -1480,13 +1492,33 @@ impl TextureQueue {
         // The timers of the holds (`VICTORY_BLANK_DEFER`, `VICTORY_UPLOAD_STABLE`) and the mark of a suspicious source go on
         // across a notice: a slot that gets a notice every frame is not given a new window each time (its 2 s are absolute).
         let (blank, stable, streaming, deferred) = old.map_or((0, (0, 0, 0), (0, 0), 0), |w| (w.blank, w.stable, w.streaming, w.deferred));
-        self.slots.insert(index, Waiting { due, due_ms: 0, blank, stable, streaming, deferred, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.slots.insert(index, Waiting { due, due_ms: 0, blank, stable, streaming, deferred, written: frame, since_ms: crate::draw::idle_ahead::stamp(), write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
     /// (0: not uploaded, or all of it was).
     fn mapped(&self, index: u32) -> u64 {
         self.slots.get(&index).map_or(0, |w| w.mapped)
+    }
+
+    /// [`HostHeap::texture_slots_ready`].
+    fn retain_ready(&self, due: &mut Vec<(u32, u64)>, now: u64, min_age: u64) -> usize {
+        let before = due.len();
+        due.retain(|&(index, write)| {
+            self.slots
+                .get(&index)
+                .is_some_and(|w| w.write == write && crate::draw::idle_ahead::ready(textures_candidate(w, now), min_age))
+        });
+        before - due.len()
+    }
+
+    /// [`HostHeap::texture_slots_ready_count`].
+    fn count_ready(&self, frame: u64, now: u64, min_age: u64, cap: usize) -> usize {
+        self.slots
+            .values()
+            .filter(|w| w.due <= frame && crate::draw::idle_ahead::ready(textures_candidate(w, now), min_age))
+            .take(cap)
+            .count()
     }
 
     /// For the frame line: slots in the queue; of them due at `frame`;
@@ -2527,6 +2559,18 @@ impl HostHeap {
     /// See [`TextureQueue::upload_due`].
     pub(crate) fn texture_slots_upload_due(&self, frame: u64) -> usize {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).upload_due(frame)
+    }
+
+    /// `VICTORY_TEX_AHEAD_IDLE`: keeps in `due` only the slots that are ready to be made ahead of the bakes at moment `now`
+    /// (`crate::draw::idle_ahead::ready`): not uploaded yet, not read as blank, and left alone by the title for `min_age`
+    /// ms. Returns how many were left out.
+    pub(crate) fn texture_slots_ready(&self, due: &mut Vec<(u32, u64)>, now: u64, min_age: u64) -> usize {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).retain_ready(due, now, min_age)
+    }
+
+    /// How many slots due at `frame` are ready ([`HostHeap::texture_slots_ready`]), counted up to `cap`.
+    pub(crate) fn texture_slots_ready_count(&self, frame: u64, now: u64, min_age: u64, cap: usize) -> usize {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).count_ready(frame, now, min_age, cap)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -7033,6 +7077,50 @@ mod tests {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    /// `VICTORY_TEX_AHEAD_IDLE`, the readiness rule on synthetic slots: a slot the title wrote or mapped under less than
+    /// `min_age` ago is left for later, one uploaded or read as blank is never taken, a slot rewritten starts its age
+    /// over, and the slot a pass was handed an old write of is no longer the slot.
+    #[test]
+    fn only_slots_the_title_has_left_alone_are_ready_to_be_made_ahead() {
+        let mut q = TextureQueue::default();
+        for index in 1..=6u32 {
+            q.written(index, 1, 0, false);
+        }
+        let stamp = |q: &mut TextureQueue, index: u32, since: u64| q.slots.get_mut(&index).unwrap().since_ms = since;
+        let now = 100_000u64;
+        // 1: written 10 s ago. 2: 1.6 s ago. 3: 0.4 s ago. 4: old but uploaded whole. 5: old but read as blank.
+        // 6: no moment kept.
+        stamp(&mut q, 1, now - 10_000);
+        stamp(&mut q, 2, now - 1_600);
+        stamp(&mut q, 3, now - 400);
+        stamp(&mut q, 4, now - 10_000);
+        q.recheck(4, q.slots[&4].write, 50, (0x1000, 0x1000), 77, 0, 1);
+        stamp(&mut q, 5, now - 10_000);
+        q.set_blank(5, q.slots[&5].write, 123);
+        stamp(&mut q, 6, 0);
+        let mut due = q.due(u64::MAX, 100);
+        let out = q.retain_ready(&mut due, now, 1_500);
+        let mut slots: Vec<u32> = due.iter().map(|d| d.0).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, [1, 2]);
+        assert_eq!(out, 4);
+        assert_eq!(q.count_ready(u64::MAX, now, 1_500, 100), 2);
+        assert_eq!(q.count_ready(u64::MAX, now, 1_500, 1), 1, "counted up to the cap");
+        assert_eq!(q.count_ready(0, now, 1_500, 100), 2, "slots written due at frame 0 are due at frame 0");
+        // The title writes slot 1 again: its age starts over, and the old write handed to a pass is not the slot.
+        let old_write = q.slots[&1].write;
+        q.written(1, 2, 0, false);
+        stamp(&mut q, 1, now - 100);
+        let mut handed = vec![(1u32, old_write), (2u32, q.slots[&2].write)];
+        q.retain_ready(&mut handed, now, 1_500);
+        assert_eq!(handed.iter().map(|d| d.0).collect::<Vec<_>>(), [2]);
+        let mut fresh = vec![(1u32, q.slots[&1].write)];
+        assert_eq!(q.retain_ready(&mut fresh, now, 1_500), 1);
+        let mut again = vec![(1u32, q.slots[&1].write)];
+        assert_eq!(q.retain_ready(&mut again, now + 1_400, 1_500), 0);
+        assert_eq!(again.len(), 1, "1.5 s after its write the slot is ready again");
     }
 
     /// The queue of textures picked by index serves the slots looked at

@@ -696,6 +696,11 @@ fn start() {
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
+/// How many translators are at a recording now (those that stand at a lock inside it are counted).
+pub(crate) fn translating() -> usize {
+    TRANSLATING.load(Relaxed)
+}
+
 /// The lane stands at these recordings, not translated yet (`VICTORY_LIST_URGENT`): those of them that wait for a thread
 /// to take them go to the front of the queue, in their order (one that a thread is at is translated as it is).
 pub(crate) fn hurry(recordings: &[Arc<Recording>]) {

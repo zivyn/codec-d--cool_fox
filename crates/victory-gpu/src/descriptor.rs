@@ -1231,6 +1231,37 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+/// The title heap that [`hold_view_heap`] has in use (0: none), for `Heap::drop` to wait for.
+#[cfg(windows)]
+static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `f` of the title's largest view heap whose host heap is made, if there is one and the registry is not busy (nothing is
+/// waited for). The heap is marked in use for `f`, which `Heap::drop` waits for (two seconds at most), so a thread that
+/// is not the title's (the idle texture helper, `VICTORY_TEX_AHEAD_IDLE`) can use it for a step without holding the
+/// registry's lock, which the calls inside the step may take again.
+#[cfg(windows)]
+pub(crate) fn hold_view_heap<T>(f: impl FnOnce(&Heap, &host::HostHeap) -> T) -> Option<T> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let at = {
+        let heaps = SHADER_HEAPS.try_read().ok()?;
+        let (at, _) = heaps
+            .iter()
+            // SAFETY: registered heaps are live (removed when dropped).
+            .map(|&(_, _, at)| (at, unsafe { &*(at as *const Heap) }))
+            .filter(|(_, heap)| !heap.samplers())
+            .filter_map(|(at, heap)| Some((at, heap.host.get()?.as_ref()?.count())))
+            .max_by_key(|&(_, count)| count)?;
+        // (Set while the registry is held shared: `Heap::drop` takes it alone before it looks at the mark.)
+        HELD.store(at, SeqCst);
+        at
+    };
+    // SAFETY: the mark above keeps `Heap::drop` from finishing while this runs.
+    let heap = unsafe { &*(at as *const Heap) };
+    let out = heap.host.get().and_then(|h| h.as_ref()).map(|host| f(heap, host));
+    HELD.store(0, SeqCst);
+    out
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
@@ -1321,6 +1352,17 @@ impl Drop for Heap {
         }
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        drop(heaps);
+        // A step of the idle texture helper that uses this heap is let finish (it marked it under the registry's lock).
+        #[cfg(windows)]
+        {
+            let waited = std::time::Instant::now();
+            while HELD.load(std::sync::atomic::Ordering::SeqCst) == at
+                && waited.elapsed() < std::time::Duration::from_secs(2)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
     }
 }
 

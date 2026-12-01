@@ -1902,7 +1902,13 @@ impl Staging {
         let at = self.memory as u64;
         let now = crate::host::now_ms();
         let score = crate::mosaic::noise(family, tiled, spans);
-        match crate::mosaic::judge(at, now, score) {
+        let verdict = crate::mosaic::judge(at, now, score);
+        // MOSAIC10 (`VICTORY_DS_PROVENANCE`): which DirectStorage request wrote this memory last, if any, and the bakes.
+        let provenance = crate::provenance::on().then(|| {
+            let seen = crate::provenance::upload(at as usize, self.read, matches!(verdict, Verdict::Noisy(_)));
+            crate::provenance::describe(&seen)
+        });
+        match verdict {
             Verdict::Quiet => {}
             Verdict::Noisy(n) => {
                 if crate::mosaic::loud(n) {
@@ -1923,11 +1929,13 @@ impl Staging {
                         frame = crate::frame::current(),
                         at_ms = now,
                         nth = n,
+                        provenance = provenance.as_deref().unwrap_or(""),
                         "mosaic: the source of an upload is as noisy as random bytes (title memory not filled yet, or holding the last occupant's bytes)"
                     );
                 }
             }
             Verdict::Cleaned { lasted_ms, was, looks } => {
+                let bakes_during = provenance.as_ref().and_then(|_| crate::provenance::cleaned(at as usize));
                 tracing::info!(
                     address = format_args!("{at:#x}"),
                     bytes = self.read,
@@ -1939,6 +1947,8 @@ impl Staging {
                     looks_made_again = looks,
                     frame = crate::frame::current(),
                     at_ms = now,
+                    bakes_during = bakes_during.map_or(-1, |n| n as i64),
+                    provenance = provenance.as_deref().unwrap_or(""),
                     "mosaic: source cleaned, the memory now reads as a picture"
                 );
             }

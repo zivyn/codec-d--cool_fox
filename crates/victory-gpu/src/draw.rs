@@ -3578,6 +3578,7 @@ impl State {
                 let mut served = false;
                 if run_pass {
                     let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
+                    crate::provenance::bake_began();
                     if n.is_power_of_two() {
                         let [slots, due, ..] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
                         tracing::info!(
@@ -3595,6 +3596,7 @@ impl State {
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
                     parts.pass = passing.elapsed().as_micros() as u64;
                     PASS_BUDGET.set(None);
+                    crate::provenance::bake_ended();
                 }
                 crate::texture::BAKING.set(false);
                 let executing = std::time::Instant::now();
@@ -3658,9 +3660,11 @@ impl State {
                 }
             }
             EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed);
+            crate::provenance::bake_began();
             PASS_BUDGET.set(Some((left, 2 << 30, true)));
             crate::texture::BAKING.set(exact);
             let _ = self.heap_textures(list, heap, host, None);
+            crate::provenance::bake_ended();
             crate::texture::BAKING.set(false);
             PASS_BUDGET.set(None);
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);

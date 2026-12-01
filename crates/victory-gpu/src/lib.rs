@@ -246,6 +246,8 @@ mod mosaic;
 #[cfg(windows)]
 mod mosaic4;
 #[cfg(windows)]
+pub mod provenance;
+#[cfg(windows)]
 mod tilerest;
 
 #[cfg(windows)]

@@ -1918,8 +1918,8 @@ mod tests {
         let mut now = then;
         now.merged = 1600;
         now.bytes[OVER] += 600;
-        // The cumulative share is mixed with the first samples (60% read); the window's is not (all 600 never read).
-        assert!((shares(&now).unwrap().never_read - 0.4).abs() < 1e-9);
+        // The cumulative share is mixed with the first samples (900 of 1,600 read); the window's is not (all 600 never read).
+        assert!((shares(&now).unwrap().never_read - 0.4375).abs() < 1e-9);
         let win = row_since(&now, &then);
         assert_eq!(win.merged, 600);
         assert_eq!(win.bytes[READ], 0);

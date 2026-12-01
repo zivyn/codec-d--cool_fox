@@ -1096,6 +1096,7 @@ fn ask_guarded_ahead(ranges: &[(usize, usize)]) {
     let (mut asked, mut found) = (0u64, 0u64);
     for &(first, last) in ranges {
         let mut at = first;
+        let mut answered = false;
         while at < last {
             let to = (at + GUARD_AHEAD_CHUNK).min(last);
             let Some(blocks) = guard(at * PAGE, to * PAGE) else {
@@ -1103,7 +1104,7 @@ fn ask_guarded_ahead(ranges: &[(usize, usize)]) {
                 GA[GA_REFUSED].fetch_add(1, Relaxed);
                 break;
             };
-            asked += 1;
+            answered = true;
             if !blocks.is_empty() {
                 found += blocks.len() as u64;
                 {
@@ -1120,9 +1121,13 @@ fn ask_guarded_ahead(ranges: &[(usize, usize)]) {
             }
             at = to;
         }
-        // (A range with a hole in it, or a block not guarded, is not published whole: the lane asks the guards for it as it did.)
-        if light() && published(first * PAGE, last * PAGE) {
-            GA[GA_PUBLISHED].fetch_add(1, Relaxed);
+        // (One count a range, for both: `ranges asked` and `ranges published whole afterwards` are the same unit. A range with a hole
+        // in it, or a block not guarded, is not published whole: the lane asks the guards for it as it did.)
+        if answered {
+            asked += 1;
+            if light() && published(first * PAGE, last * PAGE) {
+                GA[GA_PUBLISHED].fetch_add(1, Relaxed);
+            }
         }
     }
     GA[GA_ASKED].fetch_add(asked, Relaxed);
@@ -8900,38 +8905,53 @@ mod guard_ahead_tests {
     }
 
     /// REVIEW74 S1: a block opened after the asking ahead by anything, with or without a store, is asked for live by the refresh,
-    /// and the range is not covered for the dirty lane's decision either.
+    /// and the range is not covered for the dirty lane's decision either. REVIEW75: every opener there is, one by one (the two
+    /// that only note the memory as gone, which the memory itself does not follow in a test, are looked at without a store).
     #[test]
     fn a_block_opened_after_the_asking_ahead_is_refreshed_live_whoever_opened_it() {
         let _asking = ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let _forced = Forced::on(true);
-        for opener in ["a store of the title", "the runtime remapping the block", "the block opened for writing (a landing)"] {
+        // (name, opener, whether the block is open for real afterwards: a store follows and the refresh must retake it)
+        type Opener = (&'static str, fn(usize), bool);
+        let openers: [Opener; 7] = [
+            ("a store of the title", |_| {}, true),
+            ("the runtime remapping the block", |at| title_memory_remapped(at, PAGE), true),
+            ("the block opened for writing (a landing)", opened_for_writing, true),
+            ("the kernel writing it (a file read)", |at| drop(kernel_writing(at, PAGE)), true),
+            ("the runtime's own view written (DirectStorage)", |at| title_memory_written(at, PAGE, true), false),
+            ("the runtime unmapping it", |at| title_memory_unmapping(at, PAGE), false),
+            ("the title freeing it", |at| title_memory_freed(at, PAGE), false),
+        ];
+        for (opener, open, real) in openers {
             let mut view = published_view(4);
             let mut held: Vec<Held> = vec![None; view.pages];
             let range = (0, 4);
             let all = view.bytes(range);
             refresh(&view, &mut held, range);
             let block = view.bytes((1, 2));
-            match opener {
-                "a store of the title" => {}
-                "the runtime remapping the block" => title_memory_remapped(block.0, PAGE),
-                _ => opened_for_writing(block.0),
-            }
+            open(block.0);
             if opener != "a store of the title" {
-                assert!(writable(block.0), "{opener}: the block is open");
+                assert!(!block_published(block.0 / PAGE), "{opener}: the bit of the block is cleared");
             }
-            // The title writes into the open block (a store, for the first opener, that opens it).
-            view.write(1, 3);
+            if real {
+                if opener != "a store of the title" {
+                    assert!(writable(block.0), "{opener}: the block is open");
+                }
+                // The title writes into the open block (a store, for the first opener, that opens it).
+                view.write(1, 3);
+            }
             let wrote = view.version;
             assert!(!published(all.0, all.1), "{opener}: the range is not published any longer");
             assert!(!covered(all.0, all.1), "{opener}: the range is not covered, so the dirty lane cannot skip it");
             assert!(!covered(block.0, block.1), "{opener}: nor is the block");
             // Blocks nothing touched keep their guard.
             assert!(published(view.base, view.base + PAGE), "{opener}: block 0 stays published");
-            let before = held[1].expect("taken").0;
-            refresh(&view, &mut held, range);
-            let (number, cells) = held[1].expect("taken");
-            assert!(number > before && cells[3] >= wrote, "{opener}: the refresh took the block again ({number} against {before})");
+            if real {
+                let before = held[1].expect("taken").0;
+                refresh(&view, &mut held, range);
+                let (number, cells) = held[1].expect("taken");
+                assert!(number > before && cells[3] >= wrote, "{opener}: the refresh took the block again ({number} against {before})");
+            }
             ask_once_end();
         }
     }
@@ -8988,7 +9008,7 @@ mod guard_ahead_tests {
         let asked_before = GA[GA_ASKED].load(std::sync::atomic::Ordering::Relaxed);
         ask_once_end();
         ask_into(&[all], false, 0);
-        assert_eq!(GA[GA_ASKED].load(std::sync::atomic::Ordering::Relaxed) - asked_before, 3, "three chunks");
+        assert_eq!(GA[GA_ASKED].load(std::sync::atomic::Ordering::Relaxed) - asked_before, 1, "one range, asked in three chunks");
         for page in (0..pages).step_by(7) {
             assert!(journal_written(view.base / PAGE + page) > 0, "block {page} is noted");
             assert!(block_published(view.base / PAGE + page), "block {page} is published");

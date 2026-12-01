@@ -1035,8 +1035,9 @@ mod tests {
         /// The numbers waited for, and the lists stashed after their bake.
         waits: Mutex<Vec<u64>>,
         stashed: Mutex<Vec<u32>>,
-        /// How long `wait` takes.
+        /// How long `wait` takes, and how long a slow submission takes.
         wait_ms: AtomicU64,
+        delay_ms: AtomicU64,
         /// The order of events: `s<lists>` submitted, `w` waited, `r<list>` reset.
         events: Mutex<Vec<String>>,
     }
@@ -1057,7 +1058,7 @@ mod tests {
                 panic!("a submission that fails");
             }
             if self.slow.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(self.delay_ms.load(Ordering::SeqCst)));
             }
             self.submissions
                 .lock()
@@ -1102,6 +1103,7 @@ mod tests {
             waits: Mutex::new(Vec::new()),
             stashed: Mutex::new(Vec::new()),
             wait_ms: AtomicU64::new(0),
+            delay_ms: AtomicU64::new(20),
             events: Mutex::new(Vec::new()),
         })
     }
@@ -1305,6 +1307,8 @@ mod tests {
     #[test]
     fn a_chunk_that_never_comes_back_ends_the_wait_with_a_failure() {
         let host = fake(true);
+        // (Far longer than a timer's granularity on a busy machine: the wait gives up at its first poll.)
+        host.delay_ms.store(400, Ordering::SeqCst);
         let mut c = chunker(&host, 10);
         c.poll = Duration::from_millis(10);
         c.limit = Duration::from_millis(5);

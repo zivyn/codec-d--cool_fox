@@ -52,17 +52,28 @@ static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The stats of the bake that ends, and zero for the next: (busy us, wall us, items).
 pub(crate) fn take_stats() -> [u64; 3] {
-    [STATS[0].swap(0, Relaxed), STATS[1].swap(0, Relaxed), STATS[2].swap(0, Relaxed)]
+    [
+        STATS[0].swap(0, Relaxed),
+        STATS[1].swap(0, Relaxed),
+        STATS[2].swap(0, Relaxed),
+    ]
 }
 
 /// `[f(&items[0]), f(&items[1]), ..]`, as `map` of an iterator gives them, with the work cut into `threads` runs of
 /// consecutive items: the caller does the first and scoped threads the others, and the results are put together in the
 /// order of the items, whatever order the threads finished in. Fewer than a few items per thread are done by the caller
 /// alone (a thread costs more than a probe). A panic of `f` on any thread is the caller's panic.
-pub(crate) fn map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn map<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
     const SMALLEST_RUN: usize = 4;
     let began = std::time::Instant::now();
-    let threads = threads.clamp(1, MOST).min(items.len() / SMALLEST_RUN).max(1);
+    let threads = threads
+        .clamp(1, MOST)
+        .min(items.len() / SMALLEST_RUN)
+        .max(1);
     if threads == 1 {
         let out: Vec<R> = items.iter().map(&f).collect();
         let us = began.elapsed().as_micros() as u64;
@@ -81,7 +92,10 @@ pub(crate) fn map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) 
     let timed = &timed;
     let mut parts: Vec<std::thread::Result<Vec<R>>> = Vec::new();
     let first = std::thread::scope(|scope| {
-        let handles: Vec<_> = items[run..].chunks(run).map(|part| scope.spawn(move || timed(part))).collect();
+        let handles: Vec<_> = items[run..]
+            .chunks(run)
+            .map(|part| scope.spawn(move || timed(part)))
+            .collect();
         let first = timed(&items[..run]);
         parts.extend(handles.into_iter().map(|h| h.join()));
         first
@@ -126,7 +140,11 @@ mod tests {
             let items: Vec<u64> = (0..n as u64).map(|i| i * i + 7).collect();
             let serial: Vec<u64> = items.iter().map(f).collect();
             for threads in 1..=9 {
-                assert_eq!(map(&items, threads, f), serial, "{n} items on {threads} threads");
+                assert_eq!(
+                    map(&items, threads, f),
+                    serial,
+                    "{n} items on {threads} threads"
+                );
             }
         }
     }
@@ -148,7 +166,13 @@ mod tests {
     #[test]
     fn a_panic_in_a_thread_is_the_callers_panic() {
         let items: Vec<u64> = (0..64).collect();
-        let failed = std::panic::catch_unwind(|| map(&items, 4, |&x| if x == 40 { panic!("a probe fails") } else { x }));
+        let failed = std::panic::catch_unwind(|| {
+            map(
+                &items,
+                4,
+                |&x| if x == 40 { panic!("a probe fails") } else { x },
+            )
+        });
         assert!(failed.is_err());
         // (And the next map works.)
         assert_eq!(map(&items, 4, |&x| x), items);
@@ -164,13 +188,17 @@ mod tests {
         // SAFETY: a private reservation of our own, committed in part and written by this thread alone before the
         // threads read it.
         unsafe {
-            let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            let base =
+                VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
             assert!(!base.is_null());
             for block in 0..SIZE / BLOCK {
                 // Three blocks of four are committed (and touched, so that they are in the working set).
                 if block % 4 != 3 {
                     let at = base.add(block * BLOCK);
-                    assert_eq!(VirtualAlloc(at.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), at.cast());
+                    assert_eq!(
+                        VirtualAlloc(at.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE),
+                        at.cast()
+                    );
                     at.write_bytes(0x5a, BLOCK);
                 }
             }
@@ -186,9 +214,14 @@ mod tests {
                     (i % 10 != 9).then_some((at, len.min(start + SIZE - at)))
                 })
                 .collect();
-            let ask = |r: &Option<(usize, usize)>| r.map(|(at, len)| (at, len, crate::texture::mapped_bytes(at as *const u8, len)));
+            let ask = |r: &Option<(usize, usize)>| {
+                r.map(|(at, len)| (at, len, crate::texture::mapped_bytes(at as *const u8, len)))
+            };
             let serial: Vec<_> = ranges.iter().map(ask).collect();
-            assert!(serial.iter().flatten().any(|&(_, _, mapped)| mapped > 0), "no range had anything mapped");
+            assert!(
+                serial.iter().flatten().any(|&(_, _, mapped)| mapped > 0),
+                "no range had anything mapped"
+            );
             for threads in [2, 3, 4, 8] {
                 assert_eq!(map(&ranges, threads, ask), serial, "{threads} threads");
             }

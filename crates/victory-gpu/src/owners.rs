@@ -541,6 +541,19 @@ pub(crate) fn line_classes() -> String {
     )
 }
 
+/// Every class with something alive: its name, the objects alive and their bytes (RAMCENSUS2: the CPU-visible and driver
+/// objects the host made, to set beside the address space's regions that hold none of the upload buffers).
+pub(crate) fn class_alive() -> Vec<(&'static str, u64, u64)> {
+    let book = ledger();
+    (0..CLASSES as u8)
+        .map(Class::of)
+        .filter_map(|c| {
+            let t = book.class(c);
+            (t.alive > 0).then(|| (c.name(), t.alive, t.alive_bytes))
+        })
+        .collect()
+}
+
 /// For the memory line: the sites with the most alive (by bytes, then count), each with its class, what is alive, the
 /// most that was, and what was made.
 pub(crate) fn line_sites(top: usize) -> String {

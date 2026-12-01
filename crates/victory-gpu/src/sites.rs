@@ -44,8 +44,8 @@ pub(crate) struct Site {
 struct Book {
     index: HashMap<(&'static str, u32, u8), usize>,
     sites: Vec<Site>,
-    /// The buffers alive, by where their mapping starts: bytes.
-    live: std::collections::BTreeMap<usize, u64>,
+    /// The buffers alive, by where their mapping starts: bytes and the site's slot.
+    live: std::collections::BTreeMap<usize, (u64, usize)>,
 }
 
 static BOOK: OnceLock<Mutex<Book>> = OnceLock::new();
@@ -88,7 +88,7 @@ pub(crate) fn made(
         site.alive_bytes += size;
         site.made += 1;
         site.made_bytes += size;
-        book.live.insert(data as usize, size);
+        book.live.insert(data as usize, (size, slot));
         slot
     };
     watch(resource, slot, size, data as usize);
@@ -111,8 +111,19 @@ pub(crate) fn covered(start: usize, len: usize) -> u64 {
     let book = book();
     book.live
         .range(start..start.saturating_add(len))
-        .map(|(_, &bytes)| bytes)
+        .map(|(_, &(bytes, _))| bytes)
         .sum()
+}
+
+/// Every buffer alive: where its mapping starts, its bytes, and the line that made it with its kind
+/// ([`UPLOAD`] or [`SHARED`]); in address order (RAMCENSUS2).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ranges() -> Vec<(usize, u64, &'static str, u32, u8)> {
+    let book = book();
+    book.live
+        .iter()
+        .filter_map(|(&at, &(bytes, slot))| book.sites.get(slot).map(|s| (at, bytes, s.file, s.line, s.kind)))
+        .collect()
 }
 
 /// Every site with something alive, the biggest first.

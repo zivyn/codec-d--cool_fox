@@ -50,6 +50,9 @@ pub mod console;
 pub mod commit;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(all(windows, any(test, feature = "diagnostics")))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+mod census2;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

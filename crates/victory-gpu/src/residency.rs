@@ -163,6 +163,8 @@ fn next_pressure(was: bool, physical: u64, commit: u64, (enter, leave): (u64, u6
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     crate::ram::ensure_started();
+    #[cfg(feature = "diagnostics")]
+    crate::census2::ensure_started();
     start_hog();
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);

@@ -417,6 +417,11 @@ fn owned(i: usize) -> u64 {
     OWN.iter().fold(0u64, |sum, b| sum.wrapping_add(b.0[i].load(Relaxed)))
 }
 
+/// All eight counts of [`OWN`]: bytes by class (under 4 KiB, to 64 KiB, to 1 MiB, larger), then blocks by class.
+pub(crate) fn own_counts() -> [u64; 8] {
+    std::array::from_fn(owned)
+}
+
 /// The class of [`OWN`] a block of `size` bytes counts in.
 fn block_class(size: usize) -> usize {
     match size {
@@ -485,6 +490,7 @@ const BIG: usize = 32 << 20;
 
 /// A block of [`BIG`] bytes or more was made at `at`, or released there.
 fn big(at: *mut u8, size: usize, made: bool) {
+    crate::census2::large(at, size, made);
     if size < BIG {
         return;
     }

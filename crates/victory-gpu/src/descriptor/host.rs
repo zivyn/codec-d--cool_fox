@@ -927,7 +927,7 @@ pub(crate) fn page_written(at: usize, len: usize) {
 }
 
 /// `VICTORY_BAKE_WAKE` (`crate::bakewake`): the bytes of a fill are in title memory `[at, at + len)` (told by
-/// `crate::watch::wrote`, from the callers that say it AFTER the bytes): kept for the wake-up of the next pass
+/// `crate::watch::told_written`, from the callers that say it AFTER the bytes): kept for the wake-up of the next pass
 /// ([`HostHeap::texture_slots_bake_written`]), which until now was fed by `VICTORY_STREAM_NOTICE=0`'s path alone
 /// ([`page_written`]). At its cap the list loses its oldest half, counted. Locks one mutex of its own and calls nothing.
 pub(crate) fn bake_noted(at: usize, len: usize) {
@@ -7475,7 +7475,7 @@ mod tests {
     }
 
     /// `VICTORY_BAKE_WAKE` (`crate::bakewake`): a fill notice after its bytes (`written` and `bake_noted`, as
-    /// `crate::watch::wrote` calls them under the default `VICTORY_STREAM_NOTICE`) fills the wake-up's list, which was empty
+    /// `crate::watch::told_written` calls them under the default `VICTORY_STREAM_NOTICE`) fills the wake-up's list, which was empty
     /// under that notice; the pass's wake-up makes the slot due now, whether the notices' own look has made it due for the
     /// next frame already (it resets the state) or has not, and the counters say what it found. The mode is forced for
     /// this thread alone (`bakewake::ForceWake`): the tests that run beside it do not see it.

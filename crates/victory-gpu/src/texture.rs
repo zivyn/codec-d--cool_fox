@@ -17,6 +17,7 @@
 
 pub(crate) mod ahead;
 pub(crate) mod levels;
+pub(crate) mod pre;
 pub(crate) mod ranges;
 
 use std::collections::HashMap;
@@ -137,6 +138,9 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// `VICTORY_BAKE_DETILE_PAR`: the digest of the memory a worker detiled ahead of the submission ([`pre`]); the
+    /// submission's refresh takes it and checks the memory against it.
+    pre: Option<Digest>,
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1085,11 +1089,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     let Some(on_demand) = on_demand else {
         // Once per submission however many of its lists sample the texture.
+        pre::note(&staging);
         list.defer_texture(staging);
         // Then what the list's copy puts in the host copy is known.
         list.defer_host(crate::host::relax::Kind::HeldNoted, move || noted.note_held());
         return;
     };
+    pre::note(&staging);
     list.defer_texture(staging.clone());
     // RED1: an upload of the pass ahead of a decoration bake gives its levels by the bake's line.
     let bake = crate::resource::in_bake_room();
@@ -1529,6 +1535,14 @@ impl Staging {
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
+        // `VICTORY_BAKE_DETILE_PAR`: a worker detiled this one ahead; the memory is checked against what it detiled.
+        let pre_digest = last.pre.take();
+        if exact
+            && let Some(was) = pre_digest
+            && let Some(read) = self.verify_pre(last, was)
+        {
+            return read;
+        }
         if alone && !exact && last.hash.is_some() {
             return 0;
         }

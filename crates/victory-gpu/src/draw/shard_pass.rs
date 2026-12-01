@@ -42,13 +42,13 @@ struct Env<'a> {
 unsafe impl Send for Env<'_> {}
 
 /// A thread's flags the shard sets and puts back (also when it panics).
-struct Restore {
+pub(super) struct Restore {
     baking: bool,
     depth: (usize, bool),
 }
 
 impl Restore {
-    fn set(baking: bool) -> Self {
+    pub(super) fn set(baking: bool) -> Self {
         Restore {
             baking: crate::texture::BAKING.replace(baking),
             depth: TESTED_DEPTH.replace((0, false)),
@@ -79,6 +79,10 @@ impl Env<'_> {
         };
         // SAFETY: the shard's own list, valid until the pass thread seals it after the round (see `Env`).
         let list: &HostList = unsafe { &*self.list };
+        // `VICTORY_BAKE_DETILE_PAR`: the staging buffers this shard's uploads defer for the submission are detiled here,
+        // on this thread, when the shard has recorded them (the submission then only checks them, `crate::texture::pre`).
+        let collecting =
+            (crate::bake_pre::detile_par() > 0).then(crate::texture::pre::Collecting::begin);
         let end = State::texture_slots_loop(
             &self.cx,
             list,
@@ -88,6 +92,10 @@ impl Env<'_> {
             &slots,
             0,
         );
+        if let Some(collecting) = collecting {
+            let staged = collecting.take();
+            crate::texture::pre::detile_here(&staged);
+        }
         ShardOut {
             end,
             publish: sync.publish,

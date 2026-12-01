@@ -420,9 +420,42 @@ struct BakeSync {
 /// ([`crate::texture::ahead::drain`], two seconds) does too; a bake that finds them later says so.
 const BAKE_AHEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// What `State::flush_for_bake` did, in microseconds (BAKE5: the flush is 14 % of a bake's wall, and this says where).
+#[derive(Default, Clone, Copy)]
+struct FlushParts {
+    /// `texture::ahead::drain`: the wait for uploads on the copy queue's threads.
+    drain: u64,
+    /// The waits for the card's flights (`settle_for_fence`), and how many.
+    settle: u64,
+    settles: u32,
+    /// The views made again, the slots flipped, the look at whether a settle is due, the take of the pending list flips.
+    flips: u64,
+    /// The pending list flips (items) and how many of them needed an upload of a texture.
+    pending_n: u32,
+    read_n: u32,
+    /// This thread's time for the pending items (all of what follows included).
+    pending: u64,
+    /// `VICTORY_BAKE_FLUSH_PAR`: this thread's time to plan the groups, its wall time in the groups (they run on the shard
+    /// engine's threads and this one), the groups' times summed over threads, the groups, and the time to seal them.
+    par_plan: u64,
+    par_wall: u64,
+    par_sum: u64,
+    par_groups: u32,
+    par_seal: u64,
+    /// `VICTORY_BAKE_DETILE_PAR` in a flush that has no groups of its own: this thread's wall time for the fan-out of the
+    /// detiles and what the workers took summed.
+    pre_wall: u64,
+    pre_sum: u64,
+}
+
 /// Where the time of one bake's pass went, in microseconds, and what it did: the line of a slow one.
 #[derive(Default)]
 struct Parts {
+    /// What the flush did.
+    flush_parts: FlushParts,
+    /// `texture::pre::stats()` and the microseconds the textures' refreshes had taken (`host::PREPARING`) at the bake's start.
+    pre_at_start: [u64; 6],
+    refresh_at_start: u64,
     /// Waiting for `BAKE_UPLOAD` (another bake's pass).
     locked: u64,
     /// `State::flush_for_bake`: the flights and uploads ahead that the bake's inputs wait for.
@@ -516,6 +549,38 @@ impl Parts {
             crate::bake_chunks::chunk_bytes().map_or(0, |b| b >> 20),
             u8::from(crate::bake_chunks::no_wait()),
             crate::bake_par::threads()
+        );
+        let f = &self.flush_parts;
+        let pre_now = crate::texture::pre::stats();
+        let pre = |i: usize| pre_now[i].saturating_sub(self.pre_at_start[i]);
+        tracing::info!(
+            frame,
+            slow_bakes = n,
+            flush_ms = ms(self.flush),
+            flush_drain_ms = ms(f.drain),
+            flush_settle_ms = ms(f.settle),
+            flush_settles = f.settles,
+            flush_flips_ms = ms(f.flips),
+            flush_pending_ms = ms(f.pending),
+            flush_pending_items = f.pending_n,
+            flush_uploads = f.read_n,
+            flush_par_groups = f.par_groups,
+            flush_par_plan_ms = ms(f.par_plan),
+            flush_par_wall_ms = ms(f.par_wall),
+            flush_par_workers_ms = ms(f.par_sum),
+            flush_par_seal_ms = ms(f.par_seal),
+            flush_detile_wall_ms = ms(f.pre_wall),
+            flush_detile_workers_ms = ms(f.pre_sum),
+            detile_ahead_workers_ms = ms(pre(0)),
+            detile_ahead_textures = pre(1),
+            detile_ahead_mb = pre(2) >> 20,
+            detile_check_ms = ms(pre(3)),
+            detile_check_unchanged = pre(4),
+            detile_check_changed = pre(5),
+            texture_refresh_all_threads_ms = ms(crate::host::PREPARING[2].load(Ordering::Relaxed).saturating_sub(self.refresh_at_start)),
+            "a slow decoration bake: its flush and its detile (VICTORY_BAKE_FLUSH_PAR={}, VICTORY_BAKE_DETILE_PAR={}; the flush is split by what it did, the groups and the detile ahead are what the workers took summed over threads, the check is what the submission spent on the textures a worker had detiled)",
+            crate::bake_pre::flush_par(),
+            crate::bake_pre::detile_par()
         );
         if let Some(s) = &self.shards {
             let totals = crate::bake_shards::helped_totals();
@@ -3527,26 +3592,53 @@ impl State {
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
         mut sync: Option<&mut BakeSync>,
-    ) {
+    ) -> FlushParts {
         static RESCUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        let mut parts = FlushParts::default();
+        let us = |since: std::time::Instant| since.elapsed().as_micros() as u64;
+        let step = std::time::Instant::now();
         let drained = crate::texture::ahead::drain();
+        parts.drain = us(step);
         let mut settled = false;
         let mut flipped = 0usize;
         for _ in 0..4 {
+            let step = std::time::Instant::now();
             let need_settle = host.needs_gpu_settle_for_bake();
+            parts.flips += us(step);
             if need_settle {
                 settled = true;
+                let step = std::time::Instant::now();
                 crate::host::settle_for_fence();
+                parts.settle += us(step);
+                parts.settles += 1;
             }
+            let step = std::time::Instant::now();
             flipped += host.texture_views_remade();
             flipped += host.texture_slots_flip();
-            if !need_settle || !host.needs_gpu_settle_for_bake() {
+            let again = need_settle && host.needs_gpu_settle_for_bake();
+            parts.flips += us(step);
+            if !need_settle || !again {
                 break;
             }
         }
+        let step = std::time::Instant::now();
         let pending = host.take_pending_list_flips();
+        parts.flips += us(step);
+        parts.pending_n = pending.len() as u32;
+        let pending_began = std::time::Instant::now();
         let mut promoted = 0usize;
-        if !pending.is_empty() {
+        // `VICTORY_BAKE_FLUSH_PAR`: the uploads of the items go to shards of their own (needs the chunk ring).
+        let flush_par = crate::bake_pre::flush_par();
+        let detile_par = crate::bake_pre::detile_par();
+        if !pending.is_empty()
+            && flush_par > 0
+            && let Some(sync) = sync.as_deref_mut()
+            && sync.chunks.is_some()
+        {
+            promoted = Self::flush_pending_par(list, host, sync, pending, flush_par, detile_par, &mut parts);
+        } else if !pending.is_empty() {
+            // (`VICTORY_BAKE_DETILE_PAR`: the staging buffers the uploads below defer are detiled by workers afterwards.)
+            let collecting = (detile_par > 0 && sync.is_some()).then(crate::texture::pre::Collecting::begin);
             let this_list = (std::ptr::from_ref(list) as usize, list.epoch());
             let sampled = UsedResource {
                 kind: ResourceType::Srv,
@@ -3591,6 +3683,7 @@ impl State {
                             && !crate::texture::ahead::there(resource)
                             && (sync.is_some() || !crate::texture::unchanged(resource, first))
                         {
+                            parts.read_n += 1;
                             let was_staged = crate::texture::is_staged(resource);
                             let _ = crate::residency::take_staging_deferred();
                             readable(list, sampled.kind, &view, None);
@@ -3612,7 +3705,19 @@ impl State {
                 }
                 promoted += 1;
             }
+            if let Some(collecting) = collecting {
+                let staged = collecting.take();
+                drop(collecting);
+                let began = std::time::Instant::now();
+                let fanned = crate::bake_pre::fan_out(&staged, detile_par, crate::texture::pre::detile_one);
+                parts.pre_wall += us(began);
+                parts.pre_sum += fanned.sum_us;
+                if let Err(payload) = fanned.results {
+                    std::panic::resume_unwind(payload);
+                }
+            }
         }
+        parts.pending = us(pending_began);
         if drained > 0 || settled || flipped > 0 || promoted > 0 {
             let n = RESCUED[0].fetch_add(1, Ordering::Relaxed) + 1;
             let all_drained = RESCUED[1].fetch_add(drained as u64, Ordering::Relaxed) + drained as u64;
@@ -3630,6 +3735,238 @@ impl State {
                 );
             }
         }
+        parts
+    }
+
+    /// `VICTORY_BAKE_FLUSH_PAR`: [`State::flush_for_bake`]'s pending list flips with the uploads of the textures that need
+    /// one recorded by shards. The checks of each item are the serial loop's, in the same order on this thread; the items
+    /// that need an upload (one texture's items always together, in the flush's order) are cut in at most `par` groups by
+    /// the planner of the sharded pass, each group is recorded into a list of its own on the shard engine's threads, and the
+    /// lists are sealed as chunks in group order, so the card sees the same order whichever thread ran which group. A slot
+    /// is published with the chunk of its group, after that chunk's fence, never by a worker. The slots that need no upload
+    /// go with the open chunk as before; the items whose upload failed are put back in the order the serial loop would have
+    /// put them. Returns how many items were promoted.
+    fn flush_pending_par(
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        sync: &mut BakeSync,
+        pending: Vec<crate::descriptor::host::PendingListFlip>,
+        par: usize,
+        detile_par: usize,
+        parts: &mut FlushParts,
+    ) -> usize {
+        use crate::bake_shards::{self, Item};
+        enum Out {
+            /// Nothing to do with it (the slot moved on, or it has no view).
+            Gone,
+            Restore(crate::descriptor::host::PendingListFlip),
+            Plain(u32, u64, u64),
+            /// An item that needs an upload: the item, its slot, and its place among the uploads.
+            Read(crate::descriptor::host::PendingListFlip, (u32, u64, u64), usize),
+        }
+        struct Read {
+            view: View,
+            resource: usize,
+            copy: Option<std::sync::Arc<crate::resource::HostTexture>>,
+            weight: u64,
+        }
+        let sampled_baking = crate::texture::BAKING.get();
+        let planning = std::time::Instant::now();
+        let mut outs: Vec<Out> = Vec::with_capacity(pending.len());
+        let mut reads: Vec<Read> = Vec::new();
+        for item in pending {
+            let (index, handle, key) = (item.index(), item.handle(), item.key());
+            if !host.slot_still_at(handle, key) {
+                outs.push(Out::Gone);
+                continue;
+            }
+            let Some(view) = crate::descriptor::view(handle) else {
+                outs.push(Out::Gone);
+                continue;
+            };
+            if let View::Placed(_, resource, desc) = &view {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let len = crate::resource::placed_bytes(resource).unwrap_or(1);
+                if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
+                    outs.push(Out::Restore(item));
+                    continue;
+                }
+            }
+            let placed = crate::descriptor::host::placed_texture(&view);
+            let mut read = None;
+            if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) {
+                let this = resource as This;
+                let texture = crate::resource::host_resource(this);
+                let title_fills = texture.is_some_and(crate::texture::title_written);
+                let copy = crate::resource::host_copy(this);
+                if title_fills && !crate::texture::ahead::there(this) {
+                    let weight = match &view {
+                        View::Placed(_, resource, desc) => {
+                            crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc)).unwrap_or(1)
+                        }
+                        _ => 1,
+                    };
+                    read = Some(Read { view: view.clone(), resource, copy, weight });
+                } else if let Some(copy) = copy {
+                    sync.keep.push(copy);
+                }
+            }
+            match read {
+                Some(read) => {
+                    outs.push(Out::Read(item, (index, handle, key), reads.len()));
+                    reads.push(read);
+                }
+                None => outs.push(Out::Plain(index, handle, key)),
+            }
+        }
+        let items: Vec<bake_shards::Item> = reads
+            .iter()
+            .map(|r| Item { key: (r.resource as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15), weight: r.weight })
+            .collect();
+        let groups = bake_shards::split(&items, par);
+        parts.read_n += reads.len() as u32;
+        parts.par_plan += planning.elapsed().as_micros() as u64;
+        // (What a job takes to the thread that runs it: the list of its group alone, and the views of its textures.)
+        struct Job {
+            list: *const HostList,
+            baking: bool,
+            pre: bool,
+            reads: Vec<(usize, View, usize)>,
+        }
+        // SAFETY: `list` is the list of this group alone (the chunker handed it out and takes it back after the round has
+        // ended); one thread records into it; the views are plain words.
+        unsafe impl Send for Job {}
+        impl Job {
+            fn go(self) -> Vec<usize> {
+                let _restore = shard_pass::Restore::set(self.baking);
+                let collecting = self.pre.then(crate::texture::pre::Collecting::begin);
+                // SAFETY: see `Job`.
+                let list: &HostList = unsafe { &*self.list };
+                let sampled = ResourceType::Srv;
+                let mut failed = Vec::new();
+                for (at, view, resource) in self.reads {
+                    let this = resource as This;
+                    let was_staged = crate::texture::is_staged(this);
+                    let _ = crate::residency::take_staging_deferred();
+                    readable(list, sampled, &view, None);
+                    let refused = crate::residency::take_staging_deferred() || crate::residency::upload_refused();
+                    if !was_staged {
+                        crate::texture::unstage(this);
+                    }
+                    if refused {
+                        failed.push(at);
+                    }
+                }
+                if let Some(collecting) = collecting {
+                    let staged = collecting.take();
+                    crate::texture::pre::detile_here(&staged);
+                }
+                failed
+            }
+        }
+        let mut failed_reads = vec![false; reads.len()];
+        let mut group_of = vec![usize::MAX; reads.len()];
+        let lists = if groups.is_empty() {
+            Vec::new()
+        } else {
+            let chunks = sync.chunks.as_mut().expect("the caller checked the chunk ring");
+            chunks.widen(par);
+            chunks.take_shard_lists(groups.len())
+        };
+        let mut groups = groups;
+        if !groups.is_empty() && lists.is_empty() {
+            // No list to be had for the groups: the uploads go into the open chunk's list, here, one group's worth in all.
+            tracing::warn!("no host list for the flush's shards of a decoration bake: the flush goes in one list (VICTORY_BAKE_FLUSH_PAR)");
+            groups = vec![(0..reads.len()).collect()];
+        } else if lists.len() < groups.len() {
+            groups = bake_shards::split(&items, lists.len());
+        }
+        let mut jobs = Vec::new();
+        for (g, group) in groups.iter().enumerate() {
+            let own = if lists.is_empty() { std::ptr::from_ref(list) } else { std::ptr::from_ref(&lists[g].0) };
+            for &r in group {
+                group_of[r] = g;
+            }
+            let reads_of: Vec<(usize, View, usize)> = group.iter().map(|&r| (r, reads[r].view.clone(), reads[r].resource)).collect();
+            let job = Job { list: own, baking: sampled_baking, pre: detile_par > 0, reads: reads_of };
+            jobs.push(move || job.go());
+        }
+        let began = std::time::Instant::now();
+        let ran = bake_shards::run(jobs);
+        parts.par_wall += began.elapsed().as_micros() as u64;
+        parts.par_groups += ran.len() as u32;
+        parts.par_sum += ran.iter().map(|r| r.us).sum::<u64>();
+        let sealing = std::time::Instant::now();
+        let mut panic = None;
+        let mut sealed: Vec<(u32, u64, u64)> = Vec::new();
+        let mut lists = lists.into_iter();
+        for (g, ran) in ran.into_iter().enumerate() {
+            let shard_list = lists.next();
+            match ran.result {
+                Ok(failed) => {
+                    for at in failed {
+                        failed_reads[at] = true;
+                    }
+                    let mut publish = Vec::new();
+                    let mut keep = Vec::new();
+                    let mut bytes = 0u64;
+                    for &r in &groups[g] {
+                        bytes += reads[r].weight;
+                        keep.extend(reads[r].copy.clone());
+                    }
+                    for out in &outs {
+                        if let Out::Read(_, slot, r) = out
+                            && group_of[*r] == g
+                            && !failed_reads[*r]
+                        {
+                            publish.push(*slot);
+                        }
+                    }
+                    match (shard_list, sync.chunks.as_mut()) {
+                        (Some(shard_list), Some(chunks)) => chunks.seal_shard(shard_list, bytes, ran.us, publish, keep),
+                        // (The group was recorded into the open chunk's list: its slots go with that chunk.)
+                        _ => {
+                            sync.publish.extend(publish);
+                            sync.keep.extend(keep);
+                        }
+                    }
+                }
+                Err(payload) => {
+                    panic.get_or_insert(payload);
+                }
+            }
+        }
+        // (Lists that no group needed go back to the ring.)
+        for extra in lists {
+            if let Some(chunks) = sync.chunks.as_mut() {
+                chunks.seal_shard(extra, 0, 0, Vec::new(), Vec::new());
+            }
+        }
+        parts.par_seal += sealing.elapsed().as_micros() as u64;
+        if let Some(payload) = panic {
+            // (A group failed: the flush fails with its message, after the others have finished.)
+            std::panic::resume_unwind(payload);
+        }
+        // What the serial loop does with each item, in the order of the items.
+        let mut promoted = 0;
+        for out in outs {
+            match out {
+                Out::Gone => {}
+                Out::Restore(item) => host.restore_pending_list_flip(item),
+                Out::Plain(index, handle, key) => {
+                    sync.publish.push((index, handle, key));
+                    promoted += 1;
+                }
+                Out::Read(item, _, r) => {
+                    if failed_reads[r] {
+                        host.restore_pending_list_flip(item);
+                    } else {
+                        promoted += 1;
+                    }
+                }
+            }
+        }
+        promoted
     }
 
     /// Whether a graphics draw is a one-shot texture compositor / decoration
@@ -3727,6 +4064,8 @@ impl State {
                     None => bake_list,
                 };
                 let mut parts = Parts {
+                    pre_at_start: crate::texture::pre::stats(),
+                    refresh_at_start: crate::host::PREPARING[2].load(Ordering::Relaxed),
                     locked: locked.as_micros() as u64,
                     helped,
                     uploaded_before: HEAP_TEXTURES.load(Ordering::Relaxed),
@@ -3734,7 +4073,7 @@ impl State {
                 };
                 let flushing = std::time::Instant::now();
                 crate::texture::BAKING.set(exact);
-                self.flush_for_bake(bake_list, host, Some(&mut sync));
+                parts.flush_parts = self.flush_for_bake(bake_list, host, Some(&mut sync));
                 parts.flush = flushing.elapsed().as_micros() as u64;
                 // What the idle helper made ahead and no look found changed is what this bake finds done.
                 idle_ahead::bake_began();

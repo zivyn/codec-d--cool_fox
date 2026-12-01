@@ -25,6 +25,8 @@ mod bake_chunks;
 #[cfg(windows)]
 mod bake_par;
 #[cfg(windows)]
+mod bake_pre;
+#[cfg(windows)]
 mod bake_shards;
 #[cfg(windows)]
 mod lux;

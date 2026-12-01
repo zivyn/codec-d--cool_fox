@@ -131,7 +131,8 @@ pub(crate) fn run_with(
         }
         sim.resolve(&mut ts);
         if steps > 20_000_000 {
-            sim.report.problems.push("the threads ran 20 million steps (a loop that does not end)".into());
+            let at = sim.snapshot(&ts);
+            sim.report.problems.push(format!("the threads ran 20 million steps (a loop that does not end); {at}"));
             break;
         }
     }
@@ -151,6 +152,33 @@ struct Sim<'a> {
 }
 
 impl Sim<'_> {
+    /// Where the threads are, for the run that does not end: for each host wave of 32, how many
+    /// threads are in each (state, block, instruction), and the first dwords of each global
+    /// (the group's shared memory holds the meeting counters).
+    fn snapshot(&self, ts: &[Thread]) -> String {
+        let mut out = String::new();
+        for w in 0..ts.len().div_ceil(32) {
+            let mut at: Vec<(String, usize)> = Vec::new();
+            for t in &ts[w * 32..((w + 1) * 32).min(ts.len())] {
+                let k = format!("{:?}@b{}.i{}", t.state, t.block, t.ip);
+                match at.iter_mut().find(|(n, _)| *n == k) {
+                    Some((_, c)) => *c += 1,
+                    None => at.push((k, 1)),
+                }
+            }
+            out += &format!(" w{w}:");
+            for (k, c) in at {
+                out += &format!(" {c}x{k}");
+            }
+        }
+        let mut globals: Vec<_> = self.mem.iter().collect();
+        globals.sort_by_key(|(g, _)| **g);
+        for (g, v) in globals {
+            out += &format!(" g{g}={:?}", &v[..v.len().min(24)]);
+        }
+        out
+    }
+
     fn next(&mut self) -> u64 {
         self.seed ^= self.seed << 13;
         self.seed ^= self.seed >> 7;

@@ -800,6 +800,14 @@ impl Tiled {
             STATS[12].fetch_add(u64::from(kept.count_ones()), Ordering::Relaxed);
         }
         let changed = self.give_locked(&mut given, queue, device, texture, named, may, true);
+        if crate::tilehaz::on() {
+            // (This list writes the levels `held`; the ones the step gave and it does not write are the diagnostic's.)
+            crate::tilehaz::refill_written(
+                windows::core::Interface::as_raw(texture) as usize,
+                held,
+                self.standard.len() as u32,
+            );
+        }
         if extra_levels != 0 {
             self.priority_given(&given, extra_levels, reserved);
         }
@@ -907,6 +915,14 @@ impl Tiled {
         // Only levels that actually received tiles (or already had them) saw
         // the card's write; a level that got no tiles saw its zeros and write
         // dropped, so neither `card` nor `claimed` should keep it.
+        if crate::tilehaz::on() {
+            // (The card writes these: nothing of the step is zeros but what it zeroes first, `claim`.)
+            crate::tilehaz::refill_written(
+                windows::core::Interface::as_raw(texture) as usize,
+                u32::MAX,
+                self.standard.len() as u32,
+            );
+        }
         let without = self.without_locked(&given, levels);
         let backed = levels & !without;
         if backed != 0 {
@@ -1109,6 +1125,15 @@ impl Tiled {
                 match t.level {
                     Some(level) => given.levels[level] = true,
                     None => given.packed = true,
+                }
+                if crate::tilehaz::on() {
+                    let first_packed = self.standard.len() as u32;
+                    let mask = match t.level {
+                        Some(level) if level < 32 => 1u32 << level,
+                        Some(_) => 0,
+                        None => self.packed_levels(first_packed),
+                    };
+                    crate::tilehaz::mapped(windows::core::Interface::as_raw(texture) as usize, mask, first_packed);
                 }
                 for &(start, count) in &t.runs {
                     given.runs.push((t.subresource, t.index, start, count));
@@ -1548,6 +1573,56 @@ impl Tiled {
     }
 }
 
+/// For `VICTORY_TILE_HAZARD` (`crate::tilehaz`): what the log says of a texture.
+impl Tiled {
+    /// The tiles the levels of `mask` take (the packed tail counts once).
+    pub(crate) fn hz_tiles(&self, mask: u32) -> u32 {
+        let first_packed = self.standard.len() as u32;
+        let mut tiles: u32 = (0..first_packed.min(32))
+            .filter(|&level| mask & (1 << level) != 0)
+            .map(|level| self.standard[level as usize])
+            .sum();
+        if self.packed > 0 && mask & self.packed_levels(first_packed) != 0 {
+            tiles += self.packed;
+        }
+        tiles
+    }
+
+    /// The levels that have tiles, those on their way back too, a bit each.
+    pub(crate) fn hz_given(&self) -> u32 {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let first_packed = self.standard.len() as u32;
+        let mut have = 0;
+        for level in 0..first_packed.min(32) {
+            if given.levels[level as usize] {
+                have |= 1 << level;
+            }
+        }
+        if given.packed {
+            have |= self.packed_levels(first_packed);
+        }
+        have
+    }
+
+    /// The levels on their way back now.
+    pub(crate) fn hz_retiring(&self) -> u32 {
+        self.retiring.load(Ordering::Relaxed)
+    }
+
+    /// How the texture stands: on screen now, milliseconds since it was said to be (since an upload if never), whether
+    /// anything ever said so, and milliseconds since tiles were last given to it.
+    pub(crate) fn hz_look(&self) -> (bool, u64, bool, u64) {
+        let now = stamp_now();
+        let (idle, known) = self.quiet_ms(now);
+        (
+            self.onscreen(crate::roomprio::onscreen_ms()),
+            idle,
+            known,
+            now.saturating_sub(self.given_at.load(Ordering::Relaxed)),
+        )
+    }
+}
+
 impl Drop for Tiled {
     fn drop(&mut self) {
         let given = self.given.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -1625,7 +1700,7 @@ static CURSOR: AtomicU64 = AtomicU64::new(0);
 /// Levels begun to be taken back ([`Tiled::retire`]): the submission begun
 /// when they were, the time (stamp) from which their tiles may go, the
 /// texture, the levels.
-static RETIRING: Mutex<Vec<(u64, u64, std::sync::Arc<HostTexture>, u32)>> = Mutex::new(Vec::new());
+static RETIRING: Mutex<Vec<(u64, u64, std::sync::Arc<HostTexture>, u32, u64)>> = Mutex::new(Vec::new());
 
 /// How many textures have levels on their way back (`None`: the list is busy; a dump of a stuck title must not wait for the lane).
 pub(crate) fn retiring_now() -> Option<usize> {
@@ -1717,7 +1792,7 @@ pub(crate) fn pass(headroom: i64) {
         if now.saturating_sub(tiled.touched.load(Ordering::Relaxed)) >= DEAD_GRACE_MS {
             let dead = tiled.dead();
             if dead != 0 {
-                begin_retire(*start, texture, dead, false, false);
+                begin_retire(*start, texture, dead, false, false, "dead");
             }
         }
         if crate::lodfeed::acting() {
@@ -1759,7 +1834,7 @@ pub(crate) fn pass(headroom: i64) {
         let texture = &window[at].1;
         if let Some(tiled) = texture.tiled.as_ref() {
             let (big, _) = tiled.big_given(KEEP_BYTES);
-            begin_retire(id, texture, big, true, false);
+            begin_retire(id, texture, big, true, false, "cold");
         }
     }
     // ROOM2: what the cold ones did not cover is taken from textures that were not on screen for a while.
@@ -1779,7 +1854,7 @@ pub(crate) fn pass(headroom: i64) {
             if let Some(tiled) = texture.tiled.as_ref() {
                 let (big, bytes) = tiled.big_given(KEEP_BYTES);
                 // (Behind every submission begun or queued by now: `begin_retire`'s last argument.)
-                let begun = begin_retire(id, texture, big, true, true);
+                let begun = begin_retire(id, texture, big, true, true, "silent");
                 if begun != 0 {
                     let stats = &crate::roomprio::STATS;
                     stats[crate::roomprio::RECLAIMED_TEXTURES].fetch_add(1, Ordering::Relaxed);
@@ -1824,7 +1899,7 @@ fn lod_floor(start: u64, texture: &std::sync::Arc<HostTexture>, tiled: &Tiled) {
         Verdict::Demote(target) => {
             if let Some(below) = tiled.set_floor(target) {
                 crate::resource::note_floor(start, tiled.floor());
-                begin_retire(start, texture, below, false, false);
+                begin_retire(start, texture, below, false, false, "lod floor");
                 lodfeed::STATS[1].fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1853,7 +1928,7 @@ pub(crate) fn view_first(start: u64, title_first: u32) -> Option<u32> {
 /// asked for again when the card has room (`levels_waiting`).
 /// `strict`: the tiles wait for the submissions the title made and the host has not begun too
 /// ([`crate::roomprio::retire_after`]), not only for those begun. Returns the levels begun.
-fn begin_retire(start: u64, texture: &std::sync::Arc<HostTexture>, levels: u32, cold: bool, strict: bool) -> u32 {
+fn begin_retire(start: u64, texture: &std::sync::Arc<HostTexture>, levels: u32, cold: bool, strict: bool, why: &'static str) -> u32 {
     let Some(tiled) = texture.tiled.as_ref() else {
         return 0;
     };
@@ -1875,11 +1950,14 @@ fn begin_retire(start: u64, texture: &std::sync::Arc<HostTexture>, levels: u32, 
     }
     let begun = crate::host::submissions().0;
     let after = if strict { crate::roomprio::retire_after(begun, crate::queue::queued()) } else { begun };
+    // (`VICTORY_TILE_HAZARD`: the reclaim is logged, and the unmap hands the number back.)
+    let hazard = if crate::tilehaz::on() { crate::tilehaz::reclaim_begun(start, texture, mask, why, strict) } else { 0 };
     RETIRING.lock().unwrap_or_else(|e| e.into_inner()).push((
         after,
         stamp_now() + RETIRE_DELAY_MS,
         texture.clone(),
         mask,
+        hazard,
     ));
     mask
 }
@@ -2000,7 +2078,7 @@ fn evacuate() {
             continue;
         }
         // (Behind every submission begun or queued by now: `begin_retire`'s last argument.)
-        let begun = begin_retire(start, &texture, mask, true, true);
+        let begun = begin_retire(start, &texture, mask, true, true, "relief");
         if begun != 0 {
             left = left.saturating_sub(u64::from(tiles));
             stats[relief::EVAC_LEVELS].fetch_add(u64::from(begun.count_ones()), Ordering::Relaxed);
@@ -2013,6 +2091,9 @@ fn evacuate() {
 /// submissions begun by then have finished and the views have had their time
 /// to be made again.
 fn finish_retired() {
+    if crate::tilehaz::on() {
+        crate::tilehaz::tick();
+    }
     let ready: Vec<_> = {
         let mut retiring = RETIRING.lock().unwrap_or_else(|e| e.into_inner());
         if retiring.is_empty() {
@@ -2021,17 +2102,25 @@ fn finish_retired() {
         let finished = crate::host::submissions().1;
         let now = stamp_now();
         let (ready, later): (Vec<_>, Vec<_>) =
-            retiring.drain(..).partition(|(after, from, _, _)| crate::roomprio::retire_due(*after, *from, finished, now));
+            retiring.drain(..).partition(|(after, from, _, _, _)| crate::roomprio::retire_due(*after, *from, finished, now));
         *retiring = later;
         ready
     };
     let Some(host) = host() else {
         return;
     };
-    for (_, _, texture, mask) in ready {
+    for (_, _, texture, mask, hazard) in ready {
         if let Some(tiled) = texture.tiled.as_ref() {
+            // (`VICTORY_TILE_HAZARD`: the levels the unmap takes are those still on their way back.)
+            let eff = mask & tiled.hz_retiring();
+            if hazard != 0 {
+                crate::tilehaz::about_to_unmap(hazard, &texture, eff);
+            }
             let bytes = tiled.unmap(host.queue(), &texture.texture, mask);
             STATS[15].fetch_add(bytes, Ordering::Relaxed);
+            if hazard != 0 {
+                crate::tilehaz::unmapped(hazard, &texture, eff, bytes);
+            }
         }
     }
 }

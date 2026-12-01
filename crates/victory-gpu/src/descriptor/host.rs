@@ -4090,6 +4090,9 @@ impl HostHeap {
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         use windows::core::Interface;
         let _time = crate::opcost::time(crate::opcost::Op::Keep);
+        if crate::tilehaz::on() {
+            crate::tilehaz::slot_kept(std::ptr::from_ref(self) as usize, index, resource.as_ref().map(|r| r.as_raw() as usize));
+        }
         if let Some(shown) = &self.showing {
             return Self::show(shown, index, resource.as_ref());
         }
@@ -4123,6 +4126,9 @@ impl HostHeap {
     fn keep_ref(&self, index: u32, resource: &Kept) {
         use windows::core::Interface;
         let _time = crate::opcost::time(crate::opcost::Op::Keep);
+        if crate::tilehaz::on() {
+            crate::tilehaz::slot_kept(std::ptr::from_ref(self) as usize, index, resource.as_ref().map(|r| r.as_raw() as usize));
+        }
         if let Some(shown) = &self.showing {
             return Self::show(shown, index, resource.as_ref());
         }

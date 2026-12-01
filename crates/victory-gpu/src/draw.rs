@@ -1811,6 +1811,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
         sum.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
     }
+    // BAKEREDO: the first pass of half a second or more is the cutscene's entry (the loading card's last frame).
+    if started.elapsed() >= std::time::Duration::from_millis(500) {
+        crate::bakeclean::entered(slots.len(), views, started.elapsed().as_millis() as u64);
+    }
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     // The first pass and every growth of the set by half.
     let seen = LOGGED.load(Ordering::Relaxed);

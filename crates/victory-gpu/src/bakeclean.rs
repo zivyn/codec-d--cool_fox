@@ -29,6 +29,12 @@
 //! not waited for again until it reads clean. The title resource of each watched input is held with an extra reference
 //! for the wait, so the pointer cannot be recycled while the thread sleeps.
 //!
+//! Two budgets (BAKEREDOC): the bakes before the cutscene's entry run behind the loading card, so a wait there costs load
+//! time only (`VICTORY_BAKE_CLEAN_PRE_MS` 300 a bake, `VICTORY_BAKE_CLEAN_PRE_TOTAL_MS` 8000); after it the budgets are
+//! the visible-stutter ones (100 and 3000). The entry is the first pass over the heap's buffer views that takes 500 ms or
+//! more ([`entered`], `draw.rs`: the line "buffer views of the heap made ready"), the signal BAKE6 and PREBAKE1 measured
+//! the entry by; it is logged once. The counters, the budget logs and the "ran with noise" lines say which stage they are.
+//!
 //! No deadlock: the wait holds `BAKE_UPLOAD` (the bakes' own mutex) and nothing else, the title memory is not
 //! mapped-for-reading across a sleep, every wait is a timed sleep bounded by the caps above, and nobody but this
 //! thread's later steps needs what it holds. If the fill depends on the very thread that waits, or on the fence of the
@@ -49,6 +55,13 @@ const CAP_MS: u64 = 100;
 const TOTAL_MS: u64 = 3000;
 /// How long the wait sleeps between two looks (ms).
 const STEP_MS: u64 = 3;
+/// Before the cutscene's entry (the loading card is up: a wait costs load time only): the longest one bake waits (ms),
+/// and what all of them wait together (ms), if the variables say nothing.
+const PRE_CAP_MS: u64 = 300;
+const PRE_TOTAL_MS: u64 = 8000;
+/// The entry: the first pass over the heap's buffer views (`draw.rs`, the line "buffer views of the heap made ready")
+/// that takes this long (ms), which is how PREBAKE1 and BAKE6 find the entry of a run.
+const ENTRY_PASS_MS: u64 = 500;
 /// A source that `crate::mosaic` has followed as noise for longer than this (ms) is static: not waited for.
 const STATIC_MS: u64 = 1000;
 /// The most noisy addresses remembered as left to the bake (the late-clean book).
@@ -104,7 +117,134 @@ fn total_ms() -> u64 {
     })
 }
 
-/// The counters. One instance for the run; the tests make their own.
+/// `VICTORY_BAKE_CLEAN_PRE_MS`: the longest one bake waits before the entry.
+fn pre_cap_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        ms_of(
+            std::env::var("VICTORY_BAKE_CLEAN_PRE_MS").ok().as_deref(),
+            PRE_CAP_MS,
+        )
+    })
+}
+
+/// `VICTORY_BAKE_CLEAN_PRE_TOTAL_MS`: what all bakes before the entry wait together.
+fn pre_total_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        ms_of(
+            std::env::var("VICTORY_BAKE_CLEAN_PRE_TOTAL_MS")
+                .ok()
+                .as_deref(),
+            PRE_TOTAL_MS,
+        )
+    })
+}
+
+/// Before or after the cutscene's entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    Pre,
+    Post,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Stage::Pre => "pre-entry",
+            Stage::Post => "post-entry",
+        }
+    }
+}
+
+/// The cap of one bake and the total of all, for a stage, from the four numbers the variables give.
+pub(crate) fn limits_of(stage: Stage, pre: (u64, u64), post: (u64, u64)) -> (u64, u64) {
+    match stage {
+        Stage::Pre => pre,
+        Stage::Post => post,
+    }
+}
+
+fn limits(stage: Stage) -> (u64, u64) {
+    limits_of(
+        stage,
+        (pre_cap_ms(), pre_total_ms()),
+        (cap_ms(), total_ms()),
+    )
+}
+
+/// When the entry was seen (`crate::host::now_ms`, never 0 once seen).
+pub(crate) struct Entry {
+    at: AtomicU64,
+}
+
+impl Entry {
+    pub(crate) const fn new() -> Self {
+        Self {
+            at: AtomicU64::new(0),
+        }
+    }
+
+    /// A pass over the heap's buffer views took `pass_ms` ending at `now`: true the first time one took
+    /// [`ENTRY_PASS_MS`] or more, which is the entry.
+    pub(crate) fn note(&self, now: u64, pass_ms: u64) -> bool {
+        pass_ms >= ENTRY_PASS_MS
+            && self
+                .at
+                .compare_exchange(0, now.max(1), Relaxed, Relaxed)
+                .is_ok()
+    }
+
+    pub(crate) fn seen(&self) -> Option<u64> {
+        Some(self.at.load(Relaxed)).filter(|&at| at != 0)
+    }
+}
+
+static ENTRY: Entry = Entry::new();
+
+/// Where the run is now.
+fn stage() -> Stage {
+    if ENTRY.seen().is_some() {
+        Stage::Post
+    } else {
+        Stage::Pre
+    }
+}
+
+/// The counters of the bakes before and after the entry.
+static PRE_BOOK: Book = Book::new();
+static POST_BOOK: Book = Book::new();
+
+fn book_of(stage: Stage) -> &'static Book {
+    match stage {
+        Stage::Pre => &PRE_BOOK,
+        Stage::Post => &POST_BOOK,
+    }
+}
+
+/// A pass over the heap's buffer views took `ms` (`draw.rs`): the first of 500 ms or more is the cutscene's entry (the
+/// loading card's last frame; the bakes before it run behind the card), said once. The signal is the one PREBAKE1 and BAKE6
+/// measured the entry by in 11 rows; the first 3D frame (the upscaler's first call) comes 3 s after it.
+pub(crate) fn entered(slots: usize, views: u32, ms: u64) {
+    if !watching() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    if ENTRY.note(now, ms) {
+        tracing::info!(
+            at_ms = now,
+            slots,
+            views,
+            pass_ms = ms,
+            pre_entry_bakes = PRE_BOOK.get(BAKES),
+            pre_entry_noisy_bakes = PRE_BOOK.get(NOISY_BAKES),
+            pre_entry_held_ms = PRE_BOOK.get(HELD_MS),
+            "bakeredo: the entry: the first heap pass of 500 ms or more; the bakes from here on are post-entry (VICTORY_BAKE_CLEAN_MS / _TOTAL_MS), the ones before were pre-entry (VICTORY_BAKE_CLEAN_PRE_MS / _PRE_TOTAL_MS)"
+        );
+    }
+}
+
+/// The counters. One instance for each stage of the run; the tests make their own.
 pub(crate) struct Book {
     c: [AtomicU64; 27],
 }
@@ -239,8 +379,6 @@ impl Book {
         true
     }
 }
-
-pub(crate) static BOOK: Book = Book::new();
 
 /// An upload recorded in a bake's pass.
 pub(crate) struct Input {
@@ -381,25 +519,26 @@ static GAVE_UP: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 /// Inputs a bake baked as noise, by address: which bake, and when (`crate::host::now_ms`).
 #[derive(Default)]
 pub(crate) struct Left {
-    map: HashMap<u64, (u64, u64)>,
+    map: HashMap<u64, (u64, u64, Stage)>,
     /// The ones not remembered for want of room.
     dropped: u64,
 }
 
 impl Left {
-    pub(crate) fn add(&mut self, at: u64, bake: u64, now: u64) {
+    pub(crate) fn add(&mut self, at: u64, bake: u64, now: u64, stage: Stage) {
         if self.map.len() >= MOST_LEFT && !self.map.contains_key(&at) {
             self.dropped += 1;
             return;
         }
-        self.map.entry(at).or_insert((bake, now));
+        self.map.entry(at).or_insert((bake, now, stage));
     }
 
-    /// The memory at `at` reads clean at `now`: the bake it was left to, and how long it was noise since.
-    pub(crate) fn cleaned(&mut self, at: u64, now: u64) -> Option<(u64, u64)> {
+    /// The memory at `at` reads clean at `now`: the bake it was left to, how long it was noise since, and the stage the
+    /// bake was in.
+    pub(crate) fn cleaned(&mut self, at: u64, now: u64) -> Option<(u64, u64, Stage)> {
         self.map
             .remove(&at)
-            .map(|(bake, since)| (bake, now.saturating_sub(since)))
+            .map(|(bake, since, stage)| (bake, now.saturating_sub(since), stage))
     }
 }
 
@@ -422,13 +561,15 @@ pub(crate) fn cleaned_later(at: u64, now: u64) {
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .and_then(|left| left.cleaned(at, now));
-    if let Some((bake, lasted_ms)) = found {
-        BOOK.add(LATE_CLEANED, 1);
-        BOOK.add(LATE_MS, lasted_ms);
-        let n = BOOK.get(LATE_CLEANED);
+    if let Some((bake, lasted_ms, stage)) = found {
+        let book = book_of(stage);
+        book.add(LATE_CLEANED, 1);
+        book.add(LATE_MS, lasted_ms);
+        let n = book.get(LATE_CLEANED);
         if crate::mosaic::loud(n) {
             tracing::info!(
                 address = format_args!("{at:#x}"),
+                stage = stage.name(),
                 bake,
                 noise_lasted_ms = lasted_ms,
                 nth = n,
@@ -547,8 +688,10 @@ pub(crate) fn after_submit(gpu: &Host, list: &HostList) {
     if !watching() {
         return;
     }
+    let stage = stage();
+    let book = book_of(stage);
     let inputs = take();
-    BOOK.inputs(inputs.len(), crate::mosaic::following());
+    book.inputs(inputs.len(), crate::mosaic::following());
     let mut noisy: Vec<Noisy> = inputs
         .into_iter()
         .filter(|i| i.staging.noisy())
@@ -566,7 +709,7 @@ pub(crate) fn after_submit(gpu: &Host, list: &HostList) {
             }
         })
         .collect();
-    BOOK.found(noisy.len());
+    book.found(noisy.len());
     if noisy.is_empty() {
         return;
     }
@@ -574,11 +717,12 @@ pub(crate) fn after_submit(gpu: &Host, list: &HostList) {
     // The inputs the bake goes on with as noise, whatever the wait does.
     let mut baked: Vec<Baked> = Vec::new();
     if clean_on() {
-        baked.extend(set_aside(&mut noisy, now));
-        let budget = grant(cap_ms(), total_ms(), BOOK.get(HELD_MS));
+        baked.extend(set_aside(&mut noisy, now, book));
+        let (cap, total) = limits(stage);
+        let budget = grant(cap, total, book.get(HELD_MS));
         if !noisy.is_empty() && budget == 0 {
-            BOOK.add(OUT_OF_BUDGET, 1);
-            note_budget_spent(now);
+            book.add(OUT_OF_BUDGET, 1);
+            note_budget_spent(book, stage, total, now);
         } else if !noisy.is_empty() {
             for n in &mut noisy {
                 n._keep = Kept::new(n.resource);
@@ -604,14 +748,14 @@ pub(crate) fn after_submit(gpu: &Host, list: &HostList) {
                 STEP_MS,
                 crate::host::now_ms,
                 |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
-                || look(&mut real, &mut noisy, &BOOK),
+                || look(&mut real, &mut noisy, book),
             );
             // (A source that was clean at its last score and settling when the cap came counts as clean.)
             noisy.retain(|n| n.phase == Phase::Noisy);
             let failed = noisy.len();
             let cleaned = held_for - failed;
-            BOOK.waited(&held, cleaned, failed);
-            let nth = BOOK.get(HOLDS);
+            book.waited(&held, cleaned, failed);
+            let nth = book.get(HOLDS);
             if failed > 0 {
                 GAVE_UP
                     .lock()
@@ -619,12 +763,14 @@ pub(crate) fn after_submit(gpu: &Host, list: &HostList) {
                     .get_or_insert_with(HashSet::new)
                     .extend(noisy.iter().map(|n| n.at));
             }
-            if BOOK.get(HELD_MS) >= total_ms() {
-                note_budget_spent(now);
+            if book.get(HELD_MS) >= total {
+                note_budget_spent(book, stage, total, now);
             }
             if crate::mosaic::loud(nth) {
                 if failed > 0 {
                     tracing::warn!(
+                        stage = stage.name(),
+                        bake_in_stage = book.get(BAKES),
                         waited_ms = held.ms,
                         rounds = held.rounds,
                         watched_at_the_end = held.left,
@@ -637,6 +783,8 @@ pub(crate) fn after_submit(gpu: &Host, list: &HostList) {
                     );
                 } else {
                     tracing::info!(
+                        stage = stage.name(),
+                        bake_in_stage = book.get(BAKES),
                         waited_ms = held.ms,
                         rounds = held.rounds,
                         watched_at_the_end = held.left,
@@ -656,12 +804,14 @@ pub(crate) fn after_submit(gpu: &Host, list: &HostList) {
         score: n.score,
         skipped: false,
     }));
-    BOOK.baked_with_noise(&baked);
+    book.baked_with_noise(&baked);
     if let Some(largest) = baked.iter().max_by_key(|b| b.len) {
-        let nth = BOOK.get(NOISE_ANYWAY);
+        let nth = book.get(NOISE_ANYWAY);
         if crate::mosaic::loud(nth) {
             let all_skipped = baked.iter().all(|b| b.skipped);
             tracing::info!(
+                stage = stage.name(),
+                bake_in_stage = book.get(BAKES),
                 inputs = baked.len(),
                 skipped = baked.iter().filter(|b| b.skipped).count(),
                 all_skipped,
@@ -669,16 +819,16 @@ pub(crate) fn after_submit(gpu: &Host, list: &HostList) {
                 largest_score = f64::from(largest.score),
                 largest_address = format_args!("{:#x}", largest.at),
                 nth,
-                "bakeredo: a decoration bake ran with noisy inputs (the largest source is named; skipped = not waited for: given up before or static)"
+                "bakeredo: a decoration bake ran with noisy inputs (stage: before or after the entry; the largest source is named; skipped = not waited for: given up before or static)"
             );
         }
     }
     if redo_on() && !baked.is_empty() {
-        let bake = BOOK.get(NOISE_ANYWAY);
+        let bake = book.get(NOISE_ANYWAY);
         let mut guard = LEFT_TO_BAKES.lock().unwrap_or_else(|e| e.into_inner());
         let left = guard.get_or_insert_with(Left::default);
         for b in baked {
-            left.add(b.at, bake, now);
+            left.add(b.at, bake, now, stage);
         }
     }
 }
@@ -686,7 +836,7 @@ pub(crate) fn after_submit(gpu: &Host, list: &HostList) {
 /// Takes out of `noisy` the inputs not worth waiting for: an address an earlier wait gave up on, and a source that
 /// `crate::mosaic` has followed as noise for over [`STATIC_MS`] (it did not change in all that time: a mip tail, a dead
 /// view). They go into the bake as they are; they are counted apart.
-fn set_aside(noisy: &mut Vec<Noisy>, now: u64) -> Vec<Baked> {
+fn set_aside(noisy: &mut Vec<Noisy>, now: u64, book: &Book) -> Vec<Baked> {
     let given_up: Vec<bool> = {
         let guard = GAVE_UP.lock().unwrap_or_else(|e| e.into_inner());
         noisy
@@ -699,7 +849,7 @@ fn set_aside(noisy: &mut Vec<Noisy>, now: u64) -> Vec<Baked> {
         let stale =
             !given_up && crate::mosaic::noisy_for(n.at, now).is_some_and(|age| age > STATIC_MS);
         if given_up || stale {
-            BOOK.add(if given_up { SKIPPED } else { STATIC }, 1);
+            book.add(if given_up { SKIPPED } else { STATIC }, 1);
             aside.push(Baked {
                 at: n.at,
                 len: n.len,
@@ -714,28 +864,23 @@ fn set_aside(noisy: &mut Vec<Noisy>, now: u64) -> Vec<Baked> {
 }
 
 /// The run's waiting budget is spent: said once, with the bake and the time.
-fn note_budget_spent(now: u64) {
-    if BOOK.budget_spent(BOOK.get(HELD_MS), total_ms(), now) {
+fn note_budget_spent(book: &Book, stage: Stage, total: u64, now: u64) {
+    if book.budget_spent(book.get(HELD_MS), total, now) {
         tracing::info!(
-            bake = BOOK.get(BUDGET_BAKE),
-            at_ms = BOOK.get(BUDGET_AT_MS),
-            held_ms = BOOK.get(HELD_MS),
-            waits = BOOK.get(HOLDS),
-            noisy_bakes = BOOK.get(NOISY_BAKES),
-            "bakeredo: the run's budget of waiting (VICTORY_BAKE_CLEAN_TOTAL_MS) is spent: the bakes after this one are not waited for"
+            stage = stage.name(),
+            bake_in_stage = book.get(BUDGET_BAKE),
+            at_ms = book.get(BUDGET_AT_MS),
+            held_ms = book.get(HELD_MS),
+            waits = book.get(HOLDS),
+            noisy_bakes = book.get(NOISY_BAKES),
+            "bakeredo: the budget of waiting of this stage is spent: the bakes after this one are not waited for in it"
         );
     }
 }
 
-/// The counters line of the memory report.
-pub(crate) fn line() -> String {
-    let c = |i| BOOK.get(i);
+/// The counters of one stage, for the memory line.
+fn section(c: &dyn Fn(usize) -> u64, cap: u64, total: u64, dropped: u64) -> String {
     let late = c(LATE_CLEANED);
-    let dropped = LEFT_TO_BAKES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(0, |l| l.dropped);
     let budget = match c(BUDGET_BAKE) {
         0 => "not spent".to_owned(),
         bake => format!(
@@ -744,17 +889,12 @@ pub(crate) fn line() -> String {
         ),
     };
     format!(
-        "VICTORY_BAKE_CLEAN_INPUTS={} (cap {} ms a bake, {} ms in all: {budget}), VICTORY_BAKE_REDO={} (BAKEREDO), since the start: {} bakes noted {} \
-         uploads from title memory; {} bakes found {} of them noisy; {} waits ({} looks, {} ms held in all, the longest {} ms): \
-         {} bakes fully cleaned, {} bakes whose wait failed, {} bakes found the budget spent; not waited for: {} inputs given up on \
-         before, {} static (noisy for over {} ms); {} inputs uploaded again, {} came clean, {} left the watch after a stable look; \
-         {} bakes ran with noise anyway ({} noisy inputs baked as they were; {} of those bakes had only given-up or static ones; \
-         the largest source baked as it was: {} bytes, score {:.2}); {} of those inputs read as a picture later \
-         (the noise lasted {:.1} s on average; {} not remembered for want of room); noisy sources followed at a bake: {} in all, {} at most",
-        u8::from(clean_on()),
-        cap_ms(),
-        total_ms(),
-        u8::from(redo_on()),
+        "cap {cap} ms a bake, {total} ms in all, {budget}: {} bakes noted {} uploads from title memory; {} bakes found {} of them noisy; \
+         {} waits ({} looks, {} ms held in all, the longest {} ms): {} bakes fully cleaned, {} bakes whose wait failed, {} bakes found the \
+         budget spent; not waited for: {} inputs given up on before, {} static (noisy for over {} ms); {} inputs uploaded again, {} came \
+         clean, {} left the watch after a stable look; {} bakes ran with noise anyway ({} noisy inputs baked as they were; {} of those bakes \
+         had only given-up or static ones; the largest source baked as it was: {} bytes, score {:.2}); {} of those inputs read as a picture \
+         later (the noise lasted {:.1} s on average; {} not remembered for want of room); noisy sources followed at a bake: {} in all, {} at most",
         c(BAKES),
         c(INPUTS),
         c(NOISY_BAKES),
@@ -786,6 +926,30 @@ pub(crate) fn line() -> String {
         dropped,
         c(FOLLOWED),
         c(FOLLOWED_MAX),
+    )
+}
+
+/// The counters line of the memory report.
+pub(crate) fn line() -> String {
+    let dropped = LEFT_TO_BAKES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |l| l.dropped);
+    let entry = match ENTRY.seen() {
+        None => "the entry not seen yet".to_owned(),
+        Some(at) => format!(
+            "the entry seen at {:.1} s of the clock (the first heap pass of 500 ms or more)",
+            at as f64 / 1e3
+        ),
+    };
+    let (pre, post) = (limits(Stage::Pre), limits(Stage::Post));
+    format!(
+        "VICTORY_BAKE_CLEAN_INPUTS={}, VICTORY_BAKE_REDO={} (BAKEREDO), {entry}; PRE-ENTRY bakes (behind the loading card): {}; POST-ENTRY bakes: {}",
+        u8::from(clean_on()),
+        u8::from(redo_on()),
+        section(&|i| PRE_BOOK.get(i), pre.0, pre.1, dropped),
+        section(&|i| POST_BOOK.get(i), post.0, post.1, 0),
     )
 }
 
@@ -1247,17 +1411,79 @@ mod tests {
     #[test]
     fn an_input_left_to_a_bake_is_told_once_when_it_reads_clean_and_the_book_is_bounded() {
         let mut left = Left::default();
-        left.add(0x7000_0000_0000, 3, 1_000);
-        left.add(0x7000_0000_0000, 4, 2_000);
-        assert_eq!(left.cleaned(0x7000_0000_0000, 9_000), Some((3, 8_000)));
+        left.add(0x7000_0000_0000, 3, 1_000, Stage::Pre);
+        left.add(0x7000_0000_0000, 4, 2_000, Stage::Post);
+        assert_eq!(
+            left.cleaned(0x7000_0000_0000, 9_000),
+            Some((3, 8_000, Stage::Pre))
+        );
         assert_eq!(left.cleaned(0x7000_0000_0000, 9_500), None);
         assert_eq!(left.cleaned(0x7000_0000_1000, 9_500), None);
         for i in 0..MOST_LEFT as u64 + 5 {
-            left.add(0x7100_0000_0000 + i * 0x1000, 1, 0);
+            left.add(0x7100_0000_0000 + i * 0x1000, 1, 0, Stage::Post);
         }
         assert_eq!(left.map.len(), MOST_LEFT);
         assert_eq!(left.dropped, 5);
         assert!(left.cleaned(0x7100_0000_0000, 5).is_some());
+    }
+
+    #[test]
+    fn the_entry_is_the_first_heap_pass_of_half_a_second_and_is_told_once() {
+        let entry = Entry::new();
+        assert_eq!(entry.seen(), None);
+        // Short passes before it are not the entry.
+        assert!(!entry.note(10_000, 39));
+        assert!(!entry.note(20_000, 499));
+        assert_eq!(entry.seen(), None);
+        // The first one of 500 ms or more is, once; later long passes do not move it.
+        assert!(entry.note(116_000, 1_513));
+        assert!(!entry.note(120_000, 900));
+        assert_eq!(entry.seen(), Some(116_000));
+        // The clock reading 0 still counts as seen.
+        let at_zero = Entry::new();
+        assert!(at_zero.note(0, 600));
+        assert_eq!(at_zero.seen(), Some(1));
+    }
+
+    #[test]
+    fn before_the_entry_the_budget_is_the_generous_one_and_after_it_the_run_total_is_its_own() {
+        let pre = (300, 8_000);
+        let post = (100, 3_000);
+        assert_eq!(limits_of(Stage::Pre, pre, post), (300, 8_000));
+        assert_eq!(limits_of(Stage::Post, pre, post), (100, 3_000));
+        // The pre-entry waits spent 8 s: nothing left before the entry, and the post-entry stage starts with all of its own
+        // (each stage counts what it held, not what the other did).
+        let (pre_book, post_book) = (Book::new(), Book::new());
+        pre_book.waited(
+            &Held {
+                rounds: 100,
+                ms: 7_900,
+                left: 0,
+            },
+            3,
+            0,
+        );
+        let (cap, total) = limits_of(Stage::Pre, pre, post);
+        assert_eq!(grant(cap, total, pre_book.get(HELD_MS)), 100);
+        pre_book.waited(
+            &Held {
+                rounds: 33,
+                ms: 100,
+                left: 0,
+            },
+            1,
+            0,
+        );
+        assert_eq!(grant(cap, total, pre_book.get(HELD_MS)), 0);
+        let (cap, total) = limits_of(Stage::Post, pre, post);
+        assert_eq!(grant(cap, total, post_book.get(HELD_MS)), 100);
+        // 8,000 ms of 300 ms waits is 26 full waits and a cut one.
+        let (mut spent, mut waits) = (0, 0);
+        while grant(300, 8_000, spent) > 0 {
+            spent += grant(300, 8_000, spent);
+            waits += 1;
+        }
+        assert_eq!((waits, spent), (27, 8_000));
     }
 
     #[test]

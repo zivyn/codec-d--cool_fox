@@ -301,10 +301,20 @@ fn pair_at(blocks: usize, b_at: usize, b_len: usize) -> (usize, Carded, Carded, 
     (region, a, b, ranges)
 }
 
-/// The twin's card side, and its CPU side where its blocks are not ahead, are title memory at its own addresses.
+/// The twin's card side is title memory at its own addresses, and so is its CPU side in every block that is not ahead (an ahead
+/// block's CPU side is behind by design until a refresh takes the block).
 fn twin_is_title(b: &Carded, what: &str) {
     assert_eq!(&b.card.lock().unwrap().2[..], bytes(b.start, b.len), "{what}: the twin's card side is title memory");
-    assert_eq!(bytes(b.data, b.len), bytes(b.start, b.len), "{what}: and so is its CPU side");
+    for block in b.start / BLOCK..=(b.start + b.len - 1) / BLOCK {
+        if !b.shadow.is_ahead(block) {
+            let (lo, hi) = ((block * BLOCK).max(b.start), ((block + 1) * BLOCK).min(b.start + b.len));
+            assert_eq!(
+                bytes(b.data + (lo - b.start), hi - lo),
+                bytes(lo, hi - lo),
+                "{what}: the twin's CPU side in block {block:#x}, which is not ahead"
+            );
+        }
+    }
 }
 
 /// A twin that starts in the middle of a block, ends in the middle of another, or lies inside the source's block, is given the
@@ -463,7 +473,7 @@ fn two_sources_landing_in_one_block_leave_the_block_to_the_refresh() {
     for c in [&a1, &a2, &b] {
         assert_eq!(&c.card.lock().unwrap().2[..], bytes(region, len), "class {}: the card side of a copy is title memory", c.class);
     }
-    assert_eq!(bytes(b.data, len), bytes(region, len), "the twin's CPU side is title memory");
+    twin_is_title(&b, "two sources");
 }
 
 /// Where the twin of the stress test is: over the source's own span, over part of it (starting in the middle of a block, ending

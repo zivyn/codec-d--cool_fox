@@ -1556,13 +1556,13 @@ mod tests {
     /// that stood behind it, and says nothing when none went.
     #[test]
     fn the_line_of_the_signals_behind_flights_gives_the_parts_by_queue() {
-        let none = [[0u64; 6]; 5];
+        let none = [[0u64; 9]; 5];
         assert_eq!(told_text(&none, 10.0, true, 1), None);
         let mut rows = none;
         // Direct: 40 signals in 10 frames, with sums (µs) of lane 40 ms, busy 80 ms, card 120 ms, landing 160 ms, 80 behind.
-        rows[0] = [40, 40_000, 80_000, 120_000, 160_000, 80];
+        rows[0] = [40, 40_000, 80_000, 120_000, 160_000, 80, 0, 0, 0];
         // Copy: 10 signals, 5 ms in all, all of it the lane.
-        rows[3] = [10, 50_000, 0, 0, 0, 0];
+        rows[3] = [10, 50_000, 0, 0, 0, 0, 0, 0, 0];
         let line = told_text(&rows, 10.0, true, 2).expect("a line");
         assert!(
             line.contains("VICTORY_FENCE_EARLY=2")
@@ -1572,5 +1572,24 @@ mod tests {
                 && !line.contains("compute"),
             "{line}"
         );
+    }
+
+    /// The lane part of the compute signals is said as idle, by kind, and the rest: the lane in its own phases (PRIOFENCE1).
+    #[test]
+    fn the_lane_part_of_a_signal_is_split_into_idle_by_kind_and_the_phases() {
+        let mut rows = [[0u64; 9]; 5];
+        // Compute: 2 signals, lane 4 s in all, of which the lane was idle 1.5 s at lists and 0.5 s at a value.
+        rows[2] = [2, 4_000_000, 20_000, 10_000, 4_000, 2, 1_500_000, 500_000, 0];
+        let line = told_text(&rows, 1.0, true, 3).expect("a line");
+        assert!(
+            line.contains(
+                "the lane part 2000.0 ms = idle 1000.0 (lists not translated 750.0, fence or memory value 250.0, nothing in the line 0.0) + in phases 1000.0"
+            ),
+            "{line}"
+        );
+        // Idle that is more than the lane part (the clocks are two threads') leaves no negative phases.
+        rows[2][6] = 9_000_000;
+        let line = told_text(&rows, 1.0, true, 3).expect("a line");
+        assert!(line.contains("+ in phases 0.0"), "{line}");
     }
 }

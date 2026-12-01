@@ -771,6 +771,55 @@ mod tests {
         assert!(cell.value.load(Ordering::Acquire) >= 9);
     }
 
+    /// A fence the title begins a wait on is one it looks at for a second, and a signal above its value is one it waits for;
+    /// the passes of the wait keep it so, and the table of waits says which thread waits for which cell.
+    #[test]
+    fn a_fence_the_title_waits_on_is_marked_and_its_signals_above_the_value_are_pending() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let cell = fence(f).cell;
+        // Not looked at: nothing is pending, whatever the value.
+        assert!(!polled_pending(f, 5, poll_ms()));
+        assert!(!cell.polled_within(poll_ms(), POLL_WINDOW_MS));
+        // A pass of a thread that is in no wait does nothing and asks for nothing.
+        assert!(!poll_pass(true));
+        poll_begins(cell);
+        assert!(polling_active());
+        assert!(polled_pending(f, 5, poll_ms()));
+        // Not above the value: not pending. Null fence: not pending.
+        assert!(!polled_pending(f, 1, poll_ms()));
+        assert!(!polled_pending(std::ptr::null(), 5, poll_ms()));
+        // The look expires.
+        assert!(!cell.polled_within(poll_ms() + POLL_WINDOW_MS + 2, POLL_WINDOW_MS));
+        // A pass a few ms after the wait began asks for a look at the line, and only when asked to.
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        assert!(!poll_pass(false));
+        assert!(poll_pass(true));
+        // The wait is seen in the table of waits, with its cell.
+        let seen = pollers(10_000_000);
+        assert!(seen.iter().any(|p| std::ptr::eq(p.cell, cell)));
+        assert!(cell.describe().contains(&format!("{:#x}", (&raw const cell.value) as usize)));
+        // Reached: no longer pending.
+        set(f, 7);
+        assert!(!polled_pending(f, 5, poll_ms()));
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// A thread that makes no pass for a while is out of its wait: its next `Sleep(0)` is no more a pass of it.
+    #[test]
+    fn a_thread_that_stops_passing_is_out_of_its_wait() {
+        let handle = std::thread::spawn(|| {
+            let mut f = std::ptr::null();
+            assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+            poll_begins(fence(f).cell);
+            std::thread::sleep(std::time::Duration::from_micros(POLL_GAP_US + 20_000));
+            let due = poll_pass(true);
+            // (And it stays out: no cell is kept.)
+            (due, poll_pass(true))
+        });
+        assert_eq!(handle.join().unwrap(), (false, false));
+    }
+
     /// A released fence's cell is not freed, and goes to a new fence only after the quarantine, as new as a new one.
     #[test]
     fn a_released_cell_is_given_again_only_after_the_quarantine() {

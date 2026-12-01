@@ -639,6 +639,8 @@ fn step(
         keep: Vec::new(),
         ahead: Vec::new(),
         chunks: None,
+        bytes: 0,
+        shards: None,
     };
     // The chunk ring of `VICTORY_BAKE_CHUNK`, with `VICTORY_BAKE_NOWAIT`'s publication, when they are on: the same path.
     sync.chunks = crate::bake_chunks::chunk_bytes().and_then(crate::bake_chunks::begin);

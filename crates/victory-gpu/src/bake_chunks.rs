@@ -780,6 +780,87 @@ impl<L: Send + 'static> Chunker<L> {
         ready
     }
 
+    /// Room in the ring for the rounds of a sharded pass (`VICTORY_BAKE_SHARDS`): a round has up to `n` lists in hand at
+    /// once, and the thread may hold two rounds' worth behind it, so the ring is [`RING`] plus `2 * n` lists. The staging
+    /// held is still bounded by the byte budget of a round, not by the lists.
+    pub(crate) fn widen(&mut self, n: usize) {
+        self.ring.cap = self.ring.cap.max(RING + 2 * n);
+    }
+
+    /// Up to `n` lists for the shards of a round, in the order they are to be sealed in. Waits for the thread when all the
+    /// lists are with it; fewer than `n` (even none) when no more can be made and none is on its way.
+    pub(crate) fn take_shard_lists(&mut self, n: usize) -> Vec<L> {
+        self.drain();
+        let waiting = Instant::now();
+        let mut lists = Vec::with_capacity(n);
+        while lists.len() < n {
+            let Some(list) = self.next_list() else {
+                break;
+            };
+            lists.push(list);
+        }
+        self.summary.ring_wait_ms += waiting.elapsed().as_secs_f64() * 1e3;
+        lists
+    }
+
+    /// Seals the list one shard of a round recorded into (not the one in hand): `bytes` of staging, the thread time the
+    /// shard took, the slots whose copies are in it and the textures that must live until it has run. Shards are sealed
+    /// in shard order, so the submission order is the shard order whichever thread ran which shard. A list with nothing
+    /// for the card goes back to the ring; its slots (those that need no copy) still wait for a settle, as in [`seal`].
+    pub(crate) fn seal_shard(
+        &mut self,
+        list: L,
+        bytes: u64,
+        pass_us: u64,
+        publish: Vec<Slot>,
+        keep: Vec<Arc<HostTexture>>,
+    ) {
+        if self.driver.has_work(&list) {
+            self.driver.close(&list);
+            self.tracker.add_bytes(bytes);
+            let seq = self.tracker.seal(publish);
+            self.stats.push(ChunkStat {
+                bytes,
+                pass_us,
+                ..ChunkStat::default()
+            });
+            self.with_thread += 1;
+            self.send(Job {
+                list: Some(list),
+                seq,
+                sent: Instant::now(),
+                reply: self.reply.clone(),
+                keep,
+            });
+        } else {
+            self.ring.give(list);
+            if !publish.is_empty() {
+                let seq = self.tracker.seal(publish);
+                self.stats.push(ChunkStat {
+                    pass_us,
+                    ..ChunkStat::default()
+                });
+                self.send(Job {
+                    list: None,
+                    seq,
+                    sent: Instant::now(),
+                    reply: self.reply.clone(),
+                    keep,
+                });
+            }
+        }
+    }
+
+    /// After a round was sealed: takes the slots of the chunks that have landed (each once; their copies have run).
+    pub(crate) fn round_sealed(&mut self) -> Vec<Slot> {
+        self.sample();
+        self.opened = Instant::now();
+        self.drain();
+        let ready = self.ready();
+        self.summary.published_early += ready.len() as u64;
+        ready
+    }
+
     /// The bake's totals, for its line.
     pub(crate) fn summary(&mut self) -> Summary {
         let mut s = std::mem::take(&mut self.summary);
@@ -1491,5 +1572,76 @@ mod tests {
         got.extend(c.finish(publish, Vec::new()));
         assert_eq!(got.iter().map(|s| s.0).collect::<Vec<_>>(), (0..6).collect::<Vec<_>>());
         assert_eq!(host.made.load(Ordering::SeqCst), 2);
+    }
+    /// The rounds of a sharded pass (`VICTORY_BAKE_SHARDS`): each round's lists are sealed in shard order, the slots of a
+    /// round come out only after the fence of the chunk that holds their copy, once, in the order the chunks were sealed,
+    /// and the ring is as wide as the rounds need and no wider.
+    #[test]
+    fn the_lists_of_a_round_are_sealed_in_shard_order_and_their_slots_come_out_after_their_fences() {
+        let host = fake(true);
+        let mut c = chunker(&host, 10_000);
+        c.widen(4);
+        // (The pass's own list records nothing in a sharded pass: the fake says a list numbered 99 has no work.)
+        c.cur = Some(99);
+        let mut got = Vec::new();
+        for round in 0..6u32 {
+            let lists = c.take_shard_lists(4);
+            assert_eq!(lists.len(), 4, "round {round}");
+            for (shard, list) in lists.into_iter().enumerate() {
+                c.seal_shard(list, 10, 5, vec![(round * 4 + shard as u32, 0, 0)], Vec::new());
+            }
+            got.extend(c.round_sealed());
+            // Out only what the fake has submitted (it records a submission before it answers).
+            let submitted: usize = host.submissions.lock().unwrap().iter().map(Vec::len).sum();
+            assert!(got.len() <= submitted, "{} slots out, {submitted} chunks submitted", got.len());
+        }
+        got.extend(c.finish(Vec::new(), Vec::new()));
+        assert_eq!(got.iter().map(|s| s.0).collect::<Vec<_>>(), (0..24).collect::<Vec<_>>());
+        let s = c.summary();
+        assert_eq!(s.chunks, 24);
+        assert_eq!(s.published_early + s.published_late, 24);
+        // Every list went to the card and was reset after its fence; the ring made no more than it was widened to.
+        let submitted: usize = host.submissions.lock().unwrap().iter().map(Vec::len).sum();
+        assert_eq!(submitted, 24);
+        assert_eq!(host.reset.lock().unwrap().len(), 24);
+        assert!(host.made.load(Ordering::SeqCst) <= RING + 8, "{} lists", host.made.load(Ordering::SeqCst));
+        // The chunks of one round go to the card in shard order: the lists of a submission are in the order they were sealed.
+        let calls = host.submissions.lock().unwrap().clone();
+        let order: Vec<u32> = calls.iter().flatten().copied().collect();
+        assert_eq!(order.len(), 24);
+        // (A list is made once and sealed many times, so the numbers repeat: what is fixed is that the same list never
+        // appears twice in one submission, because a list goes to the thread only after it came back.)
+        for call in &calls {
+            let mut sorted = call.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), call.len(), "a list twice in a submission: {call:?}");
+        }
+    }
+
+    #[test]
+    fn a_shard_with_nothing_for_the_card_goes_back_to_the_ring_and_its_slots_wait_for_a_settle() {
+        let host = fake(false);
+        let mut c = chunker(&host, 10_000);
+        c.cur = Some(99);
+        // The fake says a list numbered 99 has no work.
+        c.seal_shard(99, 0, 1, vec![(7, 1, 2)], Vec::new());
+        c.seal_shard(99, 0, 1, Vec::new(), Vec::new());
+        let out = c.finish(Vec::new(), Vec::new());
+        assert_eq!(out, vec![(7, 1, 2)]);
+        assert_eq!(host.settled.load(Ordering::SeqCst), 1);
+        assert!(host.submissions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_round_that_cannot_get_all_its_lists_takes_the_ones_there_are_and_none_when_there_is_none() {
+        let host = fake(false);
+        host.make_until.store(2, Ordering::SeqCst);
+        let mut c = chunker(&host, 10_000);
+        c.widen(4);
+        // One list is the pass's own (made by `new`); one more can be made.
+        let lists = c.take_shard_lists(4);
+        assert_eq!(lists.len(), 1);
+        assert!(c.take_shard_lists(3).is_empty());
     }
 }

@@ -260,6 +260,36 @@ const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 const SHADER_RESOURCE: u32 = 0x40 | 0x80;
 
+/// The bytes the texture passes of this frame have uploaded (all threads: the shards of a bake's pass add to it too).
+static SPENT: AtomicU64 = AtomicU64::new(0);
+
+/// What the loop of the texture pass reads of the pass that sets it up (`State::heap_textures_pass`), the same for
+/// every shard of a bake's pass.
+#[derive(Clone, Copy)]
+struct SlotsCx<'a> {
+    frame: u64,
+    most: u64,
+    span: std::time::Duration,
+    bytes_at_most: u64,
+    required: bool,
+    baking: bool,
+    clock: u64,
+    upload_backlog: usize,
+    onscreen: &'a std::collections::HashSet<u32>,
+    aged: &'a std::collections::HashSet<u32>,
+    bake_ahead: bool,
+    began: std::time::Instant,
+    room: bool,
+}
+
+/// How the loop of the texture pass ended: whether every slot it was given was served, where it was when it stopped
+/// (one past the slot, as `at_now` counted), and whether the host device was gone (the pass then returns false).
+struct SlotsEnd {
+    served: bool,
+    at_now: usize,
+    removed: bool,
+}
+
 thread_local! {
     /// While a draw is prepared (`State::bind`, then its targets' states):
     /// the depth target the draw only tests (0: none, or one it writes),
@@ -379,6 +409,10 @@ struct BakeSync {
     /// `VICTORY_BAKE_CHUNK`: the pass records into the list of the chunk in hand and hands each full one to a thread that
     /// submits it ([`crate::bake_chunks`]); `publish` and `keep` then hold the open chunk's slots only.
     chunks: Option<crate::bake_chunks::Chunker<Box<crate::bake_chunks::ChunkList>>>,
+    /// The bytes of staging this pass (or this shard of it, `VICTORY_BAKE_SHARDS`) recorded into its lists.
+    bytes: u64,
+    /// `VICTORY_BAKE_SHARDS`: what the rounds of the sharded pass did.
+    shards: Option<crate::bake_shards::Stats>,
 }
 
 /// How long a bake waits for the uploads it sent to the copy queue's threads (`VICTORY_BAKE_ASYNC`). A slot whose
@@ -414,6 +448,10 @@ struct Parts {
     /// `VICTORY_BAKE_PAR`: microseconds the probe threads spent in the probes (summed), microseconds the pass waited for
     /// them, and the probes asked on more than one thread.
     par: [u64; 3],
+    /// `VICTORY_BAKE_SHARDS`: the microseconds this thread spent on other bakes' shards while it waited for the lock, and
+    /// what the rounds of this bake's pass did.
+    helped: u64,
+    shards: Option<crate::bake_shards::Stats>,
 }
 
 impl Parts {
@@ -479,6 +517,31 @@ impl Parts {
             u8::from(crate::bake_chunks::no_wait()),
             crate::bake_par::threads()
         );
+        if let Some(s) = &self.shards {
+            let totals = crate::bake_shards::helped_totals();
+            tracing::info!(
+                frame,
+                slow_bakes = n,
+                shards_asked = crate::bake_shards::shards(),
+                rounds = s.rounds,
+                shards_run = s.shards,
+                slots = s.slots,
+                staged_mb = s.bytes >> 20,
+                pass_wall_ms = ms(self.pass),
+                rounds_wall_ms = ms(s.wall_us),
+                shard_thread_ms = ms(s.sum_us),
+                critical_path_ms = ms(s.longest_us),
+                thread_time_overlapped_ms = ms(s.saved_us()),
+                shards_taken_by_waiters = s.helped,
+                waiters_shard_ms = ms(s.helped_us),
+                own_wait_used_ms = ms(self.helped),
+                plan_ms = ms(s.plan_us),
+                seal_ms = ms(s.seal_us),
+                shards_by_thread = s.by_text(),
+                waiters_all_bakes = format_args!("{}/{:.0}ms/{}polls", totals[0], totals[1] as f64 / 1e3, totals[2]),
+                "a slow decoration bake: its shards (VICTORY_BAKE_SHARDS; pass_wall_ms is the pass, shard_thread_ms what the shards took summed over threads)"
+            );
+        }
     }
 }
 
@@ -1680,6 +1743,7 @@ pub(crate) mod overlay;
 mod runs;
 pub(crate) mod sparse;
 mod chunk;
+mod shard_pass;
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
@@ -3636,7 +3700,9 @@ impl State {
         };
         if is_bake {
             let began = std::time::Instant::now();
-            let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+            // (`VICTORY_BAKE_SHARDS`: a translator that waits for the lock takes the shards the holder posts.)
+            let helping = crate::bake_shards::shards() >= 2 && crate::bake_chunks::chunk_bytes().is_some();
+            let (mut bake_slot, helped) = crate::bake_shards::lock_helping(&BAKE_UPLOAD, helping);
             let locked = began.elapsed();
             let gpu = crate::host::host();
             if bake_slot.is_none()
@@ -3649,7 +3715,7 @@ impl State {
             }
             let exact = bake_exact();
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
-                let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new(), ahead: Vec::new(), chunks: None };
+                let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new(), ahead: Vec::new(), chunks: None, bytes: 0, shards: None };
                 // `VICTORY_BAKE_CHUNK`: the pass records into the lists of a ring, a thread submits each when it holds a
                 // chunk; `BAKE_UPLOAD` stays held to the end (see `crate::bake_chunks`).
                 sync.chunks = crate::bake_chunks::chunk_bytes().and_then(crate::bake_chunks::begin);
@@ -3662,6 +3728,7 @@ impl State {
                 };
                 let mut parts = Parts {
                     locked: locked.as_micros() as u64,
+                    helped,
                     uploaded_before: HEAP_TEXTURES.load(Ordering::Relaxed),
                     ..Parts::default()
                 };
@@ -3699,6 +3766,7 @@ impl State {
                     let passing = std::time::Instant::now();
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
                     parts.pass = passing.elapsed().as_micros() as u64;
+                    parts.shards = sync.shards.take();
                     parts.par = crate::bake_par::take_stats();
                     PASS_BUDGET.set(None);
                 }
@@ -3943,7 +4011,6 @@ impl State {
             }
         };
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        static SPENT: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
@@ -3965,12 +4032,10 @@ impl State {
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
         // 400 MB past its line while the world loaded: run 193).
-        let mut since_asked = 0u64;
         if !room {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
         }
-        let mut refused = 0;
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
         if room {
@@ -4067,17 +4132,6 @@ impl State {
         let now = crate::host::now_ms();
         let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
         let most = (4000 / took).clamp(16, 256);
-        // What a table entry of a texture a shader samples says.
-        let sampled = UsedResource {
-            kind: ResourceType::Srv,
-            root: RootType::Table,
-            table_offset_dwords: 0,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 8,
-            user_data: 0,
-            slot: 0,
-        };
         // Also within a time per pass: the pass runs on a thread that
         // records the frame, and making and staging 192 MB of textures took
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
@@ -4132,13 +4186,101 @@ impl State {
         // that changed half way must not leave a slot unpublished.
         let bake_ahead = sync.is_some() && bake_async() && !idle_ahead::active();
         let _in_a_bakes_pass = bake_ahead.then(crate::texture::ahead::bake_pass);
-        // Where the loop is (for the slots it leaves due), and what the pass had uploaded when it began.
-        let mut at_now = 0usize;
+        // What the pass had uploaded when it began.
         let uploaded_before = (HEAP_TEXTURE_BYTES.load(Ordering::Relaxed), HEAP_TEXTURES.load(Ordering::Relaxed));
         // `VICTORY_BAKE_PAR`: a bake's pass asks the kernel about the memory of the next slots on several threads at once
         // (`crate::bake_par`); the loop below reads its slot's answer in its turn, if the view it looks up now is the one the
         // question was asked of.
         let par = if sync.is_some() { crate::bake_par::threads() } else { 0 };
+        let cx = SlotsCx {
+            frame,
+            most,
+            span,
+            bytes_at_most,
+            required,
+            baking,
+            clock,
+            upload_backlog,
+            onscreen: &onscreen,
+            aged: &aged,
+            bake_ahead,
+            began,
+            room,
+        };
+        let end = match sync.as_deref_mut() {
+            Some(s)
+                if baking
+                    && !bake_ahead
+                    && !idle_ahead::active()
+                    && s.chunks.is_some()
+                    && crate::bake_shards::shards() >= 1 =>
+            {
+                Self::texture_slots_sharded(&cx, list, heap, host, s, &due)
+            }
+            other => Self::texture_slots_loop(&cx, list, heap, host, other, &due, par),
+        };
+        if end.removed {
+            return false;
+        }
+        served = end.served;
+        let at_now = end.at_now;
+        // `VICTORY_TEX_PACE`: what the pass left due for the frames after it, and for how long the oldest of it has waited.
+        if crate::texpace::on() {
+            let from = if served { due.len() } else { at_now.saturating_sub(1).min(due.len()) };
+            let up_bytes = HEAP_TEXTURE_BYTES.load(Ordering::Relaxed).saturating_sub(uploaded_before.0);
+            let up_slots = HEAP_TEXTURES.load(Ordering::Relaxed).saturating_sub(uploaded_before.1);
+            crate::texpace::note_left(frame, crate::host::now_ms(), &due[from..], up_bytes / up_slots.max(1));
+        }
+        if sync.is_none() && baking && served {
+            BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+        }
+        served
+    }
+
+    /// The loop of the texture pass over the slots in `due` (the slice of them this call makes): the whole pass, or one
+    /// shard of a bake's (`VICTORY_BAKE_SHARDS`, `crate::bake_shards`), which runs it over the slots of the textures it
+    /// owns, on its own thread, into a list of its own.
+    #[allow(clippy::too_many_arguments)]
+    fn texture_slots_loop(
+        cx: &SlotsCx<'_>,
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        mut sync: Option<&mut BakeSync>,
+        due: &[(u32, u64)],
+        par: usize,
+    ) -> SlotsEnd {
+        let SlotsCx {
+            frame,
+            most,
+            span,
+            bytes_at_most,
+            required,
+            baking,
+            clock,
+            upload_backlog,
+            onscreen,
+            aged,
+            bake_ahead,
+            began,
+            room,
+        } = *cx;
+        let mut room = room;
+        let mut served = true;
+        let mut at_now = 0usize;
+        let mut since_asked = 0u64;
+        let mut refused = 0;
+        // What a table entry of a texture a shader samples says.
+        let sampled = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        };
         // (The slot the answers begin at, and each slot's address, length and the bytes mapped there.)
         let mut probed_at = 0usize;
         let mut probed: Vec<Option<(usize, usize, u64)>> = Vec::new();
@@ -4743,7 +4885,7 @@ impl State {
                 let text: String = format!("{view:?}").chars().take(300).collect();
                 tracing::error!(why, slot = index, "the host device went while textures picked by index were made ready; last: {text}");
                 crate::host::log_removal_context();
-                return false;
+                return SlotsEnd { served: false, at_now, removed: true };
             }
             let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
             if crate::mosaic4::alias_pending() {
@@ -4796,6 +4938,11 @@ impl State {
             {
                 chunks.note(bytes);
             }
+            if ahead.is_none()
+                && let Some(s) = sync.as_deref_mut()
+            {
+                s.bytes += bytes;
+            }
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
@@ -4827,17 +4974,7 @@ impl State {
                 }
             }
         }
-        // `VICTORY_TEX_PACE`: what the pass left due for the frames after it, and for how long the oldest of it has waited.
-        if crate::texpace::on() {
-            let from = if served { due.len() } else { at_now.saturating_sub(1).min(due.len()) };
-            let up_bytes = HEAP_TEXTURE_BYTES.load(Ordering::Relaxed).saturating_sub(uploaded_before.0);
-            let up_slots = HEAP_TEXTURES.load(Ordering::Relaxed).saturating_sub(uploaded_before.1);
-            crate::texpace::note_left(frame, crate::host::now_ms(), &due[from..], up_bytes / up_slots.max(1));
-        }
-        if sync.is_none() && baking && served {
-            BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
-        }
-        served
+        SlotsEnd { served, at_now, removed: false }
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group

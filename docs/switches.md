@@ -657,6 +657,8 @@ translation of shaders.
 | `VICTORY_DXIL` | n/a | path |  |  |  | Path of the DXIL validator library used to check emitted shaders. |
 | `VICTORY_DYNAMIC_CHUNK` | off (0) | number |  | live |  | A list takes a run of this many dynamic view slots (2 or more, at most 1,024) for several tables it makes afresh and hands them out of it, while the heap has more than an eighth of its dynamic slots free: one search of the heap a run in place of one a table. The run is given back with the list. |
 | `VICTORY_DYNAMIC_SLOTS` | computed (254976 on a capped host heap, else up to 1<<20) | number |  |  |  | Number of dynamic descriptor slots added to host view heaps. |
+| `VICTORY_DRIVER_AHEAD` | off | flag |  |  |  | FIRSTBIND1: a helper thread makes command allocators with open lists (direct and compute) and the 256-byte card budget buffers of the indirect batches ahead, and `new_list_of` / `make_card_budget` take them from a shelf (an empty shelf: made on the spot, as before). The list translators of a cutscene's entry stall wait on the driver's one object-creation lock; this moves the creations off them. |
+| `VICTORY_DRIVER_AHEAD_LISTS` | 64 | number |  |  |  | Size of the direct shelf of `VICTORY_DRIVER_AHEAD` (at most 1,024); the compute shelf holds a quarter, the budget shelf as many. |
 | `VICTORY_ECL_BATCH` | off | flag |  | live |  | The parts of a joined submission go in one call of `ExecuteCommandLists` and the sync list goes first in the call of the submission's lists (the two cuts of `VICTORY_ONE_CALL` and `VICTORY_SYNC_FOLD` together; perf/ecl1). |
 | `VICTORY_EARLY_ALL` | off | flag |  |  |  | =1 starts every title pipeline compiling at creation. |
 | `VICTORY_EARLY_TEXTURES_MS` | 12 | number |  |  |  | Milliseconds per frame the early texture upload pass may take. |
@@ -861,6 +863,7 @@ translation of shaders.
 | `VICTORY_LIVE_FILE` | off | path |  |  | diag | (integ/validation-23, diag) File read once a second; its `skip=<hash>,...` lines add programs to the skipped list while the title runs. |
 | `VICTORY_LOCAL_EXIT` | off | flag | yes |  |  | Translates console wave64 loops as two host waves of 32 that leave together (=1 screen programs, =2 broader). |
 | `VICTORY_LOG` | n/a | text |  |  |  | Log filter for the tracing output; falls back to RUST_LOG, for example crate=trace,info. |
+| `VICTORY_LOG_EACH` | off | flag |  |  |  | FIRSTBIND1: the per-event info lines (`first bind`, `shader translated`, `host pipeline`, `host mesh pipeline`, `a buffer's host copy is in the card's memory`, the first 512 depth-texture UAVs) are written one each, as before. By default they are counted and said once a second (and are debug lines): ~9,000 lines a process went through the stderr lock the list translators share. `bin/gi-census.py` needs this on. |
 | `VICTORY_KEEP_STALLING_SKIPS` | off | flag | yes |  |  | `=1`: a skip over a loop that never ends with no lane left stays in the forms without skips. |
 | `VICTORY_LDS_FIRST_INIT` | off | flag | yes |  |  | `=1`: a thread group's shared-memory set-up by its first thread is done whether that thread's lane runs there or not. |
 | `VICTORY_LOOPS_WAVE` | off | flag | yes |  |  | `=1` (`=2` every compute program): console wave64 loops are left by each host wave together (water tile generation and tiled light on 32-lane hosts). |

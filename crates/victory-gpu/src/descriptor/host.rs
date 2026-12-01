@@ -205,7 +205,7 @@ pub(crate) struct HostHeap {
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    next: Mutex<(u32, super::slots::Taken)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -229,6 +229,9 @@ pub(crate) struct HostHeap {
     /// ([`HostHeap::pin_tail`]), which no table is given while the pin holds.
     /// Taken after `next`'s lock, never before.
     tail: Mutex<std::collections::BTreeMap<u32, u64>>,
+    /// How many are in `tail` (written with `tail` held, under `next`'s lock): [`HostHeap::release`] takes the lock of
+    /// the pins only when there are any.
+    tail_n: std::sync::atomic::AtomicUsize,
     /// Title slots past `count` that wait for a dynamic slot a table holds.
     tail_want: Mutex<Vec<u32>>,
     /// What the title does with its heap (see [`super::usage`]).
@@ -1557,7 +1560,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2008,11 +2011,12 @@ impl HostHeap {
                 .collect(),
             kept: super::sparse::Pages::new(if lifetimes { 0 } else { (count + extra) as usize }, sparse),
             showing: lifetimes.then(|| super::lifetimes::registry().new_shown((count + extra) as usize)),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new((0, super::slots::Taken::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             peak: std::sync::atomic::AtomicU32::new(0),
             tail: Mutex::default(),
+            tail_n: std::sync::atomic::AtomicUsize::new(0),
             tail_want: Mutex::default(),
             usage: super::usage::Usage::new(),
             strides,
@@ -2150,30 +2154,17 @@ impl HostHeap {
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
         // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
+        // n - 1 so contiguous runs crossing the cursor are not missed), 64
+        // slots a step ([`super::slots::Taken::find_ring`]).
         let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { taken.find_ring(cursor, end, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
+            // (Nothing is said under the lock: the line goes through the stderr lock.)
+            drop(guard);
             if !quiet {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
@@ -2190,14 +2181,18 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        taken.fill(first, first + n, true);
         let free = self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed) - n as u32;
         *next = ((first + n) % end) as u32;
         // (Under the lock.)
         let used = self.dynamic - free;
         let peak = self.peak.load(std::sync::atomic::Ordering::Relaxed);
-        if used >= peak + 8192 {
+        let climbed = used >= peak + 8192;
+        if climbed {
             self.peak.store(used, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(guard);
+        if climbed {
             tracing::info!(used, of = self.dynamic, "dynamic descriptor slots taken at once, a new most");
         }
         Some(self.count + first as u32)
@@ -2258,10 +2253,11 @@ impl HostHeap {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let from = (self.dynamic - size) as usize;
         let taken = &mut guard.1;
-        if taken.get(from..)?.iter().any(|t| *t) {
+        if from > taken.len() || taken.any(from, taken.len()) {
             return None;
         }
-        taken[from..].fill(true);
+        let len = taken.len();
+        taken.fill(from, len, true);
         self.free.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
         Some(self.count + from as u32)
     }
@@ -2272,11 +2268,12 @@ impl HostHeap {
             return None;
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = guard.1.get_mut(from as usize..(from + size) as usize)?;
-        if taken.iter().any(|t| *t) {
+        let taken = &mut guard.1;
+        let (lo, hi) = (from as usize, (from + size) as usize);
+        if hi > taken.len() || taken.any(lo, hi) {
             return None;
         }
-        taken.fill(true);
+        taken.fill(lo, hi, true);
         self.free.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
         Some(self.count + from)
     }
@@ -3638,20 +3635,25 @@ impl HostHeap {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
         // Pinned title slots ([`HostHeap::pin_tail`]) stay taken.
-        let pinned: Vec<usize> = self
-            .tail
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .range(self.count + at..self.count + end as u32)
-            .map(|(&index, _)| (index - self.count) as usize)
-            .collect();
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32 - pinned.len() as u32;
+        // (None pinned, the usual: the lock of the pins is not taken, and nothing is allocated, under this one.)
+        let pinned: Vec<usize> = if self.tail_n.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            Vec::new()
+        } else {
+            self.tail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .range(self.count + at..self.count + end as u32)
+                .map(|(&index, _)| (index - self.count) as usize)
+                .collect()
+        };
+        let taken = &mut guard.1;
+        if (at as usize) <= end && end <= taken.len() {
+            let given = taken.count(at as usize, end) as u32 - pinned.len() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+            taken.fill(at as usize, end, false);
             for slot in pinned {
-                guard.1[slot] = true;
+                taken.set(slot, true);
             }
         }
     }
@@ -3675,7 +3677,8 @@ impl HostHeap {
         let mut tail = self.tail.lock().unwrap_or_else(|e| e.into_inner());
         if key == 0 {
             if tail.remove(&index).is_some() {
-                guard.1[at as usize] = false;
+                guard.1.set(at as usize, false);
+                self.tail_n.store(tail.len(), std::sync::atomic::Ordering::Relaxed);
                 self.free.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
                 drop((tail, guard));
@@ -3687,13 +3690,14 @@ impl HostHeap {
             Some(&made) if made == key => return TailPin::Done,
             Some(_) => {}
             None if tail.len() >= TAIL_MAX => return TailPin::Out,
-            None if guard.1[at as usize] => return TailPin::Busy,
+            None if guard.1.is_taken(at as usize) => return TailPin::Busy,
             None => {
-                guard.1[at as usize] = true;
+                guard.1.set(at as usize, true);
                 self.free.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         tail.insert(index, key);
+        self.tail_n.store(tail.len(), std::sync::atomic::Ordering::Relaxed);
         drop((tail, guard));
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => self.make_at(index, &view),
@@ -5625,7 +5629,9 @@ fn make_twinned(
             // plane): they say which planes shaders write, and as what.
             if crate::resource::depth_and_unordered(resource) {
                 static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 512 {
+                // (The first 32 at info, the rest at debug: FIRSTBIND1; `VICTORY_LOG_EACH=1` for the 512.)
+                let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 32 || (n < 512 && crate::eventlog::each()) {
                     tracing::info!(
                         ?resource,
                         view = ?desc,

@@ -201,6 +201,8 @@ struct Round {
     left: AtomicUsize,
     done: Mutex<()>,
     cv: Condvar,
+    /// The jobs that a thread has taken and not finished: the job's number and the thread's name (for the wait's voice).
+    out: Mutex<Vec<(usize, String)>>,
 }
 
 impl Round {
@@ -215,8 +217,16 @@ impl Round {
         };
         let job = job.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(job) = job {
+            self.out
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((at, name_of(&std::thread::current())));
             // (The job catches its own panic and says it in its result.)
             job();
+            self.out
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(job, _)| *job != at);
         }
         if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
             let _held = self.done.lock().unwrap_or_else(|e| e.into_inner());
@@ -227,6 +237,8 @@ impl Round {
 
     /// Waits until every job has finished.
     fn wait(&self) {
+        let began = Instant::now();
+        let mut said = Duration::ZERO;
         let mut held = self.done.lock().unwrap_or_else(|e| e.into_inner());
         while self.left.load(Ordering::Acquire) != 0 {
             held = self
@@ -234,6 +246,22 @@ impl Round {
                 .wait_timeout(held, Duration::from_millis(20))
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
+            // A job a helper took cannot be taken back (it borrows the holder's stack), so the holder waits for it; after two
+            // seconds it says, once a second, which jobs are out and which thread has each, so a stall has a name.
+            let waited = began.elapsed();
+            if waited >= Duration::from_secs(2) && waited >= said + Duration::from_secs(1) {
+                said = waited;
+                let out = self.out.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let untaken = self.jobs.len().saturating_sub(self.next.load(Ordering::Acquire).min(self.jobs.len()));
+                tracing::warn!(
+                    waited_ms = waited.as_millis() as u64,
+                    jobs = self.jobs.len(),
+                    jobs_left = self.left.load(Ordering::Acquire),
+                    jobs_nobody_took = untaken,
+                    jobs_out = out.iter().map(|(job, by)| format!("{job}:{by}")).collect::<Vec<_>>().join("/"),
+                    "a bake round has waited for its shard jobs (VICTORY_BAKE_SHARDS / VICTORY_BAKE_FLUSH_PAR): a thread that took a job has not finished it"
+                );
+            }
         }
     }
 }
@@ -351,6 +379,7 @@ where
         left: AtomicUsize::new(n),
         done: Mutex::new(()),
         cv: Condvar::new(),
+        out: Mutex::new(Vec::new()),
     });
     if n > 1 {
         ensure_pool();

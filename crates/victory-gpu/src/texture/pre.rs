@@ -58,10 +58,11 @@ pub(super) fn note(staging: &Arc<Staging>) {
 
 /// Since the start: microseconds, textures and bytes of title memory detiled ahead of the submission, on the workers; and what
 /// the submission's check of them did: microseconds, how many it found unchanged, how many it had to detile again.
-static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-/// `[ahead us, ahead textures, ahead bytes, check us, check unchanged, check changed]` since the start.
-pub(crate) fn stats() -> [u64; 6] {
+/// `[ahead us, ahead textures, ahead bytes, check us, check unchanged, check changed, left to the submission because
+/// the texture had been uploaded already]` since the start.
+pub(crate) fn stats() -> [u64; 7] {
     std::array::from_fn(|i| STATS[i].load(Relaxed))
 }
 
@@ -74,8 +75,19 @@ pub(super) enum Check {
     Changed,
 }
 
-pub(super) fn check_of(noted: Digest, now: Digest) -> Check {
-    if noted == now {
+/// What a worker noted when it detiled a texture ahead: the digest of the memory, and what the recording had decided about
+/// the levels (`rec_mask`, `rec_judged`: a later recording of the same texture may change them before the submission, and
+/// the detile that stands must be the one the later mask asks for), and whether the write watch (not the digest) judges it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Noted {
+    digest: Digest,
+    mask: u32,
+    judged: [u64; 2],
+    watched: bool,
+}
+
+pub(super) fn check_of(noted: &Noted, now: &Noted) -> Check {
+    if noted.digest == now.digest && noted.mask == now.mask && noted.judged == now.judged {
         Check::Unchanged
     } else {
         Check::Changed
@@ -102,6 +114,14 @@ impl Staging {
     /// whose digest is the one it was last detiled from (the refresh at submission goes its way then). Returns whether it
     /// detiled.
     pub(super) fn pre_detile(&self) -> bool {
+        // A texture that a submitted list has uploaded may have a copy of its buffer still queued or running (a chunk that
+        // was sent and not waited for): writing the buffer now would feed that copy bytes of two detiles. Its refresh stays at
+        // the submission, which settles the flights first, as it always did. The first upload of a texture (the bulk of a
+        // bake) has no such copy.
+        if self.uploaded.load(Relaxed) {
+            STATS[6].fetch_add(1, Relaxed);
+            return false;
+        }
         if !self.exact.load(Relaxed) || through_copy() {
             return false;
         }
@@ -136,22 +156,42 @@ impl Staging {
         if last.hash == Some(hash) {
             return false;
         }
+        let watched = asked.is_some();
         if let Some((now, _)) = asked {
             last.asked = now;
         }
-        last.hash = Some(hash);
+        // (The watch path never kept a hash: a write-watched texture is judged by the watch, not by a digest it would
+        // otherwise compare with later.)
+        if !watched {
+            last.hash = Some(hash);
+        }
+        // The recording's verdicts as the detile reads them, noted with the digest.
+        let noted = self.noted(hash, watched);
         self.detile_with(tiled, plan.as_ref());
-        last.pre = Some(hash);
+        last.pre = Some(noted);
         STATS[0].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         STATS[1].fetch_add(1, Relaxed);
         STATS[2].fetch_add(read_bytes as u64, Relaxed);
         true
     }
 
+    /// The digest `hash` of the memory with the recording's verdicts as they are now.
+    fn noted(&self, hash: Digest, watched: bool) -> Noted {
+        Noted {
+            digest: hash,
+            mask: self.rec_mask.load(Relaxed),
+            judged: [
+                self.rec_judged[0].load(Relaxed),
+                self.rec_judged[1].load(Relaxed),
+            ],
+            watched,
+        }
+    }
+
     /// The refresh of a bake's texture at the submission, when a worker detiled it ahead (`was`: the digest it noted): the
     /// memory is read again and, if it is what was detiled, the staging buffer stands; else it is detiled again. `None`: the
     /// memory is not all mapped now, and the refresh goes the way it always did.
-    pub(super) fn verify_pre(&self, last: &mut super::Last, was: Digest) -> Option<usize> {
+    pub(super) fn verify_pre(&self, last: &mut super::Last, was: Noted) -> Option<usize> {
         let began = std::time::Instant::now();
         let (size, start) = (self.read, self.memory as usize);
         let _mapped = waited(2, || crate::watch::title_memory_reading_of(start, size));
@@ -166,14 +206,17 @@ impl Staging {
             Some(plan) => ranges::digest_ranges(tiled, &plan.ranges, plan.held),
             None => digest(tiled),
         };
-        match check_of(was, hash) {
+        let now = self.noted(hash, was.watched);
+        match check_of(&was, &now) {
             Check::Unchanged => {
                 // (What a detile leaves: the buffer is newer than the host copy's last upload.)
                 self.dirty.store(true, Relaxed);
                 STATS[4].fetch_add(1, Relaxed);
             }
             Check::Changed => {
-                last.hash = Some(hash);
+                if !was.watched {
+                    last.hash = Some(hash);
+                }
                 self.detile_with(tiled, plan.as_ref());
                 STATS[5].fetch_add(1, Relaxed);
             }
@@ -190,12 +233,30 @@ mod tests {
     #[test]
     fn the_check_leaves_a_buffer_whose_memory_has_the_digest_that_was_detiled_and_redoes_any_other()
     {
-        let a = digest(&[1, 2, 3, 4]);
-        let same = digest(&[1, 2, 3, 4]);
-        let other = digest(&[1, 2, 3, 5]);
-        assert_eq!(check_of(a, same), Check::Unchanged);
-        assert_eq!(check_of(a, other), Check::Changed);
-        assert_eq!(check_of(other, a), Check::Changed);
+        let note = |bytes: &[u8], mask: u32, judged: [u64; 2]| Noted {
+            digest: digest(bytes),
+            mask,
+            judged,
+            watched: false,
+        };
+        let a = note(&[1, 2, 3, 4], 0xf, [0, 4]);
+        assert_eq!(
+            check_of(&a, &note(&[1, 2, 3, 4], 0xf, [0, 4])),
+            Check::Unchanged
+        );
+        assert_eq!(
+            check_of(&a, &note(&[1, 2, 3, 5], 0xf, [0, 4])),
+            Check::Changed
+        );
+        // A later recording that changed the levels it takes: the detile that stands is not the one it asks for.
+        assert_eq!(
+            check_of(&a, &note(&[1, 2, 3, 4], 0x7, [0, 4])),
+            Check::Changed
+        );
+        assert_eq!(
+            check_of(&a, &note(&[1, 2, 3, 4], 0xf, [1, 4])),
+            Check::Changed
+        );
     }
 
     #[test]

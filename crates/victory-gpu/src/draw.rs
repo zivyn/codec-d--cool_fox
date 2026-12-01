@@ -454,7 +454,7 @@ struct Parts {
     /// What the flush did.
     flush_parts: FlushParts,
     /// `texture::pre::stats()` and the microseconds the textures' refreshes had taken (`host::PREPARING`) at the bake's start.
-    pre_at_start: [u64; 6],
+    pre_at_start: [u64; 7],
     refresh_at_start: u64,
     /// Waiting for `BAKE_UPLOAD` (another bake's pass).
     locked: u64,
@@ -577,6 +577,7 @@ impl Parts {
             detile_check_ms = ms(pre(3)),
             detile_check_unchanged = pre(4),
             detile_check_changed = pre(5),
+            detile_left_to_submission_already_uploaded = pre(6),
             texture_refresh_all_threads_ms = ms(crate::host::PREPARING[2].load(Ordering::Relaxed).saturating_sub(self.refresh_at_start)),
             "a slow decoration bake: its flush and its detile (VICTORY_BAKE_FLUSH_PAR={}, VICTORY_BAKE_DETILE_PAR={}; the flush is split by what it did, the groups and the detile ahead are what the workers took summed over threads, the check is what the submission spent on the textures a worker had detiled)",
             crate::bake_pre::flush_par(),
@@ -3898,10 +3899,18 @@ impl State {
         parts.par_sum += ran.iter().map(|r| r.us).sum::<u64>();
         let sealing = std::time::Instant::now();
         let mut panic = None;
-        let mut sealed: Vec<(u32, u64, u64)> = Vec::new();
+        // A group that panicked: the flush fails, and nothing of it is sealed (the lists are dropped unsent), so no chunk
+        // of a failed flush puts slots in the tracker that nobody will publish.
+        let failed = ran.iter().any(|r| r.result.is_err());
         let mut lists = lists.into_iter();
         for (g, ran) in ran.into_iter().enumerate() {
             let shard_list = lists.next();
+            if failed {
+                if let Err(payload) = ran.result {
+                    panic.get_or_insert(payload);
+                }
+                continue;
+            }
             match ran.result {
                 Ok(failed) => {
                     for at in failed {

@@ -333,6 +333,11 @@ pub(crate) fn set_pending(pending: Option<Pending>) {
     PENDING.with(|p| *p.borrow_mut() = pending);
 }
 
+/// Puts `pending` in place of the verdict this thread has and returns that one (for a guard that gives it back).
+pub(crate) fn replace_pending(pending: Option<Pending>) -> Option<Pending> {
+    PENDING.with(|p| std::mem::replace(&mut *p.borrow_mut(), pending))
+}
+
 /// Takes the verdict if it is for `resource`.
 pub(crate) fn take_pending(resource: usize) -> Option<Verdict> {
     PENDING.with(|p| {

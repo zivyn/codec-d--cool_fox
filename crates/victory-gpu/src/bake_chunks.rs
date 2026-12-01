@@ -570,6 +570,11 @@ impl<L: Send + 'static> Chunker<L> {
         !self.nolist && self.tracker.full()
     }
 
+    /// No list could be made for the next chunk ([`Chunker::rotate`]): the open list stays open.
+    pub(crate) fn no_list(&self) -> bool {
+        self.nolist
+    }
+
     fn sample(&mut self) {
         let [live, blocks] = self.driver.staging_mb();
         self.summary.peak_staging_live_mb = self.summary.peak_staging_live_mb.max(live);

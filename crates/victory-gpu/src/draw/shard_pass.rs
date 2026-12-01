@@ -45,6 +45,10 @@ unsafe impl Send for Env<'_> {}
 pub(super) struct Restore {
     baking: bool,
     depth: (usize, bool),
+    /// The pick and the verdict of the levels a slot sets around its recording: a helper that runs a shard has none of its
+    /// own to lose, and a shard that panics leaves none behind on it.
+    picking: Option<u64>,
+    pending: Option<crate::texture::levels::Pending>,
 }
 
 impl Restore {
@@ -52,6 +56,8 @@ impl Restore {
         Restore {
             baking: crate::texture::BAKING.replace(baking),
             depth: TESTED_DEPTH.replace((0, false)),
+            picking: crate::texture::PICKING.replace(None),
+            pending: crate::texture::levels::replace_pending(None),
         }
     }
 }
@@ -60,6 +66,8 @@ impl Drop for Restore {
     fn drop(&mut self) {
         crate::texture::BAKING.set(self.baking);
         TESTED_DEPTH.set(self.depth);
+        crate::texture::PICKING.set(self.picking);
+        crate::texture::levels::set_pending(self.pending.take());
     }
 }
 
@@ -167,8 +175,17 @@ impl State {
         chunks.widen(want);
         // What the flush recorded (the open chunk, with its slots) goes to the card before every shard's list.
         let ready = chunks.rotate(&mut sync.publish, &mut sync.keep);
+        let no_list = chunks.no_list();
         for (index, handle, key) in ready {
             let _ = host.publish_uploaded_slot(index, handle, key);
+        }
+        if no_list {
+            // No list for the next chunk: the flush's list stayed open and would be sealed behind the shards' lists (an older
+            // recording of a texture after a newer one). The whole pass goes through the serial loop, in the order it had.
+            tracing::warn!(
+                "no host list for the shards of a decoration bake: the pass goes in one (VICTORY_BAKE_SHARDS)"
+            );
+            return Self::texture_slots_loop(cx, list, heap, host, Some(sync), due, 0);
         }
         let mut pos = 0;
         while pos < due.len() {
@@ -223,7 +240,16 @@ impl State {
             let sealing = Instant::now();
             let mut panic = None;
             let mut served = true;
+            // A shard that panicked: the pass fails, and nothing of this round is sealed (its lists are dropped unsent), so
+            // no chunk of a failed round puts slots in the tracker that nobody will publish.
+            let failed = ran.iter().any(|r| r.result.is_err());
             for (ran, shard_list) in ran.into_iter().zip(lists) {
+                if failed {
+                    if let Err(payload) = ran.result {
+                        panic.get_or_insert(payload);
+                    }
+                    continue;
+                }
                 match ran.result {
                     Ok(out) => {
                         served &= out.end.served;

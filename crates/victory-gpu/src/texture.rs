@@ -140,7 +140,7 @@ struct Last {
     hot_until: u64,
     /// `VICTORY_BAKE_DETILE_PAR`: the digest of the memory a worker detiled ahead of the submission ([`pre`]); the
     /// submission's refresh takes it and checks the memory against it.
-    pre: Option<Digest>,
+    pre: Option<pre::Noted>,
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,

@@ -3490,6 +3490,7 @@ fn protect_aliases(g: &mut Guards, blocks: &[usize]) -> Vec<usize> {
 /// The core of [`protect_alias`] for the blocks `[first, past)`: read-only by one call, and noted so, or as they were.
 fn protect_alias_run(g: &mut Guards, first: usize, past: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    lanewake::forget_pages_locked(first, past);
     // Ahead of the protection.
     (first..past).for_each(|block| PROTECTED.set(block));
     let mut old = 0;
@@ -3529,6 +3530,7 @@ fn protect_alias_run(g: &mut Guards, first: usize, past: usize) -> bool {
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     debug_assert!(g.covers(block));
+    lanewake::forget_pages_locked(block, block + 1);
     g.aliased.insert(block);
     if g.protected.contains(block) {
         return true;
@@ -3568,6 +3570,8 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     debug_assert!(g.covers_range(from, to));
+    // (A page `lanewake` made read-only in these blocks is the guards' now.)
+    lanewake::forget_pages_locked(from, to);
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
@@ -3713,6 +3717,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     // write of the others' bytes.
     debug_assert!(blocks.iter().all(|&block| g.covers(block)));
     for &block in blocks {
+        lanewake::forget_pages_locked(block, block + 1);
         g.protected.remove(block);
         g.clean.remove(block);
         unpublish(block);
@@ -3781,6 +3786,8 @@ pub fn will_read(at: usize, len: usize) {
 /// [`writing`] without telling the copies that skip refreshes: the landing
 /// of what shaders wrote (it puts the same bytes into the copy's CPU side).
 fn open_for_writing(at: usize, len: usize) {
+    // (A page `lanewake` made read-only there would fail the kernel's write: let go, and not made again for a moment.)
+    lanewake::kernel_writes(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3818,6 +3825,8 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             // (Told before the blocks are opened, which may let go of the
             // stripes for a moment: no refresh guards them meanwhile.)
             kernel_add(first, last);
+            // (Told first, so that `lanewake` does not make a page there read-only again while the kernel writes.)
+            lanewake::release_locked(first, last);
         }
         open(&mut g, at, at.saturating_add(len));
         if len != 0 {
@@ -4668,6 +4677,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (A page `lanewake` made read-only there: given back first, the call may fail.)
+    if lanewake::armed() {
+        let len = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        lanewake::release_range(at, len);
+    }
     // (What the thread that asks ahead asked about there is the old memory's: with no length, all of it is let go.)
     preask::invalidate(at, len);
     // What is in place there (`crate::inplace`) goes first: it holds the pages, which cannot be freed or guarded
@@ -4768,6 +4782,8 @@ fn title_memory_changed(at: usize, len: usize) -> Guards {
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     told::mark(told::Step::Guards);
     let g = guards_for(range.start, range.end, false);
+    // (What `lanewake` holds there is of the memory that was: its pages are no longer ours to give back.)
+    lanewake::forget_locked(range.start, range.end);
     told::mark(told::Step::Sets);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {

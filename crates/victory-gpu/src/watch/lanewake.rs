@@ -11,31 +11,42 @@
 //!    * a block that `watch` guards already (view memory a copy left read-only) faults on the title's first store, and the
 //!      handler (which asks [`store`] first) notes it; nothing is protected here;
 //!    * any other page, private (write-watched) or view memory that is shown at one address only, is made `PAGE_READONLY`
-//!      for the 4 KiB of the value, under the stripe lock of its block, and only when that block is not guarded (so the
-//!      two never share a page). Reads of the title and ours go on without a fault. The first store faults; [`store`] makes
-//!      the page read-write again under the same lock (the kernel's dirty bit is set when the store runs again, so the
-//!      write watch still sees it) and the store goes on. One fault a park, and none for a page the title does not write.
+//!      for the 4 KiB of the value ([`own`]), under the stripe lock of its block, and only when that block is not guarded,
+//!      not left alone for the kernel's write and not being changed by the runtime. Reads of the title and ours go on
+//!      without a fault. The first store faults; [`store`] makes the page read-write again under the same lock (the
+//!      kernel's dirty bit is set when the store runs again, so the write watch still sees it) and the store goes on.
 //!    * a page shown at several addresses, one straddled by the value, one the other guards of ours hold (`pagetrap`):
 //!      not protected; the 1 ms look stays the only wake.
-//! 2. The handler ([`store`]) stamps the time of the first store, sets the flag the lane reads ([`pending`]) and notifies
-//!    the lane's condition variable (a `WakeByAddress`: no lock, nothing a faulting thread could wait on).
-//! 3. The lane looks again at once. A store that does not meet the wait (another word of the page, a counter that steps)
-//!    is a spurious wake: counted, and a page that does it [`BAN_AFTER`] times in [`BAN_WINDOW_MS`] is left to the poll
-//!    for [`BAN_MS`].
+//! 2. The handler ([`store`]) stamps the time and the page of the first store, restores the page, sets the flag the lane
+//!    reads ([`pending`]) and then notifies the lane's condition variable (a `WakeByAddress`: no lock).
+//! 3. The lane looks again at once, and for up to [`RELOOK_US`] more when the value is not met yet (the store of a
+//!    guarded block lands after the handler returns, 100-600 us later). A store that does not meet the wait (another word
+//!    of the page, a counter that steps) is a spurious wake: counted, and the page that did it [`BAN_AFTER`] times in
+//!    [`BAN_WINDOW_MS`] is left to the poll for [`BAN_MS`].
+//!
+//! The rules that keep the title's memory right (REVIEW81):
+//! * Everything that changes a slot's page or its protection is done with the block's stripe held: the lane ([`own`] holds
+//!   it from the question to the end, and gives up when it is busy), the handler ([`store`] takes it first and decides under
+//!   it), and the hooks in `watch` (`unguard`, `protect_here`, `protect_alias`, `title_memory_changed`,
+//!   `title_memory_freed`, `kernel_writing`, `writing`), which let the slot's page go before the guards or the runtime
+//!   or the kernel change it ([`forget_pages_locked`], [`forget_locked`], [`release_locked`], [`release_range`]).
+//! * A page is given back only if what was there is the read-only we set ([`restore`]); anything else is put back as it was.
+//! * The kernel's own writes into a read-only page fail (a file read cut short): the hooks of `writing`, `open_for_writing`
+//!   and `kernel_writing` let go first, and [`own`] does not set a page again for [`HOLD_OFF_NS`] after a `writing` (it has
+//!   no end hook) nor while `kernel_writing` stands (the ranges `left_alone` knows).
 //!
 //! No missed wake: the lane arms first and reads the value after ([`arm_check`]), so a store before the arming is seen by
-//! the read and one after it faults; what neither sees (a store through another address of the page, the kernel writing the
-//! memory, a notify that came between the lane's last look and its wait) is the 1 ms look, which stays as it was. The
-//! wait's timeout, the notifies of the line and the order of what the lane does are not changed.
+//! the read and one after it faults; what neither sees (a store through another address of the page, the kernel writing
+//! the memory, a notify that came between the lane's last look and its wait) is the 1 ms look, which stays as it was.
 //!
-//! Counted ([`line`]): parks armed, the faults added (the page's own protection taken by the handler) and the stores that
-//! the guards' faults showed anyway, wakes by store and by poll, spurious wakes, the time from the store to the lane's
-//! look at it, and the estimate of what the poll would have cost more (the time from the store to the end of the
-//! millisecond the lane was waiting for, at most 1 ms a wake).
+//! Counted ([`line`]): parks armed, the faults added and the stores the guards' faults showed anyway, wakes by store (met
+//! at the first look, met within the relook) and by poll, spurious wakes, the time from the store to the lane's look at
+//! it, and the estimate of what the poll would have cost more (the time from the store to the end of the millisecond the
+//! lane was waiting for, at most 1 ms a wake).
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
 
@@ -51,13 +62,19 @@ const BAN_AFTER: u32 = 16;
 const BAN_WINDOW_MS: u64 = 100;
 /// ...is not watched for this long.
 const BAN_MS: u64 = 1000;
+/// After a wake by a store whose value is not met at the first look, the lane looks again every [`RELOOK_STEP_US`] for
+/// this long before it calls the wake spurious.
+const RELOOK_US: u64 = 500;
+const RELOOK_STEP_US: u64 = 20;
+/// After the runtime's `writing` (the kernel is about to write title memory, no end told) no page is made read-only for this long.
+const HOLD_OFF_NS: u64 = 5_000_000;
 
 struct Slot {
     /// The block watched, plus one (0: free).
     block: AtomicUsize,
     /// The page of the value.
     vpage: AtomicUsize,
-    /// The page this module made read-only (0: none).
+    /// The page this module made read-only (0: none). Changed only with the block's stripe held.
     page: AtomicUsize,
     /// What its protection was.
     old: AtomicU32,
@@ -74,10 +91,16 @@ static TABLE: [Slot; SLOTS] = [const {
 
 /// Slots in use: what the handler asks first (one load when nothing is watched).
 static ARMED_N: AtomicUsize = AtomicUsize::new(0);
+/// The lane has armed at least once (the hooks of the kernel's writes note themselves from then on).
+static USED: AtomicBool = AtomicBool::new(false);
 /// The time of the first store since the lane last took it, plus one (0: none).
 static STORE_NS: AtomicU64 = AtomicU64::new(0);
+/// The page of that store.
+static STORE_PAGE: AtomicUsize = AtomicUsize::new(0);
 /// When the lane last armed (ns since the first call), for [`tidy`].
 static LAST_ARM_NS: AtomicU64 = AtomicU64::new(0);
+/// No page is made read-only before this time (ns since the first call).
+static HOLD_OFF_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
 
 const PARKS: usize = 0;
 const PROTECTS: usize = 1;
@@ -93,7 +116,10 @@ const LATENCY_MAX_NS: usize = 10;
 const SKIPPED: usize = 11;
 const BANNED: usize = 12;
 const PROTECT_FAILED: usize = 13;
-const COUNTS: usize = 14;
+const BY_STORE_LATE: usize = 14;
+const BUSY: usize = 15;
+const RELEASED: usize = 16;
+const COUNTS: usize = 17;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -127,43 +153,68 @@ fn protect(page: usize, to: u32) -> Option<u32> {
     (unsafe { VirtualProtect(page as *const _, PAGE, to, &mut old) } != 0).then_some(old)
 }
 
+/// Gives the page back as it was if it is still the read-only we set; anything else is put back as it was (it is not
+/// ours: the guards', the title's, another protector's). Whether it was ours and is given back.
+fn restore(page: usize, old: u32) -> bool {
+    match protect(page, old) {
+        Some(PAGE_READONLY) => true,
+        Some(other) => {
+            protect(page, other);
+            false
+        }
+        None => {
+            add(PROTECT_FAILED, 1);
+            false
+        }
+    }
+}
+
 /// For the handler of `crate::watch`, on a write fault at `at`: whether this is a block watched; if so the lane is woken,
 /// and whether the page's own protection was taken off (the store goes on) or is the guards' (they open the block).
+///
+/// The slot is found by the page of the value, and what it holds is read under the stripe lock: [`own`] holds it from
+/// the protection to the note of it, so a store that faults on the page in between waits here, and finds the note.
 pub(super) fn store(at: usize) -> bool {
     let block = at / BLOCK;
     let page = at & !(PAGE - 1);
     let mut watched = false;
-    let mut ours: Option<&'static Slot> = None;
+    let mut mine: Option<&'static Slot> = None;
     for s in &TABLE {
         if s.block.load(Acquire) == block + 1 {
             watched = true;
-            if s.page.load(Acquire) == page {
-                ours = Some(s);
+            if s.vpage.load(Acquire) == page {
+                mine = Some(s);
             }
         }
     }
     if !watched {
         return false;
     }
-    // The first store since the lane took the last one keeps its time.
-    let _ = STORE_NS.compare_exchange(0, now_ns(), AcqRel, Relaxed);
-    crate::queue::wake_from_fault();
-    let Some(slot) = ours else {
+    // The first store since the lane took the last one keeps its time and its page.
+    if STORE_NS
+        .compare_exchange(0, now_ns(), AcqRel, Relaxed)
+        .is_ok()
+    {
+        STORE_PAGE.store(page, Release);
+    }
+    let Some(slot) = mine else {
         add(SHARED_FAULTS, 1);
+        crate::queue::wake_from_fault();
         return false;
     };
     let guards = super::guards_around(block, block + 1, false);
     let guarded = PROTECTED.any(block, block + 1);
-    if !guarded {
-        if slot.page.load(Acquire) == page {
-            protect(page, slot.old.load(Relaxed));
-            slot.page.store(0, Release);
-        }
+    let held = slot.page.swap(0, AcqRel);
+    // (Guarded: the guards' protection is on the page and their handler opens the block. Not held: not ours, or given back
+    // already; the guards' handler goes on from what the page is.)
+    let handled = !guarded && held == page && restore(page, slot.old.load(Relaxed));
+    if handled {
         add(OWN_FAULTS, 1);
     }
     drop(guards);
-    // (Guarded meanwhile: the guards' protection is on the page and their handler opens the block.)
-    !guarded
+    // After the restore: the lane's look finds the page writable, and the store about to run again lands within microseconds.
+    crate::queue::wake_from_fault();
+    handled
 }
 
 fn claim(block: usize, vpage: usize) -> Option<&'static Slot> {
@@ -184,41 +235,150 @@ fn claim(block: usize, vpage: usize) -> Option<&'static Slot> {
     None
 }
 
-/// Lets go of a slot: its page read-write again if it is ours and the block is not guarded.
+/// Lets go of a slot, with the block's stripe held: its page read-write again if `restore_page` and it is ours and the
+/// block is not guarded. A slot let go twice counts once.
+fn let_go(s: &Slot, restore_page: bool) {
+    let b = s.block.load(Acquire);
+    if b == 0 {
+        return;
+    }
+    let page = s.page.swap(0, AcqRel);
+    if restore_page && page != 0 && !PROTECTED.any(b - 1, b) {
+        restore(page, s.old.load(Relaxed));
+    }
+    if s.block.swap(0, AcqRel) != 0 {
+        s.vpage.store(0, Relaxed);
+        ARMED_N.fetch_sub(1, SeqCst);
+        add(RELEASED, 1);
+    }
+}
+
+/// [`let_go`] with the stripe taken.
 fn release(s: &Slot) {
     let b = s.block.load(Acquire);
     if b == 0 {
         return;
     }
     let block = b - 1;
-    let page = s.page.load(Acquire);
-    if page != 0 {
-        let guards = super::guards_around(block, block + 1, false);
-        if !PROTECTED.any(block, block + 1) && s.page.load(Acquire) == page {
-            protect(page, s.old.load(Relaxed));
-        }
-        s.page.store(0, Release);
-        drop(guards);
-    }
-    s.block.store(0, Release);
-    s.vpage.store(0, Relaxed);
-    ARMED_N.fetch_sub(1, SeqCst);
+    let guards = super::guards_around(block, block + 1, false);
+    let_go(s, true);
+    drop(guards);
 }
 
-/// Puts the own protection on the value's page if it may have one.
+fn in_range(s: &Slot, first: usize, last: usize) -> bool {
+    let b = s.block.load(Acquire);
+    b != 0 && (first..last).contains(&(b - 1))
+}
+
+/// For the hooks of the guards (`protect_here`, `protect_alias`, `unguard`) with the stripes of `[first, last)` held:
+/// a page of ours there is the guards' now, or the guards give the block back as it was: our note of it goes, nothing is
+/// protected or restored. The slot stays, so a store to the guarded block still wakes the lane.
+pub(super) fn forget_pages_locked(first: usize, last: usize) {
+    if !armed() {
+        return;
+    }
+    for s in TABLE.iter().filter(|s| in_range(s, first, last)) {
+        s.page.store(0, Release);
+    }
+}
+
+/// For `title_memory_changed` with the stripes of `[first, last)` held: the memory there is changing (a view unmapped,
+/// mapped, a placeholder joined): what we protected is the old memory's. Slots and notes go, nothing is restored.
+pub(super) fn forget_locked(first: usize, last: usize) {
+    if !armed() {
+        return;
+    }
+    TABLE
+        .iter()
+        .filter(|s| in_range(s, first, last))
+        .for_each(|s| let_go(s, false));
+}
+
+/// For `kernel_writing` with the stripes of `[first, last)` held: the pages there are given back and the slots go (the
+/// kernel's range is told, so [`own`] does not set them again while it stands).
+pub(super) fn release_locked(first: usize, last: usize) {
+    if !armed() {
+        return;
+    }
+    TABLE
+        .iter()
+        .filter(|s| in_range(s, first, last))
+        .for_each(|s| let_go(s, true));
+}
+
+/// [`release_locked`] for a byte range, taking the stripes (not held): for `title_memory_freed` (the call may fail and leave
+/// the page where it is) and for the kernel's writes.
+pub(super) fn release_range(at: usize, len: usize) {
+    if !armed() {
+        return;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    for s in TABLE.iter().filter(|s| in_range(s, first, last)) {
+        release(s);
+    }
+}
+
+/// The runtime is about to have the kernel write title memory `[at, at + len)` (`writing`, `open_for_writing`; no end is
+/// told): the pages there are given back, and none is made read-only for a moment.
+pub(super) fn kernel_writes(at: usize, len: usize) {
+    if !USED.load(Relaxed) {
+        return;
+    }
+    HOLD_OFF_UNTIL_NS.store(now_ns() + HOLD_OFF_NS, Release);
+    release_range(at, len);
+}
+
+#[cfg(test)]
+static AFTER_PROTECT: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
+
+/// Puts the own protection on the value's page if it may have one. With the stripe of the block, tried: busy, the value is
+/// left to the poll (the lane never waits for a stripe here).
 fn own(slot: &Slot, block: usize, vpage: usize) {
-    let guards = super::guards_around(block, block + 1, false);
-    if PROTECTED.any(block, block + 1) || crate::pagetrap::armed() {
+    // (Held already: the hooks of `watch` let it go when anything under it changes.)
+    if slot.page.load(Acquire) == vpage {
+        return;
+    }
+    if now_ns() < HOLD_OFF_UNTIL_NS.load(Acquire) {
+        add(SKIPPED, 1);
+        return;
+    }
+    // The stripe `guards_around` takes for a page that is shown at one address only.
+    let stripe = super::stripe_of(block, super::shards());
+    let Ok(held) = super::STRIPE[stripe].0.try_lock() else {
+        add(BUSY, 1);
+        return;
+    };
+    // (A hook may have let the slot go meanwhile.)
+    if slot.block.load(Acquire) != block + 1 || slot.vpage.load(Relaxed) != vpage {
+        return;
+    }
+    if PROTECTED.any(block, block + 1)
+        || super::left_alone(block)
+        || super::being_changed(block)
+        || crate::pagetrap::armed()
+        || crate::inplace::pages_of(block * BLOCK)
+            .iter()
+            .any(|&v| v / BLOCK != block)
+    {
+        add(SKIPPED, 1);
         return;
     }
     add(PROTECTS, 1);
     match protect(vpage, PAGE_READONLY) {
         Some(PAGE_READWRITE) => {
+            #[cfg(test)]
+            if let Some(hook) = AFTER_PROTECT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                hook();
+            }
             slot.old.store(PAGE_READWRITE, Relaxed);
             slot.page.store(vpage, Release);
         }
-        // (Read-only already: ours from the look before, or not ours to change.)
-        Some(PAGE_READONLY) => {}
+        // (Read-only already, and not noted as ours: the guards', or the title's, or another protector's: not ours to change.)
+        Some(PAGE_READONLY) => add(SKIPPED, 1),
         Some(old) => {
             // Not ours: as it was.
             protect(vpage, old);
@@ -226,13 +386,14 @@ fn own(slot: &Slot, block: usize, vpage: usize) {
         }
         None => add(PROTECT_FAILED, 1),
     }
-    drop(guards);
+    drop(held);
 }
 
 /// Watches the pages of the values `waits` (at most [`SLOTS`]); the slots of values no longer waited for are let go. How
-/// many values are watched. Idempotent: a page kept is asserted again.
+/// many values are watched. Idempotent: a page kept is not protected again.
 pub(crate) fn arm(waits: &[Option<ValueWait>]) -> usize {
     let _ = epoch();
+    USED.store(true, Relaxed);
     let mut kept = [(0usize, 0usize); SLOTS];
     let mut n = 0;
     for w in waits.iter().flatten() {
@@ -286,26 +447,48 @@ pub(crate) fn arm_check(waits: &[Option<ValueWait>]) -> bool {
         return false;
     }
     add(PARKS, 1);
-    let met = waits.iter().flatten().any(|w| w.met());
+    let met = any_met(waits);
     if met {
         add(MET_AT_ARM, 1);
     }
     met
 }
 
+fn any_met(waits: &[Option<ValueWait>]) -> bool {
+    waits.iter().flatten().any(|w| w.met())
+}
+
 /// The lane's wait ended: whether a store ended it (the lane looks), counting it. `began`: [`now`] when the wait began.
+/// A store that ended it and did not meet the wait yet is looked for again for [`RELOOK_US`] (the store of a guarded block
+/// lands after the handler returns).
 pub(crate) fn after(waits: &[Option<ValueWait>], began: u64, timed_out: bool) -> bool {
     let store = STORE_NS.swap(0, AcqRel);
-    let met = waits.iter().flatten().any(|w| w.met());
+    let fault_page = STORE_PAGE.swap(0, AcqRel);
+    let mut met = any_met(waits);
     if store == 0 {
         if timed_out && met {
             add(BY_POLL, 1);
         }
         return false;
     }
+    let mut late = false;
+    if !met {
+        let until = Instant::now() + Duration::from_micros(relook_us());
+        while !met && Instant::now() < until {
+            let step = Instant::now();
+            while step.elapsed() < Duration::from_micros(RELOOK_STEP_US) {
+                std::hint::spin_loop();
+            }
+            met = any_met(waits);
+        }
+        late = met;
+    }
     if met {
         let latency = now_ns().saturating_sub(store);
         add(BY_STORE, 1);
+        if late {
+            add(BY_STORE_LATE, 1);
+        }
         add(LATENCY_NS, latency);
         COUNT[LATENCY_MAX_NS].fetch_max(latency, Relaxed);
         // The look that was due at the end of the millisecond: that much sooner than it.
@@ -315,11 +498,22 @@ pub(crate) fn after(waits: &[Option<ValueWait>], began: u64, timed_out: bool) ->
         );
     } else {
         add(SPURIOUS, 1);
-        for w in waits.iter().flatten() {
-            spurious(w.place().0 & !(PAGE - 1));
+        // Only the page that stored, and only if it is a page of a value waited for.
+        if fault_page != 0
+            && waits
+                .iter()
+                .flatten()
+                .any(|w| w.place().0 & !(PAGE - 1) == fault_page)
+        {
+            spurious(fault_page);
         }
     }
     true
+}
+
+/// How long the lane looks again after a store that did not meet the wait (longer in the tests, which run on loaded machines).
+fn relook_us() -> u64 {
+    if cfg!(test) { 20_000 } else { RELOOK_US }
 }
 
 /// The time to hand to [`after`] when a wait begins.
@@ -406,12 +600,13 @@ pub(crate) fn line(frames: f64) -> Option<String> {
     let per = |n: u64| n as f64 / frames.max(1e-9);
     Some(format!(
         "the lane's wake at memory values, per frame (VICTORY_VALUE_WAKE): {:.1} looks armed, {:.1} protections set; wakes by the title's store {:.2} \
-         (store to the lane's look {:.3} ms on average, {:.3} ms at most), wakes by the poll {:.2}, stores that woke it in vain {:.2}; faults added {:.2} \
+         (of them {:.2} met only in the relook; store to the lane's look {:.3} ms on average, {:.3} ms at most), wakes by the poll {:.2}, stores that woke it in vain {:.2}; faults added {:.2} \
          (the page's own protection taken off by the handler), stores the guards' faults showed anyway {:.2}; met already when armed {:.2}; estimate of \
-         the poll's wait that the stores saved {:.2} ms; values left to the poll (straddle, ban, not protectable) {:.2}, pages banned {}, protections that failed {}",
+         the poll's wait that the stores saved {:.2} ms; values left to the poll (straddle, ban, hold-off, guarded, not protectable) {:.2}, stripe busy {:.2}, slots let go {:.2}, pages banned {}, protections that failed {}",
         per(c[PARKS]),
         per(c[PROTECTS]),
         per(c[BY_STORE]),
+        per(c[BY_STORE_LATE]),
         if c[BY_STORE] > 0 {
             ms(c[LATENCY_NS]) / c[BY_STORE] as f64
         } else {
@@ -425,6 +620,8 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         per(c[MET_AT_ARM]),
         ms(c[SAVED_NS]) / frames.max(1e-9),
         per(c[SKIPPED]),
+        per(c[BUSY]),
+        per(c[RELEASED]),
         c[BANNED],
         c[PROTECT_FAILED]
     ))
@@ -434,13 +631,24 @@ pub(crate) fn line(frames: f64) -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
+        GetWriteWatch, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtWriteVirtualMemory(
+            process: *mut std::ffi::c_void,
+            base: *mut std::ffi::c_void,
+            buffer: *const std::ffi::c_void,
+            size: usize,
+            written: *mut usize,
+        ) -> i32;
+    }
 
     /// The module's state is global: the tests take turns.
     static TURN: Mutex<()> = Mutex::new(());
@@ -465,6 +673,28 @@ mod tests {
             // SAFETY: inside the region, which outlives its users in the tests.
             unsafe { &*((self.0 + at) as *const AtomicU32) }
         }
+        /// The 4 KiB pages (offsets) of the first block the kernel says were written; resets the watch.
+        fn written(&self, reset: bool) -> Vec<usize> {
+            let mut found = vec![std::ptr::null_mut::<std::ffi::c_void>(); BLOCK / PAGE];
+            let mut count = found.len();
+            let mut granularity = 0;
+            // SAFETY: the buffer holds `count` entries; the region is write-watched.
+            let r = unsafe {
+                GetWriteWatch(
+                    if reset { WRITE_WATCH_FLAG_RESET } else { 0 },
+                    self.0 as *const _,
+                    BLOCK,
+                    found.as_mut_ptr(),
+                    &mut count,
+                    &mut granularity,
+                )
+            };
+            assert_eq!(r, 0);
+            found[..count]
+                .iter()
+                .map(|&p| p as usize - self.0)
+                .collect()
+        }
     }
 
     impl Drop for Region {
@@ -475,8 +705,11 @@ mod tests {
     }
 
     fn clean() {
+        *AFTER_PROTECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
         TABLE.iter().for_each(release);
         STORE_NS.store(0, SeqCst);
+        STORE_PAGE.store(0, SeqCst);
+        HOLD_OFF_UNTIL_NS.store(0, SeqCst);
         COUNT.iter().for_each(|c| c.store(0, SeqCst));
     }
 
@@ -499,6 +732,21 @@ mod tests {
             u64::from(value),
             false,
         ))
+    }
+
+    /// Writes with the kernel's own call, which fails on a read-only page and changes no protection.
+    fn kernel_write(at: usize, bytes: &[u8]) -> bool {
+        let mut done = 0;
+        // SAFETY: the kernel checks the destination.
+        unsafe {
+            NtWriteVirtualMemory(
+                GetCurrentProcess() as *mut _,
+                at as *mut _,
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                &mut done,
+            ) >= 0
+        }
     }
 
     #[test]
@@ -528,11 +776,16 @@ mod tests {
         };
         let took = wait_for_store(Duration::from_millis(500)).expect("the store woke the flag");
         assert!(took < Duration::from_millis(100), "{took:?}");
-        // The store ran again after the handler: the value is there, and it is met.
+        // The lane looks as soon as it is woken: the value is there at once or within the relook.
+        assert!(after(&waits, now(), false));
+        assert_eq!(
+            COUNT[BY_STORE].load(SeqCst),
+            1,
+            "the lane saw the value when it woke"
+        );
+        assert_eq!(COUNT[SPURIOUS].load(SeqCst), 0);
         writer.join().unwrap();
         assert_eq!(word.load(SeqCst), 7);
-        assert!(after(&waits, now(), false));
-        assert_eq!(COUNT[BY_STORE].load(SeqCst), 1);
         assert_eq!(COUNT[OWN_FAULTS].load(SeqCst), 1);
         // The page is read-write again: another store faults no more.
         word.store(8, SeqCst);
@@ -592,10 +845,8 @@ mod tests {
                     }
                     std::hint::spin_loop();
                 }
-                if after(&waits, t, !woke) && waits.iter().flatten().any(|w| w.met()) {
-                    break;
-                }
-                if waits.iter().flatten().any(|w| w.met()) {
+                after(&waits, t, !woke);
+                if any_met(&waits) {
                     break;
                 }
                 assert!(
@@ -662,6 +913,35 @@ mod tests {
     }
 
     #[test]
+    fn only_the_page_that_stored_is_counted_toward_a_ban() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::install();
+        clean();
+        let region = Region::new();
+        // Two values on two pages; a store to the first, not meeting it.
+        let waits = [
+            equals(&region, PAGE + 8, 9),
+            equals(&region, 2 * PAGE + 8, 9),
+        ];
+        for _ in 0..BAN_AFTER {
+            assert!(!arm_check(&waits));
+            region.word(PAGE + 12).store(1, SeqCst);
+            assert!(after(&waits, now(), false));
+        }
+        assert_eq!(COUNT[BANNED].load(SeqCst), 1);
+        assert!(banned(region.0 + PAGE));
+        assert!(
+            !banned(region.0 + 2 * PAGE),
+            "the page that never stored is not banned"
+        );
+        BANS.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+            .for_each(|b| b.until_ms = 0);
+        clean();
+    }
+
+    #[test]
     fn what_is_not_waited_for_any_more_is_let_go_and_its_page_is_writable() {
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         super::super::install();
@@ -678,6 +958,176 @@ mod tests {
         assert!(!armed());
         region.word(2 * PAGE).store(5, SeqCst);
         assert!(!pending());
+        clean();
+    }
+
+    /// S1.1: a title store that lands between the protection and the note of it waits for the stripe in the handler, and
+    /// finds the note.
+    #[test]
+    fn a_store_between_the_protection_and_its_note_is_handled() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::install();
+        clean();
+        let region = Arc::new(Region::new());
+        let writer: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        {
+            let (region, writer) = (region.clone(), writer.clone());
+            *AFTER_PROTECT.lock().unwrap() = Some(Box::new(move || {
+                let region = region.clone();
+                *writer.lock().unwrap() = Some(std::thread::spawn(move || {
+                    region.word(PAGE + 64).store(11, SeqCst);
+                }));
+                // The store faults on the page now read-only, and its handler waits for the stripe this thread holds.
+                std::thread::sleep(Duration::from_millis(30));
+            }));
+        }
+        let waits = [equals(&region, PAGE + 64, 11)];
+        arm_check(&waits);
+        *AFTER_PROTECT.lock().unwrap() = None;
+        let handle = writer.lock().unwrap().take().expect("the hook ran");
+        handle
+            .join()
+            .expect("the store went on (the handler took it)");
+        assert_eq!(region.word(PAGE + 64).load(SeqCst), 11);
+        assert_eq!(COUNT[OWN_FAULTS].load(SeqCst), 1);
+        assert!(any_met(&waits));
+        clean();
+    }
+
+    /// S1.1: a thread that stores in a loop to the page while the lane arms it over and over.
+    #[test]
+    fn stores_in_a_loop_while_the_page_is_armed_over_and_over_never_fail() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::install();
+        clean();
+        let region = Arc::new(Region::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (region, stop) = (region.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut n = 1u32;
+                while !stop.load(Relaxed) {
+                    region.word(PAGE + 64).store(n, Relaxed);
+                    n = n.wrapping_add(1) | 1;
+                }
+                n
+            })
+        };
+        let waits = [equals(&region, PAGE + 64, 0)];
+        for _ in 0..10_000 {
+            arm(&waits);
+            STORE_NS.store(0, SeqCst);
+        }
+        stop.store(true, SeqCst);
+        let last = writer.join().expect("no store failed");
+        assert_ne!(last, 0);
+        clean();
+        region.word(PAGE + 64).store(1, SeqCst);
+    }
+
+    /// S1.2: the kernel's own write into a page we made read-only fails; the hooks of the runtime's `writing` and
+    /// `kernel_writing` give the page back first, and no page is made read-only again while the kernel's range stands.
+    #[test]
+    fn the_kernel_writes_into_a_page_after_the_runtime_said_so() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::install();
+        clean();
+        let region = Region::new();
+        let waits = [equals(&region, PAGE + 8, 1)];
+        assert!(!arm_check(&waits));
+        let at = region.0 + PAGE + 64;
+        super::super::writing(at, 4);
+        assert!(kernel_write(at, &[1, 0, 0, 0]), "the page was given back");
+        assert_eq!(region.word(PAGE + 64).load(SeqCst), 1);
+        // Held off for a moment: arming again leaves the page alone.
+        assert!(!arm_check(&waits));
+        assert!(
+            kernel_write(at, &[2, 0, 0, 0]),
+            "no page is made read-only just after `writing`"
+        );
+        HOLD_OFF_UNTIL_NS.store(0, SeqCst);
+        // A file read: the range stands, and the page is not set again until it ends.
+        assert!(!arm_check(&waits));
+        let reading = super::super::kernel_writing(at, 4);
+        assert!(!arm_check(&waits));
+        assert!(
+            kernel_write(at, &[3, 0, 0, 0]),
+            "the kernel's range is left alone"
+        );
+        assert_eq!(region.word(PAGE + 64).load(SeqCst), 3);
+        drop(reading);
+        clean();
+    }
+
+    /// S1.3: the runtime's `title_memory_freed` and a change of what the memory shows give the pages back or forget them.
+    #[test]
+    fn a_free_or_a_change_of_the_memory_lets_the_slots_go() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::install();
+        clean();
+        let region = Region::new();
+        let waits = [equals(&region, PAGE + 8, 1)];
+        assert!(!arm_check(&waits));
+        super::super::title_memory_freed(region.0, 0);
+        assert!(!armed(), "the slot went with the free");
+        assert!(
+            kernel_write(region.0 + PAGE + 64, &[1, 0, 0, 0]),
+            "and the page is read-write"
+        );
+        assert!(!arm_check(&waits));
+        let first = region.0 / BLOCK;
+        let guards = super::super::guards_for(first, first + 1, false);
+        forget_locked(first, first + 1);
+        drop(guards);
+        assert!(!armed());
+        // (The page was not given back by that: it is the memory that was. The test puts it back.)
+        TABLE.iter().for_each(release);
+        protect(region.0 + PAGE, PAGE_READWRITE);
+        clean();
+    }
+
+    /// S2.4: the kernel's write watch counts a page the title wrote through the handler, whatever the resets.
+    #[test]
+    fn the_write_watch_still_counts_a_page_written_through_the_handler() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::install();
+        clean();
+        let region = Region::new();
+        let waits = [equals(&region, 3 * PAGE + 8, 99)];
+        region.written(true);
+        // (a) a store before the arming, then arm and give back.
+        region.word(3 * PAGE + 16).store(1, SeqCst);
+        assert!(!arm_check(&waits));
+        TABLE.iter().for_each(release);
+        assert!(
+            region.written(true).contains(&(3 * PAGE)),
+            "a store before the arming is counted"
+        );
+        // (b) a store through the handler.
+        assert!(!arm_check(&waits));
+        region.word(3 * PAGE + 16).store(2, SeqCst);
+        assert!(
+            region.written(true).contains(&(3 * PAGE)),
+            "a store through the handler is counted"
+        );
+        // (c) the watch reset between the arming and the store.
+        assert!(!arm_check(&waits));
+        region.written(true);
+        region.word(3 * PAGE + 16).store(3, SeqCst);
+        assert!(
+            region.written(true).contains(&(3 * PAGE)),
+            "a reset between the arming and the store"
+        );
+        // (d) written, protected, given back, written again after a reset.
+        region.word(3 * PAGE + 16).store(4, SeqCst);
+        assert!(!arm_check(&waits));
+        TABLE.iter().for_each(release);
+        region.written(true);
+        region.word(3 * PAGE + 16).store(5, SeqCst);
+        assert!(
+            region.written(true).contains(&(3 * PAGE)),
+            "written again after a reset"
+        );
         clean();
     }
 }

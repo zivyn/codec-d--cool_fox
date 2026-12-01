@@ -8973,8 +8973,10 @@ mod guard_ahead_tests {
         assert_eq!(GA[GA_ASKED].load(std::sync::atomic::Ordering::Relaxed) - asked_before, 3, "three chunks");
         for page in (0..pages).step_by(7) {
             assert!(journal_written(view.base / PAGE + page) > 0, "block {page} is noted");
+            assert!(block_published(view.base / PAGE + page), "block {page} is published");
         }
-        assert!(published(all.0, all.1));
+        // (A block nobody ever wrote was never noted, so it is not published: the range is not published whole.)
+        assert!(!published(all.0, all.1));
         ask_once_end();
     }
 }

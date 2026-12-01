@@ -247,7 +247,7 @@ pub(crate) mod stat {
 }
 
 mod begun;
-pub(crate) use begun::{Begun, Joined, begin_send};
+pub(crate) use begun::{Begun, begin_send};
 pub(crate) mod owed;
 pub(crate) mod own;
 pub(crate) mod quiet;

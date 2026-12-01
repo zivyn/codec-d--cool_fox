@@ -299,10 +299,7 @@ impl Host {
         // not where what the take writes is read by checks.)
         let piped = pipe::on() && !upcheck::on() && crate::inplace::zero_level() == 0;
         let taken = if send::own() { send::take(self, &dirty, recorded, piped) } else { None };
-        let (own, mut taking) = match taken {
-            Some((own, taking)) => (Some(own), taking),
-            None => (None, None),
-        };
+        let (own, mut taking) = taken.map_or((None, None), |(own, taking)| (Some(own), taking));
         taking_span.end();
         pipe::lap(pipe::step::TAKE, &mut lap_at);
         // What the card is sent is out of the copies: the next submission's

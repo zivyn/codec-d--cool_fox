@@ -7302,8 +7302,7 @@ impl Shadow {
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize, now: u64) {
         if refresh_check_on() {
-            let stale = self.look_for_stale(from, to, now);
-            crate::watch::guard_ahead_checked(from, to, stale);
+            self.look_for_stale(from, to, now);
         }
     }
 

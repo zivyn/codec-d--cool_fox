@@ -1036,17 +1036,15 @@ thread_local! {
 /// Since the last frame line: ranges asked ahead on the guards, blocks they found written, nanoseconds that took (on the thread
 /// that asked); answers of the journal for a range of guarded memory that the asking ahead held (each is a guard asking the
 /// lane did not make); guard askings the lane made for itself with the switch on (ranges nobody asked ahead), their nanoseconds;
-/// looks of `VICTORY_REFRESH_CHECK` at ranges answered ahead, and those that found a copy stale; ranges refused (not a view).
-static GA: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+/// ranges refused (not a view).
+static GA: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 const GA_ASKED: usize = 0;
 const GA_WRITTEN: usize = 1;
 const GA_NS: usize = 2;
 const GA_HITS: usize = 3;
 const GA_MISSES: usize = 4;
 const GA_MISS_NS: usize = 5;
-const GA_CHECKS: usize = 6;
-const GA_STALE: usize = 7;
-const GA_REFUSED: usize = 8;
+const GA_REFUSED: usize = 6;
 
 /// Takes out of `pieces` (sorted page ranges) those that lie in view memory guarded by our hand, as `writes_with` would take the
 /// guards for them (`refused`), and returns them, overlapping ones joined.
@@ -1103,15 +1101,6 @@ fn count_guard_hit(first: usize, last: usize) {
     }
 }
 
-/// `VICTORY_REFRESH_CHECK` looked at `[from, to)` after its refresh (`stale`: the blocks the look found stale for the third
-/// time); counted if a guard asking ahead held the range: the count the switch is proved by.
-pub(crate) fn guard_ahead_checked(from: usize, to: usize, stale: usize) {
-    if guard_ahead() && light() && guarded(from, to) && journal().covers(from / PAGE, to.div_ceil(PAGE)) {
-        GA[GA_CHECKS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        GA[GA_STALE].fetch_add(stale as u64, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 /// For the frame-rate line: what the asking ahead of guarded memory did (nothing said unless the switch is on or did something).
 pub(crate) fn guard_ahead_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1123,17 +1112,14 @@ pub(crate) fn guard_ahead_line(frames: f64) {
     tracing::info!(
         "the guards asked ahead, per frame (VICTORY_GUARD_AHEAD): {:.1} ranges asked on the asking thread in {:.2} ms ({:.1} blocks found written, {:.2} ranges refused: not a view); \
          {:.1} answers of the journal for guarded memory the asking ahead held (each a guard asking the lane did not make); \
-         the lane still made {:.1} guard askings of its own in {:.2} ms (ranges nobody asked ahead, or asked after a wait for flights); \
-         lost-write checks (VICTORY_REFRESH_CHECK) at ranges answered ahead: {:.1} a frame, {} found a copy stale (must be 0)",
+         the lane still made {:.1} guard askings of its own in {:.2} ms (ranges nobody asked ahead, or asked after a wait for flights)",
         per(s[GA_ASKED]),
         per(s[GA_NS]) / 1e6,
         per(s[GA_WRITTEN]),
         per(s[GA_REFUSED]),
         per(s[GA_HITS]),
         per(s[GA_MISSES]),
-        per(s[GA_MISS_NS]) / 1e6,
-        per(s[GA_CHECKS]),
-        s[GA_STALE] as u64
+        per(s[GA_MISS_NS]) / 1e6
     );
 }
 

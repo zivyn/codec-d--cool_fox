@@ -36,8 +36,9 @@
 //! Root CBVs (`VICTORY_FOLD_CBV=1`): a title root CBV is a root descriptor of the host's root signature (not a
 //! table), which a command signature can set (`CONSTANT_BUFFER_VIEW`, the GPU address in the command). With the
 //! switch the CBVs of a run's calls may differ: the addresses the head set stay on the host list, the later calls
-//! do not set theirs, and each command of the run sets the ones that differ from the head's, two dwords each, in
-//! front of the constants it sets ([`cbv_words`]). A call that sets another number of CBVs, or other root
+//! do not set theirs, and each command of the run sets the ones that differ from the head's, two dwords each, among
+//! the constants it sets and by root parameter, as the runtime takes a signature's root arguments only by rising root
+//! parameter ([`fold_args`], [`ordered_words`]). A call that sets another number of CBVs, or other root
 //! parameters, is of another shape and ends the run, as other user data does.
 //!
 //! Order: the run is made when it ends, so the host commands the calls after
@@ -119,15 +120,43 @@ fn cbv_on() -> bool {
 /// The most root CBVs of one call a run keeps (more end it as another shape).
 const MOST_CBVS: usize = 8;
 
-/// The words a command of a run puts in front of the constants it sets: the GPU address of each root CBV that
-/// differs in the run (`vary`, bit i for CBV i), out of `call`'s addresses, low dword first (the command
-/// signature takes a root CBV as 8 bytes).
-pub(crate) fn cbv_words(call: &[u64], vary: u32) -> Vec<u32> {
-    let mut words = Vec::with_capacity(2 * vary.count_ones() as usize);
-    for (i, &at) in call.iter().enumerate() {
-        if vary >> i & 1 == 1 {
-            words.push(at as u32);
-            words.push((at >> 32) as u32);
+/// The arguments a command of a run sets, in the order of its command signature: the root constants (root parameter,
+/// first dword, dwords) of `ranges` and the root CBVs `cbvs` (root parameters; dwords 0 stands for the address, two dwords),
+/// by root parameter: the command signature takes its root arguments by rising root parameter, as the runtime refuses
+/// one that sets a root CBV before a constant of a lower parameter (WARP's `E_INVALIDARG`).
+pub(crate) fn fold_args(ranges: &[(u32, u32, u32)], cbvs: &[u32]) -> Vec<(u32, u32, u32)> {
+    let mut args = ranges.to_vec();
+    args.extend(cbvs.iter().map(|&param| (param, 0, 0)));
+    args.sort_by_key(|&(param, first, _)| (param, first));
+    args
+}
+
+/// The words a command of a run sets, in the order of `args` ([`fold_args`]): the dwords of the constants out of `call`'s
+/// blocks (laid out as `layout`) and the address of each root CBV (`cbv_params`, the addresses of this call in
+/// `cbv_call`), low dword first (the command signature takes a root CBV as 8 bytes).
+pub(crate) fn ordered_words(
+    layout: &[(u32, u32)],
+    call: &[u32],
+    cbv_params: &[u32],
+    cbv_call: &[u64],
+    args: &[(u32, u32, u32)],
+) -> Vec<u32> {
+    let mut words = Vec::with_capacity(args.iter().map(|a| a.2.max(2) as usize).sum());
+    for &(param, first, count) in args {
+        if count == 0 {
+            if let Some(i) = cbv_params.iter().position(|&p| p == param) {
+                words.push(cbv_call[i] as u32);
+                words.push((cbv_call[i] >> 32) as u32);
+            }
+            continue;
+        }
+        let mut at = 0usize;
+        for &(block, dwords) in layout {
+            if block == param {
+                words.extend_from_slice(&call[at + first as usize..at + (first + count) as usize]);
+                break;
+            }
+            at += dwords as usize;
         }
     }
     words
@@ -355,18 +384,18 @@ impl Run {
     }
 }
 
-/// The command signature of a run of `kind` whose commands set the root CBVs `cbvs` (root parameters), then `ranges`
-/// (root parameter, first dword, dwords) of the root signature `root` and then execute: a command is a place of the
-/// batch's scratch buffer.
-fn signature(root: &ID3D12RootSignature, kind: u32, cbvs: &[u32], ranges: &[(u32, u32, u32)]) -> Option<ID3D12CommandSignature> {
-    type Key = (usize, u32, Vec<u32>, Vec<(u32, u32, u32)>);
+/// The command signature of a run of `kind` whose commands set `args` (root parameter, first dword, dwords; dwords 0: the
+/// root CBV of the parameter) of the root signature `root` and then execute: a command is a place of the batch's
+/// scratch buffer.
+fn signature(root: &ID3D12RootSignature, kind: u32, args: &[(u32, u32, u32)]) -> Option<ID3D12CommandSignature> {
+    type Key = (usize, u32, Vec<(u32, u32, u32)>);
     static MADE: std::sync::Mutex<Vec<(Key, ID3D12RootSignature, ID3D12CommandSignature)>> = std::sync::Mutex::new(Vec::new());
-    let key: Key = (root.as_raw() as usize, kind, cbvs.to_vec(), ranges.to_vec());
+    let key: Key = (root.as_raw() as usize, kind, args.to_vec());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, _, s)) = made.iter().find(|(k, ..)| *k == key) {
         return Some(s.clone());
     }
-    let signature = make_signature_cbv(&crate::host::host()?.device, root, kind, cbvs, ranges)?;
+    let signature = make_signature_args(&crate::host::host()?.device, root, kind, args)?;
     // (Kept with the root signature it was made with.)
     made.push((key, root.clone(), signature.clone()));
     Some(signature)
@@ -380,36 +409,40 @@ pub(crate) fn make_signature(
     kind: u32,
     ranges: &[(u32, u32, u32)],
 ) -> Option<ID3D12CommandSignature> {
-    make_signature_cbv(device, root, kind, &[], ranges)
+    make_signature_args(device, root, kind, ranges)
 }
 
-/// [`make_signature_cbv`] with the reason it was refused.
+/// [`signature`] on `device`, with the reason it was refused.
 pub(crate) fn make_signature_why(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     kind: u32,
-    cbvs: &[u32],
-    ranges: &[(u32, u32, u32)],
+    args: &[(u32, u32, u32)],
 ) -> windows::core::Result<ID3D12CommandSignature> {
-    let mut arguments: Vec<D3D12_INDIRECT_ARGUMENT_DESC> = cbvs
+    let mut arguments: Vec<D3D12_INDIRECT_ARGUMENT_DESC> = args
         .iter()
-        .map(|&param| D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
-            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                ConstantBufferView: D3D12_INDIRECT_ARGUMENT_DESC_0_2 { RootParameterIndex: param },
-            },
+        .map(|&(param, first, count)| {
+            if count == 0 {
+                D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
+                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                        ConstantBufferView: D3D12_INDIRECT_ARGUMENT_DESC_0_2 { RootParameterIndex: param },
+                    },
+                }
+            } else {
+                D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                        Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                            RootParameterIndex: param,
+                            DestOffsetIn32BitValues: first,
+                            Num32BitValuesToSet: count,
+                        },
+                    },
+                }
+            }
         })
         .collect();
-    arguments.extend(ranges.iter().map(|&(param, first, count)| D3D12_INDIRECT_ARGUMENT_DESC {
-        Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
-        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-            Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
-                RootParameterIndex: param,
-                DestOffsetIn32BitValues: first,
-                Num32BitValuesToSet: count,
-            },
-        },
-    }));
     arguments.push(D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32), ..Default::default() });
     let desc = D3D12_COMMAND_SIGNATURE_DESC {
         ByteStride: SLOT,
@@ -421,21 +454,19 @@ pub(crate) fn make_signature_why(
     // SAFETY: a description of arguments that live through the call, and a live root signature
     // (none is needed where the commands set no root arguments).
     unsafe {
-        device.CreateCommandSignature(&desc, if ranges.is_empty() && cbvs.is_empty() { None } else { Some(root) }, &mut made)?;
+        device.CreateCommandSignature(&desc, if args.is_empty() { None } else { Some(root) }, &mut made)?;
     }
     made.ok_or_else(windows::core::Error::empty)
 }
 
-/// [`signature`] on `device`: the root CBVs first (a GPU address of 8 bytes each, at the start of the command, which is
-/// 8-byte aligned), then the root constants, then the execution.
-pub(crate) fn make_signature_cbv(
+/// [`make_signature_why`] that says why it was refused, once.
+pub(crate) fn make_signature_args(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     kind: u32,
-    cbvs: &[u32],
-    ranges: &[(u32, u32, u32)],
+    args: &[(u32, u32, u32)],
 ) -> Option<ID3D12CommandSignature> {
-    match make_signature_why(device, root, kind, cbvs, ranges) {
+    match make_signature_why(device, root, kind, args) {
         Ok(made) => Some(made),
         Err(e) => {
             once!(error = %e, kind, "host command signature of folded executions refused");
@@ -826,24 +857,26 @@ impl State {
         // A run of one is the execution it always was.
         let single = n == 1;
         let ranges = if single { Vec::new() } else { ranges(&run.layout, &run.vary) };
-        // The root CBVs whose address differs between the calls: their addresses lead each command.
+        // The root CBVs whose address differs between the calls: their addresses are set by the commands, among the
+        // constants and by root parameter (`fold_args`).
         let cbvs = if single { Vec::new() } else { cbv_varying(&run.cbv_params, run.cbv_vary) };
+        let args = if cbvs.is_empty() { ranges.clone() } else { fold_args(&ranges, &cbvs) };
         let sig = if single {
             host_signature(run.kind, run.stride)
         } else {
-            signature(&run.root, run.kind, &cbvs, &ranges)
+            signature(&run.root, run.kind, &args)
         };
         let Some(sig) = sig else { return };
         if !single {
             let total = run.total();
             let held = run.cbv_params.len();
             for (k, &at) in run.ats.iter().enumerate() {
-                let mut words = if cbvs.is_empty() {
-                    Vec::new()
+                let call = &run.values[k * total..(k + 1) * total];
+                let words = if cbvs.is_empty() {
+                    command_words(&run.layout, call, &ranges)
                 } else {
-                    cbv_words(&run.cbv_values[k * held..(k + 1) * held], run.cbv_vary)
+                    ordered_words(&run.layout, call, &run.cbv_params, &run.cbv_values[k * held..(k + 1) * held], &args)
                 };
-                words.extend(command_words(&run.layout, &run.values[k * total..(k + 1) * total], &ranges));
                 // SAFETY: the table of the pass the records are in, live
                 // until the list is reset, which the pass has not run.
                 unsafe { batch::fold_words(run.table.0, run.table.1, at, &words) };
@@ -1070,26 +1103,31 @@ mod tests {
         assert_eq!(ranges(&layout, &second), [(0, 1, 1), (1, 1, 1)]);
     }
 
-    /// The addresses of the root CBVs that differ lead a command, the low dword first, two dwords each of the room a
-    /// command has before its record.
+    /// The words of a command are those of its arguments in the order of its signature: root constants and root CBVs by
+    /// root parameter, two dwords for an address (low first), and a run with no CBV is the old command.
     #[test]
-    fn root_cbv_addresses_are_two_dwords_each_and_only_the_ones_that_differ() {
-        let call = [0x1_0000_0100u64, 0x2_0000_0200, 0x3_0000_0300];
-        assert!(cbv_words(&call, 0).is_empty());
-        assert_eq!(cbv_words(&call, 0b001), [0x100, 0x1]);
-        assert_eq!(cbv_words(&call, 0b101), [0x100, 0x1, 0x300, 0x3]);
-        assert_eq!(cbv_words(&call, 0b111).len(), 6);
+    fn root_cbv_addresses_are_two_dwords_each_among_the_constants_by_root_parameter() {
+        let layout = [(0u32, 2u32), (3, 2)];
+        let ranges = ranges(&layout, &[0b01, 0b10]);
+        assert_eq!(ranges, [(0, 0, 1), (3, 1, 1)]);
+        // No CBV: the ranges as they are, and their words the old way.
+        assert_eq!(fold_args(&ranges, &[]), ranges);
+        let call = [7u32, 8, 9, 10];
+        let cbv_params = [2u32, 4];
+        let cbv_call = [0x1_0000_0100u64, 0x2_0000_0200];
+        assert_eq!(ordered_words(&layout, &call, &cbv_params, &cbv_call, &ranges), command_words(&layout, &call, &ranges));
+        // A CBV between the blocks (parameter 2) and one after (4): by root parameter.
+        let args = fold_args(&ranges, &[2, 4]);
+        assert_eq!(args, [(0, 0, 1), (2, 0, 0), (3, 1, 1), (4, 0, 0)]);
+        assert_eq!(ordered_words(&layout, &call, &cbv_params, &cbv_call, &args), [7, 0x100, 0x1, 10, 0x200, 0x2]);
+        // Only the second CBV differs.
+        let args = fold_args(&ranges, &cbv_varying(&cbv_params, 0b10));
+        assert_eq!(ordered_words(&layout, &call, &cbv_params, &cbv_call, &args), [7, 10, 0x200, 0x2]);
         assert_eq!(cbv_varying(&[4, 5, 9], 0b110), [5, 9]);
         assert!(cbv_varying(&[4, 5, 9], 0).is_empty());
         // Three addresses and seven constants fill a mesh command's room, and are one too many for a draw's.
         assert!(6 + 7 <= room(10));
         assert!(6 + 7 > room(0));
-        // The words of a command are the addresses, then the constants: the order of the command signature's arguments.
-        let layout = [(0u32, 2u32)];
-        let ranges = ranges(&layout, &[0b11]);
-        let mut words = cbv_words(&call, 0b010);
-        words.extend(command_words(&layout, &[7, 8], &ranges));
-        assert_eq!(words, [0x200, 0x2, 7, 8]);
     }
 
     /// A command holds the root arguments and the record in its place.

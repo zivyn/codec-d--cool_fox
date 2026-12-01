@@ -3359,7 +3359,7 @@ void main(uint3 group : SV_GroupID) {
     }
 
     /// A run of executions whose root CBVs differ (`VICTORY_FOLD_CBV`) is one execution whose commands set the
-    /// addresses that differ, first in the command, then the constants that differ, then the dispatch: each call's
+    /// constants that differ and the addresses that differ, by root parameter, then the dispatch: each call's
     /// group sees the buffer its call had and the constants it set, as when the calls are made one by one. A second
     /// CBV that is the same in every call is not set by the commands and is the head's.
     #[test]
@@ -3429,56 +3429,19 @@ void main() {
             let ranges = crate::draw::fold::ranges(&layout, &vary);
             let varying = crate::draw::fold::cbv_varying(&params, cbv_vary);
             assert_eq!(varying, [2]);
+            // The signature takes its root arguments by rising root parameter: the constants (0), then the CBV (2).
+            let args = crate::draw::fold::fold_args(&ranges, &varying);
             for k in 0..CALLS {
-                let mut words = crate::draw::fold::cbv_words(&addresses[k * 2..k * 2 + 2], cbv_vary);
-                assert_eq!(words, [own(k) as u32, (own(k) >> 32) as u32]);
-                words.extend(crate::draw::fold::command_words(&layout, &values[k * 2..k * 2 + 2], &ranges));
+                let mut words = crate::draw::fold::ordered_words(&layout, &values[k * 2..k * 2 + 2], &params, &addresses[k * 2..k * 2 + 2], &args);
+                assert_eq!(words.len(), ranges[0].2 as usize + 2);
+                assert_eq!(words[words.len() - 2..], [own(k) as u32, (own(k) >> 32) as u32]);
                 words.extend([1, 1, 1]);
                 for (w, word) in words.into_iter().enumerate() {
                     // SAFETY: a slot of the command buffer, nothing reads it yet.
                     unsafe { args_ptr.cast::<u32>().add(k * (batch::SLOT as usize / 4) + w).write_volatile(word) };
                 }
             }
-            let folded = crate::draw::fold::make_signature_why(&warp.device, &worker.root, 2, &varying, &ranges);
-            if let Err(e) = &folded {
-                // (What this device takes: the failure says which of the arguments it refuses.)
-                let cbv = |param: u32| D3D12_INDIRECT_ARGUMENT_DESC {
-                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
-                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { ConstantBufferView: D3D12_INDIRECT_ARGUMENT_DESC_0_2 { RootParameterIndex: param } },
-                };
-                let constant = |first: u32, count: u32| D3D12_INDIRECT_ARGUMENT_DESC {
-                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
-                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                        Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: 0, DestOffsetIn32BitValues: first, Num32BitValuesToSet: count },
-                    },
-                };
-                let dispatch = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE(2), ..Default::default() };
-                let cases: [(&str, Vec<D3D12_INDIRECT_ARGUMENT_DESC>, u32); 9] = [
-                    ("cbv, 1 constant, stride 64", vec![cbv(2), constant(0, 1), dispatch], 64),
-                    ("cbv, 2 constants, stride 64", vec![cbv(2), constant(0, 2), dispatch], 64),
-                    ("1 constant, cbv, stride 64", vec![constant(0, 1), cbv(2), dispatch], 64),
-                    ("2 constants, cbv, stride 64", vec![constant(0, 2), cbv(2), dispatch], 64),
-                    ("cbv, cbv, stride 64", vec![cbv(2), cbv(3), dispatch], 64),
-                    ("constant, constant, stride 64", vec![constant(0, 1), constant(1, 1), dispatch], 64),
-                    ("cbv, 1 constant, stride 24", vec![cbv(2), constant(0, 1), dispatch], 24),
-                    ("cbv, 2 constants, stride 32", vec![cbv(2), constant(0, 2), dispatch], 32),
-                    ("cbv, 1 constant, stride 32", vec![cbv(2), constant(0, 1), dispatch], 32),
-                ];
-                for (name, arguments, stride) in cases {
-                    let desc = D3D12_COMMAND_SIGNATURE_DESC {
-                        ByteStride: stride,
-                        NumArgumentDescs: arguments.len() as u32,
-                        pArgumentDescs: arguments.as_ptr(),
-                        NodeMask: 0,
-                    };
-                    let mut made: Option<ID3D12CommandSignature> = None;
-                    // SAFETY: a description of arguments that live through the call, and a live root signature.
-                    let got = unsafe { warp.device.CreateCommandSignature(&desc, &worker.root, &mut made) };
-                    eprintln!("{name}: {:?}", got.as_ref().err());
-                }
-                panic!("a signature that sets a root CBV: {e:?}");
-            }
-            let folded = folded.unwrap();
+            let folded = crate::draw::fold::make_signature_why(&warp.device, &worker.root, 2, &args).expect("a signature that sets a root CBV");
             let single = warp.signature(2, 12);
             let (one, one_ptr, _) = warp.shared_buffer(16);
             for (w, v) in [1u32, 1, 1].into_iter().enumerate() {
@@ -3522,9 +3485,11 @@ void main() {
         }
     }
 
-    /// PROBE (to be removed): which orders of root constants and root CBVs a command signature takes on this device.
+    /// The command signature of a fold with root CBVs among its constants is taken in the order `fold_args` gives: root
+    /// parameters rising, constants and CBVs mixed (the runtime refuses a signature that sets a root CBV before a constant of
+    /// a lower root parameter: `E_INVALIDARG` on WARP, found by CI probe in CARD5).
     #[test]
-    fn warp_command_signature_order_probe() {
+    fn warp_command_signature_with_root_cbvs_among_the_constants_is_taken_by_root_parameter() {
         const CS: &str = r#"
 #define RS "RootConstants(num32BitConstants=2, b0), UAV(u0), CBV(b1), RootConstants(num32BitConstants=2, b3), CBV(b2)"
 cbuffer A : register(b0) { uint a; uint b; };
@@ -3540,44 +3505,15 @@ void main() { seen.Store(0, a + b + c + d + e + f); }
             return;
         };
         let worker = compile_cs(&warp.device, CS).expect("the worker must compile");
-        let cbv = |param: u32| D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
-            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { ConstantBufferView: D3D12_INDIRECT_ARGUMENT_DESC_0_2 { RootParameterIndex: param } },
-        };
-        let constant = |param: u32, first: u32, count: u32| D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
-            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: param, DestOffsetIn32BitValues: first, Num32BitValuesToSet: count },
-            },
-        };
-        let dispatch = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE(2), ..Default::default() };
-        let cases: [(&str, Vec<D3D12_INDIRECT_ARGUMENT_DESC>); 9] = [
-            ("A: c0 cbv2 c3 cbv4 (ascending, mixed)", vec![constant(0, 0, 1), cbv(2), constant(3, 0, 1), cbv(4), dispatch]),
-            ("B: c0 c3 cbv2 cbv4 (constants first)", vec![constant(0, 0, 1), constant(3, 0, 1), cbv(2), cbv(4), dispatch]),
-            ("C: cbv2 c3 (cbv, then a higher constant)", vec![cbv(2), constant(3, 0, 1), dispatch]),
-            ("D: c0 cbv4 c3 (descending after a cbv)", vec![constant(0, 0, 1), cbv(4), constant(3, 0, 1), dispatch]),
-            ("E: c3 c0 (constants descending)", vec![constant(3, 0, 1), constant(0, 0, 1), dispatch]),
-            ("F: cbv4 cbv2 (cbvs descending)", vec![cbv(4), cbv(2), dispatch]),
-            ("G: cbv2 cbv4 c0 (views then a lower constant)", vec![cbv(2), cbv(4), constant(0, 0, 1), dispatch]),
-            ("H: c0 cbv2 (the case that worked)", vec![constant(0, 0, 1), cbv(2), dispatch]),
-            ("I: c3 cbv4 (a higher pair)", vec![constant(3, 0, 1), cbv(4), dispatch]),
-        ];
-        let mut report = String::new();
-        for (name, arguments) in cases {
-            let desc = D3D12_COMMAND_SIGNATURE_DESC {
-                ByteStride: 64,
-                NumArgumentDescs: arguments.len() as u32,
-                pArgumentDescs: arguments.as_ptr(),
-                NodeMask: 0,
-            };
-            let mut made: Option<ID3D12CommandSignature> = None;
-            // SAFETY: a description of arguments that live through the call, and a live root signature.
-            let got = unsafe { warp.device.CreateCommandSignature(&desc, &worker.root, &mut made) };
-            report.push_str(&format!("{name}: {}
-", if got.is_ok() { "taken" } else { "REFUSED" }));
+        // Constants of root parameters 0 and 3, CBVs of 2 and 4: the order is 0, 2, 3, 4.
+        let args = crate::draw::fold::fold_args(&[(0, 0, 1), (3, 0, 1)], &[4, 2]);
+        assert_eq!(args, [(0, 0, 1), (2, 0, 0), (3, 0, 1), (4, 0, 0)]);
+        for (what, args) in [("mixed", args), ("a CBV and a higher constant", vec![(2, 0, 0), (3, 0, 1)]), ("constants then a CBV", vec![(0, 0, 2), (2, 0, 0)])] {
+            for kind in [0, 2, 10] {
+                crate::draw::fold::make_signature_why(&warp.device, &worker.root, kind, &args)
+                    .unwrap_or_else(|e| panic!("{what}, kind {kind}: {e:?}"));
+            }
         }
-        panic!("probe result
-{report}");
     }
 
     /// The title's R11G11B10_FLOAT texels, read from a buffer at an offset and a pitch of the title's (and a slice of

@@ -3442,8 +3442,38 @@ void main() {
             let folded = crate::draw::fold::make_signature_why(&warp.device, &worker.root, 2, &varying, &ranges);
             if let Err(e) = &folded {
                 // (What this device takes: the failure says which of the arguments it refuses.)
-                for (name, cbvs, rs) in [("one CBV", vec![2u32], vec![]), ("constants", vec![], vec![(0u32, 0u32, 1u32)]), ("a CBV and constants", vec![2], vec![(0, 0, 1)])] {
-                    let got = crate::draw::fold::make_signature_why(&warp.device, &worker.root, 2, &cbvs, &rs);
+                let cbv = |param: u32| D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
+                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { ConstantBufferView: D3D12_INDIRECT_ARGUMENT_DESC_0_2 { RootParameterIndex: param } },
+                };
+                let constant = |first: u32, count: u32| D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                        Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: 0, DestOffsetIn32BitValues: first, Num32BitValuesToSet: count },
+                    },
+                };
+                let dispatch = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE(2), ..Default::default() };
+                let cases: [(&str, Vec<D3D12_INDIRECT_ARGUMENT_DESC>, u32); 9] = [
+                    ("cbv, 1 constant, stride 64", vec![cbv(2), constant(0, 1), dispatch], 64),
+                    ("cbv, 2 constants, stride 64", vec![cbv(2), constant(0, 2), dispatch], 64),
+                    ("1 constant, cbv, stride 64", vec![constant(0, 1), cbv(2), dispatch], 64),
+                    ("2 constants, cbv, stride 64", vec![constant(0, 2), cbv(2), dispatch], 64),
+                    ("cbv, cbv, stride 64", vec![cbv(2), cbv(3), dispatch], 64),
+                    ("constant, constant, stride 64", vec![constant(0, 1), constant(1, 1), dispatch], 64),
+                    ("cbv, 1 constant, stride 24", vec![cbv(2), constant(0, 1), dispatch], 24),
+                    ("cbv, 2 constants, stride 32", vec![cbv(2), constant(0, 2), dispatch], 32),
+                    ("cbv, 1 constant, stride 32", vec![cbv(2), constant(0, 1), dispatch], 32),
+                ];
+                for (name, arguments, stride) in cases {
+                    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                        ByteStride: stride,
+                        NumArgumentDescs: arguments.len() as u32,
+                        pArgumentDescs: arguments.as_ptr(),
+                        NodeMask: 0,
+                    };
+                    let mut made: Option<ID3D12CommandSignature> = None;
+                    // SAFETY: a description of arguments that live through the call, and a live root signature.
+                    let got = unsafe { warp.device.CreateCommandSignature(&desc, &worker.root, &mut made) };
                     eprintln!("{name}: {:?}", got.as_ref().err());
                 }
                 panic!("a signature that sets a root CBV: {e:?}");

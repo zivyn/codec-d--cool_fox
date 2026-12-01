@@ -1049,7 +1049,11 @@ fn said_at_warn(work: impl FnOnce() + Send + 'static) -> Vec<String> {
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             // (Not a panic: the thread that is stuck holds what it holds, and the tests that come after it would wait for it as well: the
             // run would hang instead of failing. The process ends here, with the reason on its stderr.)
-            eprintln!("DEADLOCK: the work did not end in 30 s with a subscriber at WARN (a log field asked for a lock its caller holds); ending the test run");
+            // (Written to the process's stderr itself: `eprintln!` is captured by the test harness and lost when the process ends.)
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(b"
+DEADLOCK: a test's work did not end in 30 s with a subscriber at WARN (a log field asked for a lock its caller holds); ending the test run
+");
             std::process::exit(101);
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the work panicked (see above)"),

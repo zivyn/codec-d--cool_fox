@@ -556,6 +556,8 @@ translation of shaders.
 | `VICTORY_BVH_SIZES_WAIT` | off | flag |  |  |  | Older switch: waits on the card for every compacted-size ask; same as VICTORY_BVH_SIZES=wait. |
 | `VICTORY_BVH_TRACE` | off | flag |  |  | diag | Logs the sizes the structure builder is asked for and when title memory has them. |
 | `VICTORY_CACHE_DIR` | `victory-data\cache` beside the game's folder | path |  |  |  | Folder for the shader and other caches (and the patched game image); overrides the config file's cache_dir. |
+| `VICTORY_CAMERA_PROBE` | off | flag |  |  | diag | CAM1: once in `VICTORY_CAMERA_PROBE_EVERY` frames, scans the constant buffers the sampled frame's draws and dispatches read for the title's camera (a view-projection found by shape: unit forward in the last row, orthogonal right and up, 16:9, a depth `a + b / w`) and logs the best three with position, forward, field of view, near and far, jitter and a 0 to 100 confidence (`camera probe #1: ...`); reads only. |
+| `VICTORY_CAMERA_PROBE_EVERY` | 30 | number |  |  | diag | Frames between the samples of `VICTORY_CAMERA_PROBE` (1 to 100000). |
 | `VICTORY_CAPTURE` | off | path |  |  | diag | Folder where frames are captured, the base for most VICTORY_CAPTURE_* settings. |
 | `VICTORY_CAPTURE_BUFFER_WORDS` | off (0) | number |  |  | diag | Lists non-zero dwords of raw title buffers, and of buffer views (shader and unordered access) of that many bytes or fewer, in the frame listing. |
 | `VICTORY_CAPTURE_CBV` | off | list |  |  | diag | Program hashes whose constant buffers the frame listing prints whole. |

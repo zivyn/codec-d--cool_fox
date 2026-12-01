@@ -2508,6 +2508,10 @@ impl State {
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
+        #[cfg(feature = "diagnostics")]
+        if crate::camera_probe::sampling() {
+            self.camera_probe(p, compute);
+        }
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
@@ -4480,6 +4484,28 @@ impl State {
             }
             text
         });
+    }
+
+    /// `VICTORY_CAMERA_PROBE` (`crate::camera_probe`, diagnostics): in a frame being sampled, the constant buffers this
+    /// draw or dispatch reads (table views, and root views whose size the title does not give) go to the probe.
+    #[cfg(feature = "diagnostics")]
+    fn camera_probe(&self, p: &HostPipeline, compute: bool) {
+        for stage in &p.stages {
+            for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Cbv) {
+                match (u.root, self.roots_ref(compute).get(usize::from(u.slot))) {
+                    (RootType::Table, Some(Root::Table(table))) => {
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        if let Some(View::Constant(address, size)) = crate::descriptor::view(handle) {
+                            crate::camera_probe::bind(address, Some(size), &stage.shader.hash);
+                        }
+                    }
+                    (RootType::Descriptor, Some(&Root::View(address))) => {
+                        crate::camera_probe::bind(address, None, &stage.shader.hash);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// `VICTORY_LUX` (`crate::lux`): before the title's program that moves its lux block runs, the ends of its

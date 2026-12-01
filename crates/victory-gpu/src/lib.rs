@@ -39,6 +39,10 @@ mod claims;
 mod capture;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod probe_watch;
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+mod camera;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod camera_probe;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod shadowdump;
 #[cfg(any(test, all(windows, feature = "diagnostics")))]

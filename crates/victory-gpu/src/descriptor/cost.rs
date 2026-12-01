@@ -262,33 +262,255 @@ fn who_am_i() -> u8 {
     })
 }
 
-/// Takes a slot's lock; `holder` says who took it last (set after the lock is taken, with `VICTORY_TITLE_OWN`), and a
-/// wait of a title thread is booked to the stage and to the holder it found.
+/// The entry points that hold a slot's lock (`HostHeap::*`), for the hold-time counters and for the name of who a title
+/// thread waited behind.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Site {
+    Mirror,
+    Flip,
+    Publish,
+    ShowLater,
+    Gone,
+    Remade,
+    MadeFrom,
+}
+
+const SITES: [&str; 7] = ["mirror", "flip", "publish", "show_later", "gone", "remade", "made_from"];
+
+/// Edges of the hold-time histogram, in microseconds: a hold is in the first bucket whose edge it does not pass (the last
+/// bucket holds the rest).
+const EDGES_US: [u64; 6] = [5, 20, 100, 500, 1000, 2000];
+static HOLD_N: [[AtomicU64; 7]; 6] = [const { [const { AtomicU64::new(0) }; 7] }; 6];
+static HOLD_T: [[AtomicU64; 7]; 6] = [const { [const { AtomicU64::new(0) }; 7] }; 6];
+/// By entry point: holds of 0.5 ms and longer (count, ticks, the longest).
+static LONG: [[AtomicU64; 3]; 7] = [const { [const { AtomicU64::new(0) }; 3] }; 7];
+/// `VICTORY_SLOT_ASIDE`: [made ahead outside the lock, ticks that took, a writer that found its record gone by the time
+/// it had the lock, retirements held back until the lock was let go, flips whose checks were made before the lock].
+static ASIDE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Index of a counter of [`ASIDE`].
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Aside {
+    Warmed,
+    WarmTicks,
+    Stale,
+    Deferred,
+    Hoisted,
+}
+
 #[inline]
-pub(crate) fn made_lock<'a>(lock: &'a std::sync::Mutex<()>, holder: &std::sync::atomic::AtomicU8) -> std::sync::MutexGuard<'a, ()> {
+pub(crate) fn aside_add(what: Aside, n: u64) {
+    if crate::crit::own::on() {
+        ASIDE[what as usize].fetch_add(n, Relaxed);
+    }
+}
+
+/// What a thread has to let go after the last slot lock it holds is let go (`VICTORY_SLOT_ASIDE`): the resources a slot
+/// stopped showing, which are retired by the thread that replaced them (a release of the last reference of a resource
+/// is a driver call).
+pub(crate) struct Later<T> {
+    depth: u32,
+    items: Vec<T>,
+}
+
+impl<T> Later<T> {
+    pub(crate) const fn new() -> Self {
+        Later { depth: 0, items: Vec::new() }
+    }
+
+    /// A lock is taken that holds `put`s back.
+    pub(crate) fn enter(&mut self) {
+        self.depth += 1;
+    }
+
+    /// `item` is held back if a lock is held; else it is given back to be dealt with now.
+    pub(crate) fn put(&mut self, item: T) -> Option<T> {
+        if self.depth == 0 {
+            return Some(item);
+        }
+        self.items.push(item);
+        None
+    }
+
+    /// A lock is let go: what was held back, when it was the last.
+    pub(crate) fn leave(&mut self) -> Vec<T> {
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 { std::mem::take(&mut self.items) } else { Vec::new() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn depth(&self) -> u32 {
+        self.depth
+    }
+}
+
+thread_local! {
+    static LATER: std::cell::RefCell<Later<windows::Win32::Graphics::Direct3D12::ID3D12Resource>> =
+        const { std::cell::RefCell::new(Later::new()) };
+}
+
+/// `old` is retired now, or, when this thread holds a slot lock taken with `VICTORY_SLOT_ASIDE`, when it lets the last
+/// of them go.
+pub(crate) fn retire_later(old: windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    let mut old = Some(old);
+    // (A thread that is ending has no place to hold it: it is retired here.)
+    let _ = LATER.try_with(|l| {
+        if let Some(back) = old.take().and_then(|o| l.borrow_mut().put(o)) {
+            old = Some(back);
+        } else {
+            aside_add(Aside::Deferred, 1);
+        }
+    });
+    if let Some(old) = old {
+        crate::host::retire_resource(old);
+    }
+}
+
+/// A slot's lock, held. Counts how long (by who held it and by entry point, with `VICTORY_TITLE_OWN`) and, when taken
+/// `aside` (`VICTORY_SLOT_ASIDE`), lets go what the slot stopped showing only after it is let go.
+pub(crate) struct MadeGuard<'a> {
+    guard: std::mem::ManuallyDrop<std::sync::MutexGuard<'a, ()>>,
+    began: u64,
+    who: u8,
+    site: Site,
+    aside: bool,
+}
+
+impl Drop for MadeGuard<'_> {
+    fn drop(&mut self) {
+        if self.began != 0 {
+            let ticks = crate::crit::ticks().saturating_sub(self.began);
+            let us = crate::crit::own::ticks_us(ticks);
+            let bucket = EDGES_US.iter().position(|&e| us <= e).unwrap_or(EDGES_US.len());
+            let who = self.who.min(5) as usize;
+            HOLD_N[who][bucket].fetch_add(1, Relaxed);
+            HOLD_T[who][bucket].fetch_add(ticks, Relaxed);
+            if us >= 500 {
+                let l = &LONG[self.site as usize];
+                l[0].fetch_add(1, Relaxed);
+                l[1].fetch_add(ticks, Relaxed);
+                l[2].fetch_max(ticks, Relaxed);
+            }
+        }
+        // SAFETY: dropped once, here; nothing touches the guard after.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.guard) };
+        if self.aside {
+            let items = LATER.try_with(|l| l.borrow_mut().leave()).unwrap_or_default();
+            for old in items {
+                crate::host::retire_resource(old);
+            }
+        }
+    }
+}
+
+/// Takes a slot's lock; `holder` says who took it last (set after the lock is taken, with `VICTORY_TITLE_OWN`: the class
+/// of thread and the entry point), and a wait of a title thread is booked to the stage and to the holder it found.
+#[inline]
+pub(crate) fn made_lock<'a>(
+    lock: &'a std::sync::Mutex<()>,
+    holder: &std::sync::atomic::AtomicU8,
+    site: Site,
+    aside: bool,
+) -> MadeGuard<'a> {
+    if aside {
+        let _ = LATER.try_with(|l| l.borrow_mut().enter());
+    }
     if !crate::crit::own::on() {
-        return lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        return MadeGuard { guard: std::mem::ManuallyDrop::new(guard), began: 0, who: 0, site, aside };
     }
     let guard = match lock.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let title = crate::crit::own::title_thread();
-            let (began, by) = if title { (crate::crit::ticks(), holder.load(Relaxed).min(5)) } else { (0, 0) };
+            let (began, by) = if title { (crate::crit::ticks(), holder.load(Relaxed)) } else { (0, 0) };
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if title {
                 let waited = crate::crit::ticks().saturating_sub(began);
                 add(Stage::MadeWait as usize, waited);
-                let h = &HELD_BY[by as usize];
+                let h = &HELD_BY[(by & 7).min(5) as usize];
                 h[0].fetch_add(1, Relaxed);
                 h[1].fetch_add(waited, Relaxed);
                 h[2].fetch_max(waited, Relaxed);
+                if by & 7 != 0 {
+                    let s = &BEHIND[((by >> 3) as usize).min(SITES.len() - 1)];
+                    s[0].fetch_add(1, Relaxed);
+                    s[1].fetch_add(waited, Relaxed);
+                }
             }
             guard
         }
     };
-    holder.store(who_am_i(), Relaxed);
-    guard
+    let who = who_am_i();
+    holder.store(who | (site as u8) << 3, Relaxed);
+    MadeGuard { guard: std::mem::ManuallyDrop::new(guard), began: crate::crit::ticks(), who, site, aside }
+}
+
+/// Waits of title threads by the entry point of the holder (count, ticks).
+static BEHIND: [[AtomicU64; 2]; 7] = [const { [const { AtomicU64::new(0) }; 2] }; 7];
+
+/// The lines of the hold times and of what `VICTORY_SLOT_ASIDE` did.
+fn hold_lines(frames: f64) -> Vec<String> {
+    let ms = |ticks: u64| crate::crit::own::ticks_us(ticks) as f64 / 1000.0 / frames;
+    let label = |i: usize| match i {
+        0 => format!("<={}us", EDGES_US[0]),
+        i if i < EDGES_US.len() => format!("<={}us", EDGES_US[i]),
+        _ => format!(">{}us", EDGES_US[EDGES_US.len() - 1]),
+    };
+    let mut by_who = Vec::new();
+    for (name, (n, t)) in WHO.iter().zip(HOLD_N.iter().zip(HOLD_T.iter())) {
+        let counts: Vec<u64> = n.iter().map(|c| c.swap(0, Relaxed)).collect();
+        let ticks: Vec<u64> = t.iter().map(|c| c.swap(0, Relaxed)).collect();
+        let all: u64 = counts.iter().sum();
+        if all == 0 {
+            continue;
+        }
+        let cells: Vec<String> = counts
+            .iter()
+            .zip(ticks.iter())
+            .enumerate()
+            .filter(|(_, (c, _))| **c != 0)
+            .map(|(i, (c, t))| format!("{} {:.1} x {:.2} ms", label(i), *c as f64 / frames, ms(*t)))
+            .collect();
+        by_who.push(format!("{name}: {}", cells.join(", ")));
+    }
+    let mut long = Vec::new();
+    for (name, l) in SITES.iter().zip(LONG.iter()) {
+        let (n, t, most) = (l[0].swap(0, Relaxed), l[1].swap(0, Relaxed), l[2].swap(0, Relaxed));
+        if n != 0 {
+            long.push(format!(
+                "{name} {:.2} x {:.2} ms (longest {:.2})",
+                n as f64 / frames,
+                ms(t),
+                crate::crit::own::ticks_us(most) as f64 / 1000.0
+            ));
+        }
+    }
+    let mut behind = Vec::new();
+    for (name, s) in SITES.iter().zip(BEHIND.iter()) {
+        let (n, t) = (s[0].swap(0, Relaxed), s[1].swap(0, Relaxed));
+        if n != 0 {
+            behind.push(format!("{name} {:.1} x {:.2} ms", n as f64 / frames, ms(t)));
+        }
+    }
+    let a: Vec<u64> = ASIDE.iter().map(|c| c.swap(0, Relaxed)).collect();
+    let aside = format!(
+        "VICTORY_SLOT_ASIDE a frame: {:.1} views made ahead outside the lock ({:.2} ms), {:.2} writers that found their record changed by the time they had the lock (left to the newer writer), {:.1} retirements let go after the lock, {:.1} flips checked before the lock",
+        a[0] as f64 / frames,
+        ms(a[1]),
+        a[2] as f64 / frames,
+        a[3] as f64 / frames,
+        a[4] as f64 / frames
+    );
+    vec![format!(
+        "slot lock (VICTORY_TITLE_OWN), a frame: holds by who held, thread-ms (all threads): {}; holds of 0.5 ms or more by entry point: {}; title waits by the entry point of who held: {}; {aside}",
+        if by_who.is_empty() { String::from("none") } else { by_who.join("; ") },
+        if long.is_empty() { String::from("none") } else { long.join("; ") },
+        if behind.is_empty() { String::from("none") } else { behind.join("; ") }
+    )]
 }
 
 /// The 5 s lines: per call and per stage, a frame, over all numbered title threads.
@@ -355,11 +577,14 @@ pub(crate) fn lines(frames: f64) -> Vec<String> {
         "title threads, waits for a slot's lock by who held it, a frame (VICTORY_TITLE_OWN): {}; the walk over the queue of textures (VICTORY_TEXQ_CHUNK): {walked}",
         if held.is_empty() { String::from("none") } else { held.join("; ") }
     );
-    vec![lock_line, format!(
+    let mut out = vec![lock_line];
+    out.extend(hold_lines(frames));
+    out.push(format!(
         "title threads, descriptor calls by kind, a frame over {frames:.0} frames (VICTORY_TITLE_OWN; wall thread-ms, a call that holds another counts it too): {}; and by stage (count x thread-ms; a slot's mirror holds the stages below it, the lock waits are only the waits): {}",
         calls.join("; "),
         stages.join("; ")
-    )]
+    ));
+    out
 }
 
 #[cfg(test)]
@@ -380,5 +605,52 @@ mod tests {
         }
         assert!(lines(10.0).is_empty());
         assert!(lines(0.0).is_empty());
+    }
+
+    /// What a thread lets go while it holds slot locks is held back until the last is let go, and not before.
+    #[test]
+    fn what_is_let_go_under_slot_locks_waits_for_the_last_of_them() {
+        let mut later: Later<u32> = Later::new();
+        // No lock: dealt with now.
+        assert_eq!(later.put(1), Some(1));
+        later.enter();
+        later.enter();
+        assert_eq!(later.depth(), 2);
+        assert_eq!(later.put(2), None);
+        assert_eq!(later.put(3), None);
+        // The inner lock let go: nothing yet.
+        assert!(later.leave().is_empty());
+        assert_eq!(later.put(4), None);
+        // The outer: all of them, in order.
+        assert_eq!(later.leave(), vec![2, 3, 4]);
+        assert_eq!(later.depth(), 0);
+        assert_eq!(later.put(5), Some(5));
+        // A lock let go that was never taken does nothing.
+        assert!(later.leave().is_empty());
+        assert_eq!(later.depth(), 0);
+    }
+
+    /// The guard of a slot's lock excludes, counts its holds, and lets go what was held back only after it unlocks.
+    #[test]
+    fn the_guard_of_a_slot_lock_excludes_and_unlocks_before_it_lets_go() {
+        let lock = std::sync::Mutex::new(());
+        let holder = std::sync::atomic::AtomicU8::new(0);
+        let inside = std::sync::atomic::AtomicU32::new(0);
+        let total = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    for i in 0..2000 {
+                        let g = made_lock(&lock, &holder, Site::Mirror, i % 2 == 0);
+                        assert_eq!(inside.fetch_add(1, Relaxed), 0, "two threads hold the lock");
+                        total.fetch_add(1, Relaxed);
+                        inside.fetch_sub(1, Relaxed);
+                        drop(g);
+                    }
+                    LATER.with(|l| assert_eq!(l.borrow().depth(), 0, "every lock taken aside was let go"));
+                });
+            }
+        });
+        assert_eq!(total.load(Relaxed), 12000);
     }
 }

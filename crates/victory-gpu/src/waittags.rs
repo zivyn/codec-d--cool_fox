@@ -57,7 +57,11 @@ pub(crate) mod path {
     pub const OTHER_QUEUE: u8 = 12;
     /// The first entry is not a wait at all (a present, a submission, a signal) and the lane still stands at it.
     pub const OTHER_HEAD: u8 = 13;
-    pub const COUNT: usize = 14;
+    /// A signal that rode on a joined submission, sent behind the flights in the air (VALWAIT1: it was counted as 11).
+    pub const LATE_JOINED: u8 = 14;
+    /// A signal held behind its queue's own wait, sent behind the flights in the air (VALWAIT1: it was counted as 11).
+    pub const LATE_HELD: u8 = 15;
+    pub const COUNT: usize = 16;
 }
 
 /// What each path is called in the line.
@@ -76,6 +80,8 @@ pub(crate) const NAMES: [&str; path::COUNT] = [
     "other_signal_behind_flights",
     "other_queue_signal_in_line",
     "head_not_a_wait",
+    "joined_signal_behind_flights",
+    "held_signal_behind_flights",
 ];
 
 /// The waiting thread: one lane that does all, the main lane of a split line, the compute lane.
@@ -98,6 +104,8 @@ pub(crate) fn to_late(path: u8) -> u8 {
         path::GFX => path::LATE_GFX,
         path::COMPUTE => path::LATE_COMPUTE,
         path::COPY => path::LATE_COPY,
+        path::JOINED => path::LATE_JOINED,
+        path::HELD => path::LATE_HELD,
         _ => path::LATE_OTHER,
     }
 }
@@ -110,6 +118,19 @@ pub(crate) struct Tag {
     pub age_us: u64,
     /// Which value (the fence and the number), to tell one value's waits from another's.
     pub key: u64,
+    /// For a wait at a memory value: which one (VALWAIT1).
+    pub value: Option<ValueId>,
+    /// What memory holds at it now, if it could be read (VALWAIT1).
+    pub now: Option<u64>,
+}
+
+/// A memory value a part of a submission waits for: where, how it is compared, with what, and whether 64 bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ValueId {
+    pub address: u64,
+    pub comparison: u32,
+    pub reference: u64,
+    pub wide: bool,
 }
 
 impl Tag {
@@ -118,6 +139,22 @@ impl Tag {
             path: path::VALUE,
             age_us: 0,
             key: 1,
+            value: None,
+            now: None,
+        }
+    }
+    /// A wait at the memory value `wait` (VALWAIT1: says which, for the table of the values the lane stood at).
+    pub(crate) fn of_value(wait: &crate::list::ValueWait) -> Tag {
+        let (address, comparison, reference, wide) = wait.describe();
+        Tag {
+            value: Some(ValueId {
+                address,
+                comparison,
+                reference,
+                wide,
+            }),
+            now: wait.current(),
+            ..Tag::value()
         }
     }
     pub(crate) fn other_head() -> Tag {
@@ -125,6 +162,8 @@ impl Tag {
             path: path::OTHER_HEAD,
             age_us: 0,
             key: 2,
+            value: None,
+            now: None,
         }
     }
 }
@@ -174,6 +213,8 @@ pub(crate) fn of_wait(fence: crate::object::This, value: u64) -> Tag {
         path,
         age_us,
         key: (fence as u64).rotate_left(17) ^ value.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 4,
+        value: None,
+        now: None,
     }
 }
 
@@ -189,7 +230,11 @@ pub(crate) fn idle(role: u8, tag: Tag, ns: u64) -> u64 {
     if !on() {
         return 0;
     }
-    BOOK.idle_at(role, tag, ns, clock_us());
+    let now_us = clock_us();
+    BOOK.idle_at(role, tag, ns, now_us);
+    if let Some(id) = tag.value {
+        BOOK.value_idle(id, tag.now, ns, now_us);
+    }
     pack(tag.path, role, tag.age_us)
 }
 
@@ -199,7 +244,11 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     BOOK.flush_before(clock_us());
-    if let Some(line) = render(&BOOK.take(), frames) {
+    let snap = BOOK.take();
+    if let Some(line) = render(&snap, frames) {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = render_values(&snap) {
         tracing::info!("{line}");
     }
 }
@@ -277,7 +326,26 @@ struct Book {
     set_max: [AtomicU64; path::COUNT],
     /// The run each role has open.
     open: Mutex<[Run; ROLES]>,
+    /// The memory values the lane stood at (VALWAIT1), by value.
+    values: Mutex<std::collections::BTreeMap<ValueId, Seen>>,
 }
+
+/// What the lane did at one memory value since the last line.
+#[derive(Clone, Copy, Debug, Default)]
+struct Seen {
+    /// Passes and their time (ns).
+    n: u64,
+    ns: u64,
+    /// The stretch open now: its time (ns) and when it last grew (µs); the longest stretch (ns).
+    stretch: u64,
+    end_us: u64,
+    longest: u64,
+    /// What memory held at the last pass.
+    now: Option<u64>,
+}
+
+/// The most distinct values kept in a window (a value past it is not told apart).
+const VALUES_MOST: usize = 2048;
 
 static BOOK: Book = Book::new();
 
@@ -302,7 +370,27 @@ impl Book {
                     end_us: 0,
                 }; ROLES],
             ),
+            values: Mutex::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    /// A pass of `ns` at the memory value `id` (which memory held, `now`), ending at `now_us`.
+    fn value_idle(&self, id: ValueId, now: Option<u64>, ns: u64, now_us: u64) {
+        let mut values = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        if values.len() >= VALUES_MOST && !values.contains_key(&id) {
+            return;
+        }
+        let seen = values.entry(id).or_default();
+        let starts = ns / 1000;
+        if seen.n == 0 || now_us.saturating_sub(starts) > seen.end_us + RUN_GAP_US {
+            seen.stretch = 0;
+        }
+        seen.n += 1;
+        seen.ns += ns;
+        seen.stretch += ns;
+        seen.longest = seen.longest.max(seen.stretch);
+        seen.end_us = now_us;
+        seen.now = now;
     }
 
     /// A pass of `ns` at a wait with `tag`, by `role`, ending at `now_us`.
@@ -381,6 +469,9 @@ impl Book {
             sets: one(&self.sets),
             set_us: one(&self.set_us),
             set_max: one(&self.set_max),
+            values: std::mem::take(&mut *self.values.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_iter()
+                .collect(),
         }
     }
 }
@@ -396,6 +487,7 @@ struct Snap {
     sets: Vec<u64>,
     set_us: Vec<u64>,
     set_max: Vec<u64>,
+    values: Vec<(ValueId, Seen)>,
 }
 
 /// The line for one window of `frames` frames, or none if the lane never stood idle at a value.
@@ -456,12 +548,59 @@ fn render(s: &Snap, frames: f64) -> Option<String> {
     ))
 }
 
+/// The memory values the lane stood at in the window, the ones it lost most time at first (VALWAIT1), or none.
+fn render_values(s: &Snap) -> Option<String> {
+    if s.values.is_empty() {
+        return None;
+    }
+    let mut all: Vec<&(ValueId, Seen)> = s.values.iter().collect();
+    all.sort_by_key(|(id, seen)| (std::cmp::Reverse(seen.ns), id.address, id.reference));
+    let total: u64 = all.iter().map(|(_, seen)| seen.ns).sum();
+    let passes: u64 = all.iter().map(|(_, seen)| seen.n).sum();
+    let mut addresses: Vec<u64> = all.iter().map(|(id, _)| id.address).collect();
+    addresses.dedup_by_key(|a| *a);
+    addresses.sort_unstable();
+    addresses.dedup();
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let top: Vec<String> = all
+        .iter()
+        .take(8)
+        .map(|(id, seen)| {
+            format!(
+                "{:#x} (compare {} with {:#x}, {} bits; memory held {}): {} passes {:.1} ms, longest stretch {:.1} ms",
+                id.address,
+                id.comparison,
+                id.reference,
+                if id.wide { 64 } else { 32 },
+                seen.now.map_or_else(|| "unreadable".to_string(), |v| format!("{v:#x}")),
+                seen.n,
+                ms(seen.ns),
+                ms(seen.longest)
+            )
+        })
+        .collect();
+    Some(format!(
+        "memory values the lane stood at (VALWAIT1): {} distinct values at {} addresses, {:.1} ms in {} passes; by time lost: {}",
+        all.len(),
+        addresses.len(),
+        ms(total),
+        passes,
+        top.join("; ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn tag(path: u8, age_us: u64, key: u64) -> Tag {
-        Tag { path, age_us, key }
+        Tag {
+            path,
+            age_us,
+            key,
+            value: None,
+            now: None,
+        }
     }
 
     /// The `c` of an event says the path, the role and the age, and nothing runs into the next field.
@@ -517,6 +656,10 @@ mod tests {
                 path::LATE_OTHER
             ]
         );
+        // VALWAIT1: a joined signal and a held one keep their own names behind flights (they were "other").
+        assert_eq!(to_late(path::JOINED), path::LATE_JOINED);
+        assert_eq!(to_late(path::HELD), path::LATE_HELD);
+        assert_eq!(to_late(path::CPU), path::LATE_OTHER);
     }
 
     /// The bins are exact below 16, within 6 % above, and the edge of a value's bin is above it.
@@ -606,6 +749,82 @@ mod tests {
         );
         // Taken: the next window starts empty and says nothing.
         assert!(render(&book.take(), 4.0).is_none());
+    }
+
+    /// VALWAIT1: the table of the memory values the lane stood at counts passes and time by value, keeps the longest stretch at
+    /// one, says what memory held, and the line names the most costly first.
+    #[test]
+    fn the_table_of_values_counts_stretches_and_says_what_memory_held() {
+        let book = Box::new(Book::new());
+        let a = ValueId {
+            address: 0x1000,
+            comparison: 7,
+            reference: 5,
+            wide: false,
+        };
+        let b = ValueId {
+            address: 0x2000,
+            comparison: 3,
+            reference: 1,
+            wide: true,
+        };
+        // Three passes of 1 ms in a row at a (one stretch of 3 ms), a pause, then one more (a new stretch of 1 ms); b once.
+        for i in 0..3 {
+            book.value_idle(a, Some(4), 1_000_000, 10_000 + i * 1_000);
+        }
+        book.value_idle(a, Some(4), 1_000_000, 100_000);
+        book.value_idle(b, None, 500_000, 100_500);
+        let snap = book.take();
+        assert_eq!(snap.values.len(), 2);
+        let (_, seen) = snap.values.iter().find(|(id, _)| *id == a).unwrap();
+        assert_eq!(
+            (seen.n, seen.ns, seen.longest, seen.now),
+            (4, 4_000_000, 3_000_000, Some(4))
+        );
+        let line = render_values(&snap).expect("a line");
+        assert!(
+            line.contains("2 distinct values at 2 addresses, 4.5 ms in 5 passes"),
+            "{line}"
+        );
+        assert!(
+            line.contains("0x1000 (compare 7 with 0x5, 32 bits; memory held 0x4): 4 passes 4.0 ms, longest stretch 3.0 ms"),
+            "{line}"
+        );
+        assert!(
+            line.contains("0x2000 (compare 3 with 0x1, 64 bits; memory held unreadable)"),
+            "{line}"
+        );
+        assert!(
+            line.find("0x1000").unwrap() < line.find("0x2000").unwrap(),
+            "{line}"
+        );
+        // Taken: the next window starts empty and says nothing.
+        assert!(render_values(&book.take()).is_none());
+    }
+
+    /// VALWAIT1: the tag of a wait at a memory value says which value it is, and what memory holds if it can be read.
+    #[cfg(windows)]
+    #[test]
+    fn a_wait_at_a_memory_value_says_which_one() {
+        let word = Box::new(7u32);
+        let address = std::ptr::from_ref(&*word) as u64;
+        let tag = Tag::of_value(&crate::list::ValueWait::test(address, 7, 9, false));
+        assert_eq!(tag.path, path::VALUE);
+        assert_eq!(
+            tag.value,
+            Some(ValueId {
+                address,
+                comparison: 7,
+                reference: 9,
+                wide: false
+            })
+        );
+        assert!(tag.now.is_none_or(|v| v == 7), "{:?}", tag.now);
+        // A wait with no address reads nothing.
+        assert_eq!(
+            Tag::of_value(&crate::list::ValueWait::test(0, 3, 1, true)).now,
+            None
+        );
     }
 
     /// A pass of a run is not counted into the run of another role.

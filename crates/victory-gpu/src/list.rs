@@ -2498,6 +2498,22 @@ impl ValueWait {
         self.holds_for(u64::from_le_bytes(raw))
     }
 
+    /// What it waits for, for the diagnostics of the lane's idle time (`crate::waittags`): the address, the comparison code, the
+    /// reference and whether the wait is 64 bits.
+    pub(crate) fn describe(&self) -> (u64, u32, u64, bool) {
+        (self.address, self.comparison, self.reference, self.wide)
+    }
+
+    /// What memory holds at its address now (its low half for a 32-bit wait), if it can be read: for the diagnostics.
+    pub(crate) fn current(&self) -> Option<u64> {
+        if self.address == 0 {
+            return None;
+        }
+        let bytes = if self.wide { 8 } else { 4 };
+        let mut raw = [0u8; 8];
+        crate::host::read_into(self.address as *const u8, &mut raw[..bytes]).then(|| u64::from_le_bytes(raw))
+    }
+
     /// Where the value waited for is: address and bytes.
     #[cfg(windows)]
     pub(crate) fn place(&self) -> (usize, usize) {

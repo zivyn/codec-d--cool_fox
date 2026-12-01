@@ -1588,7 +1588,7 @@ impl Work for Job {
     fn gate_tag(&self) -> crate::waittags::Tag {
         match self {
             &Job::Wait(fence, value) => crate::waittags::of_wait(fence as This, value),
-            Job::Value(..) => crate::waittags::Tag::value(),
+            Job::Value(wait) => crate::waittags::Tag::of_value(wait),
             _ => crate::waittags::Tag::other_head(),
         }
     }

@@ -28,6 +28,20 @@ pub(super) fn sweep_due() -> bool {
     !sweep_aside::on() && now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_force_ms()
 }
 
+thread_local! {
+    /// Where the last submission that was waited for on this thread spent its time, in microseconds: before the plan
+    /// (the submission lock, flights settled, the sweep), the preparation (steps, refreshes, snapshots), the call of
+    /// `ExecuteCommandLists`, the card (from the end of the preparation to the fence: it holds the call), and the
+    /// whole call up to its copy back. Set at the end of such a submission; a bake's line says it (`draw::Parts`), so
+    /// a slow `submit_and_wait` can be told apart into the CPU's part and the card's copy.
+    static SYNC_SPLIT: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+}
+
+/// [`SYNC_SPLIT`] of the last submission waited for on this thread.
+pub(super) fn last_sync_split() -> [u64; 5] {
+    SYNC_SPLIT.get()
+}
+
 impl Host {
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
@@ -425,6 +439,7 @@ impl Host {
         late: bool,
         heaps: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        let entry = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -640,6 +655,7 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        let before_us = started.duration_since(entry).as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         ahead.part(14);
         #[cfg(feature = "diagnostics")]
@@ -1250,6 +1266,7 @@ impl Host {
         submitting(2, runs.len());
         // (A submission that is waited for: behind the sends the ordered thread has been given.)
         sendq::barrier();
+        let mut ecl_us = 0u64;
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -1259,7 +1276,9 @@ impl Host {
                     route.waits(self);
                 }
                 let queue = route.as_ref().map_or(&self.queue, |r| r.queue(self));
+                let calling = std::time::Instant::now();
                 queue.ExecuteCommandLists(group);
+                ecl_us += calling.elapsed().as_micros() as u64;
                 if !on_compute {
                     self.card_sent();
                 }
@@ -1378,6 +1397,13 @@ impl Host {
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+        SYNC_SPLIT.set([
+            before_us,
+            (prepared - started).saturating_sub(settled).as_micros() as u64,
+            ecl_us,
+            gpu.as_micros() as u64,
+            entry.elapsed().as_micros() as u64,
+        ]);
         for list in runs {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.

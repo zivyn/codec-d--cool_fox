@@ -1,0 +1,949 @@
+//! `VICTORY_BAKE_CHUNK=<MB>` (off): the pass ahead of a decoration bake in chunks, submitted by a thread of its own.
+//!
+//! What it does today (`draw.rs` `State::early_textures`, bake1.md and present4.md): one pass over every slot due makes
+//! the textures, their staging and the copies into ONE list (up to 2 GiB of staging alive at once), and only then the
+//! list is closed, submitted and waited for, on the same thread, with the translators that record the title's lists
+//! standing at `BAKE_UPLOAD` and the title's present behind them: pass 419-708 ms, then `submit_and_wait` 658-771 ms,
+//! one after the other (present4 section 2).
+//!
+//! With the switch the pass fills a list until it holds a chunk of bytes (192 MB, or the number of megabytes the
+//! variable says), closes it and hands it to a thread of ours that submits it the way a bake always was
+//! (`Host::execute_sync_internal`: the flights settled, the preparation, `ExecuteCommandLists`, a wait for the fence,
+//! so every guarantee of that path stays), and goes on with the next chunk in another list of a ring of
+//! [`RING`] lists while the thread prepares and runs the first. A list comes back to the ring when its submission has
+//! been waited for and it is reset; when none is free the pass waits for one (the staging held is then at most
+//! [`RING`] chunks, not 2 GiB, and the pieces of staging the reset lets go of are free at once, `pool::ripe_pieces`).
+//! Chunks that queued while the thread was busy go in one submission, so the fixed cost of a submission is paid
+//! once for them.
+//!
+//! **The rule BAKE1 stands on is kept**: a slot is published (its descriptor goes live) only after the fence of the
+//! chunk that holds ITS copy has been waited for, by the pass's own thread, under `BAKE_UPLOAD`, never by the submitting
+//! thread; the bake draw is recorded after the last chunk has landed. `BAKE_UPLOAD` is NOT released between chunks:
+//! the next translator that records a bake draw would find slots that were taken from the queue (`texture_slot_done`)
+//! but are not published yet, and bake from their stand-ins (the n01 specks, grey patches).
+//!
+//! Not done, said so the next reader does not look for it: the submission lock is held by the submitting thread from
+//! the preparation to the end of the card's copy (a submission that is waited for), so the preparation of chunk k+1
+//! does not overlap the card's copy of chunk k, only the pass does. A submission sent ahead like the title's lists
+//! (`execute_own`, a flight) would overlap those too, but it joins stage A's thread (`front::join`), which can be
+//! waiting for the very translator that sends it. The line of the first bake says how much of `submit_and_wait` is
+//! the card's (`card_ms`) and how much the CPU's (`prepare_ms`, `before_ms`).
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::host::HostList;
+use crate::resource::HostTexture;
+
+/// The size of a chunk when the variable only says "on" (`=1`).
+pub(crate) const DEFAULT_MB: u64 = 192;
+const MIN_MB: u64 = 16;
+const MAX_MB: u64 = 1024;
+
+/// Lists of the ring: the one the pass records into, and two with the submitting thread.
+pub(crate) const RING: usize = 3;
+
+/// The chunk size in bytes that the text of `VICTORY_BAKE_CHUNK` asks for: none for no text, `0` and a text that is not
+/// a number; [`DEFAULT_MB`] for `1` and `on`; else the megabytes, from 16 to 1,024.
+pub(crate) fn chunk_of(text: Option<&str>) -> Option<u64> {
+    let text = text?.trim();
+    if text.eq_ignore_ascii_case("on") {
+        return Some(DEFAULT_MB << 20);
+    }
+    match text.parse::<u64>().ok()? {
+        0 => None,
+        1 => Some(DEFAULT_MB << 20),
+        n => Some(n.clamp(MIN_MB, MAX_MB) << 20),
+    }
+}
+
+/// [`chunk_of`] of the variable, read once. `None`: the bake's pass is one list, as before.
+pub(crate) fn chunk_bytes() -> Option<u64> {
+    static ON: OnceLock<Option<u64>> = OnceLock::new();
+    *ON.get_or_init(|| chunk_of(std::env::var("VICTORY_BAKE_CHUNK").ok().as_deref()))
+}
+
+/// A slot whose upload is in a chunk: its index, the handle it had and the key of its view (`publish_uploaded_slot`).
+pub(crate) type Slot = (u32, u64, u64);
+
+/// What decides, with no list and no thread: which bytes are in which chunk, which chunks are with the card, and which
+/// slots may be published. A slot comes out of [`Tracker::publishable`] once, and only after [`Tracker::done`] of the chunk
+/// it was sealed in.
+pub(crate) struct Tracker<P> {
+    chunk: u64,
+    ring: usize,
+    open: u64,
+    sealed: VecDeque<Sealed<P>>,
+    next: u64,
+    held: u64,
+    peak: u64,
+}
+
+struct Sealed<P> {
+    seq: u64,
+    bytes: u64,
+    done: bool,
+    slots: Vec<P>,
+}
+
+impl<P> Tracker<P> {
+    pub(crate) fn new(chunk: u64, ring: usize) -> Self {
+        Tracker {
+            chunk,
+            ring,
+            open: 0,
+            sealed: VecDeque::new(),
+            next: 0,
+            held: 0,
+            peak: 0,
+        }
+    }
+
+    /// `bytes` of staging were recorded into the open chunk.
+    pub(crate) fn add_bytes(&mut self, bytes: u64) {
+        self.open += bytes;
+        self.held += bytes;
+        self.peak = self.peak.max(self.held);
+    }
+
+    /// The open chunk holds a chunk's bytes (a texture that crosses the line stays in it: a chunk is the bytes asked
+    /// for and at most one texture more).
+    pub(crate) fn full(&self) -> bool {
+        self.open >= self.chunk
+    }
+
+    pub(crate) fn open_bytes(&self) -> u64 {
+        self.open
+    }
+
+    /// Chunks sealed whose submission has not been waited for.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.sealed.iter().filter(|s| !s.done).count()
+    }
+
+    /// Whether the next chunk has no list: the ring's lists are all sealed ones in flight (call after [`Tracker::seal`]).
+    pub(crate) fn must_wait(&self) -> bool {
+        self.in_flight() >= self.ring
+    }
+
+    /// The open chunk is closed with the `slots` it holds the copies of; its number. Nothing of it is published until
+    /// [`Tracker::done`].
+    pub(crate) fn seal(&mut self, slots: Vec<P>) -> u64 {
+        let seq = self.next;
+        self.next += 1;
+        self.sealed.push_back(Sealed {
+            seq,
+            bytes: std::mem::take(&mut self.open),
+            done: false,
+            slots,
+        });
+        seq
+    }
+
+    /// The open chunk recorded nothing that goes to the card: its bytes are not held.
+    pub(crate) fn drop_open(&mut self) {
+        self.held = self.held.saturating_sub(std::mem::take(&mut self.open));
+    }
+
+    /// The submission of chunk `seq` was waited for.
+    pub(crate) fn done(&mut self, seq: u64) {
+        if let Some(s) = self.sealed.iter_mut().find(|s| s.seq == seq && !s.done) {
+            s.done = true;
+            self.held = self.held.saturating_sub(s.bytes);
+        }
+    }
+
+    /// The slots of chunks that are done and were not handed out yet, by chunk, in the order the chunks were sealed.
+    pub(crate) fn publishable(&mut self) -> Vec<(u64, Vec<P>)> {
+        let mut out = Vec::new();
+        let mut rest = VecDeque::new();
+        for s in self.sealed.drain(..) {
+            if s.done {
+                out.push((s.seq, s.slots));
+            } else {
+                rest.push_back(s);
+            }
+        }
+        self.sealed = rest;
+        out
+    }
+
+    /// Chunks sealed and not handed out.
+    pub(crate) fn outstanding(&self) -> usize {
+        self.sealed.len()
+    }
+
+    /// The most bytes held at once (open chunk and chunks not done).
+    pub(crate) fn peak(&self) -> u64 {
+        self.peak
+    }
+}
+
+/// The lists of the ring: made as needed up to a capacity, given back when their chunk has landed.
+pub(crate) struct Ring<L> {
+    free: Vec<L>,
+    made: usize,
+    cap: usize,
+}
+
+impl<L> Ring<L> {
+    pub(crate) fn new(free: Vec<L>, cap: usize) -> Self {
+        let made = free.len();
+        Ring { free, made, cap }
+    }
+
+    /// A list for the next chunk: a free one, else a new one while there are fewer than the capacity; `None`: all are with
+    /// the submitting thread, wait for one.
+    pub(crate) fn take(&mut self, make: impl FnOnce() -> Option<L>) -> Option<L> {
+        if let Some(list) = self.free.pop() {
+            return Some(list);
+        }
+        if self.made < self.cap {
+            let list = make()?;
+            self.made += 1;
+            return Some(list);
+        }
+        None
+    }
+
+    pub(crate) fn give(&mut self, list: L) {
+        self.free.push(list);
+    }
+
+    pub(crate) fn made(&self) -> usize {
+        self.made
+    }
+}
+
+/// What the chunks need of the host: the real one has lists and a card, the tests' has none of them.
+pub(crate) trait Driver<L>: Send + Sync + 'static {
+    /// A new list, open for recording.
+    fn make(&self) -> Option<L>;
+    /// Whether the list recorded anything that goes to the card.
+    fn has_work(&self, list: &L) -> bool;
+    fn close(&self, list: &L);
+    /// Submits the closed lists in one submission and returns when the card has run them (and whatever such a
+    /// submission does after its wait).
+    fn submit(&self, lists: &[&L]) -> Option<[u64; 5]>;
+    /// What a bake does when it recorded no upload but has slots that need the flights settled.
+    fn settle(&self);
+    /// The list has run: empty it for the next chunk. Staging it held is free at once.
+    fn reset(&self, list: &L);
+    /// Staging alive, in MiB: the textures' staging objects, and the pool's blocks.
+    fn staging_mb(&self) -> [u64; 2] {
+        [0, 0]
+    }
+}
+
+struct Job<L> {
+    list: Option<L>,
+    seq: u64,
+    sent: Instant,
+    reply: Sender<Done<L>>,
+}
+
+struct Done<L> {
+    list: Option<L>,
+    seq: u64,
+    queued_us: u64,
+    submit_us: u64,
+    /// Where the submission spent its time (`Host::last_sync_split`), on the first chunk of a submission only.
+    split: Option<[u64; 5]>,
+    /// How many chunks the submission held.
+    batch: usize,
+}
+
+/// The thread that submits: takes what is waiting, submits it in one call, resets the lists, answers each job.
+fn serve<L: Send + 'static>(rx: Receiver<Job<L>>, driver: Arc<dyn Driver<L>>) {
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        let picked = Instant::now();
+        let mut split = None;
+        {
+            let runs: Vec<&L> = batch.iter().filter_map(|j| j.list.as_ref()).collect();
+            if runs.is_empty() {
+                driver.settle();
+            } else {
+                split = driver.submit(&runs);
+                for list in &runs {
+                    driver.reset(list);
+                }
+            }
+        }
+        let submit_us = picked.elapsed().as_micros() as u64;
+        let n = batch.len();
+        for (i, job) in batch.into_iter().enumerate() {
+            let done = Done {
+                list: job.list,
+                seq: job.seq,
+                queued_us: picked.saturating_duration_since(job.sent).as_micros() as u64,
+                submit_us,
+                split: if i == 0 { split } else { None },
+                batch: n,
+            };
+            let _ = job.reply.send(done);
+        }
+    }
+}
+
+/// A thread that serves `driver`, and the way to send it jobs.
+fn spawn<L: Send + 'static>(driver: Arc<dyn Driver<L>>, name: &str) -> Sender<Job<L>> {
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || serve(rx, driver))
+        .expect("a thread for the bake's chunks");
+    tx
+}
+
+/// What one chunk did, for the bake's line.
+#[derive(Default, Clone, Copy)]
+struct ChunkStat {
+    bytes: u64,
+    /// The pass thread: from the chunk's first slot to its seal.
+    pass_us: u64,
+    /// From the seal to the submitting thread taking it up.
+    queued_us: u64,
+    /// The submitting thread: its submission (with the chunks it shared it with) and the reset.
+    submit_us: u64,
+}
+
+/// The totals of one bake in chunks, for `Parts::report`.
+#[derive(Default)]
+pub(crate) struct Summary {
+    pub(crate) chunks: usize,
+    pub(crate) mb: String,
+    pub(crate) pass_ms: String,
+    pub(crate) queued_ms: String,
+    pub(crate) submit_ms: String,
+    pub(crate) ring_wait_ms: f64,
+    pub(crate) final_wait_ms: f64,
+    pub(crate) peak_held_mb: u64,
+    pub(crate) peak_staging_live_mb: u64,
+    pub(crate) peak_staging_blocks_mb: u64,
+    pub(crate) published_early: u64,
+    pub(crate) published_late: u64,
+    pub(crate) submissions: u64,
+    /// Summed over the submissions: before, prepare, the call, the card (the call in it), the whole call, in ms.
+    pub(crate) split_ms: [f64; 5],
+    pub(crate) lists_made: usize,
+}
+
+fn list_of(values: impl Iterator<Item = f64>) -> String {
+    let all: Vec<String> = values.take(24).map(|v| format!("{v:.0}")).collect();
+    all.join("/")
+}
+
+/// The pass's chunks of one bake: records into the list in hand, seals it when it holds a chunk, and gives back the
+/// slots whose chunk has landed.
+pub(crate) struct Chunker<L: Send + 'static> {
+    driver: Arc<dyn Driver<L>>,
+    to_thread: Sender<Job<L>>,
+    reply: Sender<Done<L>>,
+    back: Receiver<Done<L>>,
+    tracker: Tracker<Slot>,
+    ring: Ring<L>,
+    cur: Option<L>,
+    keeps: Vec<(u64, Vec<Arc<HostTexture>>)>,
+    stats: Vec<ChunkStat>,
+    opened: Instant,
+    summary: Summary,
+}
+
+impl<L: Send + 'static> Chunker<L> {
+    /// A chunker for a bake: `free` are the lists kept from the last one.
+    pub(crate) fn new(
+        chunk: u64,
+        free: Vec<L>,
+        driver: Arc<dyn Driver<L>>,
+        to_thread: Sender<Job<L>>,
+    ) -> Option<Self> {
+        let (reply, back) = channel();
+        let mut ring = Ring::new(free, RING);
+        let cur = ring.take(|| driver.make())?;
+        Some(Chunker {
+            driver,
+            to_thread,
+            reply,
+            back,
+            tracker: Tracker::new(chunk, RING),
+            ring,
+            cur: Some(cur),
+            keeps: Vec::new(),
+            stats: Vec::new(),
+            opened: Instant::now(),
+            summary: Summary::default(),
+        })
+    }
+
+    /// The list the pass records into now.
+    pub(crate) fn current(&self) -> &L {
+        self.cur.as_ref().expect("a chunk's list")
+    }
+
+    /// `bytes` of staging were recorded into the current list.
+    pub(crate) fn note(&mut self, bytes: u64) {
+        if self.tracker.open_bytes() == 0 {
+            self.opened = Instant::now();
+        }
+        self.tracker.add_bytes(bytes);
+    }
+
+    pub(crate) fn full(&self) -> bool {
+        self.tracker.full()
+    }
+
+    fn sample(&mut self) {
+        let [live, blocks] = self.driver.staging_mb();
+        self.summary.peak_staging_live_mb = self.summary.peak_staging_live_mb.max(live);
+        self.summary.peak_staging_blocks_mb = self.summary.peak_staging_blocks_mb.max(blocks);
+    }
+
+    /// Closes the current list into the line of the submitting thread, with the slots (`publish`) whose uploads are in it
+    /// and the textures that must live until it has run (`keep`).
+    fn seal(&mut self, publish: Vec<Slot>, keep: Vec<Arc<HostTexture>>) {
+        let list = self.cur.take().expect("a chunk's list");
+        let pass_us = self.opened.elapsed().as_micros() as u64;
+        if self.driver.has_work(&list) {
+            self.driver.close(&list);
+            let bytes = self.tracker.open_bytes();
+            let seq = self.tracker.seal(publish);
+            self.stats.push(ChunkStat {
+                bytes,
+                pass_us,
+                ..ChunkStat::default()
+            });
+            self.keeps.push((seq, keep));
+            let _ = self.to_thread.send(Job {
+                list: Some(list),
+                seq,
+                sent: Instant::now(),
+                reply: self.reply.clone(),
+            });
+        } else {
+            // Nothing for the card in it: the list stays open for the next chunk. Slots that need no upload still need
+            // the flights settled before they show.
+            self.cur = Some(list);
+            self.tracker.drop_open();
+            if !publish.is_empty() {
+                let seq = self.tracker.seal(publish);
+                self.stats.push(ChunkStat {
+                    pass_us,
+                    ..ChunkStat::default()
+                });
+                self.keeps.push((seq, keep));
+                let _ = self.to_thread.send(Job {
+                    list: None,
+                    seq,
+                    sent: Instant::now(),
+                    reply: self.reply.clone(),
+                });
+            }
+        }
+    }
+
+    fn land(&mut self, done: Done<L>) {
+        self.tracker.done(done.seq);
+        if let Some(stat) = self.stats.get_mut(done.seq as usize) {
+            stat.queued_us = done.queued_us;
+            stat.submit_us = done.submit_us;
+        }
+        if let Some(split) = done.split {
+            self.summary.submissions += 1;
+            for (sum, us) in self.summary.split_ms.iter_mut().zip(split) {
+                *sum += us as f64 / 1e3;
+            }
+        } else if done.list.is_none() && done.batch == 1 {
+            // (A settle for slots that needed no copy.)
+            self.summary.submissions += 1;
+        }
+        if let Some(list) = done.list {
+            self.ring.give(list);
+        }
+    }
+
+    /// Waits for one chunk to land (the thread answers in order).
+    fn wait_one(&mut self) {
+        let began = Instant::now();
+        loop {
+            match self.back.recv_timeout(Duration::from_secs(5)) {
+                Ok(done) => return self.land(done),
+                Err(RecvTimeoutError::Timeout) => tracing::warn!(
+                    waited_s = began.elapsed().as_secs(),
+                    in_flight = self.tracker.in_flight(),
+                    "a decoration bake's chunk has not come back from the submitting thread (VICTORY_BAKE_CHUNK)"
+                ),
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("the thread that submits the chunks of a decoration bake went away")
+                }
+            }
+        }
+    }
+
+    fn drain(&mut self) {
+        while let Ok(done) = self.back.try_recv() {
+            self.land(done);
+        }
+    }
+
+    /// The slots of chunks that have landed, each once; the textures kept for them are let go.
+    fn ready(&mut self) -> Vec<Slot> {
+        let mut out = Vec::new();
+        for (seq, slots) in self.tracker.publishable() {
+            self.keeps.retain(|(s, _)| *s != seq);
+            out.extend(slots);
+        }
+        out
+    }
+
+    /// The current chunk is full: seals it, takes (or waits for) a list for the next one, and gives back the slots of the
+    /// chunks that have landed. Those may be published now: their copies have run.
+    pub(crate) fn rotate(&mut self, publish: Vec<Slot>, keep: Vec<Arc<HostTexture>>) -> Vec<Slot> {
+        self.seal(publish, keep);
+        self.sample();
+        if self.cur.is_none() {
+            self.drain();
+            let waiting = Instant::now();
+            let list = loop {
+                let driver = self.driver.clone();
+                if let Some(list) = self.ring.take(|| driver.make()) {
+                    break list;
+                }
+                if self.tracker.in_flight() == 0 {
+                    panic!("no list for a chunk of a decoration bake");
+                }
+                debug_assert!(self.tracker.must_wait() || self.ring.made() < RING);
+                self.wait_one();
+            };
+            self.summary.ring_wait_ms += waiting.elapsed().as_secs_f64() * 1e3;
+            self.cur = Some(list);
+        } else {
+            self.drain();
+        }
+        self.opened = Instant::now();
+        let ready = self.ready();
+        self.summary.published_early += ready.len() as u64;
+        ready
+    }
+
+    /// The pass is over: seals the last chunk, waits for every one, and gives back the slots that are left.
+    pub(crate) fn finish(&mut self, publish: Vec<Slot>, keep: Vec<Arc<HostTexture>>) -> Vec<Slot> {
+        let waiting = Instant::now();
+        self.seal(publish, keep);
+        self.sample();
+        while self.tracker.in_flight() > 0 {
+            self.wait_one();
+        }
+        self.drain();
+        self.summary.final_wait_ms = waiting.elapsed().as_secs_f64() * 1e3;
+        let ready = self.ready();
+        debug_assert_eq!(self.tracker.outstanding(), 0);
+        self.summary.published_late += ready.len() as u64;
+        ready
+    }
+
+    /// The bake's totals, for its line.
+    pub(crate) fn summary(&mut self) -> Summary {
+        let mut s = std::mem::take(&mut self.summary);
+        s.chunks = self.stats.len();
+        s.mb = list_of(self.stats.iter().map(|c| (c.bytes >> 20) as f64));
+        s.pass_ms = list_of(self.stats.iter().map(|c| c.pass_us as f64 / 1e3));
+        s.queued_ms = list_of(self.stats.iter().map(|c| c.queued_us as f64 / 1e3));
+        s.submit_ms = list_of(self.stats.iter().map(|c| c.submit_us as f64 / 1e3));
+        s.peak_held_mb = self.tracker.peak() >> 20;
+        s.lists_made = self.ring.made();
+        s
+    }
+
+    /// The lists, to keep for the next bake (call after [`Chunker::finish`]).
+    pub(crate) fn into_lists(mut self) -> Vec<L> {
+        let mut lists: Vec<L> = std::mem::take(&mut self.ring.free);
+        lists.extend(self.cur.take());
+        lists
+    }
+}
+
+/// The chunk lists of the real host: a list that is also `Send`, because the pass thread and the submitting thread
+/// have it one after the other, never together.
+pub(crate) struct ChunkList(pub(crate) HostList);
+// SAFETY: a chunk's list is recorded into by the pass's thread, then handed whole to the submitting thread, which
+// submits and resets it and hands it back; nobody else has a reference to it (`BAKE_UPLOAD` serializes the bakes).
+unsafe impl Send for ChunkList {}
+
+/// The real host's side.
+struct Real;
+
+impl Driver<Box<ChunkList>> for Real {
+    fn make(&self) -> Option<Box<ChunkList>> {
+        match crate::host::host()?.new_list() {
+            Ok(list) => Some(Box::new(ChunkList(list))),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host list for a chunk of a decoration bake");
+                None
+            }
+        }
+    }
+
+    fn has_work(&self, list: &Box<ChunkList>) -> bool {
+        list.0.has_recorded_work()
+    }
+
+    fn close(&self, list: &Box<ChunkList>) {
+        list.0.close();
+    }
+
+    fn submit(&self, lists: &[&Box<ChunkList>]) -> Option<[u64; 5]> {
+        let gpu = crate::host::host()?;
+        let runs: Vec<&HostList> = lists.iter().map(|l| &l.0).collect();
+        gpu.execute_sync_internal_many(&runs);
+        Some(crate::host::Host::last_sync_split())
+    }
+
+    fn settle(&self) {
+        crate::host::settle_for_fence();
+    }
+
+    fn reset(&self, list: &Box<ChunkList>) {
+        // The submission was waited for: the staging the list held is not read by the card any more.
+        let _ripe = crate::pool::ripe_pieces();
+        list.0.reset();
+    }
+
+    fn staging_mb(&self) -> [u64; 2] {
+        [
+            crate::texture::live_staging_bytes() >> 20,
+            crate::pool::staging_bytes() >> 20,
+        ]
+    }
+}
+
+/// The lists kept from the last bake (at most [`RING`]).
+static KEPT: Mutex<Vec<Box<ChunkList>>> = Mutex::new(Vec::new());
+
+fn worker() -> Sender<Job<Box<ChunkList>>> {
+    static TX: OnceLock<Sender<Job<Box<ChunkList>>>> = OnceLock::new();
+    TX.get_or_init(|| spawn(Arc::new(Real), "victory-bake-chunks"))
+        .clone()
+}
+
+/// The real chunker of a bake, with the lists the last one kept. `None`: no host.
+pub(crate) fn begin(chunk: u64) -> Option<Chunker<Box<ChunkList>>> {
+    crate::host::host()?;
+    let free = std::mem::take(&mut *KEPT.lock().unwrap_or_else(|e| e.into_inner()));
+    Chunker::new(chunk, free, Arc::new(Real), worker())
+}
+
+/// Keeps the lists of a bake that is over.
+pub(crate) fn keep(lists: Vec<Box<ChunkList>>) {
+    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = lists;
+}
+
+impl Chunker<Box<ChunkList>> {
+    /// The list the pass records into now, for the code that records into a `&HostList`. It is valid until the next
+    /// [`Chunker::rotate`] or [`Chunker::finish`]; the box does not move while the chunker has it.
+    pub(crate) fn current_list(&self) -> *const HostList {
+        std::ptr::from_ref(&self.current().0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn the_switch_reads_its_text() {
+        assert_eq!(chunk_of(None), None);
+        assert_eq!(chunk_of(Some("")), None);
+        assert_eq!(chunk_of(Some("0")), None);
+        assert_eq!(chunk_of(Some("abc")), None);
+        assert_eq!(chunk_of(Some("1")), Some(192 * MB));
+        assert_eq!(chunk_of(Some("on")), Some(192 * MB));
+        assert_eq!(chunk_of(Some(" 256 ")), Some(256 * MB));
+        assert_eq!(chunk_of(Some("2")), Some(16 * MB));
+        assert_eq!(chunk_of(Some("99999")), Some(1024 * MB));
+    }
+
+    /// Where a pass cuts: the check is made before each texture, so a chunk is the bytes asked for and at most one
+    /// texture more, and a texture bigger than the chunk is a chunk of its own.
+    fn cuts(sizes: &[u64], chunk: u64) -> Vec<Vec<u64>> {
+        let mut t: Tracker<u32> = Tracker::new(chunk, RING);
+        let mut out: Vec<Vec<u64>> = vec![Vec::new()];
+        for &size in sizes {
+            if t.full() {
+                t.seal(Vec::new());
+                out.push(Vec::new());
+            }
+            t.add_bytes(size);
+            out.last_mut().unwrap().push(size);
+        }
+        out
+    }
+
+    #[test]
+    fn a_chunk_is_the_bytes_asked_for_and_at_most_one_texture_more() {
+        let c = 192;
+        // Below the line: one chunk. On the line: the next texture opens a new one.
+        assert_eq!(cuts(&[100, 91], c), vec![vec![100, 91]]);
+        assert_eq!(cuts(&[100, 92, 1], c), vec![vec![100, 92], vec![1]]);
+        assert_eq!(cuts(&[100, 93, 1], c), vec![vec![100, 93], vec![1]]);
+        // One over: the texture that crosses stays in its chunk.
+        assert_eq!(cuts(&[191, 5, 5], c), vec![vec![191, 5], vec![5]]);
+        // A texture bigger than a chunk is a chunk of its own.
+        assert_eq!(cuts(&[500, 1, 1], c), vec![vec![500], vec![1, 1]]);
+        assert_eq!(cuts(&[], c), vec![Vec::<u64>::new()]);
+        // Nothing is lost or repeated.
+        let sizes: Vec<u64> = (1..=40).map(|n| n * 7 % 61 + 1).collect();
+        let flat: Vec<u64> = cuts(&sizes, 100).into_iter().flatten().collect();
+        assert_eq!(flat, sizes);
+    }
+
+    #[test]
+    fn a_slot_is_given_out_only_after_the_fence_of_its_chunk_and_once() {
+        let mut t: Tracker<u32> = Tracker::new(10, 3);
+        t.add_bytes(10);
+        let a = t.seal(vec![1, 2]);
+        t.add_bytes(10);
+        let b = t.seal(vec![3]);
+        // Nothing is done: nothing is given out.
+        assert!(t.publishable().is_empty());
+        // The second chunk's fence says nothing of the first's slots.
+        t.done(b);
+        assert_eq!(t.publishable(), vec![(b, vec![3])]);
+        assert!(t.publishable().is_empty());
+        t.add_bytes(10);
+        let c = t.seal(vec![4]);
+        t.done(a);
+        t.done(c);
+        // Both, in the order they were sealed, each once.
+        assert_eq!(t.publishable(), vec![(a, vec![1, 2]), (c, vec![4])]);
+        assert!(t.publishable().is_empty());
+        // A fence that is told twice, or for a chunk that is not there, changes nothing.
+        t.done(a);
+        t.done(99);
+        assert!(t.publishable().is_empty());
+        assert_eq!(t.outstanding(), 0);
+    }
+
+    #[test]
+    fn the_slots_of_the_open_chunk_are_never_given_out() {
+        let mut t: Tracker<u32> = Tracker::new(10, 3);
+        t.add_bytes(5);
+        // Not sealed: there is nothing to be done and nothing to give.
+        t.done(0);
+        assert!(t.publishable().is_empty());
+        assert_eq!(t.open_bytes(), 5);
+        t.drop_open();
+        assert_eq!(t.open_bytes(), 0);
+    }
+
+    #[test]
+    fn the_ring_makes_lists_up_to_its_capacity_and_reuses_the_ones_given_back() {
+        let mut made = 0;
+        let mut ring: Ring<u32> = Ring::new(Vec::new(), RING);
+        let mut lists = Vec::new();
+        for _ in 0..RING {
+            lists.push(
+                ring.take(|| {
+                    made += 1;
+                    Some(made)
+                })
+                .unwrap(),
+            );
+        }
+        assert_eq!(lists, vec![1, 2, 3]);
+        // All are with the thread that submits: wait, and make none.
+        assert_eq!(ring.take(|| panic!("a fourth list")), None);
+        assert_eq!(ring.made(), RING);
+        ring.give(2);
+        assert_eq!(ring.take(|| panic!("a list was free")), Some(2));
+        // Lists kept from the last bake count as made.
+        let mut kept: Ring<u32> = Ring::new(vec![7, 8], RING);
+        assert_eq!(kept.take(|| panic!("a list was free")), Some(8));
+        assert_eq!(kept.take(|| panic!("a list was free")), Some(7));
+        assert_eq!(kept.take(|| Some(9)), Some(9));
+        assert_eq!(kept.take(|| panic!("the ring is full")), None);
+    }
+
+    #[test]
+    fn the_bytes_held_never_pass_the_ring() {
+        // A pass that produces textures of 40 for chunks of 100, with the card taking the oldest chunk when asked.
+        let mut t: Tracker<u32> = Tracker::new(100, RING);
+        let mut flying = VecDeque::new();
+        for _ in 0..200 {
+            if t.full() {
+                let seq = t.seal(Vec::new());
+                flying.push_back(seq);
+                while t.must_wait() {
+                    t.done(flying.pop_front().unwrap());
+                }
+            }
+            t.add_bytes(40);
+        }
+        // The open chunk (a chunk and one texture) and two sealed ones.
+        assert!(t.peak() <= RING as u64 * (100 + 40), "peak {}", t.peak());
+        assert!(t.peak() >= 100);
+    }
+
+    /// A host that has no card: a "list" is a number of bytes, a submission takes a little and records its order.
+    struct Fake {
+        submissions: Mutex<Vec<Vec<u32>>>,
+        made: AtomicUsize,
+        settled: AtomicUsize,
+        reset: Mutex<Vec<u32>>,
+        slow: AtomicBool,
+    }
+
+    impl Driver<u32> for Fake {
+        fn make(&self) -> Option<u32> {
+            Some(self.made.fetch_add(1, Ordering::SeqCst) as u32)
+        }
+        fn has_work(&self, list: &u32) -> bool {
+            *list != 99
+        }
+        fn close(&self, _: &u32) {}
+        fn submit(&self, lists: &[&u32]) -> Option<[u64; 5]> {
+            if self.slow.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            self.submissions
+                .lock()
+                .unwrap()
+                .push(lists.iter().map(|l| **l).collect());
+            Some([1, 2, 3, 4, 5])
+        }
+        fn settle(&self) {
+            self.settled.fetch_add(1, Ordering::SeqCst);
+        }
+        fn reset(&self, list: &u32) {
+            self.reset.lock().unwrap().push(*list);
+        }
+    }
+
+    fn fake(slow: bool) -> Arc<Fake> {
+        Arc::new(Fake {
+            submissions: Mutex::new(Vec::new()),
+            made: AtomicUsize::new(0),
+            settled: AtomicUsize::new(0),
+            reset: Mutex::new(Vec::new()),
+            slow: AtomicBool::new(slow),
+        })
+    }
+
+    /// A chunker of the fake host, with its own thread.
+    fn chunker(host: &Arc<Fake>, chunk: u64) -> Chunker<u32> {
+        let driver: Arc<dyn Driver<u32>> = host.clone();
+        let tx = spawn(driver.clone(), "test-chunks");
+        Chunker::new(chunk, Vec::new(), driver, tx).unwrap()
+    }
+
+    #[test]
+    fn the_slots_of_a_pass_come_out_after_their_chunks_and_all_of_them_by_the_end() {
+        let host = fake(true);
+        let mut c = chunker(&host, 100);
+        let mut want = Vec::new();
+        let mut got = Vec::new();
+        let mut publish: Vec<Slot> = Vec::new();
+        for i in 0..60u32 {
+            if c.full() {
+                got.extend(c.rotate(std::mem::take(&mut publish), Vec::new()));
+                // A chunk is 4 slots (4 x 30 bytes pass the 100): what has come out is of chunks the fake has submitted,
+                // and (it records a submission before it answers) never of more.
+                let submitted: usize = host.submissions.lock().unwrap().iter().map(Vec::len).sum();
+                assert!(
+                    got.len() <= 4 * submitted,
+                    "{} slots out after {submitted} chunks submitted",
+                    got.len()
+                );
+            }
+            c.note(30);
+            publish.push((i, 0, 0));
+            want.push(i);
+        }
+        got.extend(c.finish(publish, Vec::new()));
+        let mut order: Vec<u32> = got.iter().map(|s| s.0).collect();
+        // Chunks land in the order they were sealed, so the slots come out in the order they were recorded.
+        assert_eq!(order, want);
+        order.sort_unstable();
+        order.dedup();
+        assert_eq!(order.len(), 60);
+        let s = c.summary();
+        assert!(s.chunks >= 10, "{} chunks", s.chunks);
+        // 3 lists in all, however many chunks: the ring is reused.
+        assert_eq!(host.made.load(Ordering::SeqCst), RING);
+        assert!(s.lists_made <= RING);
+        // Every list that was submitted was reset after its submission.
+        let submitted: usize = host.submissions.lock().unwrap().iter().map(Vec::len).sum();
+        assert_eq!(host.reset.lock().unwrap().len(), submitted);
+        assert_eq!(submitted, s.chunks);
+        assert!(
+            s.published_early > 0,
+            "the slots of the early chunks were published before the pass was over"
+        );
+        assert_eq!(s.published_early + s.published_late, 60);
+        // Nothing was lost on the way back: every list is back for the next bake.
+        assert_eq!(c.into_lists().len(), host.made.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_slots_of_the_last_chunk_wait_for_the_final_fence() {
+        let host = fake(true);
+        let mut c = chunker(&host, 1000);
+        c.note(10);
+        // Nothing is full: no rotation, so nothing may have been given out.
+        assert!(!c.full());
+        let out = c.finish(vec![(5, 1, 2), (6, 1, 2)], Vec::new());
+        assert_eq!(out, vec![(5, 1, 2), (6, 1, 2)]);
+        // The submission had run when they came out.
+        assert_eq!(host.submissions.lock().unwrap().len(), 1);
+        let s = c.summary();
+        assert_eq!((s.published_early, s.published_late), (0, 2));
+        assert!(
+            s.final_wait_ms >= 15.0,
+            "the wait for a 20 ms submission was {} ms",
+            s.final_wait_ms
+        );
+        assert_eq!(s.split_ms, [0.001, 0.002, 0.003, 0.004, 0.005]);
+    }
+
+    #[test]
+    fn a_chunk_with_nothing_for_the_card_leaves_its_list_open_and_slots_that_need_no_copy_wait_for_a_settle()
+     {
+        let host = fake(false);
+        let mut c = chunker(&host, 100);
+        // The fake says a list numbered 99 has no work: make the first list that.
+        c.cur = Some(99);
+        let out = c.finish(vec![(1, 0, 0)], Vec::new());
+        assert_eq!(out, vec![(1, 0, 0)]);
+        assert_eq!(host.settled.load(Ordering::SeqCst), 1);
+        assert!(host.submissions.lock().unwrap().is_empty());
+        // The list is still the pass's: it comes back to be kept.
+        assert_eq!(c.into_lists(), vec![99]);
+    }
+
+    #[test]
+    fn chunks_that_queue_behind_a_slow_submission_go_in_one_call() {
+        let host = fake(true);
+        let mut c = chunker(&host, 10);
+        // Three chunks sealed at once while the thread is busy with the first.
+        let mut out = Vec::new();
+        for i in 0..3u32 {
+            c.note(10);
+            out.extend(c.rotate(vec![(i, 0, 0)], Vec::new()));
+        }
+        out.extend(c.finish(Vec::new(), Vec::new()));
+        assert_eq!(out.iter().map(|s| s.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+        let calls = host.submissions.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|call| call.len() > 1),
+            "{calls:?}: no two chunks shared a submission"
+        );
+    }
+}

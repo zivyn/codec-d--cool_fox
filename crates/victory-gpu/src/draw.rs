@@ -376,6 +376,9 @@ struct BakeSync {
     /// ([`crate::texture::ahead`]) instead of this list: the upload, the slot, its title record and the key of it.
     /// Published once the upload has run; the pass waits for them at its end, not slot by slot.
     ahead: Vec<(std::sync::Arc<crate::texture::ahead::Job>, u32, u64, u64)>,
+    /// `VICTORY_BAKE_CHUNK`: the pass records into the list of the chunk in hand and hands each full one to a thread that
+    /// submits it ([`crate::bake_chunks`]); `publish` and `keep` then hold the open chunk's slots only.
+    chunks: Option<crate::bake_chunks::Chunker<Box<crate::bake_chunks::ChunkList>>>,
 }
 
 /// How long a bake waits for the uploads it sent to the copy queue's threads (`VICTORY_BAKE_ASYNC`). A slot whose
@@ -401,6 +404,13 @@ struct Parts {
     not_there: u64,
     /// `HEAP_TEXTURES` (textures uploaded in all) at the pass's start.
     uploaded_before: u64,
+    /// Where the submission's time went (`Host::last_sync_split`: before the plan, the preparation, the call of
+    /// `ExecuteCommandLists`, the card with the call in it, the whole call), in microseconds; the staging alive just
+    /// before it (the textures' staging objects, the pool's blocks), in MiB.
+    split: [u64; 5],
+    staged: [u64; 2],
+    /// `VICTORY_BAKE_CHUNK`: what the chunks did.
+    chunked: Option<crate::bake_chunks::Summary>,
 }
 
 impl Parts {
@@ -417,6 +427,14 @@ impl Parts {
             return;
         }
         let ms = |us: u64| us as f64 / 1e3;
+        let chunked = self.chunked.as_ref();
+        // The submission's parts: one submission, or the sum of the chunks' (for those, a thread of its own made them
+        // while the pass went on; `submit_and_wait_ms` is then the wait at the pass's end).
+        let [before, prepare, call, card, whole] = match chunked {
+            Some(c) => c.split_ms.map(|v| (v * 1000.0) as u64),
+            None => self.split,
+        };
+        let staged = chunked.map_or(self.staged, |c| [c.peak_staging_live_mb, c.peak_staging_blocks_mb]);
         tracing::info!(
             frame,
             slow_bakes = n,
@@ -425,12 +443,32 @@ impl Parts {
             flush_ms = ms(self.flush),
             pass_ms = ms(self.pass),
             submit_and_wait_ms = ms(self.execute),
+            before_ms = ms(before),
+            prepare_ms = ms(prepare),
+            execute_call_ms = ms(call),
+            card_ms = ms(card.saturating_sub(call)),
+            submit_call_ms = ms(whole),
+            staging_live_mb = staged[0],
+            staging_blocks_mb = staged[1],
             wait_for_the_copy_queue_ms = ms(self.ahead_wait),
             textures = uploaded_now.saturating_sub(self.uploaded_before),
             on_the_copy_queue = self.ahead,
             not_there_after_the_wait = self.not_there,
-            "a slow decoration bake: where its time went (VICTORY_BAKE_ASYNC={})",
-            u8::from(bake_async())
+            chunks = chunked.map_or(0, |c| c.chunks),
+            chunk_mb = chunked.map_or("", |c| c.mb.as_str()),
+            chunk_pass_ms = chunked.map_or("", |c| c.pass_ms.as_str()),
+            chunk_queued_ms = chunked.map_or("", |c| c.queued_ms.as_str()),
+            chunk_submit_ms = chunked.map_or("", |c| c.submit_ms.as_str()),
+            ring_wait_ms = chunked.map_or(0.0, |c| c.ring_wait_ms),
+            final_wait_ms = chunked.map_or(0.0, |c| c.final_wait_ms),
+            peak_chunks_held_mb = chunked.map_or(0, |c| c.peak_held_mb),
+            submissions = chunked.map_or(0, |c| c.submissions),
+            chunk_lists = chunked.map_or(0, |c| c.lists_made),
+            published_early = chunked.map_or(0, |c| c.published_early),
+            published_late = chunked.map_or(0, |c| c.published_late),
+            "a slow decoration bake: where its time went (VICTORY_BAKE_ASYNC={}, VICTORY_BAKE_CHUNK={})",
+            u8::from(bake_async()),
+            crate::bake_chunks::chunk_bytes().map_or(0, |b| b >> 20)
         );
     }
 }
@@ -3498,7 +3536,17 @@ impl State {
             }
             let exact = bake_exact();
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
-                let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new(), ahead: Vec::new() };
+                let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new(), ahead: Vec::new(), chunks: None };
+                // `VICTORY_BAKE_CHUNK`: the pass records into the lists of a ring, a thread submits each when it holds a
+                // chunk; `BAKE_UPLOAD` stays held to the end (see `crate::bake_chunks`).
+                sync.chunks = crate::bake_chunks::chunk_bytes().and_then(crate::bake_chunks::begin);
+                let bake_list: &HostList = match sync.chunks.as_ref() {
+                    // SAFETY: the box of the chunker's first list does not move until the chunker seals it, which
+                    // only `heap_textures` does, and this reference is not used after it (the end of this block
+                    // uses the chunker).
+                    Some(chunks) => unsafe { &*chunks.current_list() },
+                    None => bake_list,
+                };
                 let mut parts = Parts {
                     locked: locked.as_micros() as u64,
                     uploaded_before: HEAP_TEXTURES.load(Ordering::Relaxed),
@@ -3539,9 +3587,20 @@ impl State {
                 }
                 crate::texture::BAKING.set(false);
                 let executing = std::time::Instant::now();
-                if bake_list.has_recorded_work() {
+                if let Some(mut chunks) = sync.chunks.take() {
+                    // The last chunk is sealed, every chunk has been waited for, and the slots that are left are the
+                    // ones whose chunk's fence has just passed. (Those of the earlier chunks were published during the pass.)
+                    let ready = chunks.finish(std::mem::take(&mut sync.publish), std::mem::take(&mut sync.keep));
+                    for (index, handle, key) in ready {
+                        let _ = host.publish_uploaded_slot(index, handle, key);
+                    }
+                    parts.chunked = Some(chunks.summary());
+                    crate::bake_chunks::keep(chunks.into_lists());
+                } else if bake_list.has_recorded_work() {
                     bake_list.close();
+                    parts.staged = [crate::texture::live_staging_bytes() >> 20, crate::pool::staging_bytes() >> 20];
                     gpu.execute_sync_internal(bake_list);
+                    parts.split = crate::host::Host::last_sync_split();
                     bake_list.reset();
                 } else if !sync.publish.is_empty() {
                     crate::host::settle_for_fence();
@@ -4155,6 +4214,25 @@ impl State {
                 served = false;
                 break;
             }
+            // `VICTORY_BAKE_CHUNK`: a chunk is full: its list goes to the thread that submits it, the pass goes on in
+            // the next one, and the slots of the chunks whose submission has been waited for are published now (none
+            // before: their copies have not run).
+            if let Some(s) = sync.as_deref_mut()
+                && s.chunks.as_ref().is_some_and(|c| c.full())
+            {
+                let (publish, keep) = (std::mem::take(&mut s.publish), std::mem::take(&mut s.keep));
+                let ready = s.chunks.as_mut().map(|c| c.rotate(publish, keep)).unwrap_or_default();
+                for (index, handle, key) in ready {
+                    let _ = host.publish_uploaded_slot(index, handle, key);
+                }
+            }
+            // The list this slot's upload is recorded into: the chunk in hand, or the one the pass was given.
+            let list: &HostList = match sync.as_deref().and_then(|s| s.chunks.as_ref()) {
+                // SAFETY: the chunker's list lives in its box until the next `rotate` or `finish`, both called at
+                // the top of an iteration, after the last use of this reference.
+                Some(chunks) => unsafe { &*chunks.current_list() },
+                None => list,
+            };
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
@@ -4419,6 +4497,11 @@ impl State {
             };
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
+            if ahead.is_none()
+                && let Some(chunks) = sync.as_deref_mut().and_then(|s| s.chunks.as_mut())
+            {
+                chunks.note(bytes);
+            }
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;

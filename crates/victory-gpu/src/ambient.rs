@@ -95,6 +95,17 @@
 //! grows by at most 1.75 a round) and it rides on the estimate, so the share of `VICTORY_AMBIENT` and the gain apply to it. Where the title keeps its sun's direction and
 //! colour is not known (no capture holds the lighting constants), so the lobe's axis is the mean direction to the lit cells.
 //!
+//! `VICTORY_AMBIENT_TINT=<k>` (0, off; live in the A/B; LIGHT1) turns the colour of the estimate toward the colour of the light the
+//! lit surfaces send out, and only the colour: the estimate's luma is kept, so it brightens nothing and a dark room stays dark.
+//! The light a sunlit surface sends out is the sun's colour times that surface's albedo, which is the colour of one bounce, and the
+//! estimate (the mean of everything seen, the dark and the glare included) is greyer than that. The same lit cells and the same
+//! gate as the lobe above (zero while they cover under 8 % of the surroundings: night, a lamp in a hall), so a room with no sun
+//! patch is untouched. `k` is the share of the way (1: the lit cells' colour; up to 2 goes beyond it, each channel kept within a
+//! factor of 3 of the estimate's own before the luma is put back). `VICTORY_AMBIENT_WARM=<w>` (unset: the lit cells' own colour)
+//! names the colour instead, for tuning by eye while the title's sun colour is not located: `w` from 0 (neutral) to 1 (red : green :
+//! blue = 1 : 0.54 : 0.14, the colour of the light the console's store has and ours lacks, measured on the video's frame against the
+//! pilot's).
+//!
 //! With the structure builder on (`VICTORY_BVH_BUILDER=1`) the stand-in runs as a floor under the title's own traced light
 //! (`VICTORY_AMBIENT_RT=0` lets it rest once the builder has run, as it did before RTB4): what the program left is
 //! kept up to 64 times the estimate (`VICTORY_AMBIENT_TRUST` is not read), so a bounce that the rays
@@ -301,6 +312,51 @@ fn note_sun_bounce(strength: f32) {
     }
 }
 
+/// `VICTORY_AMBIENT_TINT`: how far the estimate's colour is turned toward the lit cells' (or `VICTORY_AMBIENT_WARM`'s), 0 (off) up
+/// to 2; unset or anything else is off.
+const TINT: f32 = 0.0;
+
+fn parse_tint(text: Option<&str>) -> f32 {
+    text.and_then(|t| t.trim().parse().ok()).filter(|v: &f32| v.is_finite() && (0.0..=2.0).contains(v)).unwrap_or(TINT)
+}
+
+/// The tint now (live in the A/B, read at each dispatch of the resolve).
+fn tint() -> f32 {
+    crate::ab::live_value!("VICTORY_AMBIENT_TINT", f32, parse_tint)
+}
+
+/// `VICTORY_AMBIENT_WARM`: the warmth of the colour the tint aims at, 0 (neutral) to 1; unset or anything else is -1, the colour of
+/// the lit cells.
+const WARM_OFF: f32 = -1.0;
+
+fn parse_warm(text: Option<&str>) -> f32 {
+    text.and_then(|t| t.trim().parse().ok()).filter(|v: &f32| v.is_finite() && (0.0..=1.0).contains(v)).unwrap_or(WARM_OFF)
+}
+
+/// The warmth now (live in the A/B).
+fn warm() -> f32 {
+    crate::ab::live_value!("VICTORY_AMBIENT_WARM", f32, parse_warm)
+}
+
+/// The colour a full `VICTORY_AMBIENT_WARM=1` aims at, as the part of the red a channel keeps: green `1 - 0.46`, blue `1 - 0.86`.
+/// (The pass has them written out; a test holds the two together.)
+#[cfg(test)]
+const WARM_GREEN: f32 = 0.46;
+#[cfg(test)]
+const WARM_BLUE: f32 = 0.86;
+/// How far one channel may move from the estimate's own while its colour is turned (the pass has it as a `#define`).
+#[cfg(test)]
+const TINT_SPAN: f32 = 3.0;
+
+/// Says the tint when it begins and each time it changes (the A/B flips it).
+fn note_tint(tint: f32, warm: f32) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = (u64::from(tint.to_bits()) << 32) | u64::from(warm.to_bits());
+    if LAST.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+        tracing::info!(tint, warm, "ambient stand-in: the estimate's colour is turned toward the lit cells' (warm -1) or the warm colour (VICTORY_AMBIENT_TINT, VICTORY_AMBIENT_WARM)");
+    }
+}
+
 /// `VICTORY_AMBIENT_AIR_CLIP`: what one cell may count for in the air's reference mean, in the light image's unit; 0.05 up to 1000,
 /// anything else (or unset) is the cells' own clip, 20 (no change).
 const AIR_CLIP: f32 = 20.0;
@@ -431,7 +487,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -443,6 +499,10 @@ const SOURCE: &str = r#"
 #define SUN_SHARE_TO 0.25
 #define SUN_CAP 0.75
 #define SUN_LIT_SPAN 1.5
+// (VICTORY_AMBIENT_TINT) how far a channel may move from the estimate's own, and the warm colour's green and blue (lost from the red).
+#define TINT_SPAN 3.0
+#define WARM_GREEN 0.46
+#define WARM_BLUE 0.86
 // The median of the cells by a histogram of their luma: BINS_PER_OCTAVE bins an octave from 2^-ROBUST_LOW up; the floor is
 // the least the air's robust clip is.
 #define BINS 64
@@ -455,6 +515,7 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float base; float air_max; float direction;
     float air_clip; float sun;
     float air_robust; float air_reach;
+    float tint; float warm;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -549,8 +610,8 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float lit_w = 0;
     float3 lit_c = 0, lit_d = 0;
     float tl = max(dot(cells[CELLS].rgb, LUMA), 1e-6);
-    // (Only with VICTORY_SUN_BOUNCE: a uniform test, so that the loop is what it was without it.)
-    bool bounce = sun > 0.0;
+    // (Only with VICTORY_SUN_BOUNCE or VICTORY_AMBIENT_TINT: a uniform test, so that the loop is what it was without them.)
+    bool bounce = sun > 0.0 || tint > 0.0;
     for (uint i = 0; i < CELLS; i++) {
         float4 c = cells[CELLS + 1 + i];
         float3 L = cells[i].rgb;
@@ -678,7 +739,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
-        if (sun > 0.0) {
+        if (sun > 0.0 || tint > 0.0) {
             sl += w * points[at0 + 3];
             sd += w * points[at0 + 4].xyz;
         }
@@ -703,6 +764,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
         found += lc / max(ll, 1e-6) * b;
     }
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    if (tint > 0.0) {
+        // The colour of one bounce: what the lit cells send out is the sun's colour times the albedo of what it lights. Only the
+        // colour moves (the luma is put back), and only where the lit cells cover enough of the surroundings, as the lobe's gate.
+        float gate = smoothstep(SUN_SHARE_FROM, SUN_SHARE_TO, sl.a / sum);
+        float3 sunlit = sl.rgb / sum;
+        float3 target = warm >= 0.0 ? float3(1.0, 1.0 - WARM_GREEN * warm, 1.0 - WARM_BLUE * warm) : sunlit;
+        target /= max(dot(target, LUMA), 1e-6);
+        float was_luma = dot(found, LUMA);
+        float3 have = found / max(was_luma, 1e-6);
+        float3 turned = clamp(have + tint * gate * (target - have), have / TINT_SPAN, have * TINT_SPAN);
+        found = turned / max(dot(turned, LUMA), 1e-6) * was_luma;
+    }
     found = max(found, float3(1.0, 0.98, 0.94) * base * open);
     float3 was = unpack(light[p]);
     // What the program left counts as far as it can be true: the sky's light
@@ -832,7 +905,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 18];
+    let mut words = [0u32; 20];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -850,6 +923,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
     words[15] = sun.to_bits();
     words[16] = air_robust().to_bits();
     words[17] = air_reach().to_bits();
+    let (tint, warm) = (tint(), warm());
+    note_tint(tint, warm);
+    words[18] = tint.to_bits();
+    words[19] = warm.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -857,7 +934,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Result<[u32; 
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 18, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1145,6 +1222,46 @@ fn image_grid(bytes: &[u8], pitch: usize, width: usize, height: usize) -> ([f32;
     (grid, if all == 0 { 0.0 } else { zero as f32 / all as f32 })
 }
 
+/// The colour of the diffuse-light image (LIGHT1): the mean red, green and blue of the sampled texels (every fourth in each
+/// direction), and the mean of the texels dimmer than that mean's luma (the walls and floors in the shade of a room: where the
+/// estimate and what the title left meet). With the cells' slow mean it says whether the light on a surface is warm because the
+/// estimate is, or cold because what the title's program left (the sky's light) has taken the channels the estimate has less of.
+#[cfg(feature = "diagnostics")]
+fn image_colour(bytes: &[u8], pitch: usize, width: usize, height: usize) -> ([f32; 3], [f32; 3]) {
+    let texels = |each: &mut dyn FnMut([f32; 3])| {
+        for y in (0..height).step_by(4) {
+            for x in (0..width).step_by(4) {
+                let at = y * pitch + x * 4;
+                let Some(word) = bytes.get(at..at + 4) else { continue };
+                each(e5(u32::from_le_bytes([word[0], word[1], word[2], word[3]])));
+            }
+        }
+    };
+    let (mut sum, mut n) = ([0.0f64; 3], 0u32);
+    texels(&mut |c| {
+        for i in 0..3 {
+            sum[i] += f64::from(c[i]);
+        }
+        n += 1;
+    });
+    if n == 0 {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let all = [(sum[0] / f64::from(n)) as f32, (sum[1] / f64::from(n)) as f32, (sum[2] / f64::from(n)) as f32];
+    let below = luma_of(all);
+    let (mut dim, mut m) = ([0.0f64; 3], 0u32);
+    texels(&mut |c| {
+        if luma_of(c) < below {
+            for i in 0..3 {
+                dim[i] += f64::from(c[i]);
+            }
+            m += 1;
+        }
+    });
+    let dim = if m == 0 { all } else { [(dim[0] / f64::from(m)) as f32, (dim[1] / f64::from(m)) as f32, (dim[2] / f64::from(m)) as f32] };
+    (all, dim)
+}
+
 /// Reads the cells and the image back and logs them (at a present, after the submissions ran).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn watch_sample(frame: u64) {
@@ -1234,11 +1351,16 @@ pub(crate) fn watch_sample(frame: u64) {
         bytes
     };
     let (grid, zero) = image_grid(&bytes, pitch, desc.Width as usize, desc.Height as usize);
+    let (all, dim) = image_colour(&bytes, pitch, desc.Width as usize, desc.Height as usize);
     let rows: Vec<String> = grid.chunks(8).map(|r| r.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(" ")).collect();
     tracing::info!(
         frame,
         size = format_args!("{}x{}", desc.Width, desc.Height),
         zero_share = format_args!("{zero:.4}"),
+        image_rgb = format_args!("{:.4} {:.4} {:.4}", all[0], all[1], all[2]),
+        image_rb = format_args!("{:.2}", all[0] / all[2].max(1e-6)),
+        image_dim_rgb = format_args!("{:.4} {:.4} {:.4}", dim[0], dim[1], dim[2]),
+        image_dim_rb = format_args!("{:.2}", dim[0] / dim[2].max(1e-6)),
         grid = rows.join(" / "),
         "ambient watch: the diffuse-light image after the stand-in (mean luma x1000 in an 8x4 grid)"
     );
@@ -1410,6 +1532,34 @@ mod tests {
         for odd in ["", "0", "0.01", "-1", "1001", "nan", "inf", "x"] {
             assert_eq!(parse_air_clip(Some(odd)), 20.0, "{odd:?}");
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_watch_reads_the_colour_of_the_light_image_and_of_its_dim_half() {
+        // R9G9B9E5 with exponent 24 (scale 1): a texel of the mantissas r, g, b.
+        let texel = |r: u32, g: u32, b: u32| (r | (g << 9) | (b << 18) | (24 << 27)).to_le_bytes();
+        // 8x4 texels in rows of 8: four bright warm ones (400, 300, 100) in the first row at x 0 and 4 (every fourth is sampled),
+        // the rest dim and cold (10, 10, 20).
+        let mut bytes = Vec::new();
+        for y in 0..4 {
+            for x in 0..8 {
+                bytes.extend_from_slice(&if y == 0 && x % 4 == 0 { texel(400, 300, 100) } else { texel(10, 10, 20) });
+            }
+        }
+        let (all, dim) = image_colour(&bytes, 32, 8, 4);
+        // Sampled: (0,0) and (4,0) bright, nothing else in the rows 0 and 4 (height 4: only y = 0).
+        assert!((all[0] - 400.0).abs() < 1.0 && (all[2] - 100.0).abs() < 1.0, "{all:?}");
+        // All sampled texels are the bright ones here: the dim half is empty and falls back to the mean.
+        assert_eq!(dim, all);
+        // With a dim texel among the sampled ones the dim mean is theirs.
+        let mut bytes = Vec::new();
+        for x in 0..8 {
+            bytes.extend_from_slice(&if x == 0 { texel(400, 300, 100) } else { texel(10, 10, 20) });
+        }
+        let (all, dim) = image_colour(&bytes, 32, 8, 1);
+        assert!(all[0] > dim[0]);
+        assert!((dim[0] - 10.0).abs() < 0.5 && (dim[2] - 20.0).abs() < 0.5, "{dim:?}");
     }
 
     #[cfg(feature = "diagnostics")]
@@ -1593,7 +1743,7 @@ mod tests {
     fn the_sun_bounce_costs_the_passes_nothing_while_it_is_off() {
         let gather = SOURCE.split("void gather(").nth(1).and_then(|t| t.split("#endif").next()).unwrap();
         let (outside, inside) = gather.split_once("if (bounce) {").expect("the lit cells are summed behind the test");
-        assert!(gather.contains("bool bounce = sun > 0.0;"));
+        assert!(gather.contains("bool bounce = sun > 0.0 || tint > 0.0;"));
         // Nothing of the lit cells is accumulated before the test, and all of it is inside the braces that follow.
         assert!(!outside.contains("lit_w +=") && !outside.contains("lit_c +=") && !outside.contains("lit_d +="));
         let block = inside.split("\n        }\n").next().unwrap();
@@ -1601,17 +1751,120 @@ mod tests {
             assert!(block.contains(sum), "{sum}");
         }
         let raise = SOURCE.split("void raise(").nth(1).unwrap();
-        let (before, after) = raise.split_once("if (sun > 0.0) {\n            sl += ").expect("the lit cells' points are read behind the test");
+        let (before, after) = raise.split_once("if (sun > 0.0 || tint > 0.0) {\n            sl += ").expect("the lit cells' points are read behind the test");
         assert!(!before.contains("sl += ") && !before.contains("sd += "));
         assert!(after.starts_with("w * points[at0 + 3];\n            sd += w * points[at0 + 4].xyz;\n        }"));
     }
 
-    /// The constants the passes take are the 18 the root signature and the cbuffer have.
+    /// The constants the passes take are the 20 the root signature and the cbuffer have.
     #[test]
     fn the_constants_of_the_passes_are_as_many_as_the_shader_has() {
-        assert!(SOURCE.contains("num32BitConstants=18"));
+        assert!(SOURCE.contains("num32BitConstants=20"));
         let fields = SOURCE.split("cbuffer Set : register(b0) {").nth(1).and_then(|t| t.split("};").next()).unwrap();
-        assert_eq!(fields.matches(';').count(), 18);
+        assert_eq!(fields.matches(';').count(), 20);
+    }
+
+    #[test]
+    fn the_tint_is_a_share_from_zero_to_two_or_off_and_the_warmth_from_zero_to_one_or_the_lit_cells() {
+        assert_eq!(parse_tint(None), 0.0);
+        assert_eq!(parse_tint(Some("1")), 1.0);
+        assert_eq!(parse_tint(Some(" 0.5 ")), 0.5);
+        assert_eq!(parse_tint(Some("2")), 2.0);
+        for odd in ["", "-0.1", "2.1", "nan", "inf", "warm"] {
+            assert_eq!(parse_tint(Some(odd)), 0.0, "{odd:?}");
+        }
+        assert_eq!(parse_warm(None), -1.0);
+        assert_eq!(parse_warm(Some("0")), 0.0);
+        assert_eq!(parse_warm(Some("0.7")), 0.7);
+        assert_eq!(parse_warm(Some("1")), 1.0);
+        for odd in ["", "-0.1", "1.1", "nan", "hot"] {
+            assert_eq!(parse_warm(Some(odd)), -1.0, "{odd:?}");
+        }
+    }
+
+    /// The tint as the raise pass has it, on the CPU: `found` the estimate, `lit` the lit cells' mean light, `gate` the lobe's
+    /// share gate (0 to 1), `warm` the warmth (-1: the lit cells' own colour). The estimate with its colour turned and its luma kept.
+    fn tinted(found: [f32; 3], lit: [f32; 3], gate: f32, tint: f32, warm: f32) -> [f32; 3] {
+        if tint <= 0.0 {
+            return found;
+        }
+        let unit = |c: [f32; 3]| {
+            let l = luma3(c).max(1e-6);
+            [c[0] / l, c[1] / l, c[2] / l]
+        };
+        let target = unit(if warm >= 0.0 { [1.0, 1.0 - WARM_GREEN * warm, 1.0 - WARM_BLUE * warm] } else { lit });
+        let was = luma3(found);
+        let have = [found[0] / was.max(1e-6), found[1] / was.max(1e-6), found[2] / was.max(1e-6)];
+        let mut turned = [0.0f32; 3];
+        for i in 0..3 {
+            turned[i] = (have[i] + tint * gate * (target[i] - have[i])).clamp(have[i] / TINT_SPAN, have[i] * TINT_SPAN);
+        }
+        let l = luma3(turned).max(1e-6);
+        [turned[0] / l * was, turned[1] / l * was, turned[2] / l * was]
+    }
+
+    #[test]
+    fn the_tint_keeps_the_luma_and_changes_nothing_when_off_or_gated_out() {
+        let grey = [0.4, 0.4, 0.4];
+        assert_eq!(tinted(grey, SUNSET, 1.0, 0.0, -1.0), grey);
+        // No lit area (the gate is 0): the colour stays.
+        let none = tinted(grey, SUNSET, 0.0, 1.0, -1.0);
+        for i in 0..3 {
+            assert!((none[i] - grey[i]).abs() < 1e-5, "{none:?}");
+        }
+        for tint in [0.25, 0.5, 1.0, 2.0] {
+            for warm in [-1.0, 0.0, 0.3, 1.0] {
+                for gate in [0.3, 1.0] {
+                    let out = tinted(ROOM, SUNSET, gate, tint, warm);
+                    assert!((luma3(out) - luma3(ROOM)).abs() < 1e-4 * luma3(ROOM), "{tint} {warm} {gate}: {out:?}");
+                    assert!(out.iter().all(|c| c.is_finite() && *c >= 0.0));
+                }
+            }
+        }
+        // A black estimate stays black.
+        assert_eq!(tinted([0.0; 3], SUNSET, 1.0, 1.0, 1.0), [0.0; 3]);
+    }
+
+    #[test]
+    fn the_tint_turns_a_grey_estimate_toward_the_lit_cells_and_the_warm_colour() {
+        let grey = [0.4, 0.4, 0.4];
+        let rb = |c: [f32; 3]| c[0] / c[2];
+        let mut last = rb(grey);
+        for tint in [0.25, 0.5, 0.75, 1.0] {
+            let now = rb(tinted(grey, SUNSET, 1.0, tint, -1.0));
+            assert!(now > last, "{tint}");
+            last = now;
+        }
+        // Full: the lit cells' colour (inside the channel span).
+        let full = tinted(grey, SUNSET, 1.0, 1.0, -1.0);
+        assert!((rb(full) / rb(SUNSET) - 1.0).abs() < 0.02, "{full:?}");
+        // The warm colour: red, green, blue in that order, and warmer with the warmth.
+        let w = tinted(grey, SUNSET, 1.0, 1.0, 1.0);
+        assert!(w[0] > w[1] && w[1] > w[2], "{w:?}");
+        assert!(rb(tinted(grey, SUNSET, 1.0, 1.0, 1.0)) > rb(tinted(grey, SUNSET, 1.0, 1.0, 0.5)));
+        // A channel never moves by more than the span before the luma is put back: a grey estimate turned by two at the most
+        // extreme lit colour stays within the span between its channels.
+        let extreme = tinted(grey, [30.0, 1.0, 0.01], 1.0, 2.0, -1.0);
+        assert!(rb(extreme) <= TINT_SPAN * TINT_SPAN * 1.0001, "{extreme:?}");
+    }
+
+    /// The pass and the CPU model share the constants of the tint.
+    #[test]
+    fn the_tint_pass_has_the_constants_of_the_model() {
+        for (name, value) in [("TINT_SPAN", TINT_SPAN), ("WARM_GREEN", WARM_GREEN), ("WARM_BLUE", WARM_BLUE)] {
+            assert!(SOURCE.contains(&format!("#define {name} {value:?}")), "{name}");
+        }
+        assert!(SOURCE.contains("1.0 - WARM_GREEN * warm, 1.0 - WARM_BLUE * warm"));
+    }
+
+    /// With the tint off (the default) the raise pass does what it did before it: the colour is turned only behind a test of it.
+    #[test]
+    fn the_tint_costs_the_raise_pass_nothing_while_it_is_off() {
+        let raise = SOURCE.split("void raise(").nth(1).unwrap();
+        let (before, inside) = raise.split_once("if (tint > 0.0) {").expect("the colour is turned behind the test");
+        assert!(!before.contains("TINT_SPAN") && !before.contains("WARM_GREEN"));
+        let block = inside.split("\n    }\n").next().unwrap();
+        assert!(block.contains("TINT_SPAN") && block.contains("WARM_BLUE"));
     }
 
     /// What the executable alone is set to (`crate::defaults`) reads as the launcher's text did.

@@ -231,6 +231,9 @@ fn lane_branch_with(over: Over, body: Body, threads: u32, reverse: bool, later: 
     // first: its own block holds the setup, a jump to the next instruction ends it)
     if threads > 64 {
         words.insert(0, 0xBF82_0000); // s_branch to the next instruction
+        // (and a read of a lane of the console wave, as the programs that need the form have: without
+        // cross-lane code a group of several console waves is lowered by host waves of 32 as it is)
+        words.splice(1..1, [0xD760_0016, 0x0001_0700]); // v_readlane_b32 s22, v0, 3
     }
     words.extend(region);
     if over == Over::Skip {
@@ -883,12 +886,6 @@ fn gated_module(body: Body, threads: u32, later: bool) -> Module {
     let (result, form, module) = gated(true, || lowered(&native, Mode::Audited, None));
     assert!(result.is_ok(), "{body:?} {threads} threads: {:?}", result.err());
     let module = module.expect("a module");
-    if form != Form::KeptSkipsWide {
-        // (what the translation says of the form, in the failure's output)
-        lower::TEST_WAVE_WHY.set(true);
-        let _ = gated(true, || lowered(&native, Mode::Audited, None));
-        lower::TEST_WAVE_WHY.set(false);
-    }
     assert_eq!(form, Form::KeptSkipsWide, "{body:?} {threads} threads: {}", module.audit_barriers().describe());
     module
 }

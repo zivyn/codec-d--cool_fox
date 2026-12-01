@@ -246,6 +246,8 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_TABLE_READY", Kind::Flag),
     ("VICTORY_TAKE_PARTS", Kind::Flag),
     ("VICTORY_TEXTURE_PACE_MS", Kind::Count),
+    ("VICTORY_TEX_PACE", Kind::Count),
+    ("VICTORY_TEX_PACE_TAIL", Kind::Count),
     ("VICTORY_TEX_RECHECK_LATE", Kind::Count),
     ("VICTORY_TEX_RESIDENT_ASYNC", Kind::Flag),
     ("VICTORY_TEX_WATCH", Kind::Count),

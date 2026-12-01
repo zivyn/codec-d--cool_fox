@@ -1264,6 +1264,21 @@ impl TextureQueue {
         back
     }
 
+    /// Slot `index` (as handed out with `write`) was given the first picture of its texture (its smallest levels,
+    /// `VICTORY_TEX_PACE`) and is due again from frame `due` for the finer ones: as a slot never looked at, in the order of
+    /// its own write, among the ones that have no picture yet, not ahead of them (the slots looked at before go first).
+    fn tail(&mut self, index: u32, write: u64, due: u64) {
+        if let Some(w) = self.same(index, write) {
+            (w.due, w.looks, w.mapped) = (due, 0, 0);
+        }
+    }
+
+    /// How many slots due at `frame` need an upload, not a look: the ones never looked at and never uploaded (a view
+    /// written, a first picture's finer levels). The backlog of bytes the texture pass sees is this, not every slot due.
+    fn upload_due(&self, frame: u64) -> usize {
+        self.slots.values().filter(|w| w.due <= frame && w.looks == 0 && w.mapped == 0).count()
+    }
+
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
@@ -2356,6 +2371,16 @@ impl HostHeap {
         }
         due.extend(rest);
         (due, census, timed)
+    }
+
+    /// See [`TextureQueue::tail`].
+    pub(crate) fn texture_slot_tail(&self, index: u32, write: u64, due: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).tail(index, write, due);
+    }
+
+    /// See [`TextureQueue::upload_due`].
+    pub(crate) fn texture_slots_upload_due(&self, frame: u64) -> usize {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).upload_due(frame)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -6792,6 +6817,29 @@ mod tests {
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
+    #[test]
+    fn the_follow_up_of_a_first_picture_is_served_among_the_slots_with_no_picture_and_counts_as_an_upload() {
+        let mut q = TextureQueue::default();
+        for i in 0..5u32 {
+            q.written(10 + i, u64::from(i) + 1, 0, false);
+        }
+        // Slot 12 was given its first picture: due again from frame 8; slot 13's memory is not mapped (looked at).
+        let w = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
+        let (w12, w13) = (w(&q, 12), w(&q, 13));
+        q.tail(12, w12, 8);
+        q.later(13, w13, 8, 4);
+        assert!(!q.due(7, 100).iter().any(|d| d.0 == 12));
+        let order: Vec<u32> = q.due(9, 100).into_iter().map(|d| d.0).collect();
+        // The slot looked at goes first, then the others newest and oldest in turns: 12 (write 3) is among them.
+        assert_eq!(order, [13, 14, 10, 12, 11]);
+        // It is an upload, the slot waiting for its memory is a look.
+        assert_eq!(q.upload_due(9), 4);
+        assert_eq!(q.upload_due(7), 3);
+        // A stale write number changes nothing.
+        q.tail(10, w12 + 99, 20);
+        assert_eq!(q.upload_due(9), 4);
+    }
+
     #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();

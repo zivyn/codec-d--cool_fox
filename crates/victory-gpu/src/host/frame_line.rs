@@ -310,6 +310,8 @@ pub(super) fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    crate::texpace::line(frames);
+    crate::lanestall::stand_line(frames);
 }
 
 /// Diagnostics: the lines of the traffic and of the copies' statistics, with

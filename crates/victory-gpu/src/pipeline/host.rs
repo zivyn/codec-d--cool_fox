@@ -409,6 +409,28 @@ pub(crate) struct HostPipeline {
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
+/// Says that a host pipeline was made: a line each with `VICTORY_LOG_EACH=1` (and at debug), else a count a second (~2,200
+/// of them in a process, ~1,000 a second at the burst of a cutscene's entry: the stderr lock; FIRSTBIND1).
+fn made_line(mesh: bool, shaders: &[Arc<Shader>]) {
+    static MADE: crate::eventlog::Tally = crate::eventlog::Tally::new();
+    if crate::eventlog::each() {
+        if mesh {
+            tracing::info!(?shaders, "host mesh pipeline");
+        } else {
+            tracing::info!(?shaders, "host pipeline");
+        }
+        return;
+    }
+    if mesh {
+        tracing::debug!(?shaders, "host mesh pipeline");
+    } else {
+        tracing::debug!(?shaders, "host pipeline");
+    }
+    if let Some((n, total)) = MADE.count() {
+        tracing::info!(n, total, "host pipelines made since the last of these lines (VICTORY_LOG_EACH=1: a line each)");
+    }
+}
+
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -703,7 +725,7 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::info!(?shaders, "host pipeline");
+            made_line(false, shaders);
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
@@ -757,7 +779,7 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::info!(?shaders, "host mesh pipeline");
+            made_line(true, shaders);
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
@@ -875,7 +897,7 @@ impl HostPipeline {
                 return None;
             }
         };
-        tracing::info!(?shaders, "host pipeline");
+        made_line(false, shaders);
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::debug!(
             ?shaders,

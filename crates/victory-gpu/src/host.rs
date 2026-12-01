@@ -4279,6 +4279,7 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+mod ahead;
 pub(crate) mod aside;
 pub(crate) mod gens;
 mod askaside;
@@ -4452,12 +4453,15 @@ impl Host {
         }
     }
 
+    #[allow(unused_unsafe)]
     fn make_list(&self, compute: bool) -> windows::core::Result<HostList> {
-        let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
-        // SAFETY: plain object creation.
+        // SAFETY: plain object creation (now in [`ahead::pair`]; what is left makes no call that needs it).
         unsafe {
-            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
+            // (`VICTORY_DRIVER_AHEAD=1`: one a helper made while nothing needed it, when it has one.)
+            let (allocator, list) = match ahead::list(compute) {
+                Some(made) => made,
+                None => ahead::pair(self, compute)?,
+            };
             crate::owners::allocator(&allocator);
             let prelude = OnceLock::new();
             if !lazy_prelude() {
@@ -5852,7 +5856,10 @@ impl HostList {
         if trim::budget_shared() {
             return shared_args::buffer(shared_args::Kind::Budget, self.compute, self.share_group());
         }
-        let buffer = host()?.uav_buffer(256)?;
+        let buffer = match ahead::budget() {
+            Some(made) => made,
+            None => host()?.uav_buffer(256)?,
+        };
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }

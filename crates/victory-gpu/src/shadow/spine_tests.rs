@@ -165,6 +165,8 @@ fn a_writer_nobody_tells_is_not_seen_by_the_epoch_and_the_check_says_so() {
     let mut said = Vec::new();
     let first = crate::watch::asked_so_far() + 1000;
     for i in 1..=6u32 {
+        // (The check of integ/validation-64 remembers a difference at the first look and says it a frame later: one frame a round.)
+        crate::frame::test_advance();
         crate::watch::ask_once(&[(g, g + len)]);
         copy.update(g, len);
         // SAFETY: a dword of the view.
@@ -177,8 +179,8 @@ fn a_writer_nobody_tells_is_not_seen_by_the_epoch_and_the_check_says_so() {
             "round {i}: the epoch never saw the store"
         );
     }
-    assert_eq!(said, [0, 0, 1, 0, 0, 0], "said once, at the third asking");
-    assert_eq!(since(&before, &[C::Unseen, C::Seen]), [1, 0]);
+    assert_eq!(said, [0, 1, 1, 1, 1, 1], "remembered at the first look, said a frame later and at every look after");
+    assert_eq!(since(&before, &[C::Unseen, C::Seen]), [5, 0]);
     epoch::force(false);
 }
 

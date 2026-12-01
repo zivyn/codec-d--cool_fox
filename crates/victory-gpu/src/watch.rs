@@ -3186,9 +3186,10 @@ pub(crate) fn block_published(block: usize) -> bool {
 ///   drop, with bytes landing in between) or the runtime is changing what the block shows (a remap, an unmap in progress);
 /// - [`crate::epoch::Why::NoGuard`]: no guard of ours stands on the block (the kernel's write watch is all that tells of a write
 ///   there, and the word only repeats the journal), or its bit is not published (a store is open, or bytes were put beside the
-///   guard: `published` reads `BESIDE` too);
-/// - [`crate::epoch::Why::Alias`]: another view of the same physical page is not published (a store through it opened this one
-///   as well, but its own opener is the one still at work).
+///   guard: `published` reads `BESIDE` too).
+///
+/// (The other views of the page are not asked: a store through any view unpublishes the block of every view before it executes,
+/// so this block's own bit says it, as in `Shadow::guard_up`; the bit of a view nobody asked about is never published.)
 pub(crate) fn epoch_untrusted(block: usize) -> Option<crate::epoch::Why> {
     use crate::epoch::Why;
     if left_alone(block) || being_changed(block) {
@@ -3196,9 +3197,6 @@ pub(crate) fn epoch_untrusted(block: usize) -> Option<crate::epoch::Why> {
     }
     if !PROTECTED.any(block, block + 1) || !block_published(block) {
         return Some(Why::NoGuard);
-    }
-    if crate::inplace::pages_of(block * BLOCK).iter().any(|&view| !block_published(view / BLOCK)) {
-        return Some(Why::Alias);
     }
     None
 }

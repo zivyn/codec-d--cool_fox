@@ -500,6 +500,8 @@ impl Shadow {
             }
             bump(CONFIRMED);
             said += 1;
+            // (SPINE S1/S2: what the epoch says of a block the check calls stale; the copy's lock is not held here.)
+            self.epoch_unseen(p.at);
             let n = SAID.fetch_add(1, Relaxed) + 1;
             if n <= 64 || n.is_power_of_two() {
                 tracing::warn!(

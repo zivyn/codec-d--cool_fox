@@ -539,7 +539,6 @@ pub(crate) enum C {
     FbUnknown,
     FbNoGuard,
     FbKernel,
-    FbAlias,
     FbLanded,
     FbMoved,
     /// Nanoseconds and bytes of the takes of a refresh (the wall of `take_all`, whatever threads did it): the price of a byte
@@ -560,8 +559,6 @@ pub(crate) enum Why {
     NoGuard,
     /// The kernel is writing the range (a read into title memory, DirectStorage) or the runtime is changing what it shows.
     Kernel,
-    /// Another view of the same physical page is open: a store through it is in the window.
-    Alias,
     /// A landing of ours wrote shaders' bytes into the page lately: they go in beside the guard with no `begin`.
     Landed,
     /// The word moved between the verdict and the look at the guard.
@@ -574,7 +571,6 @@ impl Why {
             Why::Unknown => C::FbUnknown,
             Why::NoGuard => C::FbNoGuard,
             Why::Kernel => C::FbKernel,
-            Why::Alias => C::FbAlias,
             Why::Landed => C::FbLanded,
             Why::Moved => C::FbMoved,
         }
@@ -868,7 +864,7 @@ pub(crate) fn line(frames: f64) {
         let ns_per_byte = c(C::TakeNs) as f64 / c(C::TakeBytes).max(1) as f64;
         let audited = c(C::AuditPages);
         tracing::info!(
-            "SPINE S2 skip (VICTORY_SPINE_SKIP={mode}{}), per frame: {:.0} blocks skipped = {:.2} MB not refreshed, EST {:.2} ms saved ({:.3} ns a byte taken, {:.2} MB taken); fallbacks to the full refresh: {:.0} no entry (another road advanced the stamp), {:.0} no guard / not published, {:.0} kernel write or remap in flight, {:.0} alias view open, {:.0} landed lately, {:.0} word moved; AUDIT (mode 2): {:.0} blocks the skip would have left, {:.0} WOULD-BE-WRONG (copy differs from title memory with the word and the guard unmoved: must be 0), {:.0} raced (no verdict), {:.0} unreadable",
+            "SPINE S2 skip (VICTORY_SPINE_SKIP={mode}{}), per frame: {:.0} blocks skipped = {:.2} MB not refreshed, EST {:.2} ms saved ({:.3} ns a byte taken, {:.2} MB taken); fallbacks to the full refresh: {:.0} no entry (another road advanced the stamp), {:.0} no guard / not published, {:.0} kernel write or remap in flight, {:.0} landed lately, {:.0} word moved; AUDIT (mode 2): {:.0} blocks the skip would have left, {:.0} WOULD-BE-WRONG (copy differs from title memory with the word and the guard unmoved: must be 0), {:.0} raced (no verdict), {:.0} unreadable",
             if skip_landed() {
                 ", landed allowed"
             } else {
@@ -882,7 +878,6 @@ pub(crate) fn line(frames: f64) {
             per(c(C::FbUnknown)),
             per(c(C::FbNoGuard)),
             per(c(C::FbKernel)),
-            per(c(C::FbAlias)),
             per(c(C::FbLanded)),
             per(c(C::FbMoved)),
             per(audited),

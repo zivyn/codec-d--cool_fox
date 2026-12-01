@@ -89,7 +89,7 @@ fn the_decision_skips_only_what_the_epoch_vouches_for_and_names_what_it_leaves()
         ask(Unknown, None, false, false, true),
         Decision::Fallback(Why::Unknown)
     );
-    for why in [Why::NoGuard, Why::Kernel, Why::Alias] {
+    for why in [Why::NoGuard, Why::Kernel] {
         assert_eq!(
             ask(Unchanged, Some(why), false, false, true),
             Decision::Fallback(why)

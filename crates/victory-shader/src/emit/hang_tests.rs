@@ -264,6 +264,9 @@ fn lowered(native: &NativeProgram, mode: Mode, guard: Option<hang::Guard>) -> (R
     let c = Container::parse(&bytes).expect("container");
     lower::set_program_tag(b"a hang test");
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    // (a group of several console waves meets by counters in LDS the host has: the title's host has 48 KiB)
+    let big = matches!(native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
+    let was_lds = lower::TEST_HOST_LDS.replace(big.then_some(49152));
     ir::TEST_KEEP_LOOP_SKIPS.set(Some(true));
     super::form::TEST_KEPT_SKIPS_WIDE.set(Some(mode));
     hang::TEST_GUARD.set(Some(guard));
@@ -273,6 +276,7 @@ fn lowered(native: &NativeProgram, mode: Mode, guard: Option<hang::Guard>) -> (R
     super::form::TEST_KEPT_SKIPS_WIDE.set(None);
     ir::TEST_KEEP_LOOP_SKIPS.set(None);
     lower::TEST_HOST_WAVE.set(was);
+    lower::TEST_HOST_LDS.set(was_lds);
     (result, form, hang::TEST_MODULE.take())
 }
 

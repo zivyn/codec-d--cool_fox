@@ -91,6 +91,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_FAULT_WAIT", Kind::Count),
     ("VICTORY_FENCE_EARLY", Kind::Modes(&["0", "1", "2", "3"])),
     ("VICTORY_FENCE_FAST", Kind::Count),
+    ("VICTORY_FENCE_PRIO", Kind::Flag),
     ("VICTORY_FENCE_WAIT", Kind::Count),
     ("VICTORY_FG_MARKERS", Kind::Flag),
     ("VICTORY_FG_SYNC", Kind::Flag),

@@ -212,6 +212,8 @@ mod upload;
 #[cfg(windows)]
 mod threadcpu;
 #[cfg(windows)]
+mod idlelog;
+#[cfg(windows)]
 mod stuck;
 #[cfg(windows)]
 mod tilecap;

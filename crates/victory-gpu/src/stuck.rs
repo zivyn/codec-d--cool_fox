@@ -423,6 +423,9 @@ fn dump_of(why: &str, keep: impl Fn(u32) -> bool) {
     let number = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     // TILE1: the call of `UpdateTileMappings` in progress, the card and what waits (atomics and try-locks: before any thread is suspended).
     tracing::warn!("STUCK {number} ({why}): {}", crate::tilecap::report());
+    // PRIOFENCE1: the fence the title's wait loop polls (the spinner of the cutscene entry, TITLE7), where its signal stands in
+    // our line and how far along what stands before it is. Before any thread is suspended: it takes no lock (the line's is tried).
+    tracing::warn!("STUCK {number} ({why}): fences the title polls: {}", crate::queue::polled_report());
     dump_numbered(number, why, keep);
 }
 

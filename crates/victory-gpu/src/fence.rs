@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -50,6 +50,9 @@ pub(crate) struct Cell {
     ncalls: AtomicU32,
     /// The type of the queue that last signalled it, plus one (0: none yet).
     pub(crate) signaller: AtomicU32,
+    /// When a title thread last looked at the value in a wait (the pool's clock, ms, plus one: 0 is never): the title asked
+    /// for the address, or was in the `Sleep(0)` of the wait that follows it (`VICTORY_FENCE_PRIO`, the STUCK dump).
+    polled: AtomicU32,
 }
 
 const TIME_BITS: u32 = 40;
@@ -68,6 +71,7 @@ impl Cell {
         self.nsets.store(0, Ordering::Relaxed);
         self.ncalls.store(0, Ordering::Relaxed);
         self.signaller.store(0, Ordering::Relaxed);
+        self.polled.store(0, Ordering::Relaxed);
         self.value.store(value, Ordering::Release);
     }
 
@@ -80,7 +84,39 @@ impl Cell {
             nsets: AtomicU32::new(0),
             ncalls: AtomicU32::new(0),
             signaller: AtomicU32::new(signaller),
+            polled: AtomicU32::new(0),
         }
+    }
+
+    /// A title thread looks at the value in a wait, at `ms` (a pool clock reading, [`poll_ms`]).
+    pub(crate) fn poll(&self, ms: u32) {
+        if self.polled.load(Ordering::Relaxed) != ms {
+            self.polled.store(ms, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a title thread looked at the value in the last `window` ms before `now` (a [`poll_ms`] reading).
+    pub(crate) fn polled_within(&self, now: u32, window: u32) -> bool {
+        let at = self.polled.load(Ordering::Relaxed);
+        at != 0 && now.saturating_sub(at) <= window
+    }
+
+    /// The last value handed to us in a signal (the newest of the last four), if any.
+    pub(crate) fn last_signal(&self) -> Option<u64> {
+        (0..4)
+            .filter(|&i| self.calls[i].load(Ordering::Relaxed) != 0)
+            .map(|i| self.call_values[i].load(Ordering::Relaxed))
+            .max()
+    }
+
+    /// When the last set was made (µs on the shim's clock), if there was one.
+    pub(crate) fn last_set_at(&self) -> Option<u64> {
+        self.sets
+            .iter()
+            .map(|s| s.load(Ordering::Relaxed))
+            .filter(|&e| e != 0)
+            .map(|e| e & TIME_MASK)
+            .max()
     }
 
     /// The title hands us a signal of `value` at `us` (`us` is not 0).
@@ -204,6 +240,191 @@ fn pool_cell(initial: u64) -> &'static Cell {
         );
     }
     cell
+}
+
+// ---- Which fence a title thread looks at ---------------------------------------------------------------------------------
+
+/// The pool clock in ms, plus one (never 0): what [`Cell::poll`] keeps.
+pub(crate) fn poll_ms() -> u32 {
+    (pool_clock() / 1000) as u32 + 1
+}
+
+/// How long after its last look a fence still counts as one the title waits for (ms).
+pub(crate) const POLL_WINDOW_MS: u32 = 1000;
+/// A thread that polls a fence and makes no pass for this long (µs) is not in the wait any more.
+const POLL_GAP_US: u64 = 250_000;
+/// How often (µs) the spinning thread has the line looked at while its wait goes on (`VICTORY_FENCE_PRIO`).
+const SCAN_US: u64 = 2_000;
+/// How often (µs) a spinning thread says it is still there (its cell's stamp, the table of pollers).
+const STAMP_US: u64 = 1_000;
+
+/// The last time any fence was looked at (a [`poll_ms`] reading; 0: never), so that the lane need not look at the fences
+/// when no title thread waits for one.
+static LAST_POLL_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a title thread looked at a fence in the last [`POLL_WINDOW_MS`].
+pub(crate) fn polling_active() -> bool {
+    let at = LAST_POLL_MS.load(Ordering::Relaxed);
+    at != 0 && poll_ms().saturating_sub(at) <= POLL_WINDOW_MS
+}
+
+/// Whether the signal of `value` on `fence` is one a title thread waits for now: the fence was looked at in the last
+/// [`POLL_WINDOW_MS`] (`now`: a [`poll_ms`] reading) and its value is not there yet.
+pub(crate) fn polled_pending(fence: This, value: u64, now: u32) -> bool {
+    if fence.is_null() {
+        return false;
+    }
+    let cell = self::fence(fence).cell;
+    cell.polled_within(now, POLL_WINDOW_MS) && cell.value.load(Ordering::Acquire) < value
+}
+
+/// The cell of `fence` (never freed).
+pub(crate) fn cell_of(fence: This) -> &'static Cell {
+    self::fence(fence).cell
+}
+
+/// The threads that were seen waiting, the last few: the thread, the fence's cell, when the wait began and when its last
+/// pass was (µs of the pool clock; 0: never).
+struct Poller {
+    tid: AtomicU32,
+    cell: AtomicUsize,
+    began_us: AtomicU64,
+    last_us: AtomicU64,
+}
+
+const POLLERS: usize = 8;
+static POLLER: [Poller; POLLERS] = [const {
+    Poller { tid: AtomicU32::new(0), cell: AtomicUsize::new(0), began_us: AtomicU64::new(0), last_us: AtomicU64::new(0) }
+}; POLLERS];
+static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+/// What a thread knows of the wait it polls in.
+#[derive(Clone, Copy)]
+struct Pass {
+    cell: Option<&'static Cell>,
+    slot: usize,
+    /// The last pass, the last time the line was asked to look, the last time the stamps were written (µs).
+    last_us: u64,
+    scanned_us: u64,
+    stamped_us: u64,
+}
+
+impl Pass {
+    const NONE: Pass = Pass { cell: None, slot: 0, last_us: 0, scanned_us: 0, stamped_us: 0 };
+}
+
+thread_local! {
+    static PASS: std::cell::Cell<Pass> = const { std::cell::Cell::new(Pass::NONE) };
+    static SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+fn thread_number() -> u32 {
+    #[cfg(windows)]
+    // SAFETY: a plain query.
+    return unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    #[cfg(not(windows))]
+    0
+}
+
+/// The calling thread begins a wait on `cell`'s fence (the title asked for its address): the fence is one the title looks
+/// at now, and the thread's passes ([`poll_pass`]) keep it so.
+pub(crate) fn poll_begins(cell: &'static Cell) {
+    let now = pool_clock();
+    let ms = (now / 1000) as u32 + 1;
+    cell.poll(ms);
+    LAST_POLL_MS.store(ms, Ordering::Relaxed);
+    let slot = SLOT.with(|s| {
+        if s.get() == usize::MAX {
+            s.set(NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % POLLERS);
+        }
+        s.get()
+    });
+    let p = &POLLER[slot];
+    p.tid.store(thread_number(), Ordering::Relaxed);
+    p.cell.store(std::ptr::from_ref(cell) as usize, Ordering::Relaxed);
+    p.began_us.store(now, Ordering::Relaxed);
+    p.last_us.store(now, Ordering::Relaxed);
+    PASS.with(|c| c.set(Pass { cell: Some(cell), slot, last_us: now, scanned_us: now, stamped_us: now }));
+}
+
+/// The calling thread, if it is in a wait begun by [`poll_begins`], made a pass (the `Sleep(0)` of the title's wait loop).
+/// Keeps the fence marked as looked at (a stamp a millisecond) and says, if `scan`, whether the line is due to be looked at
+/// for what the wait stands behind (every [`SCAN_US`]).
+pub(crate) fn poll_pass(scan: bool) -> bool {
+    let mut p = PASS.with(std::cell::Cell::get);
+    let Some(cell) = p.cell else { return false };
+    let now = pool_clock();
+    if now.saturating_sub(p.last_us) > POLL_GAP_US {
+        PASS.with(|c| c.set(Pass::NONE));
+        return false;
+    }
+    p.last_us = now;
+    if now.saturating_sub(p.stamped_us) >= STAMP_US {
+        let ms = (now / 1000) as u32 + 1;
+        cell.poll(ms);
+        LAST_POLL_MS.store(ms, Ordering::Relaxed);
+        POLLER[p.slot].last_us.store(now, Ordering::Relaxed);
+        p.stamped_us = now;
+    }
+    let due = scan && now.saturating_sub(p.scanned_us) >= SCAN_US;
+    if due {
+        p.scanned_us = now;
+    }
+    PASS.with(|c| c.set(p));
+    due
+}
+
+/// A wait that was seen, for the STUCK dump.
+pub(crate) struct Polled {
+    pub(crate) thread: u32,
+    pub(crate) cell: &'static Cell,
+    /// How long ago the wait began and how long ago its last pass was (µs).
+    pub(crate) began_ago_us: u64,
+    pub(crate) last_ago_us: u64,
+}
+
+/// The waits whose last pass was less than `within_us` ago, the longest-lasting first.
+pub(crate) fn pollers(within_us: u64) -> Vec<Polled> {
+    let now = pool_clock();
+    let mut out: Vec<Polled> = POLLER
+        .iter()
+        .filter_map(|p| {
+            let (cell, last) = (p.cell.load(Ordering::Relaxed), p.last_us.load(Ordering::Relaxed));
+            if cell == 0 || last == 0 || now.saturating_sub(last) > within_us {
+                return None;
+            }
+            // SAFETY: the address of a cell made by `Box::leak` and never freed.
+            let cell: &'static Cell = unsafe { &*(cell as *const Cell) };
+            Some(Polled {
+                thread: p.tid.load(Ordering::Relaxed),
+                cell,
+                began_ago_us: now.saturating_sub(p.began_us.load(Ordering::Relaxed)),
+                last_ago_us: now.saturating_sub(last),
+            })
+        })
+        .collect();
+    out.sort_by_key(|p| std::cmp::Reverse(p.began_ago_us));
+    out
+}
+
+impl Cell {
+    /// The cell as the STUCK dump says it: where the title reads it (the address the title's wait loop has in a register),
+    /// the value, the last signal handed to us and the queue's type, and when the last set was.
+    pub(crate) fn describe(&self) -> String {
+        let now = now_us();
+        let kind = self.signaller.load(Ordering::Relaxed);
+        let types = ["direct", "bundle", "compute", "copy"];
+        let last = self.last_signal().map_or("none".to_string(), |v| v.to_string());
+        let set = self
+            .last_set_at()
+            .map_or("no set yet".to_string(), |at| format!("last set {} ms ago", now.saturating_sub(at) / 1000));
+        format!(
+            "fence at {:#x}: value {}, last signal handed to us {last} (queue type {}), {set}",
+            (&raw const self.value) as usize,
+            self.value.load(Ordering::Acquire),
+            if kind == 0 { "unknown" } else { types.get(kind as usize - 1).copied().unwrap_or("other") },
+        )
+    }
 }
 
 #[repr(C)]
@@ -439,19 +660,21 @@ pub(crate) fn call_of(fence: This, value: u64) -> (Option<u64>, u32) {
 /// What the signals that went behind flights cost before our set, by the type of the queue (direct, bundle, compute, copy,
 /// unknown), in microseconds, since the last line: how many, and the sums of the time from the title's call to the line
 /// (our lane), in the line while the thread that lands was busy with earlier flights, in the line while the card had not
-/// run the flights before it, in its own landing, and of flights behind it in the landing it was told in.
-static TOLD: [[AtomicU64; 6]; 5] = [const { [const { AtomicU64::new(0) }; 6] }; 5];
+/// run the flights before it, in its own landing, and of flights behind it in the landing it was told in; and, of the lane's
+/// idle time inside the lane part, at lists not translated yet, at a fence or a memory value, with nothing in the line (the
+/// rest of the lane part is the lane in its own phases).
+static TOLD: [[AtomicU64; 9]; 5] = [const { [const { AtomicU64::new(0) }; 9] }; 5];
 
 /// A signal that went behind flights was set: its queue's type (`call_of`) and the parts of its latency.
-pub(crate) fn told(kind: u32, lane: u64, busy: u64, card: u64, landing: u64, behind: u64) {
+pub(crate) fn told(kind: u32, lane: u64, busy: u64, card: u64, landing: u64, behind: u64, idle: [u64; 3]) {
     let row = &TOLD[(kind as usize).min(4)];
-    for (cell, add) in row.iter().zip([1, lane, busy, card, landing, behind]) {
+    for (cell, add) in row.iter().zip([1, lane, busy, card, landing, behind, idle[0], idle[1], idle[2]]) {
         cell.fetch_add(add, Ordering::Relaxed);
     }
 }
 
 /// [`told`]'s sums since the last call, by the type of queue.
-pub(crate) fn told_take() -> [[u64; 6]; 5] {
+pub(crate) fn told_take() -> [[u64; 9]; 5] {
     std::array::from_fn(|t| std::array::from_fn(|i| TOLD[t][i].swap(0, Ordering::Relaxed)))
 }
 

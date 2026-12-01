@@ -1079,16 +1079,18 @@ fn the_bound_of_the_pair_wait_can_be_named_and_is_clamped() {
     assert_eq!(parse(Some("0x7fffffff")), 1 << 24);
 }
 
-/// A loop closed by a jump makes every `s_barrier` of its program a fence of shared memory without the
-/// wait for the group (`lower.rs` `fence_only`): the later barrier of the cut tests is not a barrier
-/// (the same program with a counted walk has it), so what they show is that a console wave cut at its
-/// limit leaves the pair waits of the others alone, not that a cut thread counts as arrived at a barrier.
+/// REVIEW77 S2-2 read `lower.rs` `fence_only` as making every `s_barrier` of a program with a loop closed by
+/// a jump a fence of shared memory without the wait for the group, so that the later barrier of the cut
+/// tests would not be a group barrier. The audit says it is: the program with the jump-closed loop has the
+/// same group barriers as the one with a counted walk (the entry sync of the host waves and the later
+/// barrier), so the cut tests do ask the question they are named for.
 #[test]
-fn a_loop_closed_by_a_jump_leaves_the_title_barriers_fence_only() {
+fn the_barrier_after_a_loop_closed_by_a_jump_is_a_group_barrier_in_the_audited_form() {
     let walk = gated_module(Body::Serial, 128, true).audit_barriers().barriers;
     let spin = gated_module(Body::Spin, 128, true).audit_barriers().barriers;
     eprintln!("group barriers: {walk} with a counted walk, {spin} with a loop closed by a jump");
-    assert!(spin < walk, "the barrier after the jump-closed loop is a group barrier ({spin} against {walk})");
+    assert_eq!(spin, walk, "the later barrier is a group barrier in both");
+    assert!(walk >= 2, "the entry sync of the host waves and the later barrier");
 }
 
 /// The half that comes late to a meeting (here: the upper half of a console wave whose lower half walks
@@ -1114,14 +1116,16 @@ fn a_half_that_is_late_to_a_meeting_is_waited_for_in_the_audited_form() {
     }
 }
 
-/// A console wave that a loop's limit cuts, in a group of several console waves: the console waves
-/// that went into the loop are cut, whole (both halves, the same round), the others come to the end of
-/// the program, the cut leaves a note of the loop in the faults buffer without `VICTORY_LOOP_NOTES`,
-/// and no wait of the others gives up. (The loop is closed by a jump, so the barrier of this program is
-/// a fence only, see `a_loop_closed_by_a_jump_leaves_the_title_barriers_fence_only`; the model's line
-/// about threads that left before a barrier is the other shape, not asked here.)
+/// A thread that a loop's limit cuts before a group barrier that the others reach (the assumption of
+/// the audit: it counts as arrived, as it does on the form main has) in a group of several console
+/// waves: the console waves that went into the loop are cut, whole (both halves, the same round),
+/// the others come to the barrier, the cut leaves a note of the loop in the faults buffer without
+/// `VICTORY_LOOP_NOTES`, and no wait gives up (s0 = 0 included: no console wave is cut). The model says
+/// the barrier was reached by fewer threads than the group: that is the line the card has to answer
+/// ([`on_the_card`]); the barrier is a group barrier, see
+/// `the_barrier_after_a_loop_closed_by_a_jump_is_a_group_barrier_in_the_audited_form`.
 #[test]
-fn a_console_wave_cut_at_its_loop_limit_is_noted_and_the_pair_waits_of_the_others_are_left_alone() {
+fn a_console_wave_cut_at_its_loop_limit_before_a_group_barrier_is_noted_and_the_others_pass_it() {
     for threads in [128u32, 256] {
         let native = lane_branch_with(Over::Skip, Body::Spin, threads, false, true);
         lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = Some(super::LoopLimits::parse("cs=8")));
@@ -1468,19 +1472,21 @@ mod on_the_card {
         }
     }
 
-    /// What a console wave cut at its loop limit does to the pair waits of the others, asked of the card.
-    /// The loop is closed by a jump, so `lower.rs` `fence_only` makes every `s_barrier` of the program a
-    /// fence of shared memory without the wait for the group (the model test
-    /// `a_loop_closed_by_a_jump_leaves_the_title_barriers_fence_only` says so): this is NOT the card's
-    /// answer to a thread that leaves before a group barrier the others reach (the two ComputeRelocations
-    /// programs have real barriers, and loops closed by a conditional branch, which a cut leaves for the
-    /// code after it, so for them the question is not asked). The loop is cut at 8 rounds; the console
-    /// waves that have a lane in the branch go round it and are cut whole (both halves), the others skip
-    /// it and come to the end. In the audited form (128 and 256 threads, waits of the halves) the threads
-    /// that came to the store after the "barrier" are exactly the others', the cut leaves its note of the
-    /// loop (without `VICTORY_LOOP_NOTES`), no wait gives up, and the dispatch finishes under the
-    /// watchdog; in the form main has (`Off`) it has to finish, whoever it cuts. A dispatch that does not
-    /// finish: device removed, or the watchdog's exit 101.
+    /// The assumption the audit rests on, asked of the card: a thread that a loop's limit cuts (it
+    /// leaves the program) before a group barrier that other threads of the group reach counts as
+    /// arrived, and a console wave cut at the limit leaves its other half no wait to be left in. The
+    /// loop is closed by a jump and the barrier after it is a group barrier (the model test
+    /// `the_barrier_after_a_loop_closed_by_a_jump_is_a_group_barrier_in_the_audited_form` says so; REVIEW77's
+    /// reading that it was a fence only does not hold). The two ComputeRelocations programs have real
+    /// barriers (5 `s_barrier` and the entry sync: `barriers=6` in their audit) but loops closed by a
+    /// conditional branch, which a cut leaves for the code after it: for them this shape is not the
+    /// program's, it is the card's answer to the general case. The loop is cut at 8 rounds; the console
+    /// waves that have a lane in the branch go round it and are cut whole, the others skip it and come to
+    /// the barrier. In the audited form (128 and 256 threads, waits of the halves) the threads that came
+    /// past the barrier are exactly the others', the cut leaves its note of the loop (without
+    /// `VICTORY_LOOP_NOTES`), no wait gives up, and the dispatch finishes under the watchdog; in the form
+    /// main has (`Off`) it has to finish, whoever it cuts. A dispatch that does not finish: device
+    /// removed, or the watchdog's exit 101.
     fn the_cut_on_the_card(modes: &[Mode]) {
         let _one = super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(host) = Host::new(false) else {
@@ -1538,15 +1544,15 @@ mod on_the_card {
 
     /// The audited form's arm (CT-a2).
     #[test]
-    #[ignore = "can lose the card: a console wave cut at its loop limit, the pair waits of the others"]
-    fn a_console_wave_cut_at_its_loop_limit_leaves_the_pair_waits_of_the_others_alone_on_the_card() {
+    #[ignore = "can lose the card: the hardware's answer to a thread that left before a barrier the others reach"]
+    fn a_thread_cut_at_its_loop_limit_before_a_group_barrier_counts_as_arrived_on_the_card() {
         the_cut_on_the_card(&[Mode::Audited]);
     }
 
     /// The form main has (CT-a2, second: it says nothing about the shipped form).
     #[test]
     #[ignore = "can lose the card: the form main has, a console wave cut at its loop limit"]
-    fn a_console_wave_cut_at_its_loop_limit_finishes_in_the_form_main_has_on_the_card() {
+    fn a_thread_cut_at_its_loop_limit_before_a_group_barrier_finishes_in_the_form_main_has_on_the_card() {
         the_cut_on_the_card(&[Mode::Off]);
     }
 }

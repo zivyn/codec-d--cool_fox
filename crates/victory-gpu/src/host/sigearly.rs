@@ -718,7 +718,16 @@ mod tests {
     #[test]
     fn put_places_a_signal_in_the_line() {
         let mut line = Line::new();
-        let (a, b, fence_a, fence_b) = (0xa1, 0xb1, 0xfa00, 0xfb00);
+        // (Real fences: the stamp of a signal looks at the fence's cell.)
+        let fence = || {
+            let mut f = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f),
+                crate::object::S_OK
+            );
+            f as usize
+        };
+        let (a, b, fence_a, fence_b) = (0xa1, 0xb1, fence(), fence());
         let tail = |line: &Line| line.sig.taken + line.line.len() as u64;
         // (An empty line and nothing landing: set now, as ever.)
         assert!(!put(&mut line, a, fence_a, 1, 1, true));

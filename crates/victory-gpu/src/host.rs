@@ -26,8 +26,10 @@ use meter::Meter;
 mod batches;
 mod landing;
 mod early;
+mod sigearly;
 mod fast;
 pub(crate) use early::{mode as fence_early_mode, named as fence_early_named};
+pub(crate) use sigearly::{line_text as sig_early_line, mark as sig_mark, release as sig_release, signal as late_signal_on};
 mod prepare;
 mod sweep_slice;
 mod sweep_aside;
@@ -3088,6 +3090,8 @@ struct Line {
     /// finds the host copy that holds what they write here, as it would in the flight.
     pending_copies: Vec<(u64, Vec<card_steps::Writer>)>,
     pending_next: u64,
+    /// What `VICTORY_SIG_EARLY` keeps: the items that left the line, the landing under way, the queues' marks.
+    sig: sigearly::State,
     /// How many submissions have been registered ever (`VICTORY_STAGE_A_PLAN`): the plan the thread of stage A made for
     /// the card is against the line as this number says, and stands only while it is the same (a submission registered
     /// since writes what the plan did not know of).
@@ -3113,6 +3117,7 @@ impl Line {
             pending: Vec::new(),
             pending_copies: Vec::new(),
             pending_next: 0,
+            sig: sigearly::State::new(),
             generation: 0,
         }
     }

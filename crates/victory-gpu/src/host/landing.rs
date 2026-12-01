@@ -442,6 +442,7 @@ pub(super) fn relay_worker() {
                 let n = early::cut(&line.line[..n], early::mode());
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
+                line.sig.drained(&items);
                 // Nothing behind them, and the title is told something: the
                 // landing its next frame waits for ([`crate::land::tail`]).
                 let tail = line.line.is_empty() && items.iter().any(|l| matches!(l, Late::Signal(..)));
@@ -1452,8 +1453,11 @@ impl Host {
                 in_hand,
                 landing,
                 pending,
+                sig,
                 ..
             } = &mut *line;
+            sig.landed();
+            sigearly::resolve(sig.taken, crate::syncshim::micros());
             kept.extend(landed);
             in_hand.clear();
             landing.clear();

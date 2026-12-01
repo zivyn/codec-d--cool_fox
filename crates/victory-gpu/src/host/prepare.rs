@@ -247,6 +247,8 @@ impl Host {
                 line.settling = true;
                 line.rebuild_written(std::iter::empty());
                 line.lists = 0;
+                let n = line.line.len();
+                line.sig.settled(n);
                 std::mem::take(&mut line.line)
             };
             let flights = items.iter().filter(|i| matches!(i, Late::Run(_))).count();

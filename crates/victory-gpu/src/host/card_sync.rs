@@ -66,6 +66,57 @@ impl CardPlan {
     }
 }
 
+/// The copies on the card of the blocks landings gave to the copies that are not to take them again from title memory
+/// (`crate::shadow::prop`), first in the list that brings the copies in the card's memory up to date: what the earlier lists'
+/// shaders wrote is waited for, each copy promotes its two buffers from the common state, and they are put back in it
+/// before the sends that follow, as the copies of the steps on the card are ([`card_steps`]).
+///
+/// # Safety
+/// An open list of ours, which the card's buffers of the copies start in the common state in.
+unsafe fn record_given(list: &ID3D12GraphicsCommandList, given: &[crate::shadow::prop::Given]) {
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    // (In passes: a buffer is never the source of one copy and the destination of another within one barrier call, which
+    // would name it in two states: `crate::shadow::prop::passes`, REVIEW79 S2.1. One pass in all but a freak case.)
+    let pairs: Vec<(usize, usize)> = given.iter().map(|g| (g.src.buffer.as_raw() as usize, g.dst.buffer.as_raw() as usize)).collect();
+    for pass in crate::shadow::prop::passes(&pairs) {
+        let mut back = Vec::new();
+        let (mut sources, mut dests): (Vec<*mut std::ffi::c_void>, Vec<*mut std::ffi::c_void>) = (Vec::new(), Vec::new());
+        for &i in &pass {
+            let g = &given[i];
+            let (src, dst) = (g.src.buffer.as_raw(), g.dst.buffer.as_raw());
+            if !sources.contains(&src) {
+                sources.push(src);
+                back.push(transition(&g.src.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, common));
+            }
+            if !dests.contains(&dst) {
+                dests.push(dst);
+                back.push(transition(&g.dst.buffer, D3D12_RESOURCE_STATE_COPY_DEST, common));
+            }
+        }
+        // SAFETY: the caller's; live buffers (the plan holds the copies), and the ranges lie in them (`prop::Move`: inside both
+        // copies). The buffers are in the common state when this list begins, as the sends that follow in it need them to be: the
+        // sync list is the first of its call to touch them, and what a call leaves a hashed copy in is moved back to the common
+        // state before the next call (`send::leave`, the steps).
+        unsafe {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+                },
+            }]);
+            crate::drvcall::count(crate::drvcall::K::CopyBuffer, pass.len() as u64);
+            for &i in &pass {
+                let g = &given[i];
+                list.CopyBufferRegion(&g.dst.buffer, g.at, &g.src.buffer, g.src_at, g.len);
+            }
+            crate::drvcall::count(crate::drvcall::K::BarrierCall, 2);
+            crate::drvcall::count(crate::drvcall::K::Barrier, 1 + back.len() as u64);
+            list.ResourceBarrier(&back);
+        }
+    }
+}
+
 impl Host {
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
     pub(super) fn card_clock(&self) -> Option<&'static CardClock> {
@@ -256,7 +307,33 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        // The landed blocks the landings gave to copies on the card (`VICTORY_LAND_PROPAGATE`): taken out BEFORE the sends
+        // are, under the order's lock, and recorded first in the list below: a refresh that takes a block after this sends
+        // its bytes after the copy, and one that took it before has dropped the copy ([`crate::shadow::prop`]).
+        // (Not before the work the list is made with is known to be there, and the order lock is held: whatever is taken from the
+        // queue below is recorded or the call fails; a pair taken and then lost would leave its twin stamped current without its bytes,
+        // REVIEW79 S1.2. The work is made at the first `card_ready` and never given back.)
+        if CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return None;
+        }
+        let given = crate::shadow::prop::drain();
         let (mut dirty, mut recorded) = crate::shadow::card_dirty(sent_as);
+        // (The copies are in the plan, which keeps them until the submission has run, and the route knows what they touch. A source
+        // that only the pairs read is booked as read, not as written: the flights that write it are waited for, the other readers
+        // are not; REVIEW79 S2.2.)
+        let mut only_read: Vec<u64> = Vec::new();
+        for g in &given {
+            for (shadow, reads) in [(&g.src, true), (&g.dst, false)] {
+                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                    dirty.push((shadow.clone(), Vec::new()));
+                    if reads {
+                        only_read.push(shadow.id());
+                    }
+                }
+            }
+        }
+        // (A copy that is the destination of any pair is written.)
+        only_read.retain(|id| !given.iter().any(|g| g.dst.id() == *id));
         gathering.end();
         pipe::lap(pipe::step::DIRTY, &mut lap_at);
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
@@ -289,7 +366,7 @@ impl Host {
         // On the compute queue the lists we add are of the compute type, and what the plan touches is told to the route.
         let compute = route.as_ref().is_some_and(|r| r.compute());
         if let Some(route) = route.as_mut() {
-            route.card(&dirty, &declared, &looked);
+            route.card(&dirty, &declared, &looked, &only_read);
         }
         pipe::lap(pipe::step::ROUTE, &mut lap_at);
         // The bytes as they are now, whatever later submissions put there.
@@ -339,6 +416,9 @@ impl Host {
                     #[cfg(feature = "diagnostics")]
                     sync_lap(0, &mut lap);
                     self.pass_stamp(list, stamps, 0);
+                    if !given.is_empty() {
+                        record_given(list, &given);
+                    }
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }

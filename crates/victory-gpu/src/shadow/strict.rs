@@ -342,6 +342,11 @@ impl Shadow {
 
     /// [`Shadow::look_whole`], timed whole: the guard tests, the quiet lookup and the compare all count in `NS`.
     fn look(&self, at: usize, end: usize, now: u64, source: &'static str, kind: Kind) -> bool {
+        // A block given the bytes on the card by a propagation (`prop`, `VICTORY_LAND_PROPAGATE`) has a CPU side that is not title
+        // memory's by design: it is looked at against the copy it was given them from (`Shadow::look_ahead_blocks`), not here.
+        if self.ahead_n() != 0 && self.is_ahead(at / PAGE) {
+            return true;
+        }
         let began = Instant::now();
         let took = self.look_whole(at, end, now, source, kind);
         let ns = began.elapsed().as_nanos() as u64;

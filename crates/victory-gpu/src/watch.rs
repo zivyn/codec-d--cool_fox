@@ -3106,6 +3106,18 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
 /// one that read them before has the landing's own bits and the title's older writes, which are above the copy's
 /// number too, and the copy takes them again.
 pub(crate) fn landed_beside_resetting(pages: &[usize], spans: &[(usize, usize)], reset: &[usize]) -> (u64, Vec<(usize, u64)>) {
+    landed_beside_resetting_with(pages, spans, reset, None)
+}
+
+/// [`landed_beside_resetting`], and with `aliases` given, the other views of the pages put there that were noted too: for each
+/// (the block number of the page as written, the block number of its other view, the number of the other view's last write
+/// before this note) is pushed (`VICTORY_LAND_PROPAGATE_ALIAS`, [`crate::shadow::prop`]).
+pub(crate) fn landed_beside_resetting_with(
+    pages: &[usize],
+    spans: &[(usize, usize)],
+    reset: &[usize],
+    mut aliases: Option<&mut Vec<(usize, usize, u64)>>,
+) -> (u64, Vec<(usize, u64)>) {
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
@@ -3141,9 +3153,12 @@ pub(crate) fn landed_beside_resetting(pages: &[usize], spans: &[(usize, usize)],
         for (block, parts) in blocks {
             before.push((block, j.note(block, parts, now)));
         }
-        for (_, others) in &elsewhere {
+        for (block, others) in &elsewhere {
             for other in others {
-                j.note(other / PAGE, WHOLE, now);
+                let was = j.note(other / PAGE, WHOLE, now);
+                if let Some(out) = aliases.as_mut() {
+                    out.push((block / PAGE, other / PAGE, was));
+                }
             }
         }
     }

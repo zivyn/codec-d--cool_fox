@@ -279,6 +279,15 @@ pub(crate) enum Verdict {
     },
 }
 
+/// Whether the last upload from the memory at `at` was noise and is not known to be a picture yet (MOSAIC4: a suspicious
+/// source for the clock's looks). Cheap when nothing is followed; with `VICTORY_MOSAIC` 1 or 2 only.
+pub(crate) fn is_suspect(at: u64) -> bool {
+    if FOLLOWED.load(Relaxed) == 0 {
+        return false;
+    }
+    SUSPECTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|map| map.contains_key(&at))
+}
+
 /// Whether the look of the pass at the memory at `at`, which found it as it was, is made again next frame: with
 /// `VICTORY_MOSAIC=2`, if the last upload of it was noise and that was less than [`GIVE_UP_MS`] ago.
 pub(crate) fn look_again(at: u64, now: u64) -> bool {

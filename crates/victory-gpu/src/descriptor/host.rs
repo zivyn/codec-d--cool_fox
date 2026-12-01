@@ -1090,6 +1090,9 @@ struct Waiting {
     /// The moment (`crate::mosaic4::clock`) the slot was uploaded from memory that read as blank (zeros), 0: it did not.
     /// Such a source is followed closely (`crate::mosaic4::blank_gap_ms`) and counted when a look finds it filled.
     blank: u64,
+    /// The moment a first upload of the slot was put off because its source was blank (`VICTORY_BLANK_DEFER`), 0: it
+    /// was not.
+    deferred: u64,
     /// The frame it was written in.
     written: u64,
     /// Which write of the queue put it here: the pass hands it back with
@@ -1106,6 +1109,19 @@ struct Waiting {
     /// the fingerprint it had at the upload, how many looks found it
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
     checked: (u64, u64, u64, u8, u64),
+}
+
+/// What [`TextureQueue::defer`] says of a first upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Defer {
+    /// Not put off (the source is not blank, and was not).
+    No,
+    /// Put off, to be looked at again by the clock (`true`: the first time).
+    Wait(bool),
+    /// Was put off and is filled now.
+    Filled,
+    /// Was put off for the whole wait and is blank still: uploaded as it is.
+    AsIs,
 }
 
 /// The queue of title slots whose texture view waits to be brought up to
@@ -1138,7 +1154,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         self.bits.put(index);
-        self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, deferred: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     fn remove(&mut self, index: u32) {
@@ -1295,6 +1311,28 @@ impl TextureQueue {
 
     /// Slot `index` (as handed out with `write`) was uploaded from memory that read as blank at moment `since`; 0: it did
     /// not.
+    /// Slot `index`, never uploaded, is about to have its first upload at moment `now`: with `blank` its source reads
+    /// blank. A blank one is put off ([`Defer::Wait`], looked at again by the clock) for `window` ms, then uploaded as it
+    /// is; one that is not blank is uploaded (`Filled` if it was put off before).
+    fn defer(&mut self, index: u32, write: u64, now: u64, blank: bool, window: u64, gap: u64) -> Defer {
+        let Some(w) = self.same(index, write) else {
+            return Defer::No;
+        };
+        if !blank {
+            return if std::mem::take(&mut w.deferred) != 0 { Defer::Filled } else { Defer::No };
+        }
+        let first = w.deferred == 0;
+        if first {
+            w.deferred = now;
+        }
+        if now.saturating_sub(w.deferred) >= window {
+            w.deferred = 0;
+            return Defer::AsIs;
+        }
+        (w.due, w.due_ms) = (u64::MAX, now + gap);
+        Defer::Wait(first)
+    }
+
     fn set_blank(&mut self, index: u32, write: u64, since: u64) {
         if let Some(w) = self.same(index, write) {
             w.blank = since;
@@ -1310,7 +1348,7 @@ impl TextureQueue {
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         self.bits.put(index);
-        self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, deferred: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2348,6 +2386,7 @@ impl HostHeap {
             crate::mosaic4::LOOKS[0].fetch_add(timed as u64, Relaxed);
             crate::mosaic4::LOOKS[1].fetch_add(left as u64, Relaxed);
             crate::mosaic4::LOOKS[2].fetch_max(oldest, Relaxed);
+            crate::mosaic4::LOOKS[3].fetch_add(budget as u64, Relaxed);
         }
         due.extend(rest);
         (due, census, timed)
@@ -2423,6 +2462,19 @@ impl HostHeap {
     /// See [`TextureQueue::checked`].
     pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64, u64)> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
+    }
+
+    /// See [`TextureQueue::defer`]: slot `index` (as handed out with `write`), whose source reads `blank` now, at the
+    /// first upload.
+    pub(crate) fn texture_slot_defer(&self, index: u32, write: u64, now: u64, blank: bool) -> Defer {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).defer(
+            index,
+            write,
+            now,
+            blank,
+            crate::mosaic4::DEFER_MS,
+            crate::mosaic4::DEFER_GAP_MS,
+        )
     }
 
     /// See [`TextureQueue::set_blank`].
@@ -2532,7 +2584,7 @@ impl HostHeap {
     /// host copy holds and skips what is the same. Slots tables read are left to their draws. Returns how many it made
     /// due.
     pub(crate) fn texture_slots_watched(&self, frame: u64) -> usize {
-        if self.sampler || crate::texwatch::level() == 0 {
+        if self.sampler || (crate::texwatch::level() == 0 && !crate::mosaic4::watch_upload_on()) {
             return 0;
         }
         let mut slots = crate::texwatch::poll(frame);
@@ -2541,7 +2593,13 @@ impl HostHeap {
             return 0;
         }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let clock = crate::mosaic4::clock();
         for &slot in &slots {
+            // A suspicious source (blank at its upload) told by the watch: counted, and how long it showed the old bytes.
+            if let Some(since) = textures.slots.get(&slot).map(|w| w.blank).filter(|&b| b != 0) {
+                crate::mosaic4::SUSPECT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::mosaic4::SUSPECT[2].fetch_add(clock.saturating_sub(since), std::sync::atomic::Ordering::Relaxed);
+            }
             textures.changed(slot, frame, frame);
         }
         slots.len()
@@ -7304,7 +7362,8 @@ mod tests {
             // Clean: the next look, as the pass schedules it (the pass's own function).
             let looks = q.checked(1).unwrap().3;
             let blank = q.checked(1).unwrap().5 != 0;
-            let Some((due, looks)) = crate::mosaic4::next_look(looks, blank, || false, None, Some(120), clock_on, &frames, frame, clock)
+            let mode = u8::from(clock_on);
+            let Some((due, looks)) = crate::mosaic4::next_look(looks, blank, || false, None, Some(120), mode, &frames, frame, clock)
             else {
                 break;
             };
@@ -7404,6 +7463,39 @@ mod tests {
         // 3000 old ones and the young ones of every pass: 100 a pass, so 31 or 32 passes, and every slot was served.
         assert!((31..=33).contains(&passes), "{passes}");
         assert!((1..=3000u32).all(|slot| served.contains(&slot)));
+    }
+
+    /// `VICTORY_BLANK_DEFER`: a first upload whose source reads blank waits, by the clock, for the title to fill it; after
+    /// the window it is uploaded as it is; one that is filled before is uploaded at once; a slot that was never put off is
+    /// not touched.
+    #[test]
+    fn a_blank_first_upload_waits_by_the_clock_and_is_uploaded_as_it_is_after_the_window() {
+        let mut q = TextureQueue::default();
+        q.written(1, 0, 0, false);
+        q.written(2, 0, 0, false);
+        let due = q.due(0, 10);
+        let write = |slot: u32| due.iter().find(|d| d.0 == slot).unwrap().1;
+        // Slot 1: blank at 1000, 1250 ... 2750; at 3000 the 2000 ms are over.
+        assert_eq!(q.defer(1, write(1), 1_000, true, 2_000, 250), Defer::Wait(true));
+        assert!(q.due(100, 10).iter().all(|d| d.0 != 1), "not due by its frame");
+        assert!(q.timed(100, 1_100, 10).0.is_empty(), "not before its time");
+        assert_eq!(q.timed(100, 1_250, 10).0.iter().map(|t| t.0).collect::<Vec<_>>(), [1]);
+        for now in [1_250, 1_500, 2_750] {
+            assert_eq!(q.defer(1, write(1), now, true, 2_000, 250), Defer::Wait(false), "at {now}");
+        }
+        assert_eq!(q.defer(1, write(1), 3_000, true, 2_000, 250), Defer::AsIs);
+        // The wait is over and forgotten: a later blank source starts a new one.
+        assert_eq!(q.defer(1, write(1), 3_100, true, 2_000, 250), Defer::Wait(true));
+        // Slot 2: put off, then filled.
+        assert_eq!(q.defer(2, write(2), 1_000, true, 2_000, 250), Defer::Wait(true));
+        assert_eq!(q.defer(2, write(2), 1_500, false, 2_000, 250), Defer::Filled);
+        // Not put off before and not blank: nothing; a stale write number: nothing.
+        assert_eq!(q.defer(2, write(2), 1_600, false, 2_000, 250), Defer::No);
+        assert_eq!(q.defer(2, write(2) + 99, 1_600, true, 2_000, 250), Defer::No);
+        // A notice (the slot written again) forgets the wait.
+        q.written(1, 5, 5, false);
+        let again = q.due(5, 10).iter().find(|d| d.0 == 1).unwrap().1;
+        assert_eq!(q.defer(1, again, 3_200, true, 2_000, 250), Defer::Wait(true));
     }
 
     /// A slot held for lack of room that waits for a look by time only (its frame is never) is brought back by `room`.

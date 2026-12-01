@@ -187,7 +187,22 @@ fn remove_locked(st: &mut State, index: u32) {
 /// Slot `index`'s texture, whole, was found as it was at a look of the pass at `frame`: from now on a write to its memory
 /// is told ([`poll`]). `at` and `len` are its memory. Not for a slot already armed on the same memory.
 pub(crate) fn arm(index: u32, at: u64, len: u64, frame: u64) -> Arm {
-    let level = level();
+    arm_at(index, at, len, frame, level())
+}
+
+/// [`arm`] at the upload of a suspicious source (`VICTORY_TEX_WATCH_UPLOAD`, MOSAIC4): whatever `VICTORY_TEX_WATCH` says,
+/// as at level 1 (view memory guarded), within the same arms of a pass.
+pub(crate) fn arm_upload(index: u32, at: u64, len: u64, frame: u64) -> Arm {
+    arm_at(index, at, len, frame, 1)
+}
+
+/// What the watch has cost the title's threads and the pass, since the start: the faults on watched blocks (a write that
+/// opened one) and the ns spent asking and arming (`arm`, `poll`).
+pub(crate) fn cost() -> (u64, u64) {
+    (crate::watch::texblocks::seen()[0], COUNTS[count::POLL_NS].load(Relaxed) + COUNTS[count::ARM_NS].load(Relaxed))
+}
+
+fn arm_at(index: u32, at: u64, len: u64, frame: u64, level: u8) -> Arm {
     if level == 0 || len == 0 {
         return Arm::Not;
     }
@@ -293,7 +308,7 @@ type Ask<'a> = dyn FnMut(usize, usize, bool) -> Option<(u64, Vec<(usize, u64)>)>
 /// at once. Takes the blocks touched since the last pass (and the next few slots on private memory) and asks the journal
 /// about the slots that lie there.
 pub(crate) fn poll(frame: u64) -> Vec<u32> {
-    if level() == 0 {
+    if level() == 0 && !crate::mosaic4::watch_upload_on() {
         return Vec::new();
     }
     resolve(frame, &mut |start, end, guard| {
@@ -741,6 +756,29 @@ mod views {
                 park_until: 0,
             },
         );
+    }
+
+    /// MOSAIC4 (`VICTORY_TEX_WATCH_UPLOAD`): a slot armed at its upload is told of a write through an alias with
+    /// `VICTORY_TEX_WATCH` off.
+    #[test]
+    fn a_slot_armed_at_its_upload_is_told_of_a_write_with_the_watch_off() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _two = crate::mosaic4::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const SIZE: usize = 3 * BLOCK;
+        let (section, main, alias) = two_views(SIZE);
+        let slot = 0xfee0_0500;
+        crate::mosaic4::TEST_FORCE[2].store(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(arm_upload(slot, main as u64, SIZE as u64, 1), Arm::Armed);
+        assert!(poll(1).is_empty(), "nothing written yet");
+        // SAFETY: the view is read-write once the handler has opened it.
+        unsafe { ((alias + BLOCK + 24) as *mut u8).write(2) };
+        assert_eq!(poll(2), [slot], "told by the watch, through an alias");
+        assert!(cost().0 > 0, "the fault was counted");
+        crate::mosaic4::TEST_FORCE[2].store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(poll(3).is_empty(), "off: no pass");
+        crate::mosaic4::TEST_FORCE[2].store(0, std::sync::atomic::Ordering::SeqCst);
+        disarm(slot);
+        drop_views(section, &[main, alias], SIZE);
     }
 
     #[test]

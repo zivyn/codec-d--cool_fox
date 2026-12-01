@@ -628,7 +628,7 @@ impl Pass {
         let mut out = Vec::new();
         self.spans_of(
             lists,
-            |shadow| shadow.asked_ahead(),
+            |shadow| shadow.asked_for_submission(),
             |_, from, to| out.push((from, to)),
         );
         out

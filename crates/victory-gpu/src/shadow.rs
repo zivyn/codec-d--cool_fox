@@ -5361,6 +5361,12 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// [`Shadow::asked_ahead`], and with `VICTORY_GUARD_AHEAD` a copy in view memory guarded by our hand too: the asking made for
+    /// a submission asks the guards about it, on the thread that asks beside the planning (`watch::ask_into`).
+    pub(crate) fn asked_for_submission(&self) -> bool {
+        self.asked_ahead() || (self.watched.load(Ordering::Relaxed) == GUARDED && crate::watch::light() && crate::watch::guard_ahead())
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -7296,7 +7302,8 @@ impl Shadow {
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize, now: u64) {
         if refresh_check_on() {
-            self.look_for_stale(from, to, now);
+            let stale = self.look_for_stale(from, to, now);
+            crate::watch::guard_ahead_checked(from, to, stale);
         }
     }
 

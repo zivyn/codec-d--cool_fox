@@ -3344,7 +3344,7 @@ fn ask_tokens() -> bool {
 /// What a submission's one asking is about ([`crate::watch::once`]): per host copy the span of the ranges its lists
 /// refresh, if the copy is asked ahead; with `lean` ([`lean_steps`]) in tables the thread keeps.
 fn ask_spans(runs: &[&HostList], lean: bool) -> Vec<(usize, usize)> {
-    ask_spans_where(runs, lean, |shadow| shadow.asked_ahead())
+    ask_spans_where(runs, lean, |shadow| shadow.asked_for_submission())
 }
 
 /// [`ask_spans`] for the copies `asked` says yes to (of each, at each of its refreshes), over any lists of steps.
@@ -3355,7 +3355,7 @@ fn ask_spans_where<L: onepass::StepList>(runs: &[L], lean: bool, asked: impl Fn(
 /// [`ask_spans`] without the refreshes the thread of the entry takes as done (`VICTORY_STAGE_A_FRONT2`: a range that lies
 /// whole inside a span the second thread of stage A asked about and refreshed).
 fn ask_spans_skipping(runs: &[&HostList], lean: bool, skip: &front2::Certified) -> Vec<(usize, usize)> {
-    ask_spans_each(runs, lean, |shadow| shadow.asked_ahead(), (!skip.is_empty()).then_some(skip))
+    ask_spans_each(runs, lean, |shadow| shadow.asked_for_submission(), (!skip.is_empty()).then_some(skip))
 }
 
 /// [`ask_spans_where`], leaving out the ranges `skip` covers.

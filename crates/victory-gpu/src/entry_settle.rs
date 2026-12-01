@@ -33,13 +33,23 @@ pub(crate) fn on() -> bool {
 /// submissions and the frames that follow it).
 fn tail_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
-    *MS.get_or_init(|| std::env::var("VICTORY_ENTRY_SETTLE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1500))
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_ENTRY_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1500)
+    })
 }
 
 /// The floor, in KiB, of a buffer between made inside the window, `VICTORY_ENTRY_SETTLE_BETWEEN_KB` (1,024; 0: none).
 fn between_floor_kb() -> u64 {
     static KB: OnceLock<u64> = OnceLock::new();
-    *KB.get_or_init(|| std::env::var("VICTORY_ENTRY_SETTLE_BETWEEN_KB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
+    *KB.get_or_init(|| {
+        std::env::var("VICTORY_ENTRY_SETTLE_BETWEEN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1024)
+    })
 }
 
 /// The fewest slots a pass looks at to be the cutscene's first (its first pass looks at 58,000 to 85,000).
@@ -59,7 +69,11 @@ pub(crate) struct Window {
 
 impl Window {
     pub(crate) const fn new() -> Window {
-        Window { began: 0, in_pass: false, until: 0 }
+        Window {
+            began: 0,
+            in_pass: false,
+            until: 0,
+        }
     }
 
     /// The first pass begins at `now`: true for the first call only (later passes are not the window).
@@ -85,7 +99,11 @@ impl Window {
 
     /// Whether the window (the pass or its tail) is open at `now`.
     pub(crate) fn open(&self, now: u64) -> bool {
-        self.began != 0 && (self.in_pass(now) || (!self.in_pass && now < self.until && now < (self.began - 1).saturating_add(MOST_MS)))
+        self.began != 0
+            && (self.in_pass(now)
+                || (!self.in_pass
+                    && now < self.until
+                    && now < (self.began - 1).saturating_add(MOST_MS)))
     }
 }
 
@@ -105,7 +123,13 @@ pub(crate) fn between_with_floor(bytes: u64, floor: u64, most: u64) -> u64 {
 /// answer about the card's memory (two queries) cannot change what is done: no small buffers' own budget (`small_most` 0), a
 /// buffer that is not a big one (those are counted by the room's rule too), and the bytes held already at or past what the
 /// cap allows (`allowed`, the cap for such a buffer).
-pub(crate) fn cap_turns_down(small_most: u64, size: u64, big: u64, held: u64, allowed: u64) -> bool {
+pub(crate) fn cap_turns_down(
+    small_most: u64,
+    size: u64,
+    big: u64,
+    held: u64,
+    allowed: u64,
+) -> bool {
     small_most == 0 && size < big && held.saturating_add(size) > allowed
 }
 
@@ -193,7 +217,10 @@ impl Drop for Pass {
         let tail = if on() { tail_ms() } else { 0 };
         STATE.lock().unwrap_or_else(|e| e.into_inner()).end(t, tail);
         OPEN_UNTIL.store(t + tail, Relaxed);
-        tracing::info!("{}", line(&format!("the first heap pass ran {} ms", t - self.began)));
+        tracing::info!(
+            "{}",
+            line(&format!("the first heap pass ran {} ms", t - self.began))
+        );
     }
 }
 
@@ -206,7 +233,8 @@ pub(crate) fn compaction_wait(tight: impl FnOnce() -> bool) -> bool {
     if !open() {
         // (The first look after the tail: the counts of the tail, once.)
         static TAIL_SAID: AtomicBool = AtomicBool::new(false);
-        if OPEN_UNTIL.load(Relaxed) != 0 && !IN_PASS.load(Relaxed) && !TAIL_SAID.swap(true, Relaxed) {
+        if OPEN_UNTIL.load(Relaxed) != 0 && !IN_PASS.load(Relaxed) && !TAIL_SAID.swap(true, Relaxed)
+        {
             tracing::info!("{}", line("the tail after the first heap pass is over"));
         }
         return false;
@@ -350,7 +378,10 @@ mod tests {
         assert!(compaction_waits(true, true, false));
         assert!(!compaction_waits(false, true, false), "switch off");
         assert!(!compaction_waits(true, false, false), "window closed");
-        assert!(!compaction_waits(true, true, true), "a tight card keeps compacting: the setting's point");
+        assert!(
+            !compaction_waits(true, true, true),
+            "a tight card keeps compacting: the setting's point"
+        );
     }
 
     #[test]
@@ -358,9 +389,21 @@ mod tests {
         const KIB: u64 = 1 << 10;
         const MIB: u64 = 1 << 20;
         assert_eq!(between_with_floor(256 * KIB, MIB, 4 * MIB), MIB);
-        assert_eq!(between_with_floor(2 * MIB, MIB, 4 * MIB), 2 * MIB, "never below what was asked");
-        assert_eq!(between_with_floor(256 * KIB, 8 * MIB, 4 * MIB), 4 * MIB, "not above the cap of the pool");
-        assert_eq!(between_with_floor(256 * KIB, 0, 4 * MIB), 256 * KIB, "floor 0: none");
+        assert_eq!(
+            between_with_floor(2 * MIB, MIB, 4 * MIB),
+            2 * MIB,
+            "never below what was asked"
+        );
+        assert_eq!(
+            between_with_floor(256 * KIB, 8 * MIB, 4 * MIB),
+            4 * MIB,
+            "not above the cap of the pool"
+        );
+        assert_eq!(
+            between_with_floor(256 * KIB, 0, 4 * MIB),
+            256 * KIB,
+            "floor 0: none"
+        );
         assert_eq!(between_with_floor(4 * MIB, 8 * MIB, 4 * MIB), 4 * MIB);
     }
 
@@ -368,13 +411,31 @@ mod tests {
     fn the_cap_turns_down_without_the_system_only_when_nothing_else_could_matter() {
         const MIB: u64 = 1 << 20;
         let (size, big, allowed) = (64 << 10, 4 * MIB, 512 * MIB);
-        assert!(cap_turns_down(0, size, big, 512 * MIB, allowed), "at the cap");
+        assert!(
+            cap_turns_down(0, size, big, 512 * MIB, allowed),
+            "at the cap"
+        );
         assert!(cap_turns_down(0, size, big, 600 * MIB, allowed), "past it");
-        assert!(!cap_turns_down(0, size, big, 400 * MIB, allowed), "room under the cap");
-        assert!(!cap_turns_down(0, size, big, allowed - size, allowed), "the copy still fits exactly");
+        assert!(
+            !cap_turns_down(0, size, big, 400 * MIB, allowed),
+            "room under the cap"
+        );
+        assert!(
+            !cap_turns_down(0, size, big, allowed - size, allowed),
+            "the copy still fits exactly"
+        );
         assert!(cap_turns_down(0, size, big, allowed - size + 1, allowed));
-        assert!(!cap_turns_down(256 * MIB, size, big, 600 * MIB, allowed), "the small buffers' own budget decides");
-        assert!(!cap_turns_down(0, 8 * MIB, big, 600 * MIB, allowed), "a big copy is asked about the room as before");
-        assert!(!cap_turns_down(0, size, big, u64::MAX, u64::MAX), "no overflow");
+        assert!(
+            !cap_turns_down(256 * MIB, size, big, 600 * MIB, allowed),
+            "the small buffers' own budget decides"
+        );
+        assert!(
+            !cap_turns_down(0, 8 * MIB, big, 600 * MIB, allowed),
+            "a big copy is asked about the room as before"
+        );
+        assert!(
+            !cap_turns_down(0, size, big, u64::MAX, u64::MAX),
+            "no overflow"
+        );
     }
 }

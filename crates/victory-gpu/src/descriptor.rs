@@ -142,10 +142,15 @@ impl Heap {
             return 0;
         };
         let slots = host.lazy_take();
+        if slots.is_empty() {
+            return 0;
+        }
+        let began = std::time::Instant::now();
         for &index in &slots {
             host.mirror(index, self.start + u64::from(index) * u64::from(step), false);
         }
         lazy::count(lazy::PASS, slots.len() as u64);
+        lazy::count(lazy::PASS_NS, began.elapsed().as_nanos() as u64);
         slots.len()
     }
 

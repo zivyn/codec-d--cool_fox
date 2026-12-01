@@ -13,8 +13,9 @@
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
 
-/// How many uses of each step are said (the first is the lazy one, the next two are the steady state to compare it with).
-pub(super) const LOGGED: u32 = 3;
+/// How many uses of each step are said (the first is the lazy one, the next are the steady state to compare it with; the six
+/// modes of the first optimal sizes are six uses of one call).
+pub(super) const LOGGED: u32 = 8;
 /// A later use that takes this long is said too, in ms.
 pub(super) const SLOW_MS: f64 = 50.0;
 

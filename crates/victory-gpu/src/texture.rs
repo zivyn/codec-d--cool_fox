@@ -123,6 +123,8 @@ pub(crate) struct Staging {
     levels_on: std::sync::atomic::AtomicBool,
     untouched: std::sync::atomic::AtomicU32,
     level_digests: Mutex<Vec<(u32, Digest)>>,
+    /// BAKEREDO (`crate::bakeclean`): the last detiling of the memory scored as noise (MOSAIC1's test), not as a picture.
+    noisy: std::sync::atomic::AtomicBool,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -931,6 +933,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     if baking {
         staging.exact.store(true, Relaxed);
+        crate::bakeclean::note(resource, first, &staging);
     }
     let picking = PICKING.get();
     if picking.is_none() {
@@ -1443,6 +1446,11 @@ impl Staging {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Last::default();
     }
 
+    /// Whether the last detiling of its memory read as noise ([`crate::mosaic`]).
+    pub(crate) fn noisy(&self) -> bool {
+        self.noisy.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         (self.memory as usize, self.read)
@@ -1874,7 +1882,7 @@ impl Staging {
         }
         ranges::STATS[3].fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
         ranges::TIME[2].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        if crate::mosaic::level() != 0 {
+        if crate::mosaic::level() != 0 || crate::bakeclean::watching() {
             self.score_source(tiled, plan, held);
         }
     }
@@ -1902,6 +1910,7 @@ impl Staging {
         let at = self.memory as u64;
         let now = crate::host::now_ms();
         let score = crate::mosaic::noise(family, tiled, spans);
+        self.noisy.store(score.is_some_and(crate::mosaic::Noise::suspect), std::sync::atomic::Ordering::Relaxed);
         match crate::mosaic::judge(at, now, score) {
             Verdict::Quiet => {}
             Verdict::Noisy(n) => {
@@ -1928,6 +1937,7 @@ impl Staging {
                 }
             }
             Verdict::Cleaned { lasted_ms, was, looks } => {
+                crate::bakeclean::cleaned_later(at, now);
                 tracing::info!(
                     address = format_args!("{at:#x}"),
                     bytes = self.read,
@@ -2615,6 +2625,7 @@ fn make_staging(
         levels_on: std::sync::atomic::AtomicBool::new(false),
         untouched: std::sync::atomic::AtomicU32::new(0),
         level_digests: Mutex::default(),
+        noisy: std::sync::atomic::AtomicBool::new(false),
     });
     Some(s)
 }

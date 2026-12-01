@@ -78,6 +78,45 @@ fn early_pct() -> u64 {
     })
 }
 
+/// VRAM5 (`VICTORY_RELIEF_ACROSS_PCT`, 0: off, the default; 50 to 99): from this share of the system's budget a take of tiles may go to a
+/// heap of the other class that has room before a new heap is made (the same choice the pressed card makes), without the card being
+/// pressed: the free tiles of the heaps of one class are used before the pool adds a heap of 64 MB. Nothing is moved or taken back
+/// (no level is let go, no mapping is undone: only where a new level's tiles come from); a level of a texture that is later let go
+/// frees its tiles in whichever heap holds them, so a mixed heap is emptied by the evacuation less often than one of a class.
+fn across_pct() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_RELIEF_ACROSS_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |n| if n < 50 { 0 } else { n.min(99) })
+    })
+}
+
+/// Whether a take may cross to a heap of the other class: the card is pressed, or its `used` is `pct` percent of `os_budget`
+/// (`pct` 0: only when pressed).
+pub(crate) fn across_for(pressed: bool, used: u64, os_budget: u64, pct: u64) -> bool {
+    pressed
+        || (pct != 0
+            && os_budget != 0
+            && u128::from(used) * 100 >= u128::from(os_budget) * u128::from(pct))
+}
+
+/// [`across_for`] for the card as last read and the switch.
+pub(crate) fn across_now() -> bool {
+    on() && across_for(
+        pressed_now(),
+        crate::room::used_now(),
+        crate::room::os_budget(),
+        across_pct(),
+    )
+}
+
+/// The switch's value, for the line.
+pub(crate) fn across_percent() -> u64 {
+    across_pct()
+}
+
 /// How far below the system's budget (`os_budget`) the card is pressed, given `early_pct` ([`early_pct`]).
 pub(crate) fn press_margin(os_budget: u64, early_pct: u64) -> u64 {
     PRESS_MARGIN.max(os_budget / 100 * early_pct)
@@ -114,7 +153,10 @@ pub(crate) const EVAC_LEVELS: usize = 9;
 pub(crate) const EVAC_TILES: usize = 10;
 pub(crate) const TAKES: usize = 11;
 pub(crate) const CROSSED: usize = 12;
-pub(crate) static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+/// Takes that crossed to a heap of the other class while the card was not pressed (`VICTORY_RELIEF_ACROSS_PCT`), and the MB of tiles they took.
+pub(crate) const CROSSED_EARLY: usize = 13;
+pub(crate) const CROSSED_EARLY_TILES: usize = 14;
+pub(crate) static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 /// Whether the card is pressed: the layer's budget is lowered, or its use is within [`PRESS_MARGIN`] of the system's budget
 /// (`os_budget`, 0: unknown) or past it.
@@ -389,11 +431,39 @@ impl Slack {
     }
 }
 
+/// The heaps of tiles by class (VRAM5): for the tails and small levels ([`Class::Keep`]) and then the large levels ([`Class::Big`]), the
+/// heaps, their free tiles, and the heaps with three quarters of their `total` tiles free or more.
+pub(crate) fn tally_by_class(heaps: &[(Class, u32)], total: u32) -> [[u32; 3]; 2] {
+    let mut out = [[0u32; 3]; 2];
+    for &(class, free) in heaps {
+        let i = usize::from(class == Class::Big);
+        out[i][0] += 1;
+        out[i][1] += free;
+        out[i][2] += u32::from(u64::from(free) * 4 >= u64::from(total) * 3);
+    }
+    out
+}
+
+/// The heaps in their order as one word each: `K` or `B` (the class) and the free MB (`tile_mb` per tile in KiB).
+pub(crate) fn heap_map(heaps: &[(Class, u32)], tile_kib: u32) -> String {
+    heaps
+        .iter()
+        .map(|&(class, free)| {
+            format!(
+                "{}{}",
+                if class == Class::Big { 'B' } else { 'K' },
+                u64::from(free) * u64::from(tile_kib) / 1024
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The line beside the room line (every five seconds): `used` is the card's use as the system counts it.
 pub(crate) fn line(used: u64, slack: Slack) -> String {
     let s = STATS.each_ref().map(|c| c.load(Relaxed));
     format!(
-        "vram relief (VICTORY_VRAM_RELIEF={}): the card was pressed (the layer's budget lowered, or its use within {} MB of the system's budget of {} MB) in {} of {} looks of the pool; free space the card holds: {} MB in blocks and heaps with nothing in them (back at once; {} empty blocks let go past the one kept while pressed), {} MB inside blocks of textures that hold textures and {} MB of free tiles inside heaps that hold tiles (not given back until they empty: the use is {} MB less the first, {} MB less both); blocks being emptied given up: {} ({} for no progress in {} s), {} MB of textures still in them at the time; heaps of tiles emptied by taking back silent textures' levels: {} begun, {} emptied, {} given up, {} levels ({} MB) taken back for them; tiles taken by class (the packed tail and small levels, the large levels): {} takes, {} from a heap of the other class",
+        "vram relief (VICTORY_VRAM_RELIEF={}): the card was pressed (the layer's budget lowered, or its use within {} MB of the system's budget of {} MB) in {} of {} looks of the pool; free space the card holds: {} MB in blocks and heaps with nothing in them (back at once; {} empty blocks let go past the one kept while pressed), {} MB inside blocks of textures that hold textures and {} MB of free tiles inside heaps that hold tiles (not given back until they empty: the use is {} MB less the first, {} MB less both); blocks being emptied given up: {} ({} for no progress in {} s), {} MB of textures still in them at the time; heaps of tiles emptied by taking back silent textures' levels: {} begun, {} emptied, {} given up, {} levels ({} MB) taken back for them; tiles taken by class (the packed tail and small levels, the large levels): {} takes, {} from a heap of the other class ({} of them with the card not pressed, VICTORY_RELIEF_ACROSS_PCT={}, {} MB of tiles)",
         u8::from(on()),
         PRESS_MARGIN / MB,
         crate::room::os_budget() / MB,
@@ -416,6 +486,9 @@ pub(crate) fn line(used: u64, slack: Slack) -> String {
         s[EVAC_TILES] * 64 / 1024,
         s[TAKES],
         s[CROSSED],
+        s[CROSSED_EARLY],
+        across_pct(),
+        s[CROSSED_EARLY_TILES] * 64 / 1024,
     )
 }
 
@@ -426,6 +499,35 @@ mod tests {
     /// A run of CHK-FLIP2 after its step (integ51): the system's budget 7,189 MB, the use 7,250.
     const OS: u64 = 7189 * MB;
     const USED: u64 = 7250 * MB;
+
+    #[test]
+    fn the_heaps_are_tallied_by_class_and_written_in_their_order() {
+        let heaps = [
+            (Class::Keep, 1024),
+            (Class::Keep, 100),
+            (Class::Big, 768),
+            (Class::Big, 767),
+            (Class::Big, 0),
+        ];
+        // Keep: 2 heaps, 1,124 free tiles, 1 three quarters free or more; Big: 3 heaps, 1,535 free, 1.
+        assert_eq!(tally_by_class(&heaps, 1024), [[2, 1124, 1], [3, 1535, 1]]);
+        assert_eq!(heap_map(&heaps, 64), "K64 K6 B48 B47 B0");
+        assert_eq!(tally_by_class(&[], 1024), [[0; 3]; 2]);
+        assert_eq!(heap_map(&[], 64), "");
+    }
+
+    #[test]
+    fn a_take_crosses_to_the_other_class_when_pressed_or_past_the_share_the_switch_names() {
+        // Off (0): only when pressed.
+        assert!(!across_for(false, 7000 * MB, OS, 0));
+        assert!(across_for(true, MB, OS, 0));
+        // 90 %: from 6,471 MB of 7,189 (6,470.1).
+        assert!(!across_for(false, 6470 * MB, OS, 90));
+        assert!(across_for(false, 6471 * MB, OS, 90));
+        assert!(across_for(false, 7000 * MB, OS, 90));
+        // No budget read yet: not early.
+        assert!(!across_for(false, 7000 * MB, 0, 90));
+    }
 
     #[test]
     fn the_switch_is_on_unless_zero_in_the_executable_and_only_for_one_in_the_tests() {

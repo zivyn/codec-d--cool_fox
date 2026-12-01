@@ -812,7 +812,7 @@ fn shape_columns(
     st: &structure::Structured,
 ) -> Vec<(&'static str, u32)> {
     use victory_shader::ResourceType;
-    use victory_shader::gfx10::Fields;
+    use victory_shader::gfx10::{Fields, Operand};
     // Every column is always written, so the file is a table.
     const NAMES: [&str; 32] = [
         "x_readfirstlane", // v_readfirstlane_b32: a waterfall's read (or a uniform's)
@@ -947,7 +947,7 @@ fn shape_columns(
     }
     // Waterfall-shaped loops: a block that branches back to itself on EXEC and reads the first
     // lane, and how many of them the tracker proved (`x_wf_blocks`): the rest run as loops.
-    let (mut shaped, mut sendmsg) = (0u32, 0u32);
+    let (mut shaped, mut sendmsg, mut movrel, mut movrel_span) = (0u32, 0u32, 0u32, 0u32);
     for (b, block) in p.blocks.iter().enumerate() {
         let looped = matches!(block.exit, ir::Exit::Branch { taken, not_taken } if taken == b && not_taken != b)
             && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz");
@@ -955,6 +955,21 @@ fn shape_columns(
             shaped += 1;
         }
         sendmsg += block.insts.iter().filter(|i| i.name().starts_with("s_sendmsg")).count() as u32;
+        // `v_movrel*`: a register indexed by M0, which the host reads or writes as a chain of
+        // compares and selects over every register from the encoded one to the program's last.
+        for inst in &block.insts {
+            if let Fields::Valu(v) = &inst.fields
+                && inst.name().starts_with("v_movrel")
+            {
+                movrel += 1;
+                let reg = match (v.src.first(), v.dst) {
+                    (Some(&Operand::Vector { reg, .. }), _) if inst.name() != "v_movreld_b32" => reg,
+                    (_, Some(Operand::Vector { reg, .. })) => reg,
+                    _ => 0,
+                };
+                movrel_span += u32::from(native.vgprs).saturating_sub(u32::from(reg));
+            }
+        }
     }
     let mut proven_blocks: Vec<usize> = res.waterfall.compares.iter().map(|s| s.0).collect();
     proven_blocks.sort_unstable();
@@ -963,6 +978,8 @@ fn shape_columns(
     out.push(("x_wf_loops", shaped));
     out.push(("x_wf_blocks", proven_blocks.len() as u32));
     out.push(("x_sendmsg", sendmsg));
+    out.push(("x_movrel", movrel));
+    out.push(("x_movrel_span", movrel_span));
     // The group: its lanes, the declared mesh maxima, the LDS the program asks for (a compute
     // program's `COMPUTE_PGM_RSRC2.LDS_SIZE`, 512-byte units; a mesh program's bytes).
     let (threads, max_v, max_p, lds) = match &native.io {

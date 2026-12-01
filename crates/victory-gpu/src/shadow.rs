@@ -38,6 +38,9 @@ pub(crate) mod skipcheck;
 mod snap;
 mod whole;
 pub(crate) mod zero;
+mod spine;
+#[cfg(test)]
+mod spine_tests;
 #[cfg(test)]
 mod refresh1_tests;
 #[cfg(test)]
@@ -181,6 +184,10 @@ pub(crate) struct Shadow {
     /// and the frame (plus one) a refresh was last asked about it.
     landed_taken: AtomicU64,
     looked: AtomicU64,
+    /// SPINE S1 (`VICTORY_EPOCHS=1`, shadow): for each page of the copy, the epoch ([`crate::epoch`]) of its block when the
+    /// walk took the page, to say later whether the block changed since. Empty until a refresh looks. Locked inside
+    /// `copied`'s lock.
+    epochs: Mutex<crate::epoch::Seen>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -5278,6 +5285,7 @@ impl Shadow {
             superseded: std::sync::atomic::AtomicBool::new(false),
             landed_taken: AtomicU64::new(0),
             looked: AtomicU64::new(0),
+            epochs: Mutex::default(),
         }
     }
 
@@ -6295,10 +6303,19 @@ impl Shadow {
             let began = std::time::Instant::now();
             let same = self.nothing_new_look(address, len);
             crate::copystat::add(crate::copystat::C::LooksNs, began.elapsed().as_nanos() as u64);
+            if same {
+                self.epoch_span(address, address.saturating_add(len));
+            }
             same
         }
         #[cfg(not(feature = "diagnostics"))]
-        self.nothing_new_look(address, len)
+        {
+            let same = self.nothing_new_look(address, len);
+            if same {
+                self.epoch_span(address, address.saturating_add(len));
+            }
+            same
+        }
     }
 
     fn nothing_new_look(&self, address: usize, len: usize) -> bool {
@@ -7047,6 +7064,7 @@ impl Shadow {
                 let map = map.get_or_insert_with(Default::default);
                 if differing_streak(map, at, copy == &title[..n], || Self::written_after(at, now), now) {
                     found += 1;
+                    self.epoch_unseen(at);
                     let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
                     if said <= 64 || said.is_power_of_two() {
                         tracing::warn!(
@@ -7178,6 +7196,14 @@ impl Shadow {
         // (Pages taken before and written since: in the order of their runs: `again_at`.)
         // (Shadow check: the pages the journal says to take again, but not for the notes made before the ledger existed.)
         let mut journal: Vec<usize> = Vec::new();
+        // SPINE S1: what the epoch says of each whole page against what the walk decides, and the epoch of the pages taken (the
+        // word as it was before their bytes were read, to see afterwards whether a writer was in the window).
+        let mut epochs = crate::epoch::on().then(|| self.epochs.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(seen) = epochs.as_mut() {
+            seen.fit(copied.len());
+        }
+        let mut sampled: Vec<(usize, u32)> = Vec::new();
+        let mut tally = crate::epoch::Tally::default();
         let since = self.ledger.since();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let last = (to - 1) / PAGE;
@@ -7201,10 +7227,23 @@ impl Shadow {
             let at = &mut copied[page - base];
             let taken = (*at).max(ranged);
             let whole = (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to;
+            // (SPINE S1: the word of the block, read before the page's bytes are; the verdict is against the stamp the page holds now.)
+            let epoch_now = epochs.as_ref().filter(|_| whole).map(|_| crate::epoch::sample(page));
+            let verdict = match (&epochs, epoch_now) {
+                (Some(seen), Some(now_word)) if taken != 0 => Some(seen.judge(page - base, *at, now_word)),
+                _ => None,
+            };
+            if epochs.is_some() && !whole {
+                tally.add(crate::epoch::C::Partial, 1);
+            }
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 if whole {
+                    if let (Some(seen), Some(word)) = (epochs.as_mut(), epoch_now) {
+                        seen.record(page - base, now, word);
+                        sampled.push((page, word.begun()));
+                    }
                     *at = now;
                     if mode > 0 && write != 0 {
                         settles.push((page, now));
@@ -7218,13 +7257,20 @@ impl Shadow {
                         journal.push(page);
                     }
                 }
-                cause[if !again {
+                let why = if !again {
                     0
                 } else if crate::watch::landed_lately(page * PAGE, PAGE, 2) {
                     1
                 } else {
                     2 + usize::from(!self.gpu_only.load(Ordering::Relaxed))
-                }] += 1;
+                };
+                cause[why] += 1;
+                if epochs.is_some() && whole {
+                    match verdict {
+                        Some(v) => tally.page(crate::epoch::classify(v, true, why == 1, || false)),
+                        None => tally.add(crate::epoch::C::First, 1),
+                    }
+                }
                 if let Some((first, known)) = run
                     && known != again
                 {
@@ -7233,6 +7279,14 @@ impl Shadow {
                 }
                 run.get_or_insert((page, again));
             } else {
+                if let Some(v) = verdict {
+                    // (A lead is asked of the journal again: an asking made since the walk's may have noted the page, for the next submission.)
+                    let class = crate::epoch::classify(v, false, false, || crate::watch::journal_written(page) > taken);
+                    tally.page(class);
+                    if class == crate::epoch::C::Lead {
+                        self.epoch_lead(page, *at, taken, write, epoch_now);
+                    }
+                }
                 if mode > 0 && write != 0 {
                     // Current: an entry of the ledger that is not newer than the copy goes. A page the range holds
                     // only in part is current in its own half and no more: `ranged` vouches for the bytes of
@@ -7285,6 +7339,13 @@ impl Shadow {
         let bytes = self.take_all(runs);
         #[cfg(feature = "diagnostics")]
         crate::rpool1::taking(taking.elapsed().as_nanos() as u64);
+        if epochs.is_some() {
+            // SPINE S1: a word that moved while the bytes were read: a writer in the take's window (what S2's retry would see).
+            let torn = sampled.iter().filter(|&&(page, begun)| crate::epoch::sample(page).begun() != begun).count();
+            tally.add(crate::epoch::C::Taken, sampled.len() as u64);
+            tally.add(crate::epoch::C::Torn, torn as u64);
+        }
+        std::mem::take(&mut tally).flush();
         crate::dirtylane::took(self.ledger.id(), self.ledger.slot(), (from, to), index, &cause, journal_says);
         // (A piece of a span cut for the threads, `VICTORY_REFRESH_PIECES`, leaves it to the note of its span: `cut`.)
         if crate::watch::light() && !cut::noted(from, to, now) {

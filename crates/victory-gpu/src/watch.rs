@@ -74,6 +74,13 @@ impl Journal {
         // (A copy's note that it found nothing new in the page is void.)
         stamp(page);
         texblocks::touched(page, false);
+        if crate::epoch::enabled() {
+            // (SPINE S1: sampled BEFORE the bits are read. A page with no guard to wait for, or whose guard is up and
+            // published, is quiet once noted; a guarded one that is not published is closed by the asking's `publish`.)
+            let before = crate::epoch::sample(page);
+            let settled = PUBLISHED.any(page, page + 1) || !PROTECTED.any(page, page + 1);
+            crate::epoch::noted(page, before, settled);
+        }
         // The copies that cover the page are told, in this same step (`VICTORY_PAGE_REFRESH`).
         crate::pagedrive::noted(page, now);
         let before = self.written.insert(page, now).unwrap_or(0);
@@ -1644,6 +1651,7 @@ fn quiet_touched(at: usize, len: usize) {
     for block in first..last {
         if QUIET.any(block, block + 1) {
             stamp(block);
+            crate::epoch::told(block);
         }
     }
 }
@@ -1662,6 +1670,9 @@ fn unpublish(block: usize) {
     stamp(block);
     texblocks::touched(block, true);
     PUBLISHED.clear(block);
+    // (SPINE S1: after the bit is clear, so that who sees it set after reading the block's epoch saw no begin; and still
+    // before every caller's protection change lets a store through.)
+    crate::epoch::begin(block);
 }
 
 /// The blocks read-only by our hand, or about to be: set under the guards'
@@ -1767,6 +1778,9 @@ fn publish(pages: &[usize]) {
             g = guards_for(page, page + 1, false);
         }
         if g.clean.contains(page) || g.held.contains(page) {
+            // (SPINE S1: the guard is up and the stripe's lock is held, so no faulting store can begin between this and the
+            // bit; a store that is put beside the guard re-opens it just below.)
+            crate::epoch::end(page);
             PUBLISHED.set(page);
             // (Put there since: whoever did clears the bit after this is
             // set, or its own bit is found here.)
@@ -1839,6 +1853,9 @@ fn placeholder(block: usize) -> bool {
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
     preask::invalidate(at, len);
+    if len != 0 {
+        crate::epoch::told_range(at, len, false);
+    }
     if len == 0 || !known_holes() {
         return;
     }
@@ -3792,6 +3809,9 @@ fn open_for_writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
+    // (SPINE S1: a write is about to be made there, by whoever. A guarded block was opened above, which began it; told after
+    // that, so that the block is open when the epoch says it changed.)
+    crate::epoch::told_range(at, len, false);
     // A placed texture there changes with no descriptor written (and at the other addresses of these pages).
     crate::descriptor::host::written(at, len);
 }
@@ -3830,6 +3850,8 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             }
         }
     }
+    // (SPINE S1: told after the blocks were opened, which began the writer.)
+    crate::epoch::told_range(at, len, false);
     // (A write: with `VICTORY_ALIAS_NOTICES` the slots at the other addresses of these pages are made due as well.)
     crate::descriptor::host::written(at, len);
     KernelWrite(first, if len == 0 { first } else { last }, at, len)
@@ -3841,6 +3863,8 @@ impl Drop for KernelWrite {
             return;
         }
         kernel_remove(self.0, self.1);
+        // (SPINE S1: the bytes are in; the second bump of the writer that bumped when it began.)
+        crate::epoch::told_range(self.2, self.3, false);
         // The bytes are in: told again (`VICTORY_ALIAS_NOTICES`), for the pass that took the note made before the read
         // while a slow read was still going on.
         crate::descriptor::host::written_end(self.2, self.3);
@@ -3920,6 +3944,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             open(&mut guards_to_open(first, last, false), at, end);
         }
     }
+    // (SPINE S1: the bytes are in, after the guards were opened (begun); of DirectStorage's page writes nobody was told before
+    // them: `late`.)
+    crate::epoch::told_range(at, len, pages);
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
 }
@@ -3963,6 +3990,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     quiet_touched(at, len);
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
+        crate::epoch::told_range(at, len, false);
         return;
     }
     let blocks: Vec<usize> = others.iter().map(|other| other / BLOCK).collect();
@@ -3981,6 +4009,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
             changing_add(other / BLOCK, other / BLOCK + 1);
         }
     }
+    crate::epoch::told_range(at, len, false);
 }
 
 /// Held shared by a read of title memory in place, and alone by the runtime
@@ -4633,6 +4662,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let mut changed = title_memory_changed(at, len);
     told::mark(told::Step::Open);
     open(&mut changed, at, at.saturating_add(len));
+    // (SPINE S1: after the guards were opened, which began the writers; the blocks no guard holds are told here.)
+    crate::epoch::told_range(at, len, false);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4660,6 +4691,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         unpublish(block);
         PROTECTED.clear(block);
     }
+    // (SPINE S1: after the guards were taken off, which began the writers.)
+    crate::epoch::told_range(at, len, false);
 }
 
 /// The title is about to free or decommit memory of its own,
@@ -4714,6 +4747,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
     open(&mut g, at, end * BLOCK);
+    // (SPINE S1: after the guards were opened, which began the writers.)
+    crate::epoch::told_range(first * BLOCK, (end - first) * BLOCK, false);
 }
 
 /// The title's `VirtualFree` of `[at, at + len)` (`len` 0: the whole allocation) failed: waits for what is in place

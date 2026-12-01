@@ -31,6 +31,7 @@ mod overlap;
 mod own;
 pub(crate) mod patch;
 mod prefetch;
+mod place;
 mod promote;
 mod rearm;
 mod small;
@@ -171,8 +172,14 @@ pub(crate) struct Shadow {
     own_forced: std::sync::atomic::AtomicU32,
     /// What lists bound of the copy lately ([`crate::heat`], `VICTORY_HEAT=1`).
     heat: crate::heat::Cell,
-    /// Made by the early walk's thread (`VICTORY_HEAP_EARLY`): its refreshes are counted apart ([`REFRESHED`]).
+    /// Made by the early walk's thread (`VICTORY_HEAP_EARLY`): its refreshes are counted apart ([`REFRESHED`]), and it
+    /// has no side in the card's memory until something asks for it ([`placed`]).
     early: bool,
+    /// For an early copy: what [`place::place`] made of it when first asked for, once: the copy with a card side that takes
+    /// its place in the tables, or `None` (it stays as it is).
+    card_placed_as: std::sync::OnceLock<Option<Arc<Shadow>>>,
+    /// The id of the early copy this one took the place of (0: none).
+    origin: u64,
     /// A pass of the heat thread put this copy's card side there ([`promote`]); its bytes are counted in
     /// [`crate::heat::promoted_bytes`], not in the first-come copies' own.
     promoted: bool,
@@ -5144,6 +5151,11 @@ impl Shadow {
         self.id
     }
 
+    /// The number of the early copy this one took the place of, else its own (what the early walk's check compares).
+    pub(crate) fn origin_id(&self) -> u64 {
+        if self.origin != 0 { self.origin } else { self.id }
+    }
+
     /// The number the view heap gave the copy for windows (0: none yet).
     pub(crate) fn copy_number(&self) -> u32 {
         self.copy_number.load(Ordering::Acquire)
@@ -5328,6 +5340,8 @@ impl Shadow {
             own_forced: std::sync::atomic::AtomicU32::new(0),
             heat: crate::heat::Cell::new(),
             early: EARLY_THREAD.with(std::cell::Cell::get),
+            card_placed_as: std::sync::OnceLock::new(),
+            origin: 0,
             promoted: false,
             superseded: std::sync::atomic::AtomicBool::new(false),
             landed_taken: AtomicU64::new(0),
@@ -8870,7 +8884,34 @@ pub(crate) fn zero_observe(shadow: &Shadow, ranges: &[(usize, usize)]) {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, false).map(card_placed)
+}
+
+/// What an ask gets for `shadow`: itself, or, for a copy the early walk made (PC side only), the copy that took its place
+/// when the first ask after the walk had it placed as its making would have ([`place::place`]: the card's side, if the
+/// card's rules give it one). The walk's own asks get the copy as it is.
+fn card_placed(shadow: Arc<Shadow>) -> Arc<Shadow> {
+    if !shadow.early || shadow.window || shadow.card.is_some() || EARLY_THREAD.with(std::cell::Cell::get) {
+        return shadow;
+    }
+    match shadow.card_placed_as.get_or_init(|| place::place(&shadow)) {
+        Some(new) => new.clone(),
+        None => shadow,
+    }
+}
+
+/// The copies the early walk made, and their bytes: PC sides only ([`EARLY_HOST`] counts what [`placed`] has not yet
+/// placed or declined too).
+static EARLY_HOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`EARLY_HOST`]: copies, bytes.
+pub(crate) fn early_host() -> [u64; 2] {
+    [0, 1].map(|i| EARLY_HOST[i].load(Ordering::Relaxed))
+}
+
+/// What [`place::place`] did, in all: copies given a card side, their bytes, copies left as they were, microseconds.
+pub(crate) fn placed_stats() -> [u64; 4] {
+    place::stats()
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -8895,7 +8936,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true).map(card_placed)
 }
 
 /// What the copy of a title buffer is, in a few words (diagnostics).
@@ -9154,7 +9195,14 @@ fn make_copy(start: u64, len: u64, size: u64, gpu_only: bool) -> Option<Arc<Shad
     crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", start));
     // A big one, with `cards`: shaders get a buffer in the card's own
     // memory, and the one just made is the CPU's side.
-    let on_card = card_for(size);
+    // (The early walk makes the PC's side only: where the card's side goes is for whoever asks for the copy first after it, in
+    // the pass's own order: [`placed`].)
+    let early = EARLY_THREAD.with(std::cell::Cell::get);
+    let on_card = if early { None } else { card_for(size) };
+    if early {
+        EARLY_HOST[0].fetch_add(1, Ordering::Relaxed);
+        EARLY_HOST[1].fetch_add(size, Ordering::Relaxed);
+    }
     COPY_MADE[0].fetch_add(1, Ordering::Relaxed);
     COPY_MADE[1].fetch_add(pc_us, Ordering::Relaxed);
     COPY_MADE[2].fetch_add(timed.elapsed().as_micros() as u64 - pc_us, Ordering::Relaxed);
@@ -9591,7 +9639,8 @@ static LOOSE_MAKING: crate::claims::Claims = crate::claims::Claims::new();
 /// A window `[start, start + len)` of title memory outside buffers, made but not put in [`LOOSE`].
 fn make_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
+    let early = EARLY_THREAD.with(std::cell::Cell::get);
+    if !early && let Some((buffer, data)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -9604,7 +9653,7 @@ fn make_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    let (buffer, card) = match if early { None } else { window_card_for(len) } {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {

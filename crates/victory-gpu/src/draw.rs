@@ -1625,6 +1625,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let started = std::time::Instant::now();
     let resident_before = crate::host::resident_totals();
     let copies_before = crate::shadow::copy_made();
+    let placed_before = crate::shadow::placed_stats();
     // What the title wrote and a round has not made yet (`VICTORY_BINDLESS_LAZY`) is noted first: the pass looks at
     // the slots written since the last one.
     heap.flush_lazy();
@@ -1737,7 +1738,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     if let Some(walk) = &early_walk {
         // (What the pass found, by slot: the copy, and the range it shows.)
-        let found_at = |slot: u32| ranges.0.get(slot as usize).and_then(|r| r.as_ref()).map(|(shadow, from, to)| (shadow.id(), *from, *to));
+        let found_at = |slot: u32| ranges.0.get(slot as usize).and_then(|r| r.as_ref()).map(|(shadow, from, to)| (shadow.origin_id(), *from, *to));
         let key_of = |slot: u32| heap.handle(slot).map_or(0, crate::descriptor::host::HostHeap::record_key);
         let mut details = Vec::new();
         let diff = early::compare_with(walk.seen(), &slots, key_of, found_at, &mut details);
@@ -1790,6 +1791,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             ms = started.elapsed().as_millis(),
             // (Every thread's MakeResident answers while the pass ran: what share of `ms` the card's memory took, which
             // the fluid mode's settings change; HEAPPASS1.)
+            // (HEAPPASS1d: the early walk's copies the pass gave a card side to, as its own making would have, the ones it left
+            // in the PC's memory, and the time that took, all threads.)
+            promoted = crate::shadow::placed_stats()[0].saturating_sub(placed_before[0]),
+            promoted_mb = crate::shadow::placed_stats()[1].saturating_sub(placed_before[1]) >> 20,
+            left_in_pc = crate::shadow::placed_stats()[2].saturating_sub(placed_before[2]),
+            promote_ms = crate::shadow::placed_stats()[3].saturating_sub(placed_before[3]) / 1000,
             copies_made = crate::shadow::copy_made()[0].saturating_sub(copies_before[0]),
             copies_pc_ms = crate::shadow::copy_made()[1].saturating_sub(copies_before[1]) / 1000,
             copies_card_ms = crate::shadow::copy_made()[2].saturating_sub(copies_before[2]) / 1000,

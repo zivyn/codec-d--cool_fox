@@ -504,27 +504,27 @@ fn look(heap: &crate::descriptor::Heap, host: &HostHeap, index: u32) -> Option<(
     Some((shadow.id(), address, address + len))
 }
 
-/// The smallest buffer whose copy the walk makes (`VICTORY_HEAP_EARLY_MIN_KB`, 1,024 KiB; 0: every buffer).
+/// The smallest buffer whose copy the walk makes (`VICTORY_HEAP_EARLY_MIN_KB`, 0: every buffer).
 fn min_bytes() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
         number(
             std::env::var("VICTORY_HEAP_EARLY_MIN_KB").ok().as_deref(),
-            1024,
+            0,
             0,
             1 << 20,
         ) << 10
     })
 }
 
-/// New records a second, in the heap, from which the title is loading something (`VICTORY_HEAP_EARLY_BURST`, 2,000;
+/// New records a second, in the heap, from which the title is loading something (`VICTORY_HEAP_EARLY_BURST`, 40,000;
 /// 0: never): the walk ends, the first pass is near and the loading's own threads need the card driver's lock.
 fn burst() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
         number(
             std::env::var("VICTORY_HEAP_EARLY_BURST").ok().as_deref(),
-            2000,
+            40_000,
             0,
             1 << 24,
         )
@@ -583,7 +583,12 @@ fn say(why: &str) {
         fresh = FRESH.load(Relaxed),
         pauses = PAUSES.load(Relaxed),
         card_copies = crate::shadow::early_card()[0],
-        card_mb = crate::shadow::early_card()[1] >> 20,
+        host_copies = crate::shadow::early_host()[0],
+        host_mb = crate::shadow::early_host()[1] >> 20,
+        placed = crate::shadow::placed_stats()[0],
+        placed_mb = crate::shadow::placed_stats()[1] >> 20,
+        left_in_pc = crate::shadow::placed_stats()[2],
+        place_ms = crate::shadow::placed_stats()[3] / 1000,
         live_mb = crate::shadow::live_bytes().saturating_sub(LIVE_AT_START.load(Relaxed)) >> 20,
         at_s = BEGAN.get().map_or(0, |t| t.elapsed().as_secs()),
         "heap early: the walk over the heap's buffer views"

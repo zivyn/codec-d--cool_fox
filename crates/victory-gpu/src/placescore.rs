@@ -1008,7 +1008,7 @@ pub(crate) fn line(t: &Table, held: &Held, now_ms: u64) -> Option<String> {
     Some(format!(
         "place score (VICTORY_PLACE_SCORE=1): on the card: {}; in the PC's memory: {}; at creation admitted {}; kept for better ones {}; \
          swaps since the start: {} promoted ({} MB), {} demoted ({} MB), {} lost a race, {} failed; a second: {:.2} promotions, {:.2} demotions; \
-         held back: margin {}, confirm {}, pressure {}, minute {}, no victims {}",
+         held back: margin {}, confirm {}, pressure {}, minute {}, no victims {}; reserve for the plan's members {}",
         class_row(t, 0),
         class_row(t, 1),
         made(&MADE),
@@ -1025,7 +1025,11 @@ pub(crate) fn line(t: &Table, held: &Held, now_ms: u64) -> Option<String> {
         held.confirm,
         held.pressure,
         held.minute,
-        held.victims
+        held.victims,
+        match ENDED_WAITING.load(Relaxed) {
+            u64::MAX => "still kept".to_string(),
+            waiting => format!("ended with {} MB of them still waiting", waiting >> 20),
+        }
     ))
 }
 

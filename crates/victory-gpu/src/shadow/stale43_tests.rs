@@ -251,7 +251,10 @@ fn stress(ahead: bool, shadow_level: bool) {
     let stores = AtomicU64::new(0);
     let last: Vec<AtomicU64> = (0..blocks).map(|_| AtomicU64::new(0)).collect();
     let equal_before = count(super::strict::EQUAL);
-    let (confirmed, missed) = (count(super::strict::CONFIRMED), count(super::strict::RETAKE_MISSED));
+    let (confirmed, missed, behind) = (count(super::strict::CONFIRMED), count(super::strict::RETAKE_MISSED), count(super::strict::BEHIND));
+    // (The real copy with the check run inside its refresh, as `VICTORY_REFRESH_CHECK=1` does: the open blocks recorded and retaken,
+    // the whole-block look, and the copy against the journal.)
+    let _check = shadow_level.then(CheckOn::new);
     let mut taken = vec![0u64; blocks];
     // One store: the number into the head of the block, then completed.
     let store = |block: usize| {
@@ -311,9 +314,7 @@ fn stress(ahead: bool, shadow_level: bool) {
             crate::frame::test_advance();
             if shadow_level {
                 crate::watch::ask_once(&[(g, g + len)]);
-                let open = copy.open_blocks(g, g + len);
                 copy.update(g, len);
-                copy.retake_check(&open, g, g + len, 0);
                 crate::watch::ask_once_end();
             } else {
                 let open = copy.open_blocks(g, g + len);
@@ -360,6 +361,7 @@ fn stress(ahead: bool, shadow_level: bool) {
     }
     assert_eq!(count(super::strict::CONFIRMED), confirmed, "no difference was confirmed (guard ahead {ahead})");
     assert_eq!(count(super::strict::RETAKE_MISSED), missed, "no open block was left alone (guard ahead {ahead})");
+    assert_eq!(count(super::strict::BEHIND), behind, "no copy was behind the journal (guard ahead {ahead}, shadow level {shadow_level})");
 }
 
 #[test]
@@ -487,6 +489,13 @@ fn the_bound_of_a_frame_and_the_turn_of_a_block_are_what_they_say() {
         assert_eq!(turns, 1, "block {page}");
     }
     assert!((0..64usize).all(|page| its_turn(page, 7, 1)), "no rotation: every block");
+    // Whatever the rotation (not only a power of two): once in R frames in a row.
+    for rotation in [3u64, 5, 7, 13, 94] {
+        for page in 0..200usize {
+            let turns = (0..rotation).filter(|&frame| its_turn(page, 1000 + frame, rotation)).count();
+            assert_eq!(turns, 1, "block {page}, rotation {rotation}");
+        }
+    }
 }
 
 /// A block found equal and that nothing has stamped since is not compared again.
@@ -570,6 +579,410 @@ fn a_left_out_span_is_compared_whole_and_a_difference_is_said_a_frame_later() {
     copy.look_skipped(g, g + len, Skip::Lane, bound);
     assert_eq!(count(super::strict::CONFIRMED), confirmed, "remembered at the first look");
     crate::frame::test_advance();
+    // (A later asking: a difference is not said before one.)
+    crate::watch::ask_once(&[(g, g + len)]);
+    crate::watch::ask_once_end();
     copy.look_skipped(g, g + len, Skip::Lane, bound);
     assert!(count(super::strict::CONFIRMED) > confirmed, "said a frame later");
+}
+
+/// Puts a thread-local of the check back when the test is over (or fails).
+struct Undo(Option<Box<dyn FnOnce()>>);
+
+impl Undo {
+    fn new(undo: impl FnOnce() + 'static) -> Undo {
+        Undo(Some(Box::new(undo)))
+    }
+}
+
+impl Drop for Undo {
+    fn drop(&mut self) {
+        if let Some(undo) = self.0.take() {
+            undo();
+        }
+    }
+}
+
+/// The check run inside the refresh, as `VICTORY_REFRESH_CHECK=1` does, on this thread.
+struct CheckOn;
+
+impl CheckOn {
+    fn new() -> CheckOn {
+        super::strict::CHECK_IN_TEST.with(|c| c.set(true));
+        CheckOn
+    }
+}
+
+impl Drop for CheckOn {
+    fn drop(&mut self) {
+        super::strict::CHECK_IN_TEST.with(|c| c.set(false));
+    }
+}
+
+/// A bound and a least rotation of this test's own, with the turns of the frame counted afresh.
+fn bound_and_rotation(cap: u64, rotation: u64) -> Undo {
+    super::strict::CONFIG_IN_TEST.with(|c| c.set((cap, rotation)));
+    super::strict::TURNS.reset();
+    super::strict::SKIPPED_TURNS.reset();
+    Undo::new(|| {
+        super::strict::CONFIG_IN_TEST.with(|c| c.set((0, 1)));
+        super::strict::TURNS.reset();
+        super::strict::SKIPPED_TURNS.reset();
+    })
+}
+
+/// The whole-block look of left-out spans on, for this test.
+fn skipped_looks_on() -> Undo {
+    super::strict::STRICT_SKIPPED_IN_TEST.with(|f| f.set(true));
+    Undo::new(|| super::strict::STRICT_SKIPPED_IN_TEST.with(|f| f.set(false)))
+}
+
+/// REVIEW76 S1.1: a block found equal and that nothing has stamped is quiet, but not for ever. A store that nothing announces and that
+/// leaves no stamp (a view the runtime does not know; an opener that forgot to unpublish) is hidden by the quiet for the frames it lasts
+/// and then said, within the quiet frames and the two looks of the confirm.
+#[test]
+fn a_silent_store_after_an_equal_look_is_said_within_the_quiet_frames() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, _, silent) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    let k = super::strict::quiet_frames();
+    assert!(k > 0, "the quiet is on by default");
+    let first = crate::watch::asked_so_far() + 1000;
+    crate::frame::test_advance();
+    round(&copy, g, len, Some(first), || {});
+    assert!(super::strict::equal_in(copy.id, g / PAGE + 2).is_some(), "block 2 was compared whole and found equal");
+    let (confirmed, quiet) = (count(super::strict::CONFIRMED), count(super::strict::QUIET));
+    let mut said_in = None;
+    for i in 1..=k + 4 {
+        crate::frame::test_advance();
+        round(&copy, g, len, Some(first + i), || {
+            if i == 1 {
+                // SAFETY: a dword of the view; nothing is told of it.
+                unsafe { ((silent + 2 * PAGE + 16) as *mut u32).write_volatile(0xD00D) };
+            }
+        });
+        if said_in.is_none() && count(super::strict::CONFIRMED) > confirmed {
+            said_in = Some(i);
+        }
+    }
+    assert!(count(super::strict::QUIET) > quiet, "the block was quiet for a while (the look was blind to the store, for the quiet frames)");
+    let said_in = said_in.expect("the store was said");
+    assert!(said_in <= k + 2, "said {said_in} frames after the store, with {k} quiet frames");
+    assert!(said_in > 1, "and not at once: it was quiet");
+}
+
+/// REVIEW76 S1.1: a block compared in part (the end of a refreshed range inside it) is not marked quiet for the whole.
+#[test]
+fn a_block_compared_in_part_is_not_marked_quiet() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, _, _) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    crate::frame::test_advance();
+    crate::watch::ask_once(&[(g, g + len)]);
+    copy.update(g, len);
+    let now = crate::watch::asked_so_far();
+    let equal = count(super::strict::EQUAL);
+    copy.look_for_stale(g + 1000, g + PAGE - 1000, now);
+    crate::watch::ask_once_end();
+    assert!(count(super::strict::EQUAL) > equal, "the part was compared and equal");
+    assert!(super::strict::equal_in(copy.id, g / PAGE).is_none(), "but the block is not marked equal");
+}
+
+/// REVIEW76 S1.2: private memory and memory that is no view are not "open blocks" (the asking owes them no note), so the retake check does
+/// not fire on them; a view block the title opened is.
+#[test]
+fn private_blocks_and_blocks_that_are_no_view_are_not_open_blocks() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, alias, _) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    let first = crate::watch::asked_so_far() + 1000;
+    round(&copy, g, len, Some(first), || {});
+    // Block 1: a store opens it (a view). Block 2: opened, and private in the bits.
+    // SAFETY: a dword of the view; a store to a read-only block faults into the handler, which opens it.
+    unsafe { ((alias + PAGE + 8) as *mut u32).write_volatile(7) };
+    crate::watch::opened_for_writing(g + 2 * PAGE);
+    crate::watch::private_for_test(g / PAGE + 2, true);
+    let _private = Undo::new({
+        let block = g / PAGE + 2;
+        move || crate::watch::private_for_test(block, false)
+    });
+    let open = copy.open_blocks(g, g + len);
+    assert!(open.iter().any(|&(page, held)| page == g / PAGE + 1 && held > 0), "the view block is open: {open:?}");
+    assert!(!open.iter().any(|&(page, _)| page == g / PAGE + 2), "the private block is not: {open:?}");
+    // Memory that is no view: not clean, not absent, nobody's bit, and not an open block either; the view block of the same call is.
+    // SAFETY: a plain allocation of our own, released below.
+    let heap = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+    assert!(heap != 0);
+    let heap_first = heap.next_multiple_of(PAGE) / PAGE;
+    assert!(crate::watch::blocks_open(heap_first, heap_first + 2, 16).is_empty(), "memory that is no view is not open");
+    assert!(!crate::watch::blocks_open(g / PAGE, g / PAGE + 4, 16).is_empty(), "(the view block is, in the same look)");
+    // SAFETY: the allocation above.
+    unsafe { VirtualFree(heap as *mut _, 0, MEM_RELEASE) };
+    // The private bit goes (the refresh would ask the kernel for a private run), and two refreshes retake what the list holds.
+    crate::watch::private_for_test(g / PAGE + 2, false);
+    let missed = count(super::strict::RETAKE_MISSED);
+    for i in 1..=2u64 {
+        crate::watch::ask_once(&[(g, g + len)]);
+        copy.update(g, len);
+        copy.retake_check(&open, g, g + len, first + i);
+        crate::watch::ask_once_end();
+    }
+    assert_eq!(count(super::strict::RETAKE_MISSED), missed, "no open block was left alone");
+}
+
+/// REVIEW76 S2.1: the bound is a rotation over all the blocks, not the first that come. Three threads ask for a turn for 2,000 blocks,
+/// frame after frame, with a bound of 200 a frame: never more than the bound is admitted in a frame, the rotation is the one the demand
+/// asks for, and every block, those of the thread that comes last as well, has its turn.
+#[test]
+fn the_bound_is_a_rotation_over_all_the_blocks_and_not_the_first_that_come() {
+    use super::strict::{Admit, Turns};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let turns = Turns::new();
+    let (cap, least, pages) = (200u64, 4u64, 2000usize);
+    let mut seen = vec![false; pages];
+    let mut over = 0u64;
+    for frame in 1000..1080u64 {
+        let admitted = AtomicU64::new(0);
+        let found = std::sync::Mutex::new(Vec::new());
+        let turned_away = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for thread in 0..3usize {
+                let (turns, admitted, found, turned_away) = (&turns, &admitted, &found, &turned_away);
+                s.spawn(move || {
+                    for page in (thread..pages).step_by(3) {
+                        match turns.admit(page, frame, cap, least) {
+                            Admit::Turn => {
+                                admitted.fetch_add(1, Relaxed);
+                                found.lock().unwrap_or_else(|e| e.into_inner()).push(page);
+                            }
+                            Admit::OverBound => {
+                                turned_away.fetch_add(1, Relaxed);
+                            }
+                            Admit::NotTurn => {}
+                        }
+                    }
+                });
+            }
+        });
+        assert!(admitted.load(Relaxed) <= cap, "frame {frame}: {} admitted against a bound of {cap}", admitted.load(Relaxed));
+        if frame > 1005 {
+            over += turned_away.load(Relaxed);
+        }
+        for page in found.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            seen[page] = true;
+        }
+    }
+    let never: Vec<usize> = (0..pages).filter(|&page| !seen[page]).collect();
+    assert!(never.is_empty(), "{} blocks never had their turn, the first {:?}", never.len(), &never[..never.len().min(8)]);
+    // (2,000 blocks of demand, a quarter more, over 200 a frame: 13 frames.)
+    assert!((12..=24).contains(&turns.rotation()), "the rotation follows the demand: {}", turns.rotation());
+    assert!(over < 600, "once the rotation has settled the bound rarely turns a block away: {over}");
+}
+
+/// REVIEW76 S2.1: a real copy with a bound and a rotation (both on, as in the game): no frame looks at more blocks than the bound, and
+/// over a few rotations every block has been looked at whole.
+#[test]
+fn the_bound_and_the_rotation_on_a_real_copy_cover_every_block() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let _config = bound_and_rotation(6, 4);
+    let blocks = 16;
+    let (g, _, _) = world(blocks);
+    let len = blocks * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    let first = crate::watch::asked_so_far() + 1000;
+    let (not_turn, over) = (count(super::strict::NOT_TURN), count(super::strict::OVER_BOUND));
+    let mut most = 0;
+    for i in 0..60u64 {
+        crate::frame::test_advance();
+        let (before, frame) = (count(super::strict::EQUAL), crate::frame::current());
+        round(&copy, g, len, Some(first + i), || {});
+        // (Another test may turn the frame meanwhile: the bound is a frame's.)
+        if crate::frame::current() == frame {
+            most = most.max(count(super::strict::EQUAL) - before);
+        }
+    }
+    assert!(most <= 6, "no frame looked at more blocks than the bound: {most}");
+    assert!(most > 0, "and some did");
+    assert!(count(super::strict::NOT_TURN) > not_turn, "blocks not in their turn are counted");
+    let _ = over;
+    for block in 0..blocks {
+        assert!(super::strict::equal_in(copy.id, g / PAGE + block).is_some(), "block {block} was never looked at whole");
+    }
+}
+
+/// REVIEW76 S2.2: the whole-block look of left-out spans has a bound of its own, and its time is counted.
+#[test]
+fn the_whole_block_look_of_left_out_spans_is_bounded_and_timed() {
+    use super::skipcheck::Skip;
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let _on = skipped_looks_on();
+    let _config = bound_and_rotation(2, 1);
+    let blocks = 8;
+    let (g, _, _) = world(blocks);
+    let len = blocks * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    crate::frame::test_advance();
+    crate::watch::ask_once(&[(g, g + len)]);
+    copy.update(g, len);
+    let bound = crate::watch::asked_so_far();
+    let (whole, over, ns) = (
+        super::strict::SKIPPED_WHOLE.load(std::sync::atomic::Ordering::Relaxed),
+        count(super::strict::SKIPPED_OVER),
+        count(super::strict::SKIPPED_NS),
+    );
+    copy.look_skipped(g, g + len, Skip::Lane, bound);
+    crate::watch::ask_once_end();
+    let looked = super::strict::SKIPPED_WHOLE.load(std::sync::atomic::Ordering::Relaxed) - whole;
+    assert_eq!(looked, 2, "two blocks of eight, the bound of the frame");
+    assert_eq!(count(super::strict::SKIPPED_OVER) - over, 6, "the others are over the bound");
+    assert!(count(super::strict::SKIPPED_NS) > ns, "the time of the look is counted");
+}
+
+/// REVIEW76 S2.3: a difference is said only at a later look with ALL of: a later asking, the wall time, no landing in progress.
+#[test]
+fn a_difference_is_not_said_before_a_later_asking_the_wall_time_and_the_end_of_a_landing() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, _, silent) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    let first = crate::watch::asked_so_far() + 1000;
+    crate::frame::test_advance();
+    round(&copy, g, len, Some(first), || {
+        // SAFETY: a dword of the view; nothing is told of it.
+        unsafe { ((silent + 2 * PAGE + 16) as *mut u32).write_volatile(0xFACE) };
+    });
+    let confirmed = count(super::strict::CONFIRMED);
+    // A frame later, but no asking since the first look.
+    crate::frame::test_advance();
+    copy.look_for_stale(g, g + len, first);
+    assert_eq!(count(super::strict::CONFIRMED), confirmed, "no asking since");
+    // An asking, and a landing on the block in this frame and the one before.
+    crate::watch::ask_once(&[(g, g + len)]);
+    crate::watch::ask_once_end();
+    crate::frame::test_advance();
+    crate::watch::landed_for_test(g + 2 * PAGE, PAGE);
+    crate::frame::test_advance();
+    let deferred = count(super::strict::DEFERRED);
+    copy.look_for_stale(g, g + len, first);
+    assert_eq!(count(super::strict::CONFIRMED), confirmed, "a landing was on the block a frame ago");
+    assert!(count(super::strict::DEFERRED) > deferred, "and the confirm is carried, counted");
+    // The wall time: 200 ms are asked for, and have not passed.
+    super::strict::WALL_IN_TEST.with(|w| w.set(std::time::Duration::from_millis(200)));
+    let _wall = Undo::new(|| super::strict::WALL_IN_TEST.with(|w| w.set(std::time::Duration::ZERO)));
+    crate::frame::test_advance();
+    crate::frame::test_advance();
+    crate::watch::ask_once(&[(g, g + len)]);
+    crate::watch::ask_once_end();
+    copy.look_for_stale(g, g + len, first);
+    assert_eq!(count(super::strict::CONFIRMED), confirmed, "too early in wall time");
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    crate::frame::test_advance();
+    crate::watch::ask_once(&[(g, g + len)]);
+    crate::watch::ask_once_end();
+    copy.look_for_stale(g, g + len, first);
+    assert!(count(super::strict::CONFIRMED) > confirmed, "said once all three hold");
+}
+
+/// REVIEW76 S2.4, the test REVIEW76 found missing: a refresh that skips a block it should take (the take of the real `Shadow::update`
+/// leaves one page out, as a ledger that lost a note or a decision that answered "nothing new" would) is seen by the check inside the
+/// refresh, with no bytes. The retake check does not see it (the asking noted the block); the journal check does.
+#[test]
+fn a_refresh_that_skips_a_block_is_caught_without_bytes_through_the_real_path() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let _check = CheckOn::new();
+    let (g, alias, _) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    let refresh = || {
+        crate::frame::test_advance();
+        crate::watch::ask_once(&[(g, g + len)]);
+        copy.update(g, len);
+        crate::watch::ask_once_end();
+    };
+    let (behind, looked) = (count(super::strict::BEHIND), count(super::strict::BEHIND_LOOKED));
+    refresh();
+    refresh();
+    assert!(count(super::strict::BEHIND_LOOKED) > looked, "the check ran inside the refresh");
+    assert_eq!(count(super::strict::BEHIND), behind, "an honest refresh leaves nothing behind");
+    // The title writes block 1 through a view the runtime knows (its guard opens), and the refresh leaves that block out.
+    // SAFETY: a dword of the view; a store to a read-only block faults into the handler, which opens it.
+    unsafe { ((alias + PAGE + 8) as *mut u32).write_volatile(0x1234_5678) };
+    super::strict::LEAVE_OUT_IN_TEST.with(|c| c.set(Some(g / PAGE + 1)));
+    let _leave = Undo::new(|| super::strict::LEAVE_OUT_IN_TEST.with(|c| c.set(None)));
+    let missed = count(super::strict::RETAKE_MISSED);
+    refresh();
+    assert!(count(super::strict::BEHIND) > behind, "the copy is behind the journal and the check says so");
+    assert_eq!(count(super::strict::RETAKE_MISSED), missed, "(the asking did note the block: the retake check has nothing to say)");
+    assert_ne!(&side[PAGE + 8..PAGE + 12], &0x1234_5678u32.to_le_bytes(), "and it is: the copy does not hold what the title wrote");
+}
+
+/// REVIEW76 S2.4 on the skip path: a span the lane (or a lever) left out whose blocks the journal says were written, by an asking at or
+/// below the decision's, after the copy took them, is said with no bytes; the same span after a refresh is not.
+#[test]
+fn a_left_out_span_behind_the_journal_is_said_without_bytes() {
+    use super::skipcheck::Skip;
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let _on = skipped_looks_on();
+    let (g, alias, _) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    crate::frame::test_advance();
+    crate::watch::ask_once(&[(g, g + len)]);
+    copy.update(g, len);
+    crate::watch::ask_once_end();
+    // The title writes block 1; the next asking notes it; the lane leaves the span out, with no refresh.
+    // SAFETY: a dword of the view; a store to a read-only block faults into the handler, which opens it.
+    unsafe { ((alias + PAGE + 8) as *mut u32).write_volatile(0x77) };
+    crate::frame::test_advance();
+    // (The guards are asked as the lane's refresh asks them, and note the block; the refresh itself is not made.)
+    let (bound, _) = crate::watch::writes(g, g + len, true).expect("guarded");
+    assert!(crate::watch::journal_written(g / PAGE + 1) > 0 && crate::watch::journal_written(g / PAGE + 1) <= bound, "the journal has the block");
+    let behind = count(super::strict::BEHIND);
+    copy.look_skipped(g, g + len, Skip::Lane, bound);
+    assert!(count(super::strict::BEHIND) > behind, "the span was left out with a block behind the journal");
+    // The refresh takes it; the span is then not behind.
+    crate::frame::test_advance();
+    crate::watch::ask_once(&[(g, g + len)]);
+    copy.update(g, len);
+    let bound = crate::watch::asked_so_far();
+    let behind = count(super::strict::BEHIND);
+    copy.look_skipped(g, g + len, Skip::Lane, bound);
+    crate::watch::ask_once_end();
+    assert_eq!(count(super::strict::BEHIND), behind, "after the refresh nothing is behind");
 }

@@ -101,6 +101,20 @@ static HIST: [[AtomicU64; B]; N] = [const { [const { AtomicU64::new(0) }; B] }; 
 static LOCK_NS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static LONGEST: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static EXTRA: [AtomicU64; E] = [const { AtomicU64::new(0) }; E];
+/// Nanoseconds of each operation by the kind of thread that ran it: the list translators (`victory-list-N`), the
+/// `victory-aside` thread (it runs the first heap pass's `make_twinned` and `lookup`), the rest.
+static BY_CLASS: [[AtomicU64; N]; 3] = [const { [const { AtomicU64::new(0) }; N] }; 3];
+const CLASS_NAMES: [&str; 3] = ["list threads", "aside thread", "other threads"];
+
+/// 0 for a list translator, 1 for the aside thread, 2 for any other, by the name of the thread asking.
+fn class_of_this_thread() -> u8 {
+    let t = std::thread::current();
+    match t.name() {
+        Some(n) if n.starts_with("victory-list") => 0,
+        Some(n) if n.starts_with("victory-aside") => 1,
+        _ => 2,
+    }
+}
 
 /// One thread's tallies of these, not yet in the totals, and the ones of the chunk it translates.
 pub(super) struct Spread {
@@ -108,6 +122,9 @@ pub(super) struct Spread {
     lock_ns: [u64; N],
     longest: [u64; N],
     extra: [u64; E],
+    by_class: [[u64; N]; 3],
+    /// The kind of this thread (`class_of_this_thread`), 255 until it is looked at.
+    class: u8,
     dirty: u64,
     /// The chunk in hand: calls, nanoseconds, longest, nanoseconds in counted locks, by operation.
     chunk: [(u64, u64, u64, u64); N],
@@ -120,6 +137,8 @@ impl Spread {
             lock_ns: [0; N],
             longest: [0; N],
             extra: [0; E],
+            by_class: [[0; N]; 3],
+            class: 255,
             dirty: 0,
             chunk: [(0, 0, 0, 0); N],
         }
@@ -131,6 +150,10 @@ impl Spread {
         self.lock_ns[op] += lock;
         self.longest[op] = self.longest[op].max(ns);
         self.dirty |= 1 << op;
+        if self.class == 255 {
+            self.class = class_of_this_thread();
+        }
+        self.by_class[usize::from(self.class)][op] += ns;
         let c = &mut self.chunk[op];
         c.0 += 1;
         c.1 += ns;
@@ -149,6 +172,9 @@ impl Spread {
                     total.fetch_add(u64::from(*mine), Relaxed);
                     *mine = 0;
                 }
+            }
+            for (total, mine) in BY_CLASS.iter().zip(&mut self.by_class) {
+                total[op].fetch_add(std::mem::take(&mut mine[op]), Relaxed);
             }
             LOCK_NS[op].fetch_add(std::mem::take(&mut self.lock_ns[op]), Relaxed);
             LONGEST[op].fetch_max(std::mem::take(&mut self.longest[op]), Relaxed);
@@ -456,16 +482,22 @@ pub(super) fn line(frames: f64, counts: &[(u64, u64); N]) {
         let hist: Vec<u64> = HIST[i].iter().map(|c| c.swap(0, Relaxed)).collect();
         let lock = LOCK_NS[i].swap(0, Relaxed);
         let longest = LONGEST[i].swap(0, Relaxed);
+        let classes: Vec<String> = BY_CLASS
+            .iter()
+            .zip(CLASS_NAMES)
+            .map(|(by, name)| format!("{name} {:.1}", by[i].swap(0, Relaxed) as f64 / 1e6 / frames))
+            .collect();
         let (calls, ns) = counts[i];
         parts.push(format!(
-            "{} {:.0} calls a frame ({:.0} a second), mean {}, p99 <= {}, longest {}, counted locks {:.0}% of its wall time",
+            "{} {:.0} calls a frame ({:.0} a second), mean {}, p99 <= {}, longest {}, counted locks {:.0}% of its wall time, ms a frame by thread: {}",
             NAMES[i],
             calls as f64 / frames,
             calls as f64 / seconds,
             said(ns / calls),
             said(percentile(&hist, 0.99)),
             said(longest),
-            100.0 * lock as f64 / ns.max(1) as f64
+            100.0 * lock as f64 / ns.max(1) as f64,
+            classes.join(", ")
         ));
     }
     for &i in order.iter().skip(16) {
@@ -474,6 +506,9 @@ pub(super) fn line(frames: f64, counts: &[(u64, u64); N]) {
         }
         LOCK_NS[i].store(0, Relaxed);
         LONGEST[i].store(0, Relaxed);
+        for by in &BY_CLASS {
+            by[i].store(0, Relaxed);
+        }
     }
     if !parts.is_empty() {
         tracing::info!(
@@ -531,7 +566,8 @@ mod tests {
         }
         // Buckets grow with the time.
         let mut last = 0;
-        for ns in (4..40u32).map(|k| 1u64 << (k / 2) | (k as u64 % 2) << (k / 2).saturating_sub(1)) {
+        for ns in (4..40u32).map(|k| 1u64 << (k / 2) | (k as u64 % 2) << (k / 2).saturating_sub(1))
+        {
             assert!(bucket(ns) >= last);
             last = bucket(ns);
         }

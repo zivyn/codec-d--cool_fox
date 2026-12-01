@@ -112,7 +112,9 @@ pub(crate) const ROUND_NS: usize = 4;
 pub(crate) const PASS: usize = 5;
 /// Slots a draw found dirty and made itself before a round did.
 pub(crate) const DRAW: usize = 6;
-pub(crate) static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// The nanoseconds the passes that came first spent making those slots (on their own threads: a list translator's or the lane's).
+pub(crate) const PASS_NS: usize = 7;
+pub(crate) static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 pub(crate) fn count(which: usize, n: u64) {
     COUNTS[which].fetch_add(n, Relaxed);
@@ -135,20 +137,21 @@ thread_local! {
 
 /// With the frame line: what the title's writes left to the rounds, per frame over `frames`.
 pub(crate) fn line(frames: f64) {
-    let [marked, known, same, round, ns, pass, draw] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let [marked, known, same, round, ns, pass, draw, pass_ns] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     if marked + known + round + pass + draw == 0 {
         return;
     }
     tracing::info!(
         "title descriptor writes left to the rounds (VICTORY_BINDLESS_LAZY=1): per frame {:.0} writes left (the slot made after), \
          {:.0} found made from that record, {:.0} written again before a round (made once); made by rounds {:.0} in {:.2} ms, \
-         by a pass that came first {:.1}, by a draw that read the slot first {:.1}",
+         by a pass that came first {:.1} in {:.2} ms (on the pass's own thread), by a draw that read the slot first {:.1}",
         marked as f64 / frames,
         known as f64 / frames,
         same as f64 / frames,
         round as f64 / frames,
         ns as f64 / 1e6 / frames,
         pass as f64 / frames,
+        pass_ns as f64 / 1e6 / frames,
         draw as f64 / frames,
     );
 }

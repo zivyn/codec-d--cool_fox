@@ -15,7 +15,7 @@
 //! through the directory, which is only checked to lower and validate.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
-use super::lower::intersect::{TEST_MEMORY, TEST_MISS, TEST_PROBE};
+use super::lower::intersect::{TEST_FAULT_READS, TEST_INVERTED, TEST_MEMORY, TEST_MISS, TEST_PROBE};
 use super::{HostShader, lower, validator};
 use crate::bvh::{self, Ray, tests as nodes};
 use crate::native::{
@@ -310,6 +310,21 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     empty[1] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
     let ids3 = [0x105, bvh::NONE, 0x304, 0x400];
     box_nodes.push((s.add(nodes::box32(ids3, empty), 32), 5));
+    // Boxes inverted on an axis (`VICTORY_BVH_INVERTED_MISS` misses them): finite on one axis
+    // and on two, infinite on all (the 16-bit form has no infinities in the tests' rounding), and
+    // a flat box and ones a ray enters beside them.
+    let (up, down) = (f32::INFINITY, f32::NEG_INFINITY);
+    let slot = [up, up, up, down, down, down];
+    let flat = [40.0, -1.0, -1.0, 40.0, 1.0, 1.0];
+    let inverted_xy = [21.0, 1.0, -1.0, 19.0, -1.0, 1.0];
+    let inverted_y = [-1.0, 3.0, -1.0, 1.0, 1.0, 1.0];
+    let ids4 = [0x105, 0x20c, 0x304, 0x400];
+    let mirrored32 = [moved(UNIT, [30.0, 0.0, 0.0]), inverted_xy, slot, flat];
+    let mirrored16 = [moved(UNIT, [30.0, 0.0, 0.0]), inverted_xy, inverted_y, flat];
+    let mirrored = [
+        (s.add(nodes::box32(ids4, mirrored32), 32), 5),
+        (s.add(nodes::box16(ids4, mirrored16), 16), 4),
+    ];
     // Random boxes.
     for n in 0..6 {
         let boxes: [[f32; 6]; 4] = std::array::from_fn(|_| {
@@ -368,6 +383,20 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
             ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], 1000.0),
             ([0.0, 0.5, 0.25], [1.0, -0.0, 0.0], 1000.0),
             ([0.0; 3], [0.0; 3], 1000.0),
+        ] {
+            cases.push(Some((n, kind, Ray::new(origin, direction, extent))));
+        }
+    }
+    // Rays at the inverted boxes: along x from the origin (the inverted box lies on the way, its
+    // mirror between 19 and 21), shortened to stop before the box beyond, back from the far side,
+    // and up the y axis through the inverted box at x = 20.
+    for &(n, kind) in &mirrored {
+        for (origin, direction, extent) in [
+            ([0.0; 3], [1.0, 0.0, 0.0], 1000.0),
+            ([0.0; 3], [1.0, 0.0, 0.0], 25.0),
+            ([45.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 1000.0),
+            ([20.0, -5.0, 0.0], [0.0, 1.0, 0.0], 100.0),
+            ([0.0, 2.0, 0.0], [1.0, -0.125, 0.0], 100.0),
         ] {
             cases.push(Some((n, kind, Ray::new(origin, direction, extent))));
         }
@@ -477,9 +506,9 @@ fn buffer(scene: &Scene, batch: &[Case], base: u64) -> Vec<u32> {
     data
 }
 
-fn expected(scene: &Scene, case: &Case, sort: bool) -> [u32; 4] {
+fn expected(scene: &Scene, case: &Case, sort: bool, inverted_miss: bool) -> [u32; 4] {
     match case {
-        Some((n, kind, ray)) => bvh::intersect(&scene.node(*n), *kind, ray, sort),
+        Some((n, kind, ray)) => bvh::intersect_as(&scene.node(*n), *kind, ray, sort, inverted_miss),
         None => BEFORE,
     }
 }
@@ -505,13 +534,27 @@ impl Drop for Memory {
 /// the reference. `pointers` is what node pointers count from, in bytes
 /// before the first node.
 fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
+    run_as(wide, descriptor, pointers, sort, false);
+}
+
+/// [`run`] with the box test lowered as `VICTORY_BVH_INVERTED_MISS` says (`inverted_miss`), and
+/// the reference as it says.
+fn run_as(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool, inverted_miss: bool) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_INVERTED.set(None);
+        }
+    }
+    TEST_INVERTED.set(Some(inverted_miss));
+    let _reset = Reset;
     let (shader, res) = build(wide, descriptor).expect("the program lowers");
     assert_eq!(res.bvh.len(), 1);
     let (scene, batches) = scene();
     // The reference must see a bit of everything, or the comparison
     // proves little.
     let all: Vec<&Case> = batches.iter().flatten().collect();
-    let results: Vec<[u32; 4]> = all.iter().map(|c| expected(&scene, c, sort)).collect();
+    let results: Vec<[u32; 4]> = all.iter().map(|c| expected(&scene, c, sort, inverted_miss)).collect();
     let boxes = |hits: usize| {
         all.iter()
             .zip(&results)
@@ -540,8 +583,13 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
     // Sorting must matter to some case, or the unsorted run proves nothing.
     assert!(
         all.iter()
-            .any(|c| expected(&scene, c, true) != expected(&scene, c, false)),
+            .any(|c| expected(&scene, c, true, inverted_miss) != expected(&scene, c, false, inverted_miss)),
         "no case tells sorted from unsorted"
+    );
+    // The inverted boxes must matter to some case, or the run with them missed proves nothing.
+    assert!(
+        all.iter().any(|c| expected(&scene, c, sort, true) != expected(&scene, c, sort, false)),
+        "no case tells an inverted box missed from entered"
     );
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
@@ -578,7 +626,7 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
             for t in 0..THREADS as usize {
                 let case = batch.get(t).copied().flatten();
                 let want = match batch.get(t) {
-                    Some(c) => expected(&scene, c, sort),
+                    Some(c) => expected(&scene, c, sort, inverted_miss),
                     // A thread past the batch: its record is zeros, so it
                     // is masked out.
                     None => BEFORE,
@@ -642,6 +690,148 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
         (structure >> 40) as u32 | bvh::BOX_SORT,
     );
     run(false, descriptor, 0, true);
+}
+
+/// `VICTORY_BVH_INVERTED_MISS`: the emitted box test misses a box whose minimum is above its
+/// maximum on an axis, as the reference does, dword for dword, in both widths and both ways of
+/// naming the memory; without it the same boxes are entered as before.
+#[test]
+fn the_box_test_that_misses_inverted_boxes_matches_the_reference_on_the_card() {
+    run_as(true, Descriptor::Table, u64::from(NODES), true, true);
+    run_as(false, Descriptor::Table, u64::from(NODES), true, true);
+    {
+        let _memory = Memory::at(BASE);
+        run_as(true, WHOLE, BASE + u64::from(NODES), true, true);
+    }
+    {
+        // The 32-bit form with the structure's address in the descriptor, unsorted.
+        let base = 0x312_3456_7800u64;
+        let structure = base + u64::from(NODES);
+        let _memory = Memory::at(base);
+        let descriptor = Descriptor::Numbers((structure >> 8) as u32, (structure >> 40) as u32);
+        run_as(false, descriptor, 0, false, true);
+    }
+    // And the box test as it was, over the same scene, with the inverted boxes entered.
+    run_as(true, Descriptor::Table, u64::from(NODES), true, false);
+}
+
+/// The switch changes the code of a program that has the box test and only that.
+#[test]
+fn the_inverted_box_switch_is_in_the_code_only_when_on() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_INVERTED.set(None);
+        }
+    }
+    let _reset = Reset;
+    for wide in [true, false] {
+        TEST_INVERTED.set(Some(false));
+        let plain = build(wide, Descriptor::Table).expect("lowers").0;
+        let again = build(wide, Descriptor::Table).expect("lowers again").0;
+        assert_eq!(plain.dxil, again.dxil, "the same program lowers to the same bytes");
+        TEST_INVERTED.set(Some(true));
+        let missed = build(wide, Descriptor::Table).expect("lowers with inverted boxes missed").0;
+        assert_ne!(missed.dxil, plain.dxil, "the compares are in the code");
+    }
+}
+
+/// `VICTORY_BVH_FAULT_READS`: the pages a node test asks the host to fetch. One page for each
+/// lane, none of them in the directory, so every page the shader looks at is missing: a triangle
+/// node and a box node that run ask for theirs, an instance and a procedural primitive (answered
+/// without a read) ask for none with the switch and for theirs without it, and a lane that does
+/// not run asks for none either way. The results are the same in both.
+#[test]
+fn only_the_lanes_that_read_a_node_ask_for_its_page() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_FAULT_READS.set(None);
+        }
+    }
+    let _reset = Reset;
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // (kind, runs): the page of each lane is its own.
+    let first_page = 16u32;
+    let cases = [(4, true), (0, true), (6, true), (7, true), (4, false)];
+    let mut data = vec![0; (NODES / 4) as usize];
+    for (lane, (kind, active)) in cases.into_iter().enumerate() {
+        let page = first_page + lane as u32;
+        let record = &mut data[lane * (RECORD / 4) as usize..];
+        // (the node's address is (pointer >> 3) << 6: the pointer is the page's in 8-byte units)
+        record[0] = (page << 13) | kind;
+        record[2] = 100.0f32.to_bits();
+        record[6] = 1.0f32.to_bits();
+        record[9] = 1.0f32.to_bits();
+        record[10] = f32::INFINITY.to_bits();
+        record[11] = f32::INFINITY.to_bits();
+        record[12] = u32::from(active);
+    }
+    // A directory of pages that have no copy.
+    let directory = vec![0; 2 * (first_page as usize + cases.len())];
+    let note = |page: u32| ((page % (super::MEMORY_FAULTS - 1) + 1) as usize, page);
+    for (reads_only, pages) in [(true, vec![0, 1]), (false, vec![0, 1, 2, 3])] {
+        let want_notes: Vec<(usize, u32)> = pages.iter().map(|&k| note(first_page + k)).collect();
+        TEST_FAULT_READS.set(Some(reads_only));
+        let (shader, _) = build(true, WHOLE).expect("lowers through the directory");
+        let (narrow, _) = build(false, WHOLE).expect("lowers through the directory");
+        for (label, warp) in [("hardware", false), ("WARP", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            for (wide, shader) in [(true, &shader), (false, &narrow)] {
+                let (root, pso) = host.compute_pipeline(shader).expect("compute pipeline");
+                // (the view heap slot of the memory copies: the third view, which reads zeros)
+                let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    if u.root == RootType::Other(super::USER_MEMORY_BASE) {
+                        constants[u.index as usize] = 2;
+                    }
+                }
+                // (root parameters: the user data, the faults buffer, the directory)
+                let out = host
+                    .dispatch(&root, &pso, &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(constants)),
+                            (1, Root::UavRead(super::MEMORY_FAULTS, 0)),
+                            (2, Root::View { srv: true, data: directory.clone() }),
+                        ],
+                        views: &[
+                            View::Buffer { data: &data, stride: Stride::Raw },
+                            View::RawUav(4 * THREADS),
+                            View::Buffer { data: &[0; 32], stride: Stride::Raw },
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    })
+                    .expect("dispatch with pages that have no copy");
+                let results = [
+                    [bvh::NONE; 4],
+                    bvh::MISS.map(f32::to_bits),
+                    bvh::MISS.map(f32::to_bits),
+                    bvh::MISS.map(f32::to_bits),
+                    BEFORE,
+                ];
+                for (lane, want) in results.iter().enumerate() {
+                    assert_eq!(
+                        &out[0][4 * lane..4 * lane + 4],
+                        want,
+                        "{label} wide={wide} reads_only={reads_only} lane={lane}"
+                    );
+                }
+                let noted: Vec<(usize, u32)> = out[1]
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, page)| page != 0)
+                    .collect();
+                assert_eq!(noted, want_notes, "{label} wide={wide} reads_only={reads_only}: pages noted, by place");
+            }
+        }
+    }
 }
 
 #[test]
@@ -768,7 +958,7 @@ fn run_empty(miss: bool, wide: bool, descriptor: Descriptor, pointers: u64, sort
     assert!(all.iter().filter(|c| c.is_some()).count() > 80, "cases");
     for &case in &all {
         assert_eq!(
-            expected(&scene, case, sort),
+            expected(&scene, case, sort, false),
             want_of(case),
             "the reference, {case:x?}"
         );

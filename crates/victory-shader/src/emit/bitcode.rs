@@ -410,6 +410,11 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    /// The blocks that end the program for the threads that run them (their terminator is `Ret`).
+    pub fn exit_blocks(&self) -> Vec<usize> {
+        (0..self.blocks.len()).filter(|&b| matches!(self.blocks[b].term, Some(Term::Ret))).collect()
+    }
+
     /// Moves what `block` holds so far (its phis and instructions) into a new block, which has
     /// no terminator yet, and sends every branch that went to `block` there. `block` goes on
     /// empty, so code that is still being added to it follows whatever the caller puts

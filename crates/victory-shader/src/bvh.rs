@@ -123,9 +123,15 @@ pub fn node_address(word0: u32, word1: u32, pointer: u64) -> u64 {
 /// of this `kind`, with box sorting as `sort` says and the triangle return
 /// mode set.
 pub fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> [u32; 4] {
+    intersect_as(words, kind, ray, sort, inverted_miss())
+}
+
+/// [`intersect`], with inverted boxes missed as `inverted_miss` says
+/// ([`inverted_miss`]). Pure, for testing.
+pub fn intersect_as(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool, inverted_miss: bool) -> [u32; 4] {
     match kind & 7 {
-        4 => boxes(&children(words), &boxes16(words), ray, sort),
-        5 => boxes(&children(words), &boxes32(words), ray, sort),
+        4 => boxes_as(&children(words), &boxes16(words), ray, sort, inverted_miss),
+        5 => boxes_as(&children(words), &boxes32(words), ray, sort, inverted_miss),
         k @ 0..=3 => triangle(&triangle_vertices(words, k), ray).map(f32::to_bits),
         _ => MISS.map(f32::to_bits),
     }
@@ -174,10 +180,34 @@ pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
     })
 }
 
+/// Whether a box whose minimum is above its maximum on an axis is missed
+/// (`VICTORY_BVH_INVERTED_MISS=1`, off by default, and only with the structure builder on,
+/// `VICTORY_BVH_BUILDER=1`: without it nothing is built). The slab test below is the
+/// same for a box and its mirror, so without it such a box is entered as the
+/// box between its two corners, and a child that is not there (the structure
+/// builder fills the slot with inverted infinite bounds) is entered by every
+/// ray at minus infinity, first of the sorted children. The console's own
+/// software form of the test misses such boxes, so this is the console's
+/// answer, and a walk that does not enter the empty slots goes round fewer
+/// nodes. Part of the translation: the shader cache keys on the variable.
+/// (Idea and test shapes after VIctory-NVIDIA #3067, re-implemented.)
+pub fn inverted_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::emit::builder_on() && std::env::var("VICTORY_BVH_INVERTED_MISS").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
 /// The box test: child pointers of the boxes the ray enters, `NONE` for
 /// the others; sorted by entry distance when `sort`, in child order
 /// otherwise.
 pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) -> [u32; 4] {
+    boxes_as(children, boxes, ray, sort, inverted_miss())
+}
+
+/// [`boxes`], with inverted boxes missed as `inverted_miss` says
+/// ([`inverted_miss`]). Pure, for testing.
+pub fn boxes_as(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool, inverted_miss: bool) -> [u32; 4] {
     // An infinite inverse (a direction component of 0) would turn an
     // origin exactly on a box's face into a NaN. (Maximum then minimum, as
     // the emitted code: a NaN becomes the lower bound, where `clamp` would
@@ -200,7 +230,9 @@ pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) 
         // there may have inverted infinite bounds, which every ray enters at
         // minus infinity: it would be first of the sorted children and end
         // the walk before them (DexNom/VIctory bc3cd4b0).
-        if children[n] != NONE && !b[0].is_nan() && leave >= enter.max(0.0) && enter < ray.extent {
+        // (`VICTORY_BVH_INVERTED_MISS`: and a box that is inverted on an axis is no box.)
+        let inverted = inverted_miss && (b[0] > b[3] || b[1] > b[4] || b[2] > b[5]);
+        if children[n] != NONE && !b[0].is_nan() && !inverted && leave >= enter.max(0.0) && enter < ray.extent {
             ids[n] = children[n];
             distances[n] = enter;
         }
@@ -299,6 +331,43 @@ pub(crate) mod tests {
         let bounds = [inside(30.0), [up, up, up, down, down, down], inside(10.0), [up, up, up, down, down, down]];
         let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 100.0);
         assert_eq!(boxes(&[8, NONE, 16, NONE], &bounds, &ray, true), [16, 8, NONE, NONE]);
+    }
+
+    /// A child whose box is inverted on an axis is entered as the box between
+    /// its corners, or missed with `VICTORY_BVH_INVERTED_MISS`; a flat box
+    /// (minimum equal to maximum) and a NaN box are the same either way
+    /// (after VIctory-NVIDIA #3067).
+    #[test]
+    fn an_inverted_box_is_missed_only_when_asked() {
+        let inside = |x: f32| [x - 1.0, -1.0, -1.0, x + 1.0, 1.0, 1.0];
+        let inverted = [21.0, 1.0, -1.0, 19.0, -1.0, 1.0];
+        let (up, down) = (f32::INFINITY, f32::NEG_INFINITY);
+        let flat = [40.0, -1.0, -1.0, 40.0, 1.0, 1.0];
+        let bounds = [inside(30.0), inverted, [up, up, up, down, down, down], flat];
+        let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 100.0);
+        let children = [8, 16, 24, 32];
+        assert_eq!(boxes_as(&children, &bounds, &ray, true, false), [24, 16, 8, 32]);
+        assert_eq!(boxes_as(&children, &bounds, &ray, true, true), [8, 32, NONE, NONE]);
+        assert_eq!(boxes_as(&children, &bounds, &ray, false, true), [8, NONE, NONE, 32]);
+        // Inverted on one axis only, on each axis in turn, and a NaN box either way.
+        let one = |axis: usize| {
+            let mut b = inside(30.0);
+            b.swap(axis, 3 + axis);
+            b
+        };
+        for axis in 0..3 {
+            let bounds = [one(axis), inside(10.0), [f32::NAN; 6], flat];
+            let ids = boxes_as(&children, &bounds, &ray, false, true);
+            assert_eq!(ids, [NONE, 16, NONE, 32], "axis {axis}");
+        }
+        // The same words through the node test: the second child, in both widths.
+        let (ids, bounds) = ([0x105, 0x20c, 0x304, 0x400], [inside(30.0), inverted, inside(10.0), flat]);
+        for (kind, node) in [(5, box32(ids, bounds)), (4, box16(ids, bounds))] {
+            let on = intersect_as(&node, kind, &ray, false, true);
+            let off = intersect_as(&node, kind, &ray, false, false);
+            assert_eq!(on, [0x105, NONE, 0x304, 0x400], "kind {kind}");
+            assert_ne!(on, off, "kind {kind}");
+        }
     }
 
     /// The smallest 16-bit float not below `x` (`up`) or not above it.

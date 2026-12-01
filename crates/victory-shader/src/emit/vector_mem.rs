@@ -983,6 +983,10 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
+        // `VICTORY_IDXEN_CHECK`: the lanes whose index is inside the descriptor's records; the
+        // others load 0, store nothing and do no atomic (which returns 0).
+        let inside = self.idxen_inside(src, index, typed);
+        let access = self.idxen_access(guard, inside);
         let (base, extra) = self.built_offset(src)?;
         if base != 0 {
             let b = self.s.m.i32(base);
@@ -1041,6 +1045,7 @@ impl<'a> Lower<'a> {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = self.cbuffer_dword(h, a);
+                let x = self.idxen_ranged(inside, x);
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -1054,7 +1059,7 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
+            if let Some((_, byte)) = self.root_memory(src, off, access, store || atomic.is_some()) {
                 off = byte;
             }
         }
@@ -1119,6 +1124,7 @@ impl<'a> Lower<'a> {
                     x = self.s.m.bin(c, Bin::Shl, x, up);
                     x = self.s.m.bin(c, Bin::AShr, x, up);
                 }
+                let x = self.idxen_ranged(inside, x);
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
@@ -1136,7 +1142,7 @@ impl<'a> Lower<'a> {
             let set_next = self.s.m.bin(c, Bin::LShr, v, k8);
             let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
             let i32t = self.s.t.i32;
-            let at = self.begin_guarded(guard);
+            let at = self.begin_guarded(access);
             for (op, x) in [(and, keep), (or, set)] {
                 let args = [h, op, aligned, iu, iu, x];
                 self.s
@@ -1181,7 +1187,16 @@ impl<'a> Lower<'a> {
                 Some(v) if returns => self.i32_of(v)?,
                 _ => self.s.m.i32(0),
             };
-            let at = self.begin_guarded(guard);
+            // The lanes out of range return 0; those outside the guard keep their register.
+            let old = match (inside, guard) {
+                (Some(_), None) => self.s.m.i32(0),
+                (Some(_), Some(g)) if returns => {
+                    let zero = self.s.m.i32(0);
+                    self.s.m.select(self.cur, g, zero, old)
+                }
+                _ => old,
+            };
+            let at = self.begin_guarded(access);
             let i32t = self.s.t.i32;
             let r = if op == u32::MAX {
                 // cmpswap: data is (new, compare).
@@ -1290,7 +1305,7 @@ impl<'a> Lower<'a> {
             if !typed {
                 args.push(self.s.m.i32(4));
             }
-            let at = self.begin_guarded(guard);
+            let at = self.begin_guarded(access);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
             self.end_guarded(at, &[]);
@@ -1325,6 +1340,7 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             for (k, x) in xs.into_iter().enumerate() {
+                let x = self.idxen_ranged(inside, x);
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -1418,13 +1434,15 @@ impl<'a> Lower<'a> {
                         None => h,
                     });
                 }
-                self.write(inst, Reg::V(reg + k as u8), x.expect("a channel"), guard);
+                let x = self.idxen_ranged(inside, x.expect("a channel"));
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
             let x = self.as_int(x);
+            let x = self.idxen_ranged(inside, x);
             self.write(inst, Reg::V(reg + k as u8), x, guard);
             // (a load at a scalar address reads one place in every lane, run or not)
             if uniform_loads() >= 3

@@ -63,6 +63,20 @@ fn build() -> [u8; 32] {
                 "VICTORY_LOOP_LIMITS: translated loops of these programs and stages stop later"
             );
         }
+        if let Some(table) = std::env::var("VICTORY_SHADER_LOOP_LIMIT_OF")
+            .ok()
+            .filter(|v| !v.is_empty())
+        {
+            tracing::warn!(
+                table,
+                "VICTORY_SHADER_LOOP_LIMIT_OF: the loops of these programs stop at the limit named"
+            );
+        }
+        if victory_shader::emit::builder_coherent_glc() {
+            tracing::warn!(
+                "VICTORY_BVH_COHERENT_GLC: the structure builder's memory views are coherent only in the programs that ask for it"
+            );
+        }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
         // Every switch the translator's code names, by the text of its variable or by the value in
         // force (the ones that are on unless `=0`, the form of the kept skips, the loop limit, the

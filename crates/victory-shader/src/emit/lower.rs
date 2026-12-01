@@ -26,6 +26,8 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 pub(super) mod intersect;
 #[path = "view_index.rs"]
 pub(super) mod view_index;
+#[path = "memory_checks.rs"]
+pub(super) mod memory_checks;
 #[path = "lod_feedback.rs"]
 pub(super) mod lod_feedback;
 #[path = "bindless.rs"]
@@ -404,6 +406,11 @@ struct Lower<'a> {
     /// they are globally coherent; a load in a loop that only waits would
     /// be made once otherwise.
     coherent: HashSet<(usize, u32)>,
+    /// The instruction being lowered is a `glc` load or store ([`memory_checks`]).
+    glc: bool,
+    /// With `VICTORY_BVH_COHERENT_GLC=1` (and the builder on): this program has no load or store
+    /// past its wave's cache ([`past_wave_cache`]), so its views of title memory are plain.
+    plain_views: bool,
     /// In the instruction being lowered: the host copy its root view's bytes
     /// are in ([`Lower::root_memory`]).
     root_copy: Option<V>,
@@ -1192,6 +1199,24 @@ pub fn host_settings() -> [u32; 6] {
 }
 
 thread_local! {
+    /// The loop limit of its own `VICTORY_SHADER_LOOP_LIMIT_OF` names for the program this thread
+    /// translates ([`set_program_tag`]).
+    static PROGRAM_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The loop limit of its own the program this thread translates has, if any.
+pub(super) fn program_loop_limit() -> Option<u32> {
+    PROGRAM_LOOP_LIMIT.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's `VICTORY_SHADER_LOOP_LIMIT_OF` (parsed), for its thread only.
+    pub(super) static TEST_LOOP_LIMIT_OF: std::cell::RefCell<Option<Vec<(String, u32)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
     /// The note a translation's meeting waits leave when they give up ([`Lower::pair_wait`]):
     /// the top bits mark it, the rest are the first 28 bits of the container's hash, which the
     /// host's log names programs by (`PAIR_NOTE`).
@@ -1217,6 +1242,24 @@ pub const PEEK_NOTE: u32 = 0xD000_0000;
 /// First place of the faults buffer the peek notes use.
 pub const PEEK_PLACE: u32 = 4000;
 
+/// Whether `p` loads or stores past its wave's cache: `glc` or `dlc` on a buffer or memory load
+/// or store (on an atomic, `glc` asks for the value from before instead). The console's compiler
+/// sets them where other groups of the dispatch write what the program reads, or read what it
+/// writes (`globallycoherent` in the source). (After VIctory-NVIDIA #3063, re-implemented.)
+fn past_wave_cache(p: &Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let n = i.name();
+        let access = ["buffer_", "tbuffer_", "global_", "flat_"]
+            .iter()
+            .any(|k| n.strip_prefix(k).is_some_and(|r| r.starts_with("load") || r.starts_with("store")));
+        let cache = match &i.fields {
+            Fields::Buffer { cache, .. } | Fields::Flat { cache, .. } => Some(cache),
+            _ => None,
+        };
+        access && cache.is_some_and(|c| c.glc || c.dlc)
+    })
+}
+
 thread_local! {
     /// The code offsets to peek at in the program this thread translates ([`PEEK_NOTE`]).
     static PEEK: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1232,6 +1275,7 @@ pub fn set_program_tag(container: &[u8]) {
     let hash = blake3::hash(container);
     let first = u32::from_be_bytes(hash.as_bytes()[..4].try_into().expect("4 bytes"));
     PROGRAM_TAG.set(PAIR_NOTE | first >> 4);
+    PROGRAM_LOOP_LIMIT.set(super::program_loop_limit_of(&hash));
     let offsets = std::env::var("VICTORY_PEEK")
         .ok()
         .and_then(|v| {
@@ -1433,6 +1477,8 @@ thread_local! {
     pub(super) static TEST_NAN_SAFE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`super::legacy_assume`], for its thread only.
     pub(super) static TEST_LEGACY_ASSUME: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`super::alu_diet`], for its thread only.
+    pub(super) static TEST_ALU_DIET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -2036,6 +2082,8 @@ impl<'a> Lower<'a> {
             read_phis: HashSet::new(),
             stale: HashSet::new(),
             coherent: HashSet::new(),
+            glc: false,
+            plain_views: super::builder_coherent_glc() && !past_wave_cache(p),
             root_copy: None,
             page_there: None,
             ordered: if x.native.stage == HwStage::Ps {
@@ -2887,6 +2935,7 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        self.guard_mark_exits();
         if self.pair_meet && crate::env_on("VICTORY_WAVE_WHY") {
             eprintln!("WAVE64-MEETINGS {} in the code (lean {}, {} accesses without one)", self.meetings, self.lean, self.lds_skip.len());
         }
@@ -3498,8 +3547,14 @@ impl<'a> Lower<'a> {
             .iter()
             .filter(|d| {
                 let i = &self.x.p.blocks[d.site.0].insts[d.site.1];
+                let name = i.name();
+                // With `VICTORY_STORE_READS_UAV`: any `glc` load or store of dwords, bytes or halves.
+                let kind = name.starts_with("buffer_load_dword")
+                    || memory_checks::store_reads_uav()
+                        && (name.starts_with("buffer_load_") || name.starts_with("buffer_store_"))
+                        && !name.contains("format");
                 matches!(&i.fields, Fields::Buffer { cache, .. } if cache.glc)
-                    && i.name().starts_with("buffer_load_dword")
+                    && kind
                     && self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav)
             })
             .filter_map(|d| self.entry(&d.source))
@@ -3742,8 +3797,12 @@ impl<'a> Lower<'a> {
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        // refit climbs from children to parents): globally coherent (with
+        // `VICTORY_BVH_COHERENT_GLC=1` only in the programs that ask for it,
+        // `past_wave_cache`). (With `VICTORY_STORE_READS_UAV`, so are the `glc` loads and stores of
+        // any program.)
+        let builder_coherent = crate::spill::is_spilled(self.x.native) && !self.plain_views;
+        let coherent = if builder_coherent || self.glc_coherent() { 0x4000 } else { 0 };
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
@@ -4382,6 +4441,30 @@ impl<'a> Lower<'a> {
         if host_rdna() & super::rdna::MAX_MIN != 0 {
             return r;
         }
+        if super::alu_diet() & super::alu_diet_bits::MAX_MIN != 0 {
+            // -0 below +0 only tells where both are zeros: never with an operand that is a
+            // constant other than 0, and the same operand twice is itself.
+            let known = |l: &Self, x: V| l.s.m.float_k(x);
+            let nonzero = |l: &Self, x: V| known(l, x).is_some_and(|k| !k.is_nan() && k != 0.0);
+            if self.s.m.same_value(a, b) || nonzero(self, a) || nonzero(self, b) {
+                return r;
+            }
+            // The maximum of +0 and x: x where it is above 0 (a NaN and the zeros are not),
+            // else +0.
+            let plus_zero = |l: &Self, x: V| known(l, x).is_some_and(|k| k.to_bits() == 0);
+            let other = if plus_zero(self, a) {
+                Some(b)
+            } else if plus_zero(self, b) {
+                Some(a)
+            } else {
+                None
+            };
+            if let (true, Some(x)) = (max, other) {
+                let zero = self.s.m.f32(0);
+                let above = self.s.m.cmp(c, pred::OGT, x, zero);
+                return self.s.m.select(c, above, x, zero);
+            }
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -4712,6 +4795,21 @@ impl<'a> Lower<'a> {
             };
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             return self.s.m.select(c, z, zero, m);
+        }
+        if super::alu_diet() & super::alu_diet_bits::LEGACY != 0 {
+            // The operands rule the edge cases out: where a zero meets an infinity or a NaN (a
+            // product of a number by itself, a constant number, factors the program keeps
+            // finite: nothing is left of it), the host's product is the console's but for the
+            // sign of a zero, which the multiply-add with +0 makes +0 as the console does.
+            let number = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            if self.s.m.same_value(a, b) {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
+            let finite = |l: &Self, x: V| l.s.m.bounded(x, 12).is_some();
+            if number(self, a) || number(self, b) || finite(self, a) && finite(self, b) {
+                let plus_zero = self.s.m.f32(0);
+                return self.fmad(a, b, plus_zero);
+            }
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -6465,6 +6563,7 @@ impl<'a> Lower<'a> {
         let offset = inst.machine.offset;
         self.at_offset = offset;
         let name = inst.name();
+        self.note_glc(inst);
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");

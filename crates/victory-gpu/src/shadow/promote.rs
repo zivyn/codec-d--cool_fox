@@ -272,6 +272,8 @@ fn swap_in(key: Key, end: u64, old: &Arc<Shadow>, new: &Arc<Shadow>) -> Result<(
             }
             changed(start, end);
             old.superseded.store(true, Ordering::Relaxed);
+            // (Nothing is owed to a copy that nothing will refresh: its marks of blocks given on the card, `prop`, go with it.)
+            old.ahead_forget();
             entry.shadow.replace(new.clone())
         }
         Key::Window { start, len } => {
@@ -284,6 +286,8 @@ fn swap_in(key: Key, end: u64, old: &Arc<Shadow>, new: &Arc<Shadow>) -> Result<(
             }
             changed(start, start + len);
             old.superseded.store(true, Ordering::Relaxed);
+            // (Nothing is owed to a copy that nothing will refresh: its marks of blocks given on the card, `prop`, go with it.)
+            old.ahead_forget();
             let replaced = map.insert((start, len), new.clone());
             moved(9);
             replaced

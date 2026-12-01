@@ -269,44 +269,94 @@ impl Shadow {
         }
     }
 
-    /// [`Shadow::look_ahead_blocks`] of the block at `at` (and the bytes to `to`).
+    /// [`Shadow::look_ahead_blocks`] of the block at `at` (and the bytes to `to`): EVERY byte of the block's part of the copy,
+    /// not a sample (REVIEW79 S2.3). The bytes the copy was given on the card (`lo..hi` of the block) are title memory's in the
+    /// source's CPU side (which the landing gave the same bytes), and the others are title memory's in this copy's own CPU side,
+    /// which no propagation touches: a write of the title's that the twin never retook shows in either part.
     pub(crate) fn look_propagated(&self, at: usize, to: usize, now: u64) {
-        const SAMPLE: usize = 256;
-        let Some((source, src_block, lo, hi)) = self.ahead_source(at / PAGE) else {
+        /// A mark that stands for this many frames with its copy recorded long ago is said (a block that nothing writes
+        /// again stays ahead by design, so this is a thing to look at, not a stop).
+        const OLD_MARK_FRAMES: u64 = 1800;
+        let block = at / PAGE;
+        let Some((source, src_block, lo, hi)) = self.ahead_source(block) else {
             return;
         };
-        // (The bytes the copy was given: `lo..hi` of the block; the source's are at the same offsets of its own block, which is
-        // the same block unless the twin is at another view of the pages.)
-        let at = at.max(at / PAGE * PAGE + lo);
-        let within = at % PAGE;
-        if within >= hi || at >= to {
+        let (b0, start, end) = (block * PAGE, self.start as usize, (self.start + self.len) as usize);
+        let (from, upto) = (at.max(b0).max(start), to.min(b0 + PAGE).min(end));
+        if from >= upto {
             return;
+        }
+        if let Some((frame, waiting)) = self.ahead_age(block) {
+            let age = crate::frame::current().saturating_sub(frame);
+            static OLD: AtomicU64 = AtomicU64::new(0);
+            if !waiting && age > OLD_MARK_FRAMES {
+                let said = OLD.fetch_add(1, Relaxed) + 1;
+                if said <= 16 || said.is_power_of_two() {
+                    tracing::warn!(
+                        said,
+                        copy = self.id,
+                        source = source.id,
+                        block = format_args!("{block:#x}"),
+                        frames = age,
+                        "a block of a copy that the landing gave its bytes on the card has stood ahead for many frames with its copy recorded: nothing wrote it again, or the mark was never cleared (a look, not a stop; VICTORY_REFRESH_CHECK=1)"
+                    );
+                }
+            }
         }
         let (s_start, s_end) = (source.start as usize, (source.start + source.len) as usize);
-        let n = SAMPLE.min(to.saturating_sub(at)).min(hi - within);
-        let theirs_at = src_block * PAGE + within;
-        if n == 0 || theirs_at < s_start || theirs_at + n > s_end {
+        let mut title = vec![0u8; upto - from];
+        if !crate::host::read_into(from as *const u8, &mut title) {
             return;
         }
-        let mut title = [0u8; SAMPLE];
-        if !crate::host::read_into(at as *const u8, &mut title[..n]) {
-            return;
+        let (given_from, given_to) = (b0 + lo, b0 + hi);
+        // The first byte that differs (its address, whether it is in the given bytes), the copy's and title memory's bytes there.
+        let mut differs: Option<(usize, bool, Vec<u8>, Vec<u8>)> = None;
+        let mut here = from;
+        while here < upto {
+            let (stop, shared) = if here < given_from {
+                (given_from.min(upto), false)
+            } else if here < given_to {
+                (given_to.min(upto), true)
+            } else {
+                (upto, false)
+            };
+            let n = stop - here;
+            let theirs_at = src_block * PAGE + (here - b0);
+            if shared && (theirs_at < s_start || theirs_at + n > s_end) {
+                here = stop;
+                continue;
+            }
+            // SAFETY: inside the mapping of the source (checked above) or of this copy (`[from, upto)` is inside it), read only.
+            let mine = unsafe {
+                if shared {
+                    std::slice::from_raw_parts(source.data.add(theirs_at - s_start).cast_const(), n)
+                } else {
+                    std::slice::from_raw_parts(self.data.add(here - start).cast_const(), n)
+                }
+            };
+            let theirs = &title[here - from..here - from + n];
+            if mine != theirs {
+                let k = mine.iter().zip(theirs).position(|(a, b)| a != b).unwrap_or(0);
+                let head = |x: &[u8]| x[k..(k + 16).min(n)].to_vec();
+                differs = Some((here + k, shared, head(mine), head(theirs)));
+                break;
+            }
+            here = stop;
         }
-        // SAFETY: inside the source's mapping (checked above), read only.
-        let theirs = unsafe { std::slice::from_raw_parts(source.data.add(theirs_at - s_start).cast_const(), n) };
         let lever = Skip::Prop;
         bump(lever, LOOKED);
-        let same = theirs == &title[..n];
+        let same = differs.is_none();
         if !same {
             bump(lever, DIFFER);
         }
+        let (da, shared) = differs.as_ref().map_or((from, false), |d| (d.0, d.1));
         let stale = {
             let mut map = STREAKS.lock().unwrap_or_else(|e| e.into_inner());
             let map = map.get_or_insert_with(Default::default);
             // (Its own keys: the same address may be looked at as a span a lever left out.)
-            differing_streak(map, at ^ (1 << 62), same, || Self::written_after(at, now), now)
+            differing_streak(map, da ^ (1 << 62), same, || Self::written_after(da, now), now)
         };
-        if stale {
+        if stale && let Some((_, _, mine, theirs)) = differs {
             bump(lever, STALE);
             static SAID: AtomicU64 = AtomicU64::new(0);
             let said = SAID.fetch_add(1, Relaxed) + 1;
@@ -318,11 +368,12 @@ impl Shadow {
                     source = source.id,
                     copy_start = format_args!("{:#x}", self.start),
                     copy_bytes = self.len,
-                    address = format_args!("{at:#x}"),
+                    address = format_args!("{da:#x}"),
+                    in_the_given_bytes = shared,
                     asking = now,
-                    title_head = format_args!("{:02x?}", &title[..n.min(16)]),
-                    source_head = format_args!("{:02x?}", &theirs[..n.min(16)]),
-                    detail = %self.stale_detail(at),
+                    title_head = format_args!("{theirs:02x?}"),
+                    copy_head = format_args!("{mine:02x?}"),
+                    detail = %self.stale_detail(da),
                     "a block of a copy that the landing gave its bytes on the card is not title memory's, under three askings in a row, with no write of the title's noted after the asking: the propagation was wrong (VICTORY_REFRESH_CHECK=1)"
                 );
             }

@@ -5378,10 +5378,16 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether the copy is in view memory the guards hold (the kernel refuses to be asked about it): a submission's asking names its
+    /// ranges, each as the lists refresh it, only with `VICTORY_GUARD_AHEAD`.
+    pub(crate) fn asked_on_guards(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED && crate::watch::light()
+    }
+
     /// [`Shadow::asked_ahead`], and with `VICTORY_GUARD_AHEAD` a copy in view memory guarded by our hand too: the asking made for
     /// a submission asks the guards about it, on the thread that asks beside the planning (`watch::ask_into`).
     pub(crate) fn asked_for_submission(&self) -> bool {
-        self.asked_ahead() || (self.watched.load(Ordering::Relaxed) == GUARDED && crate::watch::light() && crate::watch::guard_ahead())
+        self.asked_ahead() || (self.watched.load(Ordering::Relaxed) == GUARDED && crate::watch::guard_ahead_asks())
     }
 
     /// The copy's own number (see the field).

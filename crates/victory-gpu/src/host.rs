@@ -3336,7 +3336,7 @@ fn late_blocked_counted(runs: &[&HostList], count: bool) -> Option<usize> {
 /// ends alone, and nothing it does touches the others'. With one submission
 /// at a time it answers as the one asking does; it is the ground for
 /// preparing two submissions at once.
-fn ask_tokens() -> bool {
+pub(crate) fn ask_tokens() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_TOKENS").is_some_and(|v| v == "1"))
 }
@@ -3369,6 +3369,9 @@ fn ask_spans_each<L: onepass::StepList>(
         static ASKED: std::cell::RefCell<ByCopy<(usize, usize)>> = std::cell::RefCell::new(ByCopy::default());
     }
     let mut spans = scratch::Lean::of(&ASKED, lean);
+    // The ranges of copies in guarded view memory, each as the lists refresh it (`VICTORY_GUARD_AHEAD`), not the span of the copy:
+    // the guards would guard every block of a gap between them, and every store to it would fault for nothing.
+    let mut guarded: Vec<(usize, usize)> = Vec::new();
     for list in runs {
         list.steps(|steps| {
             for step in steps {
@@ -3376,6 +3379,10 @@ fn ask_spans_each<L: onepass::StepList>(
                     && asked(&**shadow)
                     && !skip.is_some_and(|skip| skip.covers(std::sync::Arc::as_ptr(shadow) as usize, *address, *address + *len))
                 {
+                    if shadow.asked_on_guards() {
+                        guarded.push((*address, *address + *len));
+                        continue;
+                    }
                     let span = spans
                         .entry(std::sync::Arc::as_ptr(shadow) as usize)
                         .or_insert((*address, *address + *len));
@@ -3384,7 +3391,9 @@ fn ask_spans_each<L: onepass::StepList>(
             }
         });
     }
-    spans.values().copied().collect()
+    let mut out: Vec<(usize, usize)> = spans.values().copied().collect();
+    out.extend(guarded);
+    out
 }
 
 /// The write watch asked about `ranges` for a submission, in place of its

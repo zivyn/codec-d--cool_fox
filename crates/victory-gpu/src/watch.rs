@@ -985,40 +985,40 @@ fn ask_into(ranges: &[(usize, usize)], more: bool, since: u64) {
         seen.extend(asked.iter().copied());
         preask::remember(&seen);
     }
-    // (After the last kernel call, and the number is taken after it: the guards' answer is part of the same asking.)
-    let (guard_asked, guard_written) = if views.is_empty() { (Vec::new(), Vec::new()) } else { ask_guarded_ahead(&views) };
+    // The guards asked about the ranges in view memory: each chunk's answer noted and published as soon as it is in, under a number of
+    // its own taken after it (`ask_guarded_ahead`), not held in the journal's `ahead`: see `guard_ahead`.
+    if !views.is_empty() {
+        ask_guarded_ahead(&views);
+    }
     let mut j = journal_mut();
     let now = next_asking();
     j.ahead_asked = now;
     for (page, parts) in written {
         j.note(page, parts, now);
     }
-    for &page in &guard_written {
-        j.note(page, WHOLE, now);
-    }
     held.extend(covered);
     held.extend(asked);
-    held.extend(guard_asked);
     j.kept = !held.is_empty();
     j.ahead = held;
-    drop(j);
-    // Noted: what the guards made clean of it is known by its bits from now on (the ranges are still held).
-    if !guard_written.is_empty() && light() {
-        publish(&guard_written);
-    }
 }
 
-/// Whether the asking about a submission's ranges also asks about those of copies in view memory the guards hold, on the thread
+/// Whether the asking about a submission's ranges also asks the guards about the ranges of copies in view memory, on the thread
 /// that asks beside the planning (`VICTORY_GUARD_AHEAD=1`, off; live in the A/B). Without it the lane asks for each such range
 /// itself, at the refresh that reads it (`writes_with`, the `guard` branch), taking the guards' one stripe in the queue of the
 /// title's faults and of its own helpers' askings (the lane waited 4.7 ms a frame for the guards in the dayroom, 3.4 of them in
 /// `Shadow::update` under `kept_front`, L15-CRIT).
 ///
-/// Why it is as safe as the kernel's asking ahead: the answer of an asking is "the blocks written since the ranges were last
-/// asked", and the asking leaves them read-only again, so that a write after it opens its block and is the next asking's, with a
-/// higher number; a copy that reads under this asking's number takes such a page again then (more, never less). Nothing else
-/// changes: the same function asks (`guard`), under the same hold of the ranges (`Asking`), and what it found is noted under
-/// one number taken after it and published, as `writes_with` does for an asking of its own.
+/// What the asking ahead leaves is the bits and the journal, never an answer held for the submission: the blocks the guards found
+/// written are noted in the journal under a number taken after `guard()` returned, they are guarded again and PUBLISHED
+/// (`publish`), and that is all. The lane's refresh then finds the range published (`writes_with`'s lock-free look at the bits,
+/// the same look that answers any range no store has reached since an asking) and takes no stripe; a block opened since by
+/// anything, a store or not (a remap, an unmapping, a split, a free, `writing`, a landing: none of them notes the journal), is no
+/// longer published, so the lane asks the guards for it live, as it always did. Nothing is read from a snapshot older than the
+/// refresh (REVIEW74 S1), and `covered`, `nothing_new` and the dirty lane's decision, which are all `published(..)`, agree with
+/// the refresh by construction.
+///
+/// Why a write is not lost: the same as the kernel's asking ahead for what the title writes after it: the asking leaves its blocks
+/// read-only, so a store opens its block and is the next asking's, under a higher number.
 pub(crate) fn guard_ahead() -> bool {
     #[cfg(test)]
     if let Some(on) = GUARD_AHEAD_IN_TEST.with(|f| f.get()) {
@@ -1027,17 +1027,30 @@ pub(crate) fn guard_ahead() -> bool {
     crate::ab::live_flag!("VICTORY_GUARD_AHEAD")
 }
 
+/// Whether a submission's asking names the ranges of guarded copies: the switch, with the guards (`light`), and the kind of asking
+/// that asks them (the one pass, `ask_into`: with `VICTORY_ASK_MERGE=0` or `VICTORY_ASK_TOKENS=1` the ranges would go to the
+/// kernel's askers, which halve over refusals).
+pub(crate) fn guard_ahead_asks() -> bool {
+    guard_ahead() && light() && merged() && !crate::host::ask_tokens()
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`guard_ahead`], for what this thread does (None: as the switch says).
     static GUARD_AHEAD_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// [`guard_ahead`] is `on` for what this thread does until `None` is given (tests of other modules).
+#[cfg(test)]
+pub(crate) fn force_guard_ahead(on: Option<bool>) {
+    GUARD_AHEAD_IN_TEST.with(|f| f.set(on));
+}
+
 /// Since the last frame line: ranges asked ahead on the guards, blocks they found written, nanoseconds that took (on the thread
 /// that asked); answers of the journal for a range of guarded memory that the asking ahead held (each is a guard asking the
 /// lane did not make); guard askings the lane made for itself with the switch on (ranges nobody asked ahead), their nanoseconds;
 /// ranges refused (not a view).
-static GA: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+static GA: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 const GA_ASKED: usize = 0;
 const GA_WRITTEN: usize = 1;
 const GA_NS: usize = 2;
@@ -1045,6 +1058,7 @@ const GA_HITS: usize = 3;
 const GA_MISSES: usize = 4;
 const GA_MISS_NS: usize = 5;
 const GA_REFUSED: usize = 6;
+const GA_PUBLISHED: usize = 7;
 
 /// Takes out of `pieces` (sorted page ranges) those that lie in view memory guarded by our hand, as `writes_with` would take the
 /// guards for them (`refused`), and returns them, overlapping ones joined.
@@ -1054,8 +1068,9 @@ fn take_guarded(pieces: &mut Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     }
     let mut guarded: Vec<(usize, usize)> = Vec::new();
     pieces.retain(|&(first, last)| {
-        // (Some of it private memory the runtime made of hot views: the lane asks for those, mixed.)
-        if PROTECTED.any(first, last) && !private::any(first, last) {
+        // (Some of it private memory the runtime made of hot views: the lane asks for those, mixed. A range whose blocks the title has
+        // all opened holds no guard now, and is view memory all the same: the guards' own test, `is_view`, as `guard` makes it.)
+        if (PROTECTED.any(first, last) || is_view(first * PAGE, last * PAGE)) && !private::any(first, last) {
             match guarded.last_mut() {
                 Some(prev) if first <= prev.1 => prev.1 = prev.1.max(last),
                 _ => guarded.push((first, last)),
@@ -1068,33 +1083,55 @@ fn take_guarded(pieces: &mut Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     guarded
 }
 
-/// Asks the guards about `ranges` (sorted, joined page ranges, held by the caller): the blocks written since they were last
-/// guarded, guarded again. Returns the ranges the guards answered for and the blocks they found written (in order).
-fn ask_guarded_ahead(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<usize>) {
+/// Blocks asked of the guards in one call by the asking ahead (the lane's `guard` has no such bound with `VICTORY_GUARD_CHUNK`
+/// unset: one call, and the stripe, for as long as the range is long).
+const GUARD_AHEAD_CHUNK: usize = 128;
+
+/// Asks the guards about `ranges` (sorted, joined page ranges, held by the caller), a chunk at a time: the blocks written since
+/// they were last guarded, guarded again; each chunk's answer is noted in the journal under a number of its own, taken after the
+/// call, and published before the next chunk is asked, so that a panic loses nothing (what `guard()` made clean is in the journal).
+fn ask_guarded_ahead(ranges: &[(usize, usize)]) {
     use std::sync::atomic::Ordering::Relaxed;
     let began = std::time::Instant::now();
-    let (mut asked, mut found) = (Vec::new(), Vec::new());
+    let (mut asked, mut found) = (0u64, 0u64);
     for &(first, last) in ranges {
-        match guard(first * PAGE, last * PAGE) {
-            Some(blocks) => {
-                found.extend(blocks);
-                asked.push((first, last));
-            }
-            // (Not a view after all: left to the refresh, which asks as it did.)
-            None => {
+        let mut at = first;
+        while at < last {
+            let to = (at + GUARD_AHEAD_CHUNK).min(last);
+            let Some(blocks) = guard(at * PAGE, to * PAGE) else {
+                // (Not a view after all: left to the refresh, which asks as it did.)
                 GA[GA_REFUSED].fetch_add(1, Relaxed);
+                break;
+            };
+            asked += 1;
+            if !blocks.is_empty() {
+                found += blocks.len() as u64;
+                {
+                    let mut j = journal_mut();
+                    let now = next_asking();
+                    for &block in &blocks {
+                        j.note(block, WHOLE, now);
+                    }
+                }
+                // Noted: what the guards made clean of it is known by its bits from now on (the ranges are still held).
+                if light() {
+                    publish(&blocks);
+                }
             }
+            at = to;
+        }
+        // (A range with a hole in it, or a block not guarded, is not published whole: the lane asks the guards for it as it did.)
+        if light() && published(first * PAGE, last * PAGE) {
+            GA[GA_PUBLISHED].fetch_add(1, Relaxed);
         }
     }
-    GA[GA_ASKED].fetch_add(asked.len() as u64, Relaxed);
-    GA[GA_WRITTEN].fetch_add(found.len() as u64, Relaxed);
+    GA[GA_ASKED].fetch_add(asked, Relaxed);
+    GA[GA_WRITTEN].fetch_add(found, Relaxed);
     GA[GA_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
-    found.sort_unstable();
-    found.dedup();
-    (asked, found)
 }
 
-/// With the switch on, an answer of the journal for `[first, last)` that the guards would have been taken for.
+/// With the switch on, a lane's look at a range of guarded memory found it published: no stripe taken, no guard asked (the blocks
+/// the asking ahead published are among them, with those no store has reached since an earlier asking).
 fn count_guard_hit(first: usize, last: usize) {
     if guard_ahead() && light() && PROTECTED.any(first, last) {
         GA[GA_HITS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1110,13 +1147,14 @@ pub(crate) fn guard_ahead_line(frames: f64) {
     }
     let per = |n: f64| n / frames;
     tracing::info!(
-        "the guards asked ahead, per frame (VICTORY_GUARD_AHEAD): {:.1} ranges asked on the asking thread in {:.2} ms ({:.1} blocks found written, {:.2} ranges refused: not a view); \
-         {:.1} answers of the journal for guarded memory the asking ahead held (each a guard asking the lane did not make); \
+        "the guards asked ahead, per frame (VICTORY_GUARD_AHEAD): {:.1} ranges asked on the asking thread in {:.2} ms ({:.1} blocks found written, {:.2} ranges refused: not a view, {:.1} ranges published whole afterwards: a range with holes never is); \
+         {:.1} refreshes of guarded memory found their range published (no stripe, no guard asking by the lane; those the asking ahead published are among them); \
          the lane still made {:.1} guard askings of its own in {:.2} ms (ranges nobody asked ahead, or asked after a wait for flights)",
         per(s[GA_ASKED]),
         per(s[GA_NS]) / 1e6,
         per(s[GA_WRITTEN]),
         per(s[GA_REFUSED]),
+        per(s[GA_PUBLISHED]),
         per(s[GA_HITS]),
         per(s[GA_MISSES]),
         per(s[GA_MISS_NS]) / 1e6
@@ -1486,13 +1524,11 @@ pub(crate) fn writes_with(start: usize, end: usize, guarded: bool, list: bool) -
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| j.covers(first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
-        if guarded {
-            count_guard_hit(first, last);
-        }
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
+        count_guard_hit(first, last);
         #[cfg(feature = "diagnostics")]
         {
             tally(2, 1);
@@ -1505,9 +1541,6 @@ pub(crate) fn writes_with(start: usize, end: usize, guarded: bool, list: bool) -
     // about any of it in between.
     let _range = Asking::hold(first, last);
     if let Some(known) = ahead(&journal()) {
-        if guarded {
-            count_guard_hit(first, last);
-        }
         return Some(known);
     }
     // Some of it is private memory the runtime made of hot views (WATCH2): the kernel for those blocks, the guards for
@@ -8712,13 +8745,11 @@ mod guard_ahead_tests {
     /// What a host copy holds of a block: the asking it took the block at, and the bytes.
     type Held = Option<(u64, [u64; CELLS])>;
 
-    /// A refresh of blocks `[first, last)` as a copy of guarded memory makes it (`Shadow::update_free`): the journal's answer (the
-    /// asking that stands, else the guards, asked for by the refresh itself), then the blocks written since the copy took them
-    /// read from memory.
-    fn refresh(view: &View, held: &mut [Held], (first, last): (usize, usize)) -> bool {
+    /// A refresh of blocks `[first, last)` as a copy of guarded memory makes it (`Shadow::update_free`): the answer of `writes`
+    /// (the bits if the range is published, else the guards asked live), then the blocks written since the copy took them read
+    /// from memory.
+    fn refresh(view: &View, held: &mut [Held], (first, last): (usize, usize)) {
         let (start, end) = view.bytes((first, last));
-        let ahead = asked(start, end).is_some();
-        // (`writes` answers from the asking that stands, as the lane's refresh does, else asks the guards itself.)
         let (now, written) = writes(start, end, true).expect("guarded");
         for page in first..last {
             let at = view.base / PAGE + page;
@@ -8727,7 +8758,6 @@ mod guard_ahead_tests {
                 held[page] = Some((now, view.read(page)));
             }
         }
-        ahead
     }
 
     /// Random title writes between askings, a submission's ranges asked as one pass, the lane's refreshes in groups with the title
@@ -8763,13 +8793,10 @@ mod guard_ahead_tests {
                 view.write_some(&mut random, 5);
                 ask_more(&all[cut..]);
             }
-            // Without the switch no range is answered by the journal (the refresh asks); with it the ranges that were not clean
-            // and published already are (the others are answered by their bits).
-            if !on {
-                for &(first, last) in &ranges {
-                    let (start, end) = view.bytes((first, last));
-                    assert!(asked(start, end).is_none(), "round {round}: range {first}..{last} answered ahead with the switch off");
-                }
+            // (No range is held by the asking: the guards' answer is the bits, read at the refresh.)
+            for &(first, last) in &ranges {
+                let (start, end) = view.bytes((first, last));
+                assert!(asked(start, end).is_none(), "round {round}: range {first}..{last} held by the asking, guards ahead {on}");
             }
             for group in ranges.chunks(3) {
                 for &range in group {
@@ -8811,60 +8838,109 @@ mod guard_ahead_tests {
         assert!(hits > 0, "refreshes were answered by the journal");
     }
 
-    /// The case of the title writing between the asking ahead and the lane's refresh, one block, deterministic: the refresh reads
-    /// under the asking ahead's number and may hold the write; the next asking tells the block written under a higher number, so
-    /// the copy takes it again, and the block is guarded again after each asking.
+    /// Every block written once and the range asked ahead: the asking guards them again and publishes them.
+    fn published_view(pages: usize) -> View {
+        let mut view = View::new(pages);
+        for page in 0..pages {
+            view.write(page, 0);
+        }
+        let all = [view.bytes((0, pages))];
+        ask_once_end();
+        ask_into(&all, false, 0);
+        assert!(published(all[0].0, all[0].1), "the asking ahead guarded the blocks again and published them");
+        view
+    }
+
+    /// The title writing between the asking ahead and the lane's refresh, one block, deterministic: the refresh does not take an
+    /// answer from before the write; it asks the guards for the block, finds it written, and the copy holds the write at once
+    /// (not at the next asking).
     #[test]
     fn what_the_title_writes_in_guarded_memory_between_an_asking_ahead_and_the_refresh_is_found_by_the_next_asking() {
         let _asking = ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let _forced = Forced::on(true);
-        let mut view = View::new(4);
+        let mut view = published_view(4);
         let mut held: Vec<Held> = vec![None; view.pages];
         let range = (0, 4);
         let all = [view.bytes(range)];
-        ask_once_end();
-        ask_into(&all, false, 0);
-        assert!(refresh(&view, &mut held, range), "answered ahead");
+        assert!(covered(all[0].0, all[0].1));
+        refresh(&view, &mut held, range);
         let first_number = held[2].expect("taken").0;
-        // The asking left every block read-only again: this write opens block 2 (and is the next asking's).
+        // The asking left every block read-only again: this write opens block 2.
         assert!(!writable(view.base + 2 * PAGE), "guarded again after the asking ahead");
         view.write(2, 5);
         let wrote = view.version;
         assert!(writable(view.base + 2 * PAGE), "the write opened its block");
-        // The refresh of this submission, after the write, is still answered by the same asking ahead.
-        assert!(refresh(&view, &mut held, range));
-        assert_eq!(held[2].expect("taken").0, first_number, "no new asking: the copy keeps the number it took the block at");
-        // The next submission's asking tells the block written under a higher number than the copy holds it at.
-        ask_once_end();
-        ask_into(&all, false, 0);
-        let (now, written) = asked(all[0].0, all[0].1).expect("asked ahead");
-        let page = (view.base + 2 * PAGE) / PAGE;
-        let write = written.iter().find(|w| w.0 == page).expect("block 2 told written").1;
-        assert!(write > first_number && write <= now, "told under a number above the copy's: {write} against {first_number}");
-        // So the refresh takes it again and holds the write.
-        assert!(refresh(&view, &mut held, range));
-        assert!(held[2].expect("taken").1[5] >= wrote, "the copy holds the write the title made between the asking and its refresh");
+        // The range is no longer published, nor covered: the refresh of this submission asks for the block, live.
+        assert!(!published(all[0].0, all[0].1) && !covered(all[0].0, all[0].1));
+        refresh(&view, &mut held, range);
+        let (number, cells) = held[2].expect("taken");
+        assert!(number > first_number, "the refresh asked again: {number} against {first_number}");
+        assert!(cells[5] >= wrote, "the copy holds the write the title made between the asking and its refresh");
+        // The blocks the title did not touch are still published (the guard of each is up).
+        assert!(published(view.base, view.base + 2 * PAGE), "blocks 0 and 1 stay published");
         ask_once_end();
     }
 
-    /// A range of guarded memory that nobody asked ahead is asked by the lane's refresh, as before, and one the asking named is
-    /// answered; with the switch off none is.
+    /// REVIEW74 S1: a block opened after the asking ahead by anything, with or without a store, is asked for live by the refresh,
+    /// and the range is not covered for the dirty lane's decision either.
     #[test]
-    fn a_guarded_range_asked_ahead_is_answered_by_the_journal_and_one_not_asked_is_asked_by_the_lane() {
+    fn a_block_opened_after_the_asking_ahead_is_refreshed_live_whoever_opened_it() {
+        let _asking = ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _forced = Forced::on(true);
+        for opener in ["a store of the title", "the runtime remapping the block", "the block opened for writing (a landing)"] {
+            let mut view = published_view(4);
+            let mut held: Vec<Held> = vec![None; view.pages];
+            let range = (0, 4);
+            let all = view.bytes(range);
+            refresh(&view, &mut held, range);
+            let block = view.bytes((1, 2));
+            match opener {
+                "a store of the title" => {}
+                "the runtime remapping the block" => title_memory_remapped(block.0, PAGE),
+                _ => opened_for_writing(block.0),
+            }
+            if opener != "a store of the title" {
+                assert!(writable(block.0), "{opener}: the block is open");
+            }
+            // The title writes into the open block (a store, for the first opener, that opens it).
+            view.write(1, 3);
+            let wrote = view.version;
+            assert!(!published(all.0, all.1), "{opener}: the range is not published any longer");
+            assert!(!covered(all.0, all.1), "{opener}: the range is not covered, so the dirty lane cannot skip it");
+            assert!(!covered(block.0, block.1), "{opener}: nor is the block");
+            // Blocks nothing touched keep their guard.
+            assert!(published(view.base, view.base + PAGE), "{opener}: block 0 stays published");
+            let before = held[1].expect("taken").0;
+            refresh(&view, &mut held, range);
+            let (number, cells) = held[1].expect("taken");
+            assert!(number > before && cells[3] >= wrote, "{opener}: the refresh took the block again ({number} against {before})");
+            ask_once_end();
+        }
+    }
+
+    /// The asking ahead guards and publishes the ranges it is given, in chunks, and leaves the others alone; with the switch off it
+    /// asks nothing. No range is held by the asking either way.
+    #[test]
+    fn a_guarded_range_asked_ahead_is_published_and_one_not_asked_is_asked_by_the_lane() {
         let _asking = ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut view = View::new(8);
+        for page in 0..8 {
+            view.write(page, 0);
+        }
         let (named, other) = (view.bytes((0, 3)), view.bytes((5, 8)));
-        view.write(1, 0);
-        view.write(6, 0);
         for on in [false, true] {
             let _forced = Forced::on(on);
+            for page in 0..8 {
+                view.write(page, 1);
+            }
             ask_once_end();
             ask_into(&[named], false, 0);
-            assert_eq!(asked(named.0, named.1).is_some(), on, "named range, guards ahead {on}");
-            assert!(asked(other.0, other.1).is_none(), "a range the asking did not name is not answered, guards ahead {on}");
-            // The lane's own asking for it still works and finds the write.
+            assert_eq!(published(named.0, named.1), on, "named range published, guards ahead {on}");
+            assert!(!published(other.0, other.1), "a range the asking did not name is not published, guards ahead {on}");
+            assert!(asked(named.0, named.1).is_none() && asked(other.0, other.1).is_none(), "nothing is held, guards ahead {on}");
+            // The lane's own asking for it still works and finds the writes.
             let (_, written) = writes(other.0, other.1, true).expect("guarded");
-            let _ = written;
+            assert!(written.iter().any(|w| w.0 == other.0 / PAGE), "the lane finds the block written");
             ask_once_end();
         }
     }
@@ -8878,5 +8954,27 @@ mod guard_ahead_tests {
         let mut pieces = vec![(page, page + 1)];
         assert!(take_guarded(&mut pieces).is_empty());
         assert_eq!(pieces.len(), 1);
+    }
+
+    /// A range longer than a chunk is asked a chunk at a time and every chunk's blocks are noted (a view of 300 blocks).
+    #[test]
+    fn a_range_longer_than_a_chunk_is_asked_in_chunks_and_all_of_it_is_noted() {
+        let _asking = ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _forced = Forced::on(true);
+        let pages = GUARD_AHEAD_CHUNK * 2 + 44;
+        let mut view = View::new(pages);
+        for page in (0..pages).step_by(7) {
+            view.write(page, 0);
+        }
+        let all = view.bytes((0, pages));
+        let asked_before = GA[GA_ASKED].load(std::sync::atomic::Ordering::Relaxed);
+        ask_once_end();
+        ask_into(&[all], false, 0);
+        assert_eq!(GA[GA_ASKED].load(std::sync::atomic::Ordering::Relaxed) - asked_before, 3, "three chunks");
+        for page in (0..pages).step_by(7) {
+            assert!(journal_written(view.base / PAGE + page) > 0, "block {page} is noted");
+        }
+        assert!(published(all.0, all.1));
+        ask_once_end();
     }
 }

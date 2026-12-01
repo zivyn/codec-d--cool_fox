@@ -235,7 +235,7 @@ fn a_writer_and_the_asking_beside_the_planning_never_make_the_whole_block_look_s
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     assert!(crate::safecopy::on());
-    for ahead in [false] {
+    for ahead in [false, true] {
         let (g, _, _) = world(16);
         let blocks = 16;
         let len = blocks * PAGE;
@@ -256,12 +256,15 @@ fn a_writer_and_the_asking_beside_the_planning_never_make_the_whole_block_look_s
                 }
             });
             s.spawn(|| {
+                crate::watch::force_guard_ahead(Some(ahead));
                 while !stop.load(Relaxed) {
                     crate::watch::ask_once(&[(g, g + len)]);
                     std::thread::yield_now();
                     crate::watch::ask_once_end();
                 }
+                crate::watch::force_guard_ahead(None);
             });
+            crate::watch::force_guard_ahead(Some(ahead));
             for round in 0..250 {
                 let (now, written) = crate::watch::writes(g, g + len, true).expect("guarded");
                 for block in 0..blocks {
@@ -277,9 +280,39 @@ fn a_writer_and_the_asking_beside_the_planning_never_make_the_whole_block_look_s
                 assert_eq!(found, 0, "round {round}, guard ahead {ahead}: a copy said stale under the asking {now}");
                 std::thread::yield_now();
             }
+            crate::watch::force_guard_ahead(None);
             stop.store(true, Relaxed);
         });
         assert_eq!(super::STRICT[1].load(Relaxed), before_stale, "no whole-block look found a difference");
         assert!(super::STRICT[0].load(Relaxed) > before_equal, "the whole-block look ran (guard ahead {ahead})");
     }
+}
+
+/// REVIEW74 S1 through a real copy: the guards are asked ahead for a submission's range (`VICTORY_GUARD_AHEAD`), then the runtime
+/// remaps a block (an opener that notes nothing in the journal) and the title writes into it with no fault; the refresh of the copy
+/// must take the block at once, not leave it to the next asking.
+#[test]
+fn a_block_the_runtime_remaps_after_the_asking_ahead_is_in_the_copy_at_once() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    crate::watch::force_guard_ahead(Some(true));
+    let (g, _, _) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    // A first take, under the guards.
+    crate::watch::ask_once(&[(g, g + len)]);
+    copy.update(g, len);
+    crate::watch::ask_once_end();
+    // The next submission's asking, ahead; then the opener and the store.
+    crate::watch::ask_once(&[(g, g + len)]);
+    crate::title_memory_remapped(g + PAGE, PAGE);
+    // SAFETY: a dword of the view; the block is open now, so no fault.
+    unsafe { ((g + PAGE + 64) as *mut u32).write_volatile(0xAB_CDEF) };
+    copy.update(g, len);
+    crate::watch::ask_once_end();
+    crate::watch::force_guard_ahead(None);
+    assert_eq!(&side[PAGE + 64..PAGE + 68], &0xAB_CDEFu32.to_le_bytes(), "the copy holds what the title wrote into the block the runtime opened");
 }

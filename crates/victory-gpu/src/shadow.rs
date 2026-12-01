@@ -44,6 +44,8 @@ mod refresh1_tests;
 mod stale43_tests;
 #[cfg(test)]
 mod upload1_tests;
+#[cfg(test)]
+mod zc2_tests;
 pub(crate) use overlap::{OverlapIndex, overlap_index, overlap_index_if};
 pub(crate) use promote::heat_pass;
 pub(crate) use own::{CLASSES, OwnClass};

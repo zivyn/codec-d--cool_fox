@@ -53,6 +53,13 @@ use crate::shadow::Shadow;
 /// copy of the same pages waits for the flights that write them (counted at 1). Read once. Only the memory that
 /// `VICTORY_INPLACE` / `VICTORY_ZEROCOPY` put in place is concerned.
 pub(crate) fn level() -> u8 {
+    #[cfg(test)]
+    {
+        let level = testing::LEVEL.load(Relaxed);
+        if level != 0 {
+            return level;
+        }
+    }
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {
         let level = std::env::var("VICTORY_INPLACE_WRITES")
@@ -75,6 +82,10 @@ pub(crate) fn on() -> bool {
 
 /// `VICTORY_ZEROCOPY_CHECK=1`: the oracle. Read once.
 pub(crate) fn check() -> bool {
+    #[cfg(test)]
+    if testing::CHECK.load(Relaxed) {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ZEROCOPY_CHECK").is_some_and(|v| v == "1"))
 }
@@ -223,7 +234,7 @@ pub(crate) fn in_flight(number: u64, ranges: Vec<(usize, usize)>) {
 }
 
 /// The flights `numbers` leave the air: their ranges.
-fn take_landed(numbers: &[u64]) -> Vec<(u64, Vec<(usize, usize)>)> {
+pub(crate) fn take_landed(numbers: &[u64]) -> Vec<(u64, Vec<(usize, usize)>)> {
     let mut air = air();
     let done = air.land(numbers);
     IN_AIR.store(air.len(), Relaxed);
@@ -436,7 +447,7 @@ fn most_pieces() -> usize {
 const PIECE: usize = 4096;
 
 /// Flights that declared `landed` (sorted, joined) have landed: the pieces they touch may have changed legitimately.
-fn expected(landed: &[(usize, usize)]) {
+pub(crate) fn expected(landed: &[(usize, usize)]) {
     let mut pieces = PIECES.lock().unwrap_or_else(|e| e.into_inner());
     for piece in pieces.iter_mut() {
         let (from, to) = (piece.at, piece.at + piece.bytes.len());
@@ -601,6 +612,53 @@ pub(crate) fn say() {
         c[C_UNDECLARED],
         c[C_MOVED]
     );
+}
+
+/// What the tests of other modules need: the protocol on at a level, the oracle on, the counters.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+
+    pub(crate) static LEVEL: AtomicU8 = AtomicU8::new(0);
+    pub(crate) static CHECK: AtomicBool = AtomicBool::new(false);
+    static TURN: Mutex<()> = Mutex::new(());
+
+    /// While alive: the protocol is at `level`, the oracle on if `check`; one test at a time holds it.
+    pub(crate) struct On(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    pub(crate) fn on(level: u8, check: bool) -> On {
+        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        LEVEL.store(level, Relaxed);
+        CHECK.store(check, Relaxed);
+        On(turn)
+    }
+
+    impl Drop for On {
+        fn drop(&mut self) {
+            LEVEL.store(0, Relaxed);
+            CHECK.store(false, Relaxed);
+        }
+    }
+
+    /// The oracle's counters: pieces sampled, compared, changed after a declared landing, changed with none in a GPU-only
+    /// buffer, changed with none in another, order violations.
+    pub(crate) fn oracle() -> [u64; 6] {
+        [
+            C_SAMPLED,
+            C_COMPARED,
+            C_EXPECTED,
+            C_UNDECLARED,
+            C_MOVED,
+            C_VIOLATIONS,
+        ]
+        .map(|i| COUNT[i].load(Relaxed))
+    }
+
+    /// The pieces the oracle keeps are dropped (tests are one process).
+    pub(crate) fn forget_pieces() {
+        PIECES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 #[cfg(test)]

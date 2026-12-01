@@ -1,5 +1,6 @@
 use super::{
-    Flight, Late, Line, PendingFlight, continues, cut_before_wait, join_ranges, line, lists_before_wait, parts_around, rebuilt, split, touches,
+    Flight, Late, Line, PendingFlight, Step, WHY_READ, blocked_scan, continues, cut_before_wait, join_ranges, line, lists_before_wait, parts_around,
+    rebuilt, split, touches,
 };
 
 /// A submission registered before it is a flight is in `written` at once
@@ -209,4 +210,31 @@ fn ranges_touch_where_they_overlap() {
         assert_eq!(touches(&ranges, from, to), hit, "{from}..{to}");
     }
     assert!(!touches(&[], 0, usize::MAX));
+}
+
+/// Memory in place that a flight writes (`VICTORY_INPLACE_WRITES`, [`crate::zcwrite`]): a step of ours that reads title
+/// memory there (`Step::Host`) waits for the flight, as a title buffer copy does; with the flight landed it goes on. For
+/// memory that is only in `written` (a copy's range) such a step was never judged: the difference is the point.
+#[test]
+fn a_step_of_ours_that_reads_what_a_flight_writes_in_place_waits_for_it() {
+    use super::relax::Kind;
+    let _on = crate::zcwrite::testing::on(1, false);
+    let base = 0x7b00_0000_0000usize;
+    let written = vec![(base, base + 0x1000)];
+    let host = |from: usize, to: usize| vec![Step::Host(Box::new(|| {}), (from, to), Kind::SlotFlip)];
+    let waits = |steps: Vec<Step>| matches!(blocked_scan(&written, &written, &[steps], false), Err(WHY_READ));
+    // A copy's range: the step is not judged.
+    assert!(!waits(host(base + 0x800, base + 0x900)), "not in place: as before");
+    crate::zcwrite::in_flight(9_100_001, vec![(base, base + 0x1000)]);
+    assert!(waits(host(base + 0x800, base + 0x900)), "reads what a flight writes in place");
+    assert!(waits(host(base + 0xf00, base + 0x1100)), "reads some of it");
+    assert!(!waits(host(base + 0x1000, base + 0x1100)), "the end is not in the range");
+    assert!(!waits(host(0, 0)), "reads nothing");
+    // Another flight declares the same range, the first lands: the range is still in the air.
+    crate::zcwrite::in_flight(9_100_002, vec![(base + 0x400, base + 0x1000)]);
+    crate::zcwrite::take_landed(&[9_100_001]);
+    assert!(waits(host(base + 0x800, base + 0x900)));
+    assert!(!waits(host(base, base + 0x100)), "only the first flight declared it");
+    crate::zcwrite::take_landed(&[9_100_002]);
+    assert!(!waits(host(base + 0x800, base + 0x900)), "landed: it goes on");
 }

@@ -1565,6 +1565,7 @@ pub(crate) mod access;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod bufnan;
 pub(crate) mod changed;
+pub(crate) mod early;
 pub(crate) mod fold;
 pub(crate) mod fuse;
 pub(crate) mod known;
@@ -1637,6 +1638,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let changed = host.buffer_changes();
     let round = heap_round();
     let all = *passes == 0 || (*passes % round == 0 && !heap_spread());
+    // The first pass of the process: the early walk over the heap's buffer views (`VICTORY_HEAP_EARLY`) stops, says what
+    // it made, and with the check hands over what it saw.
+    let heap_at = std::ptr::from_ref(heap) as usize;
+    let early_walk = if *passes == 0 { early::first_pass(heap_at) } else { None };
     let slots = if all {
         ranges.0.clear();
         host.buffer_slots()
@@ -1689,7 +1694,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     const AT_A_TIME: usize = 256;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
-    crate::land::each_view(false, parts.len(), &|n| {
+    let work = |n: usize| {
         let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
         // (After each piece while the device lives: a cheap query.)
         if alive
@@ -1705,7 +1710,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             crate::host::log_removal_context();
         }
         let _ = found[n].set(looked);
-    });
+    };
+    // (`VICTORY_HEAP_PASS_PAR=<n>`: the first pass's chunks on a pool of n threads of their own.)
+    match early::pass_par() {
+        par if par > 0 && all => crate::land::each_par(par, parts.len(), &work),
+        _ => crate::land::each_view(false, parts.len(), &work),
+    }
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
@@ -1717,6 +1727,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
+    }
+    if let Some(walk) = &early_walk {
+        // (What the pass found, by slot: the copy, and the range it shows.)
+        let found_at = |slot: u32| ranges.0.get(slot as usize).and_then(|r| r.as_ref()).map(|(shadow, from, to)| (shadow.id(), *from, *to));
+        let key_of = |slot: u32| heap.handle(slot).map_or(0, crate::descriptor::host::HostHeap::record_key);
+        let diff = early::compare(walk.seen(), &slots, key_of, found_at);
+        early::compared(walk, diff);
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();

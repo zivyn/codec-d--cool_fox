@@ -3513,6 +3513,17 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+thread_local! {
+    /// The bytes of the copies this thread made so far ([`made_here`]).
+    static MADE_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes of host copies (buffers' and windows') that the calling thread has made so far: a thread that makes some
+/// on purpose reads it before and after (`VICTORY_HEAP_EARLY` counts what its walk made).
+pub(crate) fn made_here() -> u64 {
+    MADE_HERE.with(std::cell::Cell::get)
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         crate::pagedrive::retire(&self.ledger);
@@ -5203,6 +5214,7 @@ impl Shadow {
         // title wrote there.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        MADE_HERE.with(|n| n.set(n.get().saturating_sub(len)));
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
@@ -5229,6 +5241,7 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        MADE_HERE.with(|n| n.set(n.get() + len));
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         Shadow {

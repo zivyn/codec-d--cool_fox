@@ -4548,6 +4548,15 @@ impl HostHeap {
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
+    /// The key of the record at `handle` as [`HostHeap::mirror`] makes it (its view's generation and index); 0 if the
+    /// slot holds no view of ours. A view is immutable, so a slot whose key is the one it was walked at shows the same
+    /// view (the early walk of the heap's buffer views, `VICTORY_HEAP_EARLY`).
+    pub(crate) fn record_key(handle: u64) -> u64 {
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
+    }
+
     /// The key of the record the title has at `handle` (its view's generation and index) if host slot `index`
     /// is made from it and stays so: what [`HostHeap::mirror`] asks first, without a lock and without the view.
     /// `None` if it is another, or the slot is not made, or the quick answer is switched off

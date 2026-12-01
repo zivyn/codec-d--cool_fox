@@ -690,6 +690,7 @@ impl<W: Work> Lane<W> {
                             let idle_ns = began.elapsed().as_nanos() as u64;
                             crate::host::waits::idle(crate::host::waits::Wait::IdleTitle, idle_ns);
                             super::ahead::idle(idle_ns);
+                            crate::draw::idle_ahead::lane_idle(idle_ns);
                         }
                     } else {
                         // It stands at something the CPU may write without
@@ -711,6 +712,7 @@ impl<W: Work> Lane<W> {
                             let idle_ns = began.elapsed().as_nanos() as u64;
                             crate::host::waits::idle(stands, idle_ns);
                             super::ahead::idle(idle_ns);
+                            crate::draw::idle_ahead::lane_idle(idle_ns);
                         }
                         if out.timed_out() {
                             break;

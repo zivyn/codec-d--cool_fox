@@ -1614,6 +1614,7 @@ pub(crate) mod bufnan;
 pub(crate) mod changed;
 pub(crate) mod fold;
 pub(crate) mod fuse;
+pub(crate) mod idle_ahead;
 pub(crate) mod known;
 pub(crate) mod ready;
 pub(crate) mod overlay;
@@ -3515,6 +3516,10 @@ impl State {
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
+        if first {
+            // (`VICTORY_TEX_AHEAD_IDLE`: the helper thread starts with the first frame that draws; nothing without the switch.)
+            idle_ahead::start();
+        }
         if !is_bake && !(first && early_ms > 0) {
             return;
         }
@@ -3565,6 +3570,8 @@ impl State {
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 parts.flush = flushing.elapsed().as_micros() as u64;
+                // What the idle helper made ahead and no look found changed is what this bake finds done.
+                idle_ahead::bake_began();
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
                 let run_pass = left > 0
                     && (first
@@ -3873,8 +3880,12 @@ impl State {
         host.texture_slots_waiting(frame);
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         // `VICTORY_RECHECK_MS`: the looks due by their time and not by their frames come first (a budget of them).
-        let clock = if crate::mosaic4::clock_on() && !baking { crate::mosaic4::clock() } else { 0 };
+        let clock = if crate::mosaic4::clock_on() && !baking && !idle_ahead::active() { crate::mosaic4::clock() } else { 0 };
         let (mut due, census, timed) = host.texture_slots_due_at(frame, clock, if baking { 1 << 16 } else { 4096 });
+        // `VICTORY_TEX_AHEAD_IDLE`: a step of the idle helper makes only the slots that are ready (`idle_ahead::ready`).
+        if idle_ahead::active() {
+            host.texture_slots_ready(&mut due, crate::host::coarse_ms() + 1, idle_ahead::Settings::get().min_age_ms);
+        }
         // (Those that are due later after all that are due.)
         let on_time = due.len() - timed;
         // TEXUP2 (`VICTORY_TEX_ONSCREEN=1`): the slots whose first level dropped (finer levels arrived) and the ones the
@@ -3978,7 +3989,7 @@ impl State {
         let mut served = true;
         // Read once for the pass: a bake that sent some of its uploads to the copy queue waits for them, and a switch
         // that changed half way must not leave a slot unpublished.
-        let bake_ahead = sync.is_some() && bake_async();
+        let bake_ahead = sync.is_some() && bake_async() && !idle_ahead::active();
         let _in_a_bakes_pass = bake_ahead.then(crate::texture::ahead::bake_pass);
         // `VICTORY_BAKE_PAR`: a bake's pass asks the kernel about the memory of the next slots on several threads at once
         // (`crate::bake_par`); the loop below reads its slot's answer in its turn, if the view it looks up now is the one the
@@ -4081,6 +4092,8 @@ impl State {
                     again_in = 1;
                 }
                 found_by_look = true;
+                // (A texture the idle helper made that the title filled after it: wasted.)
+                idle_ahead::looked(index, true);
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 // Which look found it, how far behind the picture may have been, which windows differ: counted for every
                 // finding (`changed`); the log is for the late ones (the title rewrote the texture in place long after
@@ -4185,6 +4198,10 @@ impl State {
                 host.texture_slot_here(index);
                 there = Some(mapped);
                 if mapped < len {
+                    // A step of the idle helper leaves a texture that is not all mapped for the ordinary pass.
+                    if idle_ahead::active() {
+                        continue;
+                    }
                     if mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_later(index, write, frame, most);
@@ -4558,8 +4575,16 @@ impl State {
                     changed::baseline(index, parts);
                     host.texture_slot_recheck_by(index, write, first_due(again_in, frame), (at, len), print, 0, frame);
                     note_blank(host, index, write, blank);
+                    if idle_ahead::active() {
+                        idle_ahead::note_made(index, bytes, blank);
+                    }
                 }
-                None => host.texture_slot_done(index, write, again),
+                None => {
+                    host.texture_slot_done(index, write, again);
+                    if idle_ahead::active() {
+                        idle_ahead::note_made(index, bytes, false);
+                    }
+                }
             }
         }
         if sync.is_none() && baking && served {

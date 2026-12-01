@@ -3522,6 +3522,64 @@ void main() {
         }
     }
 
+    /// PROBE (to be removed): which orders of root constants and root CBVs a command signature takes on this device.
+    #[test]
+    fn warp_command_signature_order_probe() {
+        const CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0), CBV(b1), RootConstants(num32BitConstants=2, b3), CBV(b2)"
+cbuffer A : register(b0) { uint a; uint b; };
+cbuffer B : register(b1) { uint c; };
+cbuffer C : register(b3) { uint d; uint e; };
+cbuffer D : register(b2) { uint f; };
+RWByteAddressBuffer seen : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { seen.Store(0, a + b + c + d + e + f); }
+"#;
+        let Some(warp) = WarpHarness::new() else {
+            return;
+        };
+        let worker = compile_cs(&warp.device, CS).expect("the worker must compile");
+        let cbv = |param: u32| D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { ConstantBufferView: D3D12_INDIRECT_ARGUMENT_DESC_0_2 { RootParameterIndex: param } },
+        };
+        let constant = |param: u32, first: u32, count: u32| D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: param, DestOffsetIn32BitValues: first, Num32BitValuesToSet: count },
+            },
+        };
+        let dispatch = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE(2), ..Default::default() };
+        let cases: [(&str, Vec<D3D12_INDIRECT_ARGUMENT_DESC>); 9] = [
+            ("A: c0 cbv2 c3 cbv4 (ascending, mixed)", vec![constant(0, 0, 1), cbv(2), constant(3, 0, 1), cbv(4), dispatch]),
+            ("B: c0 c3 cbv2 cbv4 (constants first)", vec![constant(0, 0, 1), constant(3, 0, 1), cbv(2), cbv(4), dispatch]),
+            ("C: cbv2 c3 (cbv, then a higher constant)", vec![cbv(2), constant(3, 0, 1), dispatch]),
+            ("D: c0 cbv4 c3 (descending after a cbv)", vec![constant(0, 0, 1), cbv(4), constant(3, 0, 1), dispatch]),
+            ("E: c3 c0 (constants descending)", vec![constant(3, 0, 1), constant(0, 0, 1), dispatch]),
+            ("F: cbv4 cbv2 (cbvs descending)", vec![cbv(4), cbv(2), dispatch]),
+            ("G: cbv2 cbv4 c0 (views then a lower constant)", vec![cbv(2), cbv(4), constant(0, 0, 1), dispatch]),
+            ("H: c0 cbv2 (the case that worked)", vec![constant(0, 0, 1), cbv(2), dispatch]),
+            ("I: c3 cbv4 (a higher pair)", vec![constant(3, 0, 1), cbv(4), dispatch]),
+        ];
+        let mut report = String::new();
+        for (name, arguments) in cases {
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: 64,
+                NumArgumentDescs: arguments.len() as u32,
+                pArgumentDescs: arguments.as_ptr(),
+                NodeMask: 0,
+            };
+            let mut made: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a description of arguments that live through the call, and a live root signature.
+            let got = unsafe { warp.device.CreateCommandSignature(&desc, &worker.root, &mut made) };
+            report.push_str(&format!("{name}: {}
+", if got.is_ok() { "taken" } else { "REFUSED" }));
+        }
+        panic!("probe result
+{report}");
+    }
+
     /// The title's R11G11B10_FLOAT texels, read from a buffer at an offset and a pitch of the title's (and a slice of
     /// two rows' height, as a footprint of a volume has), become 16-bit float RGBA rows of 256-byte pitch: each
     /// texel is `standin::texel` of its word, only what the region names is written, and the rest of the output

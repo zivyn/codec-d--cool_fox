@@ -269,6 +269,13 @@ pub(crate) fn note_part(what: Wait, who: Who, ns: u64, count: u64) {
     COUNT[at].fetch_add(count, Ordering::Relaxed);
     TOTAL[k].fetch_add(ns, Ordering::Relaxed);
     crate::crit::lane_wait(k, who as usize, ns);
+    // (Not the present path as a whole: it holds the phases and waits of the present job, which are named themselves.)
+    #[cfg(any(test, feature = "diagnostics"))]
+    {
+        if what != Wait::Present {
+            crate::lanestall::wait(k, who as usize, ns);
+        }
+    }
     if count > 0 {
         HIST[k * BUCKETS + bucket(ns)].fetch_add(count, Ordering::Relaxed);
         LONGEST[k].fetch_max(ns, Ordering::Relaxed);
@@ -363,10 +370,16 @@ pub(crate) fn frame_done() {
     }
     let mut f = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = 0u64;
+    #[cfg(any(test, feature = "diagnostics"))]
+    let mut deltas = [0u64; KINDS];
     for k in 0..KINDS {
         let now = TOTAL[k].load(Ordering::Relaxed);
         let delta = now.saturating_sub(f.prev[k]);
         f.prev[k] = now;
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            deltas[k] = delta;
+        }
         if delta > 0 {
             let bin = ((delta / 500_000) as usize).min(FRAME_BINS - 1);
             f.per[k][bin] += 1;
@@ -378,6 +391,22 @@ pub(crate) fn frame_done() {
     let bin = ((all / 1_000_000) as usize).min(TOTAL_BINS - 1);
     f.total[bin] += 1;
     f.frames += 1;
+    drop(f);
+    // (CUT10: a frame of the lane that took long says what it was made of.)
+    #[cfg(any(test, feature = "diagnostics"))]
+    crate::lanestall::frame_end(&deltas, IDLE_FROM);
+}
+
+/// The name of wait kind `k` (a number of [`Wait`]), for the lane-stall line.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn kind_name(k: usize) -> &'static str {
+    NAMES.get(k).copied().unwrap_or("a wait of no known kind")
+}
+
+/// The name of who `w` (a number of [`Who`]) was waited for, for the lane-stall line.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn who_name(w: usize) -> &'static str {
+    WHO_NAMES.get(w).copied().unwrap_or("no one known")
 }
 
 /// The value below which `q` (0..1) of the counts lie, as the upper edge of its bin of `step` (the last bin is open).

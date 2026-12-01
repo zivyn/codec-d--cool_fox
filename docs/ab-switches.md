@@ -897,3 +897,15 @@ One more live entry in `ab/registry.rs`: `VICTORY_BINDLESS_CBV` (a flag; `descri
 ## integ56: the card_before pipe and the folded sync list are on by default
 
 `VICTORY_CARD_BEFORE_PIPE` (`host::pipe::on`) and `VICTORY_SYNC_FOLD` (`host::ecl::sync_fold_on`, which `sync_fold()` still ORs with `VICTORY_ECL_BATCH`) are `Kind::OnByDefault` in `ab/registry.rs` now, read by `live_flag_bundle!` (on unless `=0` in the executable, off unless `=1` in this crate's own tests); name each `=0` for an arm that is off. `VICTORY_CARD_BEFORE_THREADS` is read once and its default is 6 (the lane included; was 4): CB1-AB1 ran with 6 in both arms, so 4 was never measured as the pool of the pipe. A diag A/B that names them (`VICTORY_AB=20,VICTORY_CARD_BEFORE_PIPE,VICTORY_SYNC_FOLD`) is unchanged: A is off, B is on, as for `VICTORY_ASK_MERGE`. The start-up line of defaults (`room.rs`) says the three as read.
+
+## What perf/cut10 adds to the A/B
+
+`VICTORY_TEX_PACE` (a count: the cap in MB a frame, `1` is 96; `VICTORY_AB=6,VICTORY_TEX_PACE` is off in the A phases and 96 MB in the B phases) and `VICTORY_TEX_PACE_TAIL` (MiB of the first picture; B phases use 8 unless it is set in the environment). Both are read at each pass (`texpace.rs`), so a flip is the next pass's budget. `ab/registry.rs` has the two names (sorted, after `VICTORY_TEXTURE_PACE_MS`). `VICTORY_LANE_STALL` is a diagnostics line, not an A/B switch.
+
+
+On perf/lanephase2 (from perf/lanephase1 21e8a297c), two more live switches, both counts, off arm = the unset variable:
+
+| switch | where | off / on | tests |
+|---|---|---|---|
+| `VICTORY_KEPT_THREADS` (`=<n>`, name it with a value, e.g. `=6`) | `shadow::kept_threads` / `wide_threads`, read at each call of the kept threads' work (`workers`, the loop of each kept thread, `wide_each`) | the default (a quarter of the processors, 2 to 6) / `n`; threads past the number asked for are made on the first call that asks and sleep while a smaller number stands; nothing is kept by it | (the text is parsed as a count; 0 or unset is the default) |
+| `VICTORY_KEPT_BURST` (`=<n>`, e.g. `=6`) | `Batch::front_go` (`host/batches.rs`), once per flush of a submission's refreshes | off / the flush expected to take 20 ms or more runs on `n` kept threads (at most processors / 2 less one) for its own length (`shadow::burst`; the extra threads wait on a condvar of their own); nothing is kept: the extra threads sleep again when the flush ends | (the text is parsed as a count) |

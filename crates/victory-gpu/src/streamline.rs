@@ -2287,10 +2287,12 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
     });
     let titled = title_markers();
+    let lock_began = std::time::Instant::now();
     let Some(mut calls) = calls_within(CALLS_WAIT) else {
         once!(warn, "DLSS Frame Generation: the lock of Streamline's calls stood held for 2 s at a present (a call of Streamline's does not come back): this present goes without frame generation");
         return None;
     };
+    crate::stallmark::step(crate::stallmark::SL_LOCK, lock_began);
     if titled {
         // The simulation's markers came from the title's thread ([`title_sim_end`], [`title_sim_start`]); here is
         // the submission: from the end of the last present to this one, what our line sends to the card.
@@ -2320,6 +2322,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
         let plan = PLAN.get()?;
+        let tags_began = std::time::Instant::now();
         // (Frame generation reads the camera's planes and matrices: the
         // nearer plane is the near one, whichever way the title names them.)
         let camera = camera.planes_in_order();
@@ -2371,6 +2374,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // present (the line of submissions sends the present after them).
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
         diag::tags(tags.len(), code, false);
+        crate::stallmark::step(crate::stallmark::SL_TAGS, tags_began);
         if code != 0 {
             once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
         }
@@ -2430,7 +2434,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         && let Some(get_state) = functions.dlssg_get_state
     {
         let amount = if wanted != 0 { wanted } else { framegen_on_amount() };
+        let state_began = std::time::Instant::now();
         framegen_estimate(get_state, &planes, amount.max(2) - 1);
+        crate::stallmark::step(crate::stallmark::SL_STATE, state_began);
     }
     let on = on && wanted != 0 && !budget::held_back(crate::host::now_ms(), || crate::host::host().and_then(|h| h.video_memory_os()));
     // Streamline said that a worker of its own timed out (HANG41, `pacer`): frame generation is off for a while and asked again after.
@@ -2463,7 +2469,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         options.on_error_callback = Some(present_error);
         let used_before = if on && budget::on() { crate::host::host().and_then(|h| h.video_memory_os()) } else { None };
         // SAFETY: filled options for viewport 0, on the presenting thread.
+        let options_began = std::time::Instant::now();
         let code = unsafe { set_options(&viewport, &options) };
+        crate::stallmark::step(crate::stallmark::SL_SET_OPTIONS, options_began);
+        crate::stallmark::event(crate::stallmark::FRAMEGEN_SWITCHED);
         diag::options(code);
         tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
         // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
@@ -2777,6 +2786,7 @@ pub(crate) fn resizing() {
     // (Off without keeping its resources: the buffers are made again at the new size.)
     budget::fg_held(false);
     if calls.framegen_on {
+        crate::stallmark::event(crate::stallmark::FRAMEGEN_OFF_FOR_RESIZE);
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options.

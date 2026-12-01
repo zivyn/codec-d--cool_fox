@@ -91,6 +91,19 @@ impl Shadow {
         }
     }
 
+    /// Where the host copy's bytes for title memory `[address, address + len)` are, cut to the copy: their address and length
+    /// (`None`: none of the range lies in the copy, or the copy is placed in title memory, where its bytes are the title's, or is mapped in the card's BAR).
+    /// The memory stays mapped as long as the copy is held.
+    pub(crate) fn host_range(&self, address: usize, len: usize) -> Option<(usize, usize)> {
+        // (A copy placed in title memory has the title's bytes; a mapped one is memory in the card's BAR, where a locked write
+        // is a trip over the bus.)
+        if self.place.is_some() || self.mapped {
+            return None;
+        }
+        let (from, to) = self.inside(address, len);
+        (from < to).then(|| (self.data as usize + from, to - from))
+    }
+
     /// Whether this copy has taken no byte of title memory `[from, to)` into itself, and reads title memory again
     /// before it relies on any of them: what a copy over a kept piece must be, for the piece to stay on the card. Its
     /// next refresh of the bytes reads them through `crate::host::read`, which lands what is owed under them first.

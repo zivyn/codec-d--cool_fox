@@ -32,6 +32,7 @@ mod own;
 pub(crate) mod patch;
 mod prefetch;
 mod place;
+mod prefillcheck;
 mod promote;
 mod rearm;
 mod small;
@@ -491,6 +492,16 @@ fn card_limits() -> (u64, u64) {
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The twins made early that wait for their submission ([`crate::cardahead`]) are counted in the bytes of hashes on the card
+/// (`CARD_BYTES[1]`) as they wait (`add`) and are not any more when the submission takes them or they are let go.
+pub(crate) fn card_waiting(add: bool, bytes: u64) {
+    if add {
+        CARD_BYTES[1].fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        CARD_BYTES[1].fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
 
 /// Bytes of title memory the host copies alive stand for (the vram line).
 pub(crate) fn live_bytes() -> u64 {
@@ -2149,6 +2160,8 @@ struct Workers {
     /// Each with the number of the [`wide`] call that made it.
     jobs: Mutex<std::collections::VecDeque<(u64, Job)>>,
     more: std::sync::Condvar,
+    /// The word of the threads past the steady count (`VICTORY_KEPT_BURST`): only a burst, or a change of the count, wakes them.
+    extra: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
 }
@@ -2174,46 +2187,149 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// The processors, asked once (the system's answer is a query, and this is read at every wake of a kept thread).
+fn cores() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
+/// How many threads are kept for [`wide`] when nothing says otherwise: a quarter of the processors, 2 to 6.
+fn kept_default() -> usize {
+    (cores() / 4).clamp(2, 6)
+}
+
+/// The most kept threads `VICTORY_KEPT_THREADS` may ask for: the processors less two (the lane and the title's own thread),
+/// 2 to 16.
+fn wide_most() -> usize {
+    cores().saturating_sub(2).clamp(2, 16)
+}
+
+/// The most threads a burst may ask for: the processors / 2 less one (the physical cores less the lane's own, taking the
+/// processors as two to a core: 5 of 12), 2 to 16. More would put two above-normal threads on a core.
+fn burst_most() -> usize {
+    (cores() / 2).saturating_sub(1).clamp(2, 16)
+}
+
+/// `VICTORY_KEPT_THREADS=<n>`: how many threads are kept for [`wide`] (a submission's refreshes, the landing's pieces, the
+/// snapshots), instead of [`kept_default`] (unset, or 0: that). More are made when the value asks for more than there are, at
+/// the next [`wide`]; fewer leave the extra ones asleep. May change while the title runs (`VICTORY_AB=..,VICTORY_KEPT_THREADS=6`;
+/// off arm: unset).
+fn kept_threads() -> usize {
+    fn of_text(text: Option<&str>) -> usize {
+        text.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    }
+    match crate::ab::live_value!("VICTORY_KEPT_THREADS", usize, of_text) {
+        0 => kept_default(),
+        n => n.clamp(1, wide_most()),
+    }
+}
+
+/// The bursts that run now, in one word so that a thread count is never lost against a count of bursts: the threads the
+/// biggest asks for in the low 8 bits, how many bursts run above them.
+static BURST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `state` with one more burst of `threads` (the most of those that run).
+fn burst_added(state: usize, threads: usize) -> usize {
+    (((state >> 8) + 1) << 8) | (state & 0xff).max(threads.min(0xff))
+}
+
+/// `state` with one burst less; none left: no threads asked for either.
+fn burst_dropped(state: usize) -> usize {
+    match (state >> 8).saturating_sub(1) {
+        0 => 0,
+        n => (n << 8) | (state & 0xff),
+    }
+}
+
+/// How many threads take work from [`wide`] now: [`kept_threads`], or more while a [`burst`] runs.
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    let steady = kept_threads();
+    let burst = BURST.load(Ordering::Relaxed);
+    if burst >> 8 > 0 { steady.max(burst & 0xff) } else { steady }
+}
+
+/// While this is held, `threads` kept threads (the lane is one more) take the work of [`wide`] and [`wide_each`], the extra
+/// ones woken for it and asleep again when it is dropped: for one flush known to be big (the first fill of copies at the
+/// opening cutscene's entry, `VICTORY_KEPT_BURST`), so that the 95 small calls of an ordinary frame do not wake them.
+pub(crate) struct Burst;
+
+/// Begins a burst of `threads` kept threads (at most [`burst_most`]).
+pub(crate) fn burst(threads: usize) -> Burst {
+    let threads = threads.clamp(1, burst_most());
+    let _ = BURST.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |state| Some(burst_added(state, threads)));
+    // (Made now, and woken: a thread that is not made yet takes nothing.)
+    let workers = workers();
+    workers.extra.notify_all();
+    Burst
+}
+
+impl Drop for Burst {
+    fn drop(&mut self) {
+        let _ = BURST.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |state| Some(burst_dropped(state)));
+    }
+}
+
+/// Wakes the kept threads that a call that gave jobs may use: those the steady count keeps, and the extra ones only while a
+/// burst runs (or once after the steady count changed, so that they look at where they stand).
+fn wake(workers: &Workers) {
+    static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    workers.more.notify_all();
+    let steady = kept_threads();
+    if BURST.load(Ordering::Relaxed) >> 8 > 0 || LAST.swap(steady, Ordering::Relaxed) != steady {
+        workers.extra.notify_all();
+    }
 }
 
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
-    static STARTED: std::sync::Once = std::sync::Once::new();
+    static MADE: Mutex<usize> = Mutex::new(0);
+    static MADE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let workers = WORKERS.get_or_init(|| Workers {
         jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
+        extra: std::sync::Condvar::new(),
         there: std::sync::atomic::AtomicUsize::new(0),
     });
-    STARTED.call_once(|| {
-        for i in 0..wide_threads() {
-            let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
-                crate::cores::keep_helper_on_fast_cores("victory-wide");
-                crate::threadcpu::register("wide");
-                crate::cores::prioritize("victory-wide", crate::cores::Role::Helper);
-                let workers = WORKERS.get().expect("made above");
-                loop {
-                    let job = {
-                        // A little while awake first: the next work comes
-                        // within microseconds more often than not.
-                        spin(|| workers.there.load(Ordering::Acquire) > 0);
-                        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if let Some((_, job)) = jobs.pop_front() {
-                                workers.there.fetch_sub(1, Ordering::AcqRel);
-                                break job;
-                            }
-                            jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
+    // The threads asked for are made on the first call that asks, and more when a later one asks for more (never fewer: the
+    // ones past `wide_threads()` sleep).
+    let wanted = wide_threads();
+    if MADE_N.load(Ordering::Acquire) >= wanted {
+        return workers;
+    }
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    while *made < wanted {
+        let i = *made;
+        *made += 1;
+        MADE_N.store(*made, Ordering::Release);
+        let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
+            crate::cores::keep_helper_on_fast_cores("victory-wide");
+            crate::threadcpu::register("wide");
+            crate::cores::prioritize("victory-wide", crate::cores::Role::Helper);
+            let workers = WORKERS.get().expect("made above");
+            loop {
+                let job = {
+                    // A little while awake first: the next work comes
+                    // within microseconds more often than not.
+                    spin(|| workers.there.load(Ordering::Acquire) > 0);
+                    let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        // (The threads past the number asked for take nothing: they sleep, on their own word when the steady
+                        // count does not keep them, so that a call of the steady threads does not wake them.)
+                        if i < wide_threads()
+                            && let Some((_, job)) = jobs.pop_front()
+                        {
+                            workers.there.fetch_sub(1, Ordering::AcqRel);
+                            break job;
                         }
-                    };
-                    let _working = crate::timeline::span("a job for another thread");
-                    job();
-                }
-            });
-        }
-    });
+                        let word = if i < kept_threads() { &workers.more } else { &workers.extra };
+                        jobs = word.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let _working = crate::timeline::span("a job for another thread");
+                job();
+            }
+        });
+    }
     workers
 }
 
@@ -2268,7 +2384,7 @@ fn queue_jobs(jobs: Vec<Job>) -> Aside {
             ));
         }
     }
-    workers.more.notify_all();
+    wake(workers);
     Aside { call, left }
 }
 
@@ -4024,6 +4140,20 @@ mod narrow_tests {
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
+    #[test]
+    fn the_burst_word_keeps_the_most_threads_and_clears_with_the_last_burst() {
+        let one = super::burst_added(0, 5);
+        assert_eq!((one >> 8, one & 0xff), (1, 5));
+        let two = super::burst_added(one, 3);
+        assert_eq!((two >> 8, two & 0xff), (2, 5));
+        let after = super::burst_dropped(two);
+        assert_eq!((after >> 8, after & 0xff), (1, 5));
+        assert_eq!(super::burst_dropped(after), 0);
+        assert_eq!(super::burst_dropped(0), 0);
+        // (The threads that may take work are those under the larger of the two counts.)
+        assert!((2..=16).contains(&super::burst_most()));
+    }
+
     /// Two spans of one copy, each of 1 MiB or more never taken, in one
     /// `wide_each` (what `VICTORY_REFRESH_NARROW` makes of a copy), with the
     /// kept threads busy: the refresh of the first holds the copy's lock
@@ -5410,6 +5540,8 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // (`VICTORY_CARD_BEFORE_AHEAD`: the submission will want the copy's twin.)
+        crate::cardahead::offer(self);
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -5440,6 +5572,7 @@ impl Shadow {
             && list.defer_wide_writes(self, address as usize, len as usize)
         {
             self.written.store(true, Ordering::Relaxed);
+            crate::cardahead::offer(self);
             return;
         }
         self.shader_writes_runs(list, address, len);
@@ -7842,11 +7975,47 @@ impl Shadow {
         if before.is_some() {
             return false;
         }
-        *before = make(card.size);
+        // (`VICTORY_CARD_BEFORE_AHEAD`: the buffer may have been made while the lane stood idle; not made yet, it is made
+        // now, and what that takes is counted either way.)
+        *before = crate::cardahead::adopt(self.id).or_else(|| {
+            let began = std::time::Instant::now();
+            let made = make(card.size);
+            crate::cardahead::made_late(began.elapsed().as_nanos() as u64);
+            made
+        });
         if before.is_some() {
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
         }
         before.is_some()
+    }
+
+    /// Whether this copy is in the card's memory, is not placed in title memory and has no twin (the bytes from before) yet,
+    /// and nothing holds the twin's lock now: one a list declares shader writes of will want one at its submission
+    /// ([`crate::cardahead`]).
+    pub(crate) fn wants_before_ahead(&self) -> bool {
+        self.place.is_none() && self.card.as_ref().is_some_and(|c| c.before.try_lock().is_ok_and(|b| b.is_none()))
+    }
+
+    /// The bytes of the twin a copy in the card's memory wants made early ([`crate::cardahead`]): `Some` if it is in the card's
+    /// memory, is not placed in title memory, has no twin and nothing holds its twin's lock now.
+    pub(crate) fn card_twin_wanted(&self) -> Option<u64> {
+        if self.wants_before_ahead() { self.card.as_ref().map(|c| c.size) } else { None }
+    }
+
+    /// A twin made early (without any lock of the copy: it takes a driver allocation) goes to its place: `publish` is called
+    /// with the copy's twin lock held, which is also what [`Shadow::card_make_before`] takes, so that the submission that
+    /// asks next finds it where it looks, and none that came between made its own meanwhile (then `false`: the twin made
+    /// early is not wanted).
+    pub(crate) fn card_publish_twin(&self, publish: impl FnOnce()) -> bool {
+        let Some(card) = &self.card else {
+            return false;
+        };
+        let before = card.before.lock().unwrap_or_else(|e| e.into_inner());
+        if before.is_some() {
+            return false;
+        }
+        publish();
+        true
     }
 
     /// The declared range `[address, end)` as the compare on the card

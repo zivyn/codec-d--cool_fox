@@ -758,8 +758,14 @@ pub(crate) fn classify_span(verdict: Verdict, newer: impl FnOnce() -> bool) -> C
 }
 
 /// What one refresh (or one span) counted, put into the process's counters in one go: a page a walk looks at costs no atomic.
-#[derive(Default)]
 pub(crate) struct Tally([u64; COUNTERS]);
+
+// (By hand: `Default` is derived for arrays of 32 at most.)
+impl Default for Tally {
+    fn default() -> Self {
+        Tally([0; COUNTERS])
+    }
+}
 
 impl Tally {
     /// A page of the walk: its class, and the totals it belongs to.

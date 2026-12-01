@@ -101,6 +101,10 @@ pub(super) trait Work: Send {
     fn idle_wait(&self) -> crate::host::waits::Wait {
         crate::host::waits::Wait::IdleGate
     }
+    /// What the value it waits for is, for the lane's idle time at a fence or a value (`crate::waittags`; diagnostics only).
+    fn gate_tag(&self) -> crate::waittags::Tag {
+        crate::waittags::Tag::other_head()
+    }
     /// The lane is idle at this, not free to go: whatever it waits for may be done first (`VICTORY_LIST_URGENT`).
     fn hurry(&self) {}
     /// Waits until a folded one is free to go.
@@ -696,6 +700,12 @@ impl<W: Work> Lane<W> {
                         // a call of ours (what it stands at is counted: the lists not translated, a fence, a value).
                         let first = state.items.iter().find(|e| ours(e));
                         let stands = first.map_or(crate::host::waits::Wait::IdleGate, |e| e.what.idle_wait());
+                        // (What the value it stands at is, and how old its signal: said with the wait, `waittags`.)
+                        let tag = if stands == crate::host::waits::Wait::IdleGate && crate::waittags::on() {
+                            first.map(|e| e.what.gate_tag())
+                        } else {
+                            None
+                        };
                         if !compute && stands == crate::host::waits::Wait::IdleTranslate && urgent() {
                             if let Some(first) = first {
                                 first.what.hurry();
@@ -707,9 +717,12 @@ impl<W: Work> Lane<W> {
                         let (back, out) =
                             cv.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        let idle_ns = began.elapsed().as_nanos() as u64;
+                        let c = tag.map_or(0, |tag| {
+                            crate::waittags::idle(if !split { 0 } else if compute { 2 } else { 1 }, tag, idle_ns)
+                        });
                         if !compute {
-                            let idle_ns = began.elapsed().as_nanos() as u64;
-                            crate::host::waits::idle(stands, idle_ns);
+                            crate::host::waits::idle_c(stands, idle_ns, c);
                             super::ahead::idle(idle_ns);
                         }
                         if out.timed_out() {
@@ -1572,6 +1585,14 @@ impl Work for Job {
         }
     }
 
+    fn gate_tag(&self) -> crate::waittags::Tag {
+        match self {
+            &Job::Wait(fence, value) => crate::waittags::of_wait(fence as This, value),
+            Job::Value(..) => crate::waittags::Tag::value(),
+            _ => crate::waittags::Tag::other_head(),
+        }
+    }
+
     fn hurry(&self) {
         if let Job::Lists(_, recordings) = self {
             crate::list::thin::hurry(recordings);
@@ -1780,7 +1801,10 @@ impl Work for Job {
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
-            Job::Signal(fence, value) => signals.push((fence, value)),
+            Job::Signal(fence, value) => {
+                crate::fence::tag(fence as This, value, crate::waittags::path::JOINED);
+                signals.push((fence, value));
+            }
             _ => {}
         }
         *self = Job::Joined(queue, lists, order, parts, signals);
@@ -2405,6 +2429,7 @@ pub(super) fn line(frames: f64) {
         s[RAMPED] / frames
     );
     crate::host::waits::report(frames, ms(BUSY));
+    crate::waittags::report(frames);
     super::ahead::line(frames);
     let t: Vec<f64> = STOPS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
@@ -2694,6 +2719,28 @@ mod tests {
     fn look(lane: &Lane<T>) {
         let limit = lane.lock().next;
         lane.look(limit);
+    }
+
+    /// WAITC1: the lane's idle time at a wait says which way the value is made: a queue's signal the lane has not reached, the
+    /// same signal sent behind flights in the air, a signal joined to a submission, a signal of the title's own; what is not a
+    /// wait says that.
+    #[test]
+    fn the_lane_reads_the_path_of_the_value_it_stands_at() {
+        use crate::waittags::path;
+        let f = fence();
+        let wait = |value| Job::Wait(f, value);
+        assert_eq!(wait(1).gate_tag().path, path::NONE, "nobody signalled it yet");
+        crate::fence::note_signaller(f as This, 0, 1);
+        assert_eq!(wait(1).gate_tag().path, path::GFX);
+        crate::fence::tag_late(f as This, 1);
+        assert_eq!(wait(1).gate_tag().path, path::LATE_GFX);
+        crate::fence::note_signaller(f as This, 3, 2);
+        crate::fence::tag(f as This, 2, path::JOINED);
+        assert_eq!(wait(2).gate_tag().path, path::JOINED);
+        assert_eq!(Job::Signal(f, 9).gate_tag().path, path::OTHER_HEAD);
+        assert_ne!(wait(1).gate_tag().key, wait(2).gate_tag().key);
+        // The default of an entry of a test is "not a wait".
+        assert_eq!(T::Wait(f, 1).gate_tag().path, path::OTHER_HEAD);
     }
 
     fn look_bits(lane: &Lane<T>, bits: u64) {

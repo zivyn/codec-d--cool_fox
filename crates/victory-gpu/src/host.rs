@@ -4222,6 +4222,8 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     line.line.push(Late::Signal(fence, value, early::stamp(fence, value)));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
+    // (The lane's idle wait at this value says it is behind flights, `waittags`.)
+    crate::fence::tag_late(fence as crate::object::This, value);
     // A signal alone (behind a settle under way) has no flight to wake
     // the helper thread for it.
     LINE_MOVED.notify_one();

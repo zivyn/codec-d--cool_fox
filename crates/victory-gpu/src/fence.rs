@@ -48,6 +48,9 @@ pub(crate) struct Cell {
     call_values: [AtomicU64; 4],
     nsets: AtomicU32,
     ncalls: AtomicU32,
+    /// The path tag ([`crate::waittags::path`]) of each of the signals in `calls`, one byte each, in the same places: which
+    /// way the value is made (WAITC1).
+    tags: AtomicU32,
     /// The type of the queue that last signalled it, plus one (0: none yet).
     pub(crate) signaller: AtomicU32,
 }
@@ -67,6 +70,7 @@ impl Cell {
         }
         self.nsets.store(0, Ordering::Relaxed);
         self.ncalls.store(0, Ordering::Relaxed);
+        self.tags.store(0, Ordering::Relaxed);
         self.signaller.store(0, Ordering::Relaxed);
         self.value.store(value, Ordering::Release);
     }
@@ -79,6 +83,7 @@ impl Cell {
             call_values: [const { AtomicU64::new(0) }; 4],
             nsets: AtomicU32::new(0),
             ncalls: AtomicU32::new(0),
+            tags: AtomicU32::new(0),
             signaller: AtomicU32::new(signaller),
         }
     }
@@ -86,8 +91,42 @@ impl Cell {
     /// The title hands us a signal of `value` at `us` (`us` is not 0).
     pub(crate) fn call(&self, us: u64, value: u64) {
         let n = self.ncalls.fetch_add(1, Ordering::Relaxed);
+        self.set_tag_byte(n as usize % 4, 0);
         self.call_values[n as usize % 4].store(value, Ordering::Relaxed);
         self.calls[n as usize % 4].store(pack(n, us), Ordering::Relaxed);
+    }
+
+    fn set_tag_byte(&self, slot: usize, path: u8) {
+        let shift = 8 * slot as u32;
+        let _ = self.tags.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+            Some((t & !(0xff << shift)) | (u32::from(path) << shift))
+        });
+    }
+
+    /// The slot of the signal that makes `value`: the one of the smallest value that is at least `value` (the newest of them).
+    fn slot_for(&self, value: u64) -> Option<usize> {
+        (0..4)
+            .filter_map(|i| {
+                let c = self.calls[i].load(Ordering::Relaxed);
+                let v = self.call_values[i].load(Ordering::Relaxed);
+                (c != 0 && v >= value).then_some((v, std::cmp::Reverse(c >> TIME_BITS), i))
+            })
+            .min()
+            .map(|(_, _, i)| i)
+    }
+
+    /// Says which way the signal that makes `value` goes ([`crate::waittags::path`]), if it was handed to us.
+    pub(crate) fn tag(&self, value: u64, path: u8) {
+        if let Some(i) = self.slot_for(value) {
+            self.set_tag_byte(i, path);
+        }
+    }
+
+    /// The path of the signal that makes `value` and when it was handed to us (µs), if it is one of the last four.
+    pub(crate) fn tag_of(&self, value: u64) -> Option<(u8, u64)> {
+        let i = self.slot_for(value)?;
+        let at = self.calls[i].load(Ordering::Relaxed) & TIME_MASK;
+        Some((((self.tags.load(Ordering::Relaxed) >> (8 * i as u32)) & 0xff) as u8, at))
     }
 
     /// When the title handed us the signal of `value`, if it is one of the last four (the newest, if a value came twice).
@@ -349,6 +388,13 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     // (When, before the value: a thread that sees the value reads the time of the set that made it.)
+    if crate::waittags::on() {
+        if let Some((path, at)) = fence.cell.tag_of(value) {
+            if now_us() >= at && at > 0 {
+                crate::waittags::made(path, now_us() - at);
+            }
+        }
+    }
     if let Some(us) = fence.cell.stamp(now_us()) {
         LATENCY[0].fetch_add(1, Ordering::Relaxed);
         LATENCY[1].fetch_add(us, Ordering::Relaxed);
@@ -376,6 +422,7 @@ pub(crate) fn set(this: This, value: u64) {
 /// The title's `Signal` on the fence itself: a signal handed to us, answered at once.
 extern "system" fn signal_called(this: This, value: u64) -> HRESULT {
     fence(this).cell.call(now_us(), value);
+    tag(this, value, crate::waittags::path::CPU);
     signal(this, value)
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
@@ -419,7 +466,39 @@ pub(crate) fn note_signaller(fence: This, queue_type: u32, value: u64) {
             .store(queue_type.saturating_add(1), Ordering::Relaxed);
         // (The queue's `Signal` is a signal handed to us: its set comes when the flights before it have landed.)
         cell.call(now_us(), value);
+        tag(fence, value, crate::waittags::from_queue(queue_type));
     }
+}
+
+/// Says which way the signal of `value` on `fence` goes (WAITC1: what the lane's wait at it reports).
+pub(crate) fn tag(fence: This, value: u64, path: u8) {
+    if !fence.is_null() && crate::waittags::on() {
+        self::fence(fence).cell.tag(value, path);
+    }
+}
+
+/// The signal of `value` on `fence` was sent behind the flights in the air: it is set when they have landed.
+pub(crate) fn tag_late(fence: This, value: u64) {
+    if !fence.is_null() && crate::waittags::on() {
+        let cell = self::fence(fence).cell;
+        if let Some((path, _)) = cell.tag_of(value) {
+            cell.tag(value, crate::waittags::to_late(path));
+        }
+    }
+}
+
+/// The path of the signal that makes `value` on `fence` and when it was handed to us (µs on [`micros`]'s clock);
+/// [`crate::waittags::path::NONE`] if none was.
+pub(crate) fn tag_of(fence: This, value: u64) -> (u8, Option<u64>) {
+    match self::fence(fence).cell.tag_of(value) {
+        Some((path, at)) => (path, Some(at)),
+        None => (crate::waittags::path::NONE, None),
+    }
+}
+
+/// Microseconds on the clock the signals' times are stamped with.
+pub(crate) fn micros() -> u64 {
+    now_us()
 }
 
 /// When the title handed us the signal of `value` on `fence`, and the type of the queue that signals it (a list's own

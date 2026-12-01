@@ -70,6 +70,7 @@ pub mod dxgi;
 #[cfg(windows)]
 mod external;
 pub mod fence;
+mod waittags;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;

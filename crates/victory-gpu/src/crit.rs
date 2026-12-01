@@ -691,6 +691,12 @@ pub(crate) fn host_present(frame: u64, stage: usize) {
 
 /// The lane waited `ns` for `kind` (`host::waits::Wait`), for `who` (`host::waits::Who`).
 pub(crate) fn lane_wait(kind: usize, who: usize, ns: u64) {
+    lane_wait_c(kind, who, ns, who as u64);
+}
+
+/// [`lane_wait`] with the event's `c` said: for the idle time at a fence or a value (kind 22) it is the value's path, the
+/// waiting thread and the signal's age (`waittags::pack`); for the rest, who is waited for.
+pub(crate) fn lane_wait_c(kind: usize, who: usize, ns: u64, c: u64) {
     if !on() {
         return;
     }
@@ -706,7 +712,7 @@ pub(crate) fn lane_wait(kind: usize, who: usize, ns: u64) {
             math::EV_LANE_WAIT,
             ticks(),
             frame,
-            [took, kind as u64, who as u64],
+            [took, kind as u64, c],
         );
     }
 }

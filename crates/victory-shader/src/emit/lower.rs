@@ -5022,13 +5022,14 @@ impl<'a> Lower<'a> {
         let theirs = self.s.m.element(at, lds, theirs);
         // what this half wrote before is in LDS before the count says so
         self.lds_fence(at);
+        let audited = super::hang::audited_pair_spins();
         let count = self.s.m.load(at, mine);
         // (In the audited kept skips' form every lane of the half takes the first lane's count: the
         // lanes of a host wave read, add and store with no wave operation in between, and lanes
         // that do not go in step (the model's, or a device's that splits a warp there) would each
         // add one to what the others already stored, so that a lane waits for a count its partner
         // never makes. One value for the wave, whatever the lanes' order.)
-        let count = if super::hang::audited_pair_spins().is_some() {
+        let count = if audited.is_some() {
             self.s.flags |= flags::WAVE_OPS;
             let i32t = self.s.t.i32;
             self.s.op(at, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[count])
@@ -5036,7 +5037,14 @@ impl<'a> Lower<'a> {
             count
         };
         let count = self.s.m.bin(at, Bin::Add, count, k1);
-        self.s.m.store(at, mine, count);
+        if audited.is_some() {
+            // (the publish is an atomic, as the read of it is: a compiler may not move it below the
+            // wait. A maximum and not an exchange: the other half may have raised this count when it
+            // gave up waiting (below), and a late store of an older number must not take that back)
+            self.s.m.atomic(at, Rmw::UMax, mine, count);
+        } else {
+            self.s.m.store(at, mine, count);
+        }
         // Everything made so far moves to a block of its own, ahead of the wait, and `at` goes
         // on after it: no code that holds `at` is left behind the wait.
         let head = self.s.m.split_before(at);
@@ -5061,7 +5069,6 @@ impl<'a> Lower<'a> {
         let next = self.s.m.bin(wait, Bin::Add, spins, k1);
         // (with the guard the wait is as short as the guard's, which the card survives; in the
         // audited kept skips' form it is short as well, `hang::PAIR_SPINS_AUDITED`)
-        let audited = super::hang::audited_pair_spins();
         let bound = audited.unwrap_or(PAIR_SPINS);
         let limit = self.s.m.i32(super::hang::guard().map_or(bound, |g| g.spins.min(bound)));
         let early = self.s.m.cmp(wait, pred::IULT, next, limit);
@@ -5071,10 +5078,12 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(wait, Term::CondBr(again, wait, gave_up));
         self.s.m.terminate(gave_up, Term::CondBr(behind, note, at));
         if audited.is_some() {
-            // (the other half is gone: it is far ahead in its own counter now, so that every later
-            // wait of this half goes by at once, `hang::PAIR_GONE`)
-            let gone = self.s.m.i32(super::hang::PAIR_GONE);
-            self.s.m.store(note, theirs, gone);
+            // (the other half did not come in the bound: its count is taken up to this half's own, so
+            // that when it does come it finds itself level, makes no second wait and the two stay in
+            // step, with the same parity of the exchange buffers [`Self::pair_buffer`]; a number far
+            // ahead would have put the halves out of phase for the rest of the dispatch. A partner
+            // that is gone for good costs one bounded wait at each meeting that is left)
+            self.s.m.atomic(note, Rmw::UMax, theirs, count);
         }
         let tag = PROGRAM_TAG.get();
         if tag != 0 {
@@ -5177,6 +5186,16 @@ impl<'a> Lower<'a> {
         let lds = self.s.lds();
         let mine = self.s.m.element(at, lds, mine);
         let count = self.s.m.load(at, mine);
+        // (in the audited form the parity is the first lane's: a lane that runs on to the next
+        // meeting's publish before a slower lane of its half has read this count would pick the
+        // other buffer)
+        let count = if super::hang::audited_pair_spins().is_some() {
+            self.s.flags |= flags::WAVE_OPS;
+            let i32t = self.s.t.i32;
+            self.s.op(at, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[count])
+        } else {
+            count
+        };
         let odd = self.s.m.bin(at, Bin::And, count, k1);
         let width = self.s.m.i32(2 * waves);
         let by = self.s.m.bin(at, Bin::Mul, odd, width);

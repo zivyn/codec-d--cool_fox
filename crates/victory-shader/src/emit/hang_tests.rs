@@ -89,6 +89,13 @@ enum Body {
     /// the tests never make so), one exchange in each round: with a small limit, every thread that
     /// goes into it is cut at the limit and leaves the program.
     Spin,
+    /// A walk of the lanes below `s0` that costs the host wave that has them time and the other none:
+    /// a loop of `s1` rounds (a store, a load of the next thread's dword, a wait for it: a round trip
+    /// to the card's memory for the lanes that are in, nothing for a host wave with no lane in), then
+    /// one exchange. With the lanes below 32 in, the upper half of the console wave comes to the
+    /// exchange early and waits for the lower half for as long as the walk takes: the half that is
+    /// late, with a time that the test sets by `s1` and measures.
+    Delay,
 }
 
 /// A loop of the counter `s<counter>` against the root constant `s<limit>`, round `body`.
@@ -187,6 +194,19 @@ fn region(body: Body) -> Vec<u32> {
             w.push(0xBF06_8103); // s_cmp_eq_u32 s3, 1
             w.push(0xBF85_0001); // s_cbranch_scc1 past the jump
             w.push(0xBF82_0000 | (-(round.len() as i32 + 3) as u16 as u32)); // s_branch back to the round: a loop closed by a jump, whose thread the limit cuts out of the program
+        }
+        Body::Delay => {
+            w.push(0x3A14_0684); // v_xor_b32 v10, 4, v3: the next thread's dword
+            let round = [
+                0x4A0E_0E81, // v_add_nc_u32 v7, 1, v7
+                0xE070_1000, // buffer_store_dword v7, v3, s[8:11], 0 offen
+                0x8002_0703,
+                0xE030_1000, // buffer_load_dword v7, v10, s[8:11], 0 offen
+                0x8002_070A,
+                0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            ];
+            w.extend(counted_or_none(23, 1, &round));
+            w.extend(exchange_words());
         }
         Body::Counted => {
             w.push(0xBE95_0380); // s_mov_b32 s21, 0
@@ -1017,15 +1037,16 @@ fn the_audited_form_in_groups_of_several_console_waves_passes_every_barrier_alik
 }
 
 /// A console wave whose half is gone (here: a host wave that never takes a place, or leaves) costs the
-/// half that is left ONE bounded wait, not one for each of the waits that are left: the first wait
-/// that gives up leaves the other half far ahead in its counter, and every wait after goes by. The
-/// notes of the give-up (the program's tag, one for each lane of the half) say it once.
+/// half that is left one bounded wait at each meeting that is left (it takes the partner's count up to
+/// its own when it gives up, so that a partner that is only late finds itself level and the halves stay
+/// in step; a number far ahead put them out of phase for the rest of the dispatch). Nothing hangs, and
+/// every give-up leaves its note, one for each lane of the half.
 #[test]
-fn a_half_whose_partner_is_gone_waits_once_in_the_audited_form() {
-    // (128 only: the model's step limit, and a host wave that is only late in it, give up more often in 256)
+fn a_half_whose_partner_is_gone_waits_at_each_meeting_that_is_left_in_the_audited_form() {
+    // (128 only: the model's step limit)
     for threads in [128u32] {
         let native = lane_branch_with(Over::Skip, Body::Serial, threads, false, false);
-        super::hang::TEST_PAIR_SPINS.set(Some(5000));
+        super::hang::TEST_PAIR_SPINS.set(Some(2000));
         let (result, form, module) = gated(true, || lowered(&native, Mode::Audited, None));
         super::hang::TEST_PAIR_SPINS.set(None);
         assert!(result.is_ok(), "{threads}: {:?}", result.err());
@@ -1038,26 +1059,69 @@ fn a_half_whose_partner_is_gone_waits_once_in_the_audited_form() {
                 .unwrap_or_else(|e| panic!("{threads} seed={seed}: {e}"));
             assert!(!r.problems.iter().any(|p| p.contains("hang")), "{threads} seed={seed}: the group hung: {:?}", r.problems);
             let gave_up = r.placed.iter().filter(|&&n| n == tag).count();
-            // (a host wave that is only late in the model gives up on a partner that is there, once, and then the
-            // two no longer wait for each other: at most one give-up for each host wave left, 32 lanes each,
-            // where a wait for a gone half that did not leave a mark would give up in each of the 5 rounds)
-            let waves = threads as usize / 32 - 1;
-            assert!(
-                gave_up >= 32 && gave_up <= 32 * waves && gave_up % 32 == 0,
-                "{threads} seed={seed}: {gave_up} lanes gave up in 5 rounds of waits, {waves} host waves left"
-            );
+            // (the half whose partner left gives up at each of its meetings: whole host waves, 32 lanes each;
+            // a host wave that is only late in the model may give up as well)
+            assert!(gave_up >= 32 && gave_up % 32 == 0, "{threads} seed={seed}: {gave_up} lanes gave up in 5 rounds of waits");
         }
     }
 }
 
-/// A thread that a loop's limit cuts before a group barrier that the others reach (the assumption of
-/// the audit: it counts as arrived, as it does on the form main has) in a group of several console
-/// waves: the console waves that went into the loop are cut, whole (both halves, the same round),
-/// the others come to the barrier, the cut leaves a note of the loop in the faults buffer without
-/// `VICTORY_LOOP_NOTES`, and no wait gives up. The model says the barrier was reached by fewer threads
-/// than the group: that is the line the card has to answer ([`on_the_card`]).
+/// `VICTORY_KEPT_SKIPS_PAIR_SPINS`: decimal or hex, clamped to 1024 .. 2^24, the default when it is
+/// unset or no number.
 #[test]
-fn a_console_wave_cut_at_its_loop_limit_before_a_group_barrier_is_noted_and_the_others_pass_it() {
+fn the_bound_of_the_pair_wait_can_be_named_and_is_clamped() {
+    let parse = super::hang::parse_pair_spins;
+    assert_eq!(parse(None), hang::PAIR_SPINS_AUDITED);
+    assert_eq!(parse(Some("lots")), hang::PAIR_SPINS_AUDITED);
+    assert_eq!(parse(Some(" 300000 ")), 300_000);
+    assert_eq!(parse(Some("0x100000")), 1 << 20);
+    assert_eq!(parse(Some("5")), 1 << 10);
+    assert_eq!(parse(Some("0x7fffffff")), 1 << 24);
+}
+
+/// A loop closed by a jump makes every `s_barrier` of its program a fence of shared memory without the
+/// wait for the group (`lower.rs` `fence_only`): the later barrier of the cut tests is not a barrier
+/// (the same program with a counted walk has it), so what they show is that a console wave cut at its
+/// limit leaves the pair waits of the others alone, not that a cut thread counts as arrived at a barrier.
+#[test]
+fn a_loop_closed_by_a_jump_leaves_the_title_barriers_fence_only() {
+    let walk = gated_module(Body::Serial, 128, true).audit_barriers().barriers;
+    let spin = gated_module(Body::Spin, 128, true).audit_barriers().barriers;
+    eprintln!("group barriers: {walk} with a counted walk, {spin} with a loop closed by a jump");
+    assert!(spin < walk, "the barrier after the jump-closed loop is a group barrier ({spin} against {walk})");
+}
+
+/// The half that comes late to a meeting (here: the upper half of a console wave whose lower half walks
+/// a few rounds of memory round trips that it does not) is waited for, in a group of several console
+/// waves, with a barrier after: every thread comes past it and no wait gives up.
+#[test]
+fn a_half_that_is_late_to_a_meeting_is_waited_for_in_the_audited_form() {
+    for threads in [128u32, 256] {
+        let module = gated_module(Body::Delay, threads, true);
+        for below in [0, 32, 64, 96, threads] {
+            for seed in 1..=2 {
+                let r = sim::run(&module, threads as usize, &[below, 3, 0, 0], seed)
+                    .unwrap_or_else(|e| panic!("{threads} below={below}: {e}"));
+                assert!(r.problems.is_empty() && r.alike(), "{threads} below={below} seed={seed}: {:?}", r.problems);
+                let after = r.stores.values().filter(|&&v| v == u64::from(AFTER_THE_BARRIER)).count();
+                assert_eq!(after, threads as usize, "{threads} below={below} seed={seed}: {after} threads came past the barrier");
+                assert!(
+                    !r.placed.iter().any(|&n| n >= u64::from(lower::PAIR_NOTE)),
+                    "{threads} below={below} seed={seed}: a wait gave up"
+                );
+            }
+        }
+    }
+}
+
+/// A console wave that a loop's limit cuts, in a group of several console waves: the console waves
+/// that went into the loop are cut, whole (both halves, the same round), the others come to the end of
+/// the program, the cut leaves a note of the loop in the faults buffer without `VICTORY_LOOP_NOTES`,
+/// and no wait of the others gives up. (The loop is closed by a jump, so the barrier of this program is
+/// a fence only, see `a_loop_closed_by_a_jump_leaves_the_title_barriers_fence_only`; the model's line
+/// about threads that left before a barrier is the other shape, not asked here.)
+#[test]
+fn a_console_wave_cut_at_its_loop_limit_is_noted_and_the_pair_waits_of_the_others_are_left_alone() {
     for threads in [128u32, 256] {
         let native = lane_branch_with(Over::Skip, Body::Spin, threads, false, true);
         lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = Some(super::LoopLimits::parse("cs=8")));
@@ -1068,8 +1132,8 @@ fn a_console_wave_cut_at_its_loop_limit_before_a_group_barrier_is_noted_and_the_
         assert_eq!(form, Form::KeptSkipsWide, "{threads}: {}", module.audit_barriers().describe());
         let audit = module.audit_barriers();
         assert!(audit.safe(false) && audit.cuts > 0 && audit.waits > 0, "{threads}: {}", audit.describe());
-        // (s0 = 0, no lane in the branch, runs the model to its step limit in this shape: the open point of defrag4.md)
-        for s0 in [1, 32, 64, 65, threads] {
+        // (s0 = 0: no console wave goes into the loop, nothing is cut, everyone passes)
+        for s0 in [0, 1, 32, 64, 65, threads] {
             let cut_waves = (s0 as usize).div_ceil(64);
             let r = sim::run(&module, threads as usize, &[s0, 0, 0, 0], 3).unwrap_or_else(|e| panic!("{threads} s0={s0}: {e}"));
             // (the only thing wrong is the barrier that threads left before)
@@ -1267,6 +1331,102 @@ mod on_the_card {
             return;
         };
         the_skip_over_a_loop_with_a_later_barrier_finishes_on(&host, "hardware", &[64, 128, 256]);
+        the_bound_of_the_pair_wait_in_time(&host);
+    }
+
+    /// The same calibration alone.
+    #[test]
+    #[ignore = "can lose the card: run alone, with no game"]
+    fn the_bound_of_the_pair_wait_is_far_above_a_half_that_is_late_by_a_walk_on_the_card() {
+        let _one = super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; not run");
+            return;
+        };
+        the_bound_of_the_pair_wait_in_time(&host);
+    }
+
+    /// What the lower half's walk of the `Delay` shape costs a round, and from what delay the other half
+    /// gives up on it (`hang::PAIR_SPINS_AUDITED`, or `VICTORY_KEPT_SKIPS_PAIR_SPINS`): in 128 and 256
+    /// threads, one group, the lanes below 32 walk `n` rounds of a store and a load, the upper half of
+    /// their console wave waits at the exchange. For `n` from 2^10 on, doubling, it prints the time of
+    /// the dispatch above the dispatch of a walk of no round and whether a wait gave up; the first
+    /// `n` with a give-up bounds the wait in time (it is the walk that took the bound to run out).
+    /// Passes when no wait gives up while the walk takes at least 8 times the longest stretch a real
+    /// half is away from a meeting (a walk of 4096 rounds of dependent loads, 0.9 ms), or never gives
+    /// up in the range (a bound above ~0.3 s of walk).
+    fn the_bound_of_the_pair_wait_in_time(host: &Host) {
+        const REAL_STRETCH_MS: f64 = 0.9;
+        let _watching = Watchdog::new("a half that is late to a meeting", 300);
+        for threads in [128u32, 256] {
+            let native = lane_branch_with(Over::Skip, Body::Delay, threads, false, true);
+            lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = Some(super::super::LoopLimits::parse("cs=1048576")));
+            let (result, form, _) = gated(true, || lowered(&native, Mode::Audited, None));
+            lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = None);
+            let shader = result.unwrap_or_else(|e| panic!("{threads}: {e:?}"));
+            assert_eq!(form, Form::KeptSkipsWide, "{threads}: the form was not taken");
+            let time = |n: u32| -> Result<Option<(f64, usize)>, String> {
+                let mut best = f64::MAX;
+                let mut gave_up = 0;
+                for _ in 0..3 {
+                    let started = std::time::Instant::now();
+                    let Some(ran) = run_full(&shader, host, [32, n, 0, 0], 1)? else { return Ok(None) };
+                    best = best.min(started.elapsed().as_secs_f64() * 1000.0);
+                    assert!(
+                        ran.out[..threads as usize].iter().all(|&w| w == AFTER_THE_BARRIER),
+                        "{threads} threads, a walk of {n} rounds: not every thread came past the barrier"
+                    );
+                    gave_up = gave_up.max(ran.notes.iter().skip(1).filter(|&&w| w >= lower::PAIR_NOTE).count());
+                }
+                Ok(Some((best, gave_up)))
+            };
+            let base = match time(0) {
+                Ok(Some((ms, gave_up))) => {
+                    assert_eq!(gave_up, 0, "{threads} threads: a wait gave up with no walk");
+                    ms
+                }
+                Ok(None) => {
+                    eprintln!("the pipeline was not made; not run");
+                    return;
+                }
+                Err(e) => panic!("{threads} threads, no walk: {e}"),
+            };
+            let (mut longest_ok_ms, mut first_give_up) = (0.0f64, None);
+            for shift in 10..=19 {
+                let n = 1u32 << shift;
+                let (ms, gave_up) = match time(n) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => return,
+                    Err(e) => panic!("{threads} threads, a walk of {n} rounds: {e}"),
+                };
+                let walk = ms - base;
+                eprintln!(
+                    "pair bound {threads} threads: a walk of {n} rounds: {walk:.3} ms above the empty dispatch ({:.0} ns a round), {} wait(s) gave up",
+                    walk * 1e6 / f64::from(n),
+                    gave_up
+                );
+                if gave_up == 0 {
+                    if first_give_up.is_none() {
+                        longest_ok_ms = walk;
+                    }
+                } else if first_give_up.is_none() {
+                    first_give_up = Some((n, walk));
+                }
+            }
+            match first_give_up {
+                Some((n, walk)) => eprintln!(
+                    "pair bound {threads} threads: no give-up up to a walk of {longest_ok_ms:.3} ms, the first give-up at {n} rounds ({walk:.3} ms): the bound of {} spins is between the two ({:.0} to {:.0} ns a spin)",
+                    hang::pair_spins(),
+                    longest_ok_ms * 1e6 / f64::from(hang::pair_spins()),
+                    walk * 1e6 / f64::from(hang::pair_spins())
+                ),
+                None => eprintln!("pair bound {threads} threads: no give-up up to a walk of {longest_ok_ms:.3} ms"),
+            }
+            assert!(
+                first_give_up.is_none() || longest_ok_ms >= 8.0 * REAL_STRETCH_MS,
+                "{threads} threads: the pair wait gives up after a walk of {longest_ok_ms:.3} ms, under 8 times the {REAL_STRETCH_MS} ms of a real half's walk: raise VICTORY_KEPT_SKIPS_PAIR_SPINS"
+            );
+        }
     }
 
     /// Whether the hardware finishes a group whose halves do not pass the same barriers: the shapes
@@ -1308,19 +1468,20 @@ mod on_the_card {
         }
     }
 
-    /// The assumption the audit rests on, asked of the card: a thread that a loop's limit cuts (it
-    /// leaves the program) before a group barrier that other threads of the group reach counts as
-    /// arrived, and a console wave cut at the limit leaves its other half no wait to be left in. The
-    /// loop is cut at 8 rounds; the console waves that have a lane in the branch go round it and are
-    /// cut whole, the others skip it and come to the barrier. In the audited form (the shape of the first
-    /// pilot: 128 and 256 threads, waits of the halves) the threads that came past the barrier are
-    /// exactly the others', the cut leaves its note of the loop (without `VICTORY_LOOP_NOTES`), no
-    /// wait gives up, and the dispatch finishes under the watchdog; in the form main has (`Off`) the
-    /// dispatch has to finish, whoever it cuts. A dispatch that does not finish: device removed, or the
-    /// watchdog's exit 101.
-    #[test]
-    #[ignore = "can lose the card: the hardware's answer to a thread that left before a barrier the others reach"]
-    fn a_thread_cut_at_its_loop_limit_before_a_group_barrier_counts_as_arrived_on_the_card() {
+    /// What a console wave cut at its loop limit does to the pair waits of the others, asked of the card.
+    /// The loop is closed by a jump, so `lower.rs` `fence_only` makes every `s_barrier` of the program a
+    /// fence of shared memory without the wait for the group (the model test
+    /// `a_loop_closed_by_a_jump_leaves_the_title_barriers_fence_only` says so): this is NOT the card's
+    /// answer to a thread that leaves before a group barrier the others reach (the two ComputeRelocations
+    /// programs have real barriers, and loops closed by a conditional branch, which a cut leaves for the
+    /// code after it, so for them the question is not asked). The loop is cut at 8 rounds; the console
+    /// waves that have a lane in the branch go round it and are cut whole (both halves), the others skip
+    /// it and come to the end. In the audited form (128 and 256 threads, waits of the halves) the threads
+    /// that came to the store after the "barrier" are exactly the others', the cut leaves its note of the
+    /// loop (without `VICTORY_LOOP_NOTES`), no wait gives up, and the dispatch finishes under the
+    /// watchdog; in the form main has (`Off`) it has to finish, whoever it cuts. A dispatch that does not
+    /// finish: device removed, or the watchdog's exit 101.
+    fn the_cut_on_the_card(modes: &[Mode]) {
         let _one = super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(host) = Host::new(false) else {
             eprintln!("no SM 6.6 hardware device; not run");
@@ -1328,7 +1489,7 @@ mod on_the_card {
         };
         let _watching = Watchdog::new("a thread cut at its loop limit before a group barrier", 600);
         for threads in [64u32, 128, 256] {
-            for mode in [Mode::Audited, Mode::Off] {
+            for &mode in modes {
                 let native = lane_branch_with(Over::Skip, Body::Spin, threads, false, true);
                 lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = Some(super::super::LoopLimits::parse("cs=8")));
                 let (result, form, _) = gated(threads > 64, || lowered(&native, mode, None));
@@ -1373,5 +1534,19 @@ mod on_the_card {
                 eprintln!("{threads} threads {mode:?} {form:?}: finished on the card");
             }
         }
+    }
+
+    /// The audited form's arm (CT-a2).
+    #[test]
+    #[ignore = "can lose the card: a console wave cut at its loop limit, the pair waits of the others"]
+    fn a_console_wave_cut_at_its_loop_limit_leaves_the_pair_waits_of_the_others_alone_on_the_card() {
+        the_cut_on_the_card(&[Mode::Audited]);
+    }
+
+    /// The form main has (CT-a2, second: it says nothing about the shipped form).
+    #[test]
+    #[ignore = "can lose the card: the form main has, a console wave cut at its loop limit"]
+    fn a_console_wave_cut_at_its_loop_limit_finishes_in_the_form_main_has_on_the_card() {
+        the_cut_on_the_card(&[Mode::Off]);
     }
 }

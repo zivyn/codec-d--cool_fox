@@ -121,23 +121,27 @@ pub fn nested_loop_limit(threads: u32) -> u32 {
 }
 
 /// How many times a half of a console wave asks for the other half's count before it gives up, in
-/// the audited kept skips' form. A turn is an LDS atomic and a wave vote, 50 to 200 ns on the card:
-/// about 7 to 26 ms, far under the watchdog of the driver (2 s), so that a half whose partner left
-/// costs a bounded wait and not the 1.7 s of the plain form's `1 << 24`.
+/// the audited kept skips' form (`VICTORY_KEPT_SKIPS_PAIR_SPINS` names another number). A turn is an
+/// LDS atomic and a wave vote; the time of the bound is what CT-a1 measures (`defrag5b.md`), not a
+/// guess. It has to beat the longest stretch one half is away from a meeting while the other waits
+/// (a walk of up to 4096 rounds) by a wide margin, and stay far under the driver's watchdog (2 s)
+/// even when every wait of a program gives up: 78 waits in the biggest program of the form.
 pub const PAIR_SPINS_AUDITED: u32 = 1 << 17;
 
-/// What a half that gave up leaves in the other half's counter (a count no meeting reaches, taken as
-/// signed: far ahead): the partner is gone, and every later wait of this half sees it ahead and goes
-/// by at once, so that a lost half costs one bounded wait and not one for each of the waits that are
-/// left (78 in the biggest program of the form). A partner that was only late (more than the bound
-/// of spins) finds its own count far ahead of this half's, gives up once as well, and from then on
-/// the two halves no longer wait for each other: a race in place of a hang, said in the notes.
-pub const PAIR_GONE: u32 = 0x4000_0000;
+/// The bound `VICTORY_KEPT_SKIPS_PAIR_SPINS` names (decimal or `0x` hex, 1024 to 2^24); the default
+/// when it is unset or not a number. Pure, for testing.
+pub(super) fn parse_pair_spins(value: Option<&str>) -> u32 {
+    let n = value.map(str::trim).and_then(|v| match v.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
+    });
+    n.map_or(PAIR_SPINS_AUDITED, |n| n.clamp(1 << 10, 1 << 24))
+}
 
 thread_local! {
     /// Whether the audited kept skips' form is being made on this thread: its nested loops with a
     /// group barrier are bounded ([`NESTED_LOOP_LIMIT`]), the waits of its host waves have the bound
-    /// [`PAIR_SPINS_AUDITED`] and leave the partner-gone count ([`PAIR_GONE`]), and every loop it
+    /// [`PAIR_SPINS_AUDITED`] and, when they give up, leave the partner's count at least as far as their own, and every loop it
     /// cuts at its limit leaves a note (as with `VICTORY_LOOP_NOTES=1`, whatever the environment says).
     static AUDITED_FORM: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread lowers as if the guard were off: the audit looks at the program's own
@@ -215,7 +219,12 @@ pub(super) fn audited_pair_spins() -> Option<u32> {
     if let Some(spins) = TEST_PAIR_SPINS.get() {
         return Some(spins);
     }
-    Some(PAIR_SPINS_AUDITED)
+    Some(pair_spins())
+}
+
+/// The bound of the audited form's pair waits: `VICTORY_KEPT_SKIPS_PAIR_SPINS`, else the default.
+pub(super) fn pair_spins() -> u32 {
+    parse_pair_spins(std::env::var("VICTORY_KEPT_SKIPS_PAIR_SPINS").ok().as_deref())
 }
 
 pub(super) fn stop_auditing() {

@@ -277,25 +277,37 @@ pub(crate) struct Ready {
 }
 
 /// What the notes of the diagnostics in the faults buffer say: the two host waves of a console
-/// wave that gave up waiting for each other (`PAIR_NOTE`, said once for each program), a loop
+/// wave that gave up waiting for each other (`PAIR_NOTE`: counted by frames for each program, said at the first, then at powers of two), a loop
 /// that reached its iteration limit (`LOOP_NOTE`, `VICTORY_LOOP_NOTES=1`: counted by frames for
 /// each program and loop, said at the first, then at powers of two) and values a program was
 /// asked to show (`PEEK_NOTE`, `VICTORY_PEEK`: 16 bits of a value to a note, said for the first
 /// few frames that have them).
 fn say_notes(notes: &[u32], frame: u64) {
-    static SAID_PAIR: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    static SAID_PAIR: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
     static CUTS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
     static PEEKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static SAID_HANG: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     let mut peeked: Vec<u32> = Vec::new();
     for &page in notes {
         if page >= victory_shader::emit::PAIR_NOTE {
+            // (a give-up is wrong data for the rest of its dispatch: counted by the frames that have
+            // one, for each program, said at the first and then at powers of two, as the cut loops)
             let mut said = SAID_PAIR.lock().unwrap_or_else(|e| e.into_inner());
-            if !said.contains(&page) {
-                said.push(page);
+            let frames = match said.iter_mut().find(|c| c.0 == page) {
+                Some(c) => {
+                    c.1 += 1;
+                    c.1
+                }
+                None => {
+                    said.push((page, 1));
+                    1
+                }
+            };
+            if frames.is_power_of_two() {
                 tracing::warn!(
                     program = format!("{:07x}", page & 0x0FFF_FFFF),
-                    "the two host waves of a console wave gave up waiting for each other in a shader (hash starts with `program`)"
+                    frames,
+                    "the two host waves of a console wave gave up waiting for each other in a shader (hash starts with `program`; `frames` counts the frames that had a give-up)"
                 );
             }
         } else if page >= victory_shader::emit::LOOP_NOTE {

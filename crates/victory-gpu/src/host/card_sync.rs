@@ -66,6 +66,48 @@ impl CardPlan {
     }
 }
 
+/// The copies on the card of the blocks landings gave to the copies that are not to take them again from title memory
+/// (`crate::shadow::prop`), first in the list that brings the copies in the card's memory up to date: what the earlier lists'
+/// shaders wrote is waited for, each copy promotes its two buffers from the common state, and they are put back in it
+/// before the sends that follow, as the copies of the steps on the card are ([`card_steps`]).
+///
+/// # Safety
+/// An open list of ours, which the card's buffers of the copies start in the common state in.
+unsafe fn record_given(list: &ID3D12GraphicsCommandList, given: &[crate::shadow::prop::Given]) {
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let mut back = Vec::new();
+    let (mut sources, mut dests): (Vec<*mut std::ffi::c_void>, Vec<*mut std::ffi::c_void>) = (Vec::new(), Vec::new());
+    for g in given {
+        let (src, dst) = (g.src.buffer.as_raw(), g.dst.buffer.as_raw());
+        if !sources.contains(&src) {
+            sources.push(src);
+            back.push(transition(&g.src.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, common));
+        }
+        if !dests.contains(&dst) {
+            dests.push(dst);
+            back.push(transition(&g.dst.buffer, D3D12_RESOURCE_STATE_COPY_DEST, common));
+        }
+    }
+    // SAFETY: the caller's; live buffers (the plan holds the copies), and the ranges lie in them (`prop::Move`: inside both copies;
+    // a copy is never both the source and the destination of a pair, the barrier below would name its buffer in two states).
+    unsafe {
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        }]);
+        crate::drvcall::count(crate::drvcall::K::CopyBuffer, given.len() as u64);
+        for g in given {
+            list.CopyBufferRegion(&g.dst.buffer, g.at, &g.src.buffer, g.src_at, g.len);
+        }
+        crate::drvcall::count(crate::drvcall::K::BarrierCall, 2);
+        crate::drvcall::count(crate::drvcall::K::Barrier, 1 + back.len() as u64);
+        list.ResourceBarrier(&back);
+    }
+}
+
 impl Host {
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
     pub(super) fn card_clock(&self) -> Option<&'static CardClock> {
@@ -256,7 +298,19 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        // The landed blocks the landings gave to copies on the card (`VICTORY_LAND_PROPAGATE`): taken out BEFORE the sends
+        // are, under the order's lock, and recorded first in the list below: a refresh that takes a block after this sends
+        // its bytes after the copy, and one that took it before has dropped the copy ([`crate::shadow::prop`]).
+        let given = crate::shadow::prop::drain();
         let (mut dirty, mut recorded) = crate::shadow::card_dirty(sent_as);
+        // (The copies are in the plan, which keeps them until the submission has run, and the route knows what they touch.)
+        for g in &given {
+            for shadow in [&g.src, &g.dst] {
+                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                    dirty.push((shadow.clone(), Vec::new()));
+                }
+            }
+        }
         gathering.end();
         pipe::lap(pipe::step::DIRTY, &mut lap_at);
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
@@ -339,6 +393,9 @@ impl Host {
                     #[cfg(feature = "diagnostics")]
                     sync_lap(0, &mut lap);
                     self.pass_stamp(list, stamps, 0);
+                    if !given.is_empty() {
+                        record_given(list, &given);
+                    }
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }

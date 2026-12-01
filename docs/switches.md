@@ -269,6 +269,8 @@ switch is read.
 | `VICTORY_LAND_OWN` | off | yes | Leaves the pieces of shader-written copies that nothing but the title's CPU can read on the card: guarded, landed only when something reads or writes them (integ card propagation, perf/card-propagate). |
 | `VICTORY_LAND_OWN_UNTAKEN` | off | yes | With VICTORY_LAND_OWN, also keeps pieces that other copies lie over when none of those copies ever took their bytes. |
 | `VICTORY_LAND_PATCH` | off | yes | The landing threads take landed pages into the other copies over them (`=2` counts only). |
+| `VICTORY_LAND_PROPAGATE` | off | yes | The landing gives the bytes it wrote to the other copies in the card's memory over the same title addresses (any overlap, never written by shaders, seen to take landed pages) with a copy on the card from the copy landed through, and stamps those copies current: their refresh does not read the block from title memory again (perf/prop2; the CPU side of the twin is left behind until a refresh or a settle takes the block from title memory and sends it). |
+| `VICTORY_LAND_PROPAGATE_ALIAS` | off | yes | The same for the copies at OTHER views of the pages a landing wrote (the same physical page shown at two title addresses), where the bytes go to the same offset of the other view's block. |
 | `VICTORY_LAND_SPIN_US` | 150 | no | Microseconds (at most 2000) the fetch's wait looks at the fence's value when `VICTORY_LAND_FAST` has bit 2. |
 | `VICTORY_LAND_TAIL_THREADS` | off | yes | Threads for the tail of a landing; 0 uses the ordinary landing threads (max 16). |
 | `VICTORY_LAND_URGENT` | off | yes | What shaders wrote over the pages a title call is about to map or unmap and is still owed lands before the call takes the readers' lock of title memory, not inside it (perf/land3). |
@@ -820,6 +822,8 @@ translation of shaders.
 | `VICTORY_LAND_OWN_MB` | 384 | number |  |  |  | Megabytes of kept pieces' bytes; over it, pieces land as before. |
 | `VICTORY_LAND_OWN_UNTAKEN` | off | flag |  | live |  | With VICTORY_LAND_OWN, also keeps pieces that other copies lie over when none of those copies ever took their bytes. |
 | `VICTORY_LAND_PATCH` | off | 1, 2 |  | live |  | The thread that landed pages beside the guards takes them into the other copies over them (copies shaders never write, seen to take landed pages), while the pages are in the cache, and stamps them; `=2` only counts. |
+| `VICTORY_LAND_PROPAGATE` | off | flag |  | live |  | A landing gives the blocks it told its copy it holds to the other copies over the same title bytes (any overlap: the bytes the two share in the block; in the card's memory, never written by shaders, seen to take landed pages, current for the block) by a copy on the card, first in the next submission's sync list, and stamps them current; their refresh then reads nothing for the block. A write of the title's after the landing has a number above the stamp and is taken and sent whole. |
+| `VICTORY_LAND_PROPAGATE_ALIAS` | off | flag |  | live |  | The same for the copies at the other views of the pages the landing wrote (the block of the other view, the same offsets). |
 | `VICTORY_LAND_QUIET` | off | flag |  |  |  | Leaves large copies out of landings. |
 | `VICTORY_LAND_QUIET_MIN_KB` | 1024 | number |  |  |  | Smallest copy in KiB that quiet landing leaves out. |
 | `VICTORY_LAND_SKIP` | off | flag |  |  |  | Skips landing blocks the guest already had (counted either way). |

@@ -32,6 +32,7 @@ mod own;
 pub(crate) mod patch;
 mod prefetch;
 mod promote;
+pub(crate) mod prop;
 mod rearm;
 mod small;
 pub(crate) mod skipcheck;
@@ -181,6 +182,9 @@ pub(crate) struct Shadow {
     /// and the frame (plus one) a refresh was last asked about it.
     landed_taken: AtomicU64,
     looked: AtomicU64,
+    /// With `VICTORY_LAND_PROPAGATE` ([`prop`]): the blocks whose card side was given another copy's bytes on the card, and
+    /// whose CPU side was not.
+    ahead: prop::Ahead,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -5278,6 +5282,7 @@ impl Shadow {
             superseded: std::sync::atomic::AtomicBool::new(false),
             landed_taken: AtomicU64::new(0),
             looked: AtomicU64::new(0),
+            ahead: Default::default(),
         }
     }
 
@@ -5321,7 +5326,9 @@ impl Shadow {
             self.wrote_in_place();
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
+        self.written.store(true, Ordering::SeqCst);
+        // (Shaders write it: its CPU side is what landings merge with from here on. Nothing may be ahead.)
+        self.ahead_settle_all();
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -5352,7 +5359,8 @@ impl Shadow {
             && crate::wide::allowed(self)
             && list.defer_wide_writes(self, address as usize, len as usize)
         {
-            self.written.store(true, Ordering::Relaxed);
+            self.written.store(true, Ordering::SeqCst);
+            self.ahead_settle_all();
             return;
         }
         self.shader_writes_runs(list, address, len);
@@ -6634,7 +6642,9 @@ impl Shadow {
                 }
                 return copied;
             }
-            let before = self.watched.swap(NOT_WATCHED, Ordering::Relaxed);
+            let before = self.watched.swap(NOT_WATCHED, Ordering::SeqCst);
+            // (Its CPU side is compared from here on: nothing may be ahead.)
+            self.ahead_settle_all();
             self.dirty_watched();
             if self.place.is_none() {
                 let wait = self.rearm.mark(crate::host::coarse_ms());
@@ -7025,6 +7035,10 @@ impl Shadow {
         if refresh_check_on() {
             self.look_for_stale(from, to, now);
         }
+        // (The blocks given on the card: against the copy that gave them, [`skipcheck`].)
+        if self.ahead_n() != 0 && skipcheck::on() {
+            self.look_ahead_blocks(from, to, now);
+        }
     }
 
     /// The look of [`Shadow::refresh_check`] (the switch is the caller's); the blocks it found stale for the third time.
@@ -7038,6 +7052,12 @@ impl Shadow {
         let mut title = [0u8; SAMPLE];
         let mut at = from;
         while at < to {
+            // A block whose card side was given another copy's bytes on the card holds title memory's bytes there, and its CPU
+            // side does not: looked at against the copy it was given them from ([`Shadow::look_ahead_blocks`]).
+            if self.ahead_n() != 0 && self.is_ahead(at / PAGE) {
+                at = (at / PAGE + 1) * PAGE;
+                continue;
+            }
             let n = SAMPLE.min(to - at);
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
                 // SAFETY: `[from, to)` lies inside the buffer (`update`),
@@ -7510,6 +7530,11 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // The blocks this takes whole are not ahead after it: BEFORE title memory is read, so that a copy on the card that
+        // is recorded after this send cannot be (`prop`).
+        if self.ahead_n() != 0 {
+            self.ahead_clear(from, to);
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -7547,7 +7572,9 @@ impl Shadow {
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
-        self.changes_only.store(true, Ordering::Relaxed);
+        self.changes_only.store(true, Ordering::SeqCst);
+        // (Only the dwords that differ from the CPU side go up from here on: nothing may be ahead.)
+        self.ahead_settle_all();
     }
 
     /// Whether what shaders store in the copy and nobody declared stays: only the dwords the title changes go up

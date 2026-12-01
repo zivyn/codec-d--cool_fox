@@ -182,6 +182,11 @@ impl Shadow {
         if !self.learned() {
             return Patched::NotLearned;
         }
+        // (Given the block on the card by a propagation: its CPU side is not title memory's, and a patch would take part of
+        // the block from title memory over the bytes of that copy.)
+        if self.is_ahead(block) {
+            return Patched::NotHeld;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let Some(unit) = block.checked_sub(start / PAGE) else {
             return Patched::NotHeld;

@@ -31,6 +31,7 @@ mod overlap;
 mod own;
 pub(crate) mod patch;
 mod prefetch;
+mod prefillcheck;
 mod promote;
 mod rearm;
 mod small;

@@ -706,7 +706,10 @@ impl<W: Work> Lane<W> {
                         // looked at again after each.)
                         if !compute && stands == crate::host::waits::Wait::IdleTranslate && crate::prefill::pending() {
                             drop(state);
+                            let went = Instant::now();
                             crate::prefill::run();
+                            // (Idle at lists all the same: the stall's length reads the same with the switch on or off.)
+                            crate::host::waits::idle(stands, went.elapsed().as_nanos() as u64);
                             state = self.lock();
                             continue;
                         }

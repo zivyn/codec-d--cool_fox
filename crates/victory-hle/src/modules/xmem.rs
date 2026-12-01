@@ -1310,7 +1310,11 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     if len == 0 {
         return;
     }
-    for (at, bytes) in shown_at(pages, offset, len) {
+    let runs = shown_at(pages, offset, len);
+    if victory_gpu::provenance::on() {
+        victory_gpu::provenance::wrote_pages(&runs, len);
+    }
+    for (at, bytes) in runs {
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
             // (The bytes are there: `VICTORY_BAKE_WAKE`'s list.)

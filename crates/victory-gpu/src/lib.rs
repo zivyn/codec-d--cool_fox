@@ -252,6 +252,8 @@ mod bakeclean;
 #[cfg(windows)]
 mod flat;
 #[cfg(windows)]
+pub mod provenance;
+#[cfg(windows)]
 mod tilerest;
 
 #[cfg(windows)]

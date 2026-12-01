@@ -583,6 +583,9 @@ impl Lines {
                     if mode & 2 != 0 { "made due again" } else { "left as they were" }
                 );
             }
+            if crate::provenance::on() {
+                tracing::info!(target: "victory_gpu::host", "{}", crate::provenance::line());
+            }
             #[cfg(feature = "diagnostics")]
             tracing::info!(
                 target: "victory_gpu::host",

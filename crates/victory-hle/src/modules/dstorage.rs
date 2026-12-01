@@ -1399,8 +1399,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        return into_destination(request, size, |out| {
+            let read = read_into(request, out).map(|()| size);
+            victory_gpu::provenance::scored(out);
+            read
+        })
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
@@ -1424,6 +1428,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
         };
         stats::add(if tables.is_some() { &stats::BCPACK } else { &stats::INFLATE }, started);
+        victory_gpu::provenance::scored(out);
         done
     })?;
     tracing::trace!(
@@ -1850,6 +1855,22 @@ fn into_destination(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    if victory_gpu::provenance::on() {
+        // MOSAIC10: what this request is, for the book of what wrote each block of title memory.
+        let bc = ((request.options & BCPACK) >> 1) as u8;
+        let kind = match (request.options & ZLIB != 0, bc != 0) {
+            (false, false) => victory_gpu::provenance::RAW,
+            (true, false) => victory_gpu::provenance::ZLIB,
+            (false, true) => victory_gpu::provenance::BCPACK,
+            (true, true) => victory_gpu::provenance::BOTH,
+        };
+        victory_gpu::provenance::begin(
+            kind | (bc << 2),
+            &text(request.name),
+            request.options & PAGE_DESTINATION != 0,
+            len,
+        );
+    }
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
@@ -1860,6 +1881,9 @@ fn into_destination(
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
         drop(writing);
+        if filled.is_ok() && victory_gpu::provenance::on() {
+            victory_gpu::provenance::wrote_address(request.destination as usize, len);
+        }
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {

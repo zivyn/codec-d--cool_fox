@@ -58,6 +58,70 @@ pub(crate) fn shards() -> usize {
     *N.get_or_init(|| shards_of(std::env::var("VICTORY_BAKE_SHARDS").ok().as_deref()))
 }
 
+/// The threads of the pool that takes shards when no translator stands at the lock (`VICTORY_BAKE_SHARD_POOL=<n>`, 0:
+/// none, the default; at most [`MAX_SHARDS`]), read once. At the cuts the translators that stand at `BAKE_UPLOAD` are few
+/// (cut11: the lock waits are 14 % of the bake wall, so on average well under one translator waits while a bake runs),
+/// so the shards would mostly be run by the holder alone; these threads sleep until a round is posted.
+pub(crate) fn pool_threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_BAKE_SHARD_POOL")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(0, |n| n.min(MAX_SHARDS))
+    })
+}
+
+/// Threads that take shards of posted rounds until [`Pool::stop`] (the real one is never stopped).
+pub(crate) struct Pool {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Pool {
+    /// `n` threads named `<name>-<i>`, asleep until a round is posted.
+    pub(crate) fn start(n: usize, name: &str) -> Pool {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let threads = (0..n)
+            .filter_map(|i| {
+                let stop = stop.clone();
+                std::thread::Builder::new()
+                    .name(format!("{name}-{i}"))
+                    .spawn(move || {
+                        while !stop.load(Ordering::Acquire) {
+                            if help_one() {
+                                continue;
+                            }
+                            let board = BOARD.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = WAKE.wait_timeout(board, Duration::from_millis(5));
+                        }
+                    })
+                    .ok()
+            })
+            .collect();
+        Pool { stop, threads }
+    }
+
+    /// Stops the threads and waits for them.
+    #[cfg(test)]
+    pub(crate) fn stop(self) {
+        self.stop.store(true, Ordering::Release);
+        WAKE.notify_all();
+        for t in self.threads {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Starts the pool of `VICTORY_BAKE_SHARD_POOL` threads, once (nothing when it is 0).
+pub(crate) fn ensure_pool() {
+    static POOL: OnceLock<Option<Pool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = pool_threads();
+        (n > 0).then(|| Pool::start(n, "victory-bake-shard"))
+    });
+}
+
 /// What the planner knows of one slot: the texture its view makes (slots with one key are cut in one shard) and the bytes
 /// it will probably stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,6 +353,7 @@ where
         cv: Condvar::new(),
     });
     if n > 1 {
+        ensure_pool();
         BOARD
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -667,6 +732,54 @@ mod tests {
         // The shards ran side by side: the thread time is more than the wall time of the rounds.
         assert!(stats.saved_us() > 0, "{stats:?}");
         assert!(!stats.by_text().is_empty());
+    }
+
+    #[test]
+    fn the_threads_of_the_pool_take_shards_when_nobody_waits_at_the_lock() {
+        let pool = Pool::start(3, "test-shard-pool");
+        let mut rng = Rng(77);
+        let (count, textures) = (150usize, 20u64);
+        let items = items_of(&mut rng, count, textures);
+        let want = serial(&items);
+        let mut stats = Stats::default();
+        let mut got = vec![Vec::new(); items.len()];
+        let mut at = 0;
+        while at < items.len() {
+            let end = round_end(&items, at, 150_000, ROUND_SLOTS);
+            let shards = split(&items[at..end], 4);
+            let jobs: Vec<_> = shards
+                .iter()
+                .map(|shard| {
+                    let items = &items;
+                    move || {
+                        std::thread::sleep(Duration::from_millis(4));
+                        shard
+                            .iter()
+                            .map(|&p| (at + p, make(items[at + p].key, at + p)))
+                            .collect::<Vec<_>>()
+                    }
+                })
+                .collect();
+            let began = Instant::now();
+            let ran = run(jobs);
+            stats.add(began.elapsed().as_micros() as u64, &ran);
+            for r in ran {
+                for (slot, bytes) in r.result.unwrap() {
+                    got[slot] = bytes;
+                }
+            }
+            at = end;
+        }
+        pool.stop();
+        assert_eq!(got, want);
+        assert!(stats.helped > 0, "{stats:?}");
+        assert!(
+            stats
+                .by
+                .keys()
+                .any(|name| name.starts_with("test-shard-pool-")),
+            "{stats:?}"
+        );
     }
 
     #[test]

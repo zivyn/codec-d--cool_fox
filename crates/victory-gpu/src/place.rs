@@ -467,11 +467,73 @@ impl Hist {
     }
 }
 
-static HISTS: [Hist; SLOTS] = [const { Hist::new() }; SLOTS];
-static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// The table of the threads that were seen: a slot to each, taken once and kept (a thread that says where it is
+/// finds its slot in its own thread-local). It is a type so that a test can have a table of its own: the process's
+/// table is shared by every test that has a thread in it, and fills up (a thread keeps its slot for good) when many
+/// of them have run.
+struct Table {
+    hists: [Hist; SLOTS],
+    next: AtomicUsize,
+}
+
+impl Table {
+    const fn new() -> Self {
+        Self {
+            hists: [const { Hist::new() }; SLOTS],
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    /// The calling thread says which logical processor it is on; `mine` is its own thread-local, 0: not yet, 255: no
+    /// slot left, otherwise slot + 1.
+    fn note(&self, mine: &Cell<u8>) {
+        let slot = match mine.get() {
+            255 => return,
+            0 => {
+                let n = self.next.fetch_add(1, Relaxed);
+                if n >= SLOTS || n >= 254 {
+                    mine.set(255);
+                    return;
+                }
+                // SAFETY: a plain query.
+                self.hists[n]
+                    .tid
+                    .store(unsafe { GetCurrentThreadId() }, Relaxed);
+                mine.set(n as u8 + 1);
+                n
+            }
+            s => usize::from(s) - 1,
+        };
+        // SAFETY: a plain query.
+        let cpu = unsafe { GetCurrentProcessorNumber() };
+        let h = &self.hists[slot];
+        h.seen[(cpu as usize).min(CPUS - 1)].fetch_add(1, Relaxed);
+        h.last.store(cpu, Relaxed);
+    }
+
+    fn of(&self, tid: u32) -> Option<&Hist> {
+        let used = self.next.load(Relaxed).min(SLOTS);
+        self.hists[..used]
+            .iter()
+            .rev()
+            .find(|h| h.tid.load(Relaxed) == tid)
+    }
+
+    /// The samples of thread `tid` since the last time, and where it was last seen.
+    fn take(&self, tid: u32) -> Option<([u32; CPUS], Option<u32>)> {
+        let h = self.of(tid)?;
+        let mut out = [0u32; CPUS];
+        for (o, s) in out.iter_mut().zip(&h.seen) {
+            *o = s.swap(0, Relaxed);
+        }
+        let last = h.last.load(Relaxed);
+        Some((out, (last != u32::MAX).then_some(last)))
+    }
+}
+
+static TABLE: Table = Table::new();
 
 thread_local! {
-    /// 0: not yet; 255: no slot left; otherwise slot + 1.
     static SLOT: Cell<u8> = const { Cell::new(0) };
 }
 
@@ -479,45 +541,16 @@ thread_local! {
 /// relaxed stores: at the places where the lane serves a submission, a list translator takes a recording, the title
 /// faults on a guarded block).
 pub(crate) fn note_cpu() {
-    let slot = match SLOT.get() {
-        255 => return,
-        0 => {
-            let n = NEXT_SLOT.fetch_add(1, Relaxed);
-            if n >= SLOTS || n >= 254 {
-                SLOT.set(255);
-                return;
-            }
-            // SAFETY: a plain query.
-            HISTS[n].tid.store(unsafe { GetCurrentThreadId() }, Relaxed);
-            SLOT.set(n as u8 + 1);
-            n
-        }
-        s => usize::from(s) - 1,
-    };
-    // SAFETY: a plain query.
-    let cpu = unsafe { GetCurrentProcessorNumber() };
-    let h = &HISTS[slot];
-    h.seen[(cpu as usize).min(CPUS - 1)].fetch_add(1, Relaxed);
-    h.last.store(cpu, Relaxed);
+    SLOT.with(|s| TABLE.note(s));
 }
 
 fn hist_of(tid: u32) -> Option<&'static Hist> {
-    let used = NEXT_SLOT.load(Relaxed).min(SLOTS);
-    HISTS[..used]
-        .iter()
-        .rev()
-        .find(|h| h.tid.load(Relaxed) == tid)
+    TABLE.of(tid)
 }
 
 /// The samples of thread `tid` since the last time, and where it was last seen.
 fn take_hist(tid: u32) -> Option<([u32; CPUS], Option<u32>)> {
-    let h = hist_of(tid)?;
-    let mut out = [0u32; CPUS];
-    for (o, s) in out.iter_mut().zip(&h.seen) {
-        *o = s.swap(0, Relaxed);
-    }
-    let last = h.last.load(Relaxed);
-    Some((out, (last != u32::MAX).then_some(last)))
+    TABLE.take(tid)
 }
 
 /// The thread that calls the title's `Present` (0: none yet): its job-graph waits are the title's frame, so mode 7 gives
@@ -2040,26 +2073,84 @@ mod tests {
         assert_eq!(busy_between(&[(9, 9)], &[(1, 1)]), vec![0.0]);
     }
 
+    /// What a thread that notes its processor in `table` finds: its samples by its id, taken, and nothing for an id that
+    /// is in no slot. (A table of the test's own: the process's has slots for 128 threads in all, and the tests of the
+    /// guards, the lane and the list translators have used them up by the time this one runs, in some orders.)
     #[test]
     fn a_thread_that_notes_its_processor_is_found_by_its_id_and_the_samples_are_taken() {
+        let table = Box::new(Table::new());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mine = Cell::new(0);
+                for _ in 0..5 {
+                    table.note(&mine);
+                }
+                // SAFETY: a plain query.
+                let tid = unsafe { GetCurrentThreadId() };
+                let (counts, last) = table.take(tid).expect("the thread is in the table");
+                assert_eq!(counts.iter().sum::<u32>(), 5);
+                assert!(last.is_some());
+                // Taken: what comes next starts from nothing.
+                let (again, _) = table.take(tid).unwrap();
+                assert_eq!(again.iter().sum::<u32>(), 0);
+                table.note(&mine);
+                assert_eq!(table.take(tid).unwrap().0.iter().sum::<u32>(), 1);
+            });
+        });
+        assert!(table.take(u32::MAX - 1).is_none());
+    }
+
+    #[test]
+    fn a_thread_that_finds_the_table_full_is_left_out_and_nothing_else_is_hurt() {
+        let table = Box::new(Table::new());
+        table.next.store(SLOTS, Relaxed);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mine = Cell::new(0);
+                table.note(&mine);
+                assert_eq!(mine.get(), 255, "no slot left, and it stays so");
+                table.note(&mine);
+                // SAFETY: a plain query.
+                let tid = unsafe { GetCurrentThreadId() };
+                assert!(table.take(tid).is_none());
+            });
+        });
+    }
+
+    /// The glue of `note_cpu` with the process's table. Whether this thread gets a slot depends on how many threads the other
+    /// tests of the process have had in it (128 slots, never given back), so the test asks the thread which of the two it got
+    /// (its own `SLOT`) and checks that one, exactly (FLAKE8: it used to check what `take_hist(tid)` said without knowing,
+    /// and a thread with no slot may be told the samples of an earlier thread that had the same id).
+    #[test]
+    fn the_process_table_takes_a_thread_or_is_full() {
         std::thread::spawn(|| {
-            for _ in 0..5 {
-                note_cpu();
-            }
+            note_cpu();
             // SAFETY: a plain query.
             let tid = unsafe { GetCurrentThreadId() };
-            let (counts, last) = take_hist(tid).expect("the thread is in the table");
-            assert_eq!(counts.iter().sum::<u32>(), 5);
-            assert!(last.is_some());
-            // Taken: what comes next starts from nothing.
-            let (again, _) = take_hist(tid).unwrap();
-            assert_eq!(again.iter().sum::<u32>(), 0);
-            note_cpu();
-            assert_eq!(take_hist(tid).unwrap().0.iter().sum::<u32>(), 1);
+            match SLOT.with(|s| s.get()) {
+                // Left out: the table was full, as the thread was told. (What `take_hist` would say for its id is the samples
+                // of whichever earlier thread had that id: not looked at.)
+                255 => assert!(
+                    TABLE.next.load(Relaxed) >= SLOTS.min(254),
+                    "told the table is full while it has slots"
+                ),
+                slot => {
+                    // In the table: its own slot, found by its id, with its one sample (a later thread cannot have the id
+                    // while this one lives, so the newest slot of that id is this one).
+                    let slot = usize::from(slot) - 1;
+                    let found = hist_of(tid).expect("the thread is in the table");
+                    assert!(
+                        std::ptr::eq(found, &TABLE.hists[slot]),
+                        "found in another thread's slot"
+                    );
+                    let (counts, last) = take_hist(tid).expect("the thread is in the table");
+                    assert_eq!(counts.iter().sum::<u32>(), 1);
+                    assert!(last.is_some());
+                }
+            }
         })
         .join()
         .unwrap();
-        assert!(take_hist(u32::MAX - 1).is_none());
     }
 
     #[test]

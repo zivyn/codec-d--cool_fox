@@ -34,6 +34,7 @@ pub(crate) enum Check {
 pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_ALIAS_BATCH", Kind::Flag),
     ("VICTORY_ALIAS_FAST", Kind::Flag),
+    ("VICTORY_ALIAS_NOTICES", Kind::Flag),
     ("VICTORY_ALIAS_RUNS", Kind::Flag),
     ("VICTORY_ALIAS_RUNS_MAX", Kind::Count),
     ("VICTORY_ALIAS_SLICE", Kind::Flag),
@@ -62,6 +63,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_BINDLESS_HOST", Kind::Modes(&["1", "2"])),
     ("VICTORY_BINDLESS_LAZY", Kind::Flag),
     ("VICTORY_BINDLESS_RUNS", Kind::Modes(&["1", "2", "3", "4"])),
+    ("VICTORY_BLANK_DEFER", Kind::OnByDefault),
     ("VICTORY_BUFFER_SNAP", Kind::OnByDefault),
     ("VICTORY_BVH_LAZY", Kind::Flag),
     ("VICTORY_CARD_AWAKE", Kind::Flag),
@@ -136,7 +138,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_LAND_URGENT", Kind::Flag),
     ("VICTORY_LANE_ALLOC", Kind::Flag),
     ("VICTORY_LANE_CORE", Kind::Flag),
-    ("VICTORY_LANE_HIGH", Kind::Flag),
+    ("VICTORY_LANE_HIGH", Kind::OnByDefault),
     ("VICTORY_LANE_LEAN", Kind::Flag),
     ("VICTORY_LAZY_LIST", Kind::Flag),
     ("VICTORY_LEAN_CARD", Kind::OnByDefault),
@@ -158,7 +160,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_METER_ASIDE", Kind::OnByDefault),
     ("VICTORY_MIRROR_FAST", Kind::Flag),
     ("VICTORY_ONE_CALL", Kind::Flag),
-    ("VICTORY_ONE_PASS", Kind::Flag),
+    ("VICTORY_ONE_PASS", Kind::OnByDefault),
     ("VICTORY_OPEN_ONE_VIEW", Kind::Flag),
     ("VICTORY_OPUS_PITCH", Kind::Flag),
     ("VICTORY_OVERLAY_HOST", Kind::Flag),
@@ -191,6 +193,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_RAM_GOVERN", Kind::Flag),
     ("VICTORY_RANGE_VALID", Kind::Flag),
     ("VICTORY_READY_ONCE", Kind::Flag),
+    ("VICTORY_RECHECK_MS", Kind::Modes(&["0", "1", "2"])),
     ("VICTORY_REFRESH_FASTGATE", Kind::Flag),
     ("VICTORY_REFRESH_INLINE", Kind::Count),
     ("VICTORY_REFRESH_NARROW", Kind::Count),
@@ -241,12 +244,13 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_SWEEP_FORCE_MS", Kind::Count),
     ("VICTORY_SWEEP_SLICE", Kind::Flag),
     ("VICTORY_SYNC_FOLD", Kind::Flag),
-    ("VICTORY_TABLE_READY", Kind::Flag),
+    ("VICTORY_TABLE_READY", Kind::OnByDefault),
     ("VICTORY_TAKE_PARTS", Kind::Flag),
     ("VICTORY_TEXTURE_PACE_MS", Kind::Count),
     ("VICTORY_TEX_RECHECK_LATE", Kind::Count),
     ("VICTORY_TEX_RESIDENT_ASYNC", Kind::Flag),
     ("VICTORY_TEX_WATCH", Kind::Count),
+    ("VICTORY_TEX_WATCH_UPLOAD", Kind::OnByDefault),
     ("VICTORY_TRIM_PIN", Kind::Flag),
     ("VICTORY_TRIM_PLACES", Kind::Flag),
     ("VICTORY_UNDER_GATE", Kind::Flag),
@@ -259,6 +263,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_UPLOAD_DIRECT", Kind::Flag),
     ("VICTORY_UPLOAD_HELD_ONLY", Kind::Flag),
     ("VICTORY_UPLOAD_RANGES", Kind::Flag),
+    ("VICTORY_UPLOAD_STABLE", Kind::OnByDefault),
     ("VICTORY_VIEW_AT_CACHE", Kind::Flag),
     ("VICTORY_VIEW_CACHE", Kind::Modes(&["1", "2"])),
     ("VICTORY_WAIT_ADDR", Kind::Flag),
@@ -456,7 +461,9 @@ mod tests {
             kind_of("VICTORY_PAGE_REFRESH"),
             Some(Kind::Modes(&["0", "1", "2"]))
         );
-        assert_eq!(kind_of("VICTORY_ONE_PASS"), Some(Kind::Flag));
+        assert_eq!(kind_of("VICTORY_QUIET_COMPARE"), Some(Kind::Flag));
+        // On unless `=0` since integ55 (SCR-A/B): named in an A/B it is `=0` for the off arm.
+        assert_eq!(kind_of("VICTORY_ONE_PASS"), Some(Kind::OnByDefault));
         assert_eq!(kind_of("VICTORY_NONE_SUCH"), None);
         assert_eq!(
             nearest("VICTORY_PAGE_REFRESHH"),

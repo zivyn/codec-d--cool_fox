@@ -728,6 +728,16 @@ integ/validation-41d (a85031742) plus, all `--no-ff`: perf/smt1, perf/title4, pe
 
 `VICTORY_TEX_WATCH_PARK` stays read once (not live).
 
+### fix/mosaic4 (MOSAIC4)
+
+| switch | read by | what a flip changes | tests |
+|---|---|---|---|
+| `VICTORY_RECHECK_MS` (`=1`; since integ55 the default is 2 and `=0` is arm A off) | `mosaic4::clock_on` (the pass's look schedule, `draw.rs`; the queue's `timed`) | whether the looks at uploaded textures are also due by time (`mosaic4::gap_ms`); read at each look and each pass, a look already scheduled by time that is passed over while it is off is due by its frame as before | `descriptor::host::tests` (fake clock) |
+| `VICTORY_TEX_WATCH_UPLOAD`, `VICTORY_BLANK_DEFER`, `VICTORY_UPLOAD_STABLE` (on by default since integ55; name each `=0`) | `mosaic4::watch_upload_on`, `defer_on`, `stable_on` (`live_flag_bundle!`: on unless `=0` in the executable, off in the crate's own tests) | arm A is the default (on); to compare against off name the switch `=0`, as for `VICTORY_ASK_MERGE`. `VICTORY_RECHECK_MS` is the same (`=0`); `VICTORY_MOSAIC` is read once and is not live (`=0` at the start) | `mosaic4::tests`, `ab::registry::tests` |
+| `VICTORY_ALIAS_NOTICES` (`=1`) | `mosaic4::alias_on` (`descriptor::host::written`, `texture_slots_remapped`) | whether a write noted by address also makes due the slots at the other addresses of the same pages; a range kept while on and taken while off is dropped | `descriptor::host::tests` (two views of one section) |
+
+
+
 ## What perf/title5 adds to the A/B (2026-11-29, tasks\title5.md)
 
 On integ/validation-42 (cabca70cb). `ab/registry.rs` gets two live switches, both numbers, both off (the A phase is 0). Neither changes what the guards know of a block or what a copy reads: a block that a pin leaves open is told written at every asking, as every block that rests (`VICTORY_GUARD_REST`, `VICTORY_GUARD_HOT`), and a thread that looked at its block and found it open goes on as after any open.
@@ -878,3 +888,7 @@ One live switch, `VICTORY_PARK_SPIN_US` (`Kind::Count`, off = 0), and one census
 ## What perf/bind4 adds to the A/B (2026-11-30)
 
 One more live entry in `ab/registry.rs`: `VICTORY_BINDLESS_CBV` (a flag; `descriptor/ring.rs`, `draw/runs.rs` `State::ring_delta`, `descriptor/host.rs` `HostHeap::ring`, `host.rs` `HostList::hold_ring`; A is off, B is on: `VICTORY_BINDLESS=1;VICTORY_BINDLESS_RUNS=3;VICTORY_TABLE_OVERLAY=1;VICTORY_OVERLAY_HOST=0;VICTORY_AB=10,VICTORY_BINDLESS_CBV`). It needs the runs of BIND2 at 3 or 4, which serve tables with constant buffers for programs translated with `VICTORY_TABLE_OVERLAY=1` (the translation switch that is in the shader cache's key: both arms have it and its own cache directory); it changes no translated shader. Read at each delta table a call needs: with it on and the call fitting a class (up to 32 constant buffers of title memory, none over 64 KiB, no placed copies in the list) the delta table is a call slot of the ring, leased by the list until it is reset; else it is made as before. Flipping it at any instant is safe: a delta table goes by what it was made as, and a lease is given back at the list's reset whatever the switch says. `constant buffer ring per frame` says what it did (delta tables from the ring and made as before and why, constant bytes written, list-thread ms in delta tables of either kind, call slots made, what is held).
+
+## integ55: the five SCR-A/B winners are on by default
+
+`VICTORY_ONE_PASS`, `VICTORY_LANE_HIGH` and `VICTORY_TABLE_READY` are `Kind::OnByDefault` in `ab/registry.rs` now (read by `live_flag_bundle!`: on unless `=0` in the executable, off unless `=1` in this crate's own tests); name each `=0` for an arm that is off, as for `VICTORY_ASK_MERGE`. `VICTORY_REFRESH_PRUNE` (96 spans when unset) and `VICTORY_PRESENT_THREAD` (3 when unset) stay `Kind::Count`: arm A is the unset variable (the default), arm B the value after `=` (`=0` off). Unset reads as 0 in this crate's own tests (`UNSET` in `refresh3.rs` and `host/present_aside.rs`), so the tests do not depend on the title's settings. The start-up line of defaults (`room.rs`) says each as read.

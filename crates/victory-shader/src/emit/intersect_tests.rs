@@ -197,6 +197,7 @@ pub(super) fn build_compute_shader(
         root_indexed_views: res.root_indexed_views.clone(),
         bindless: Vec::new(),
         sparse: Vec::new(),
+        loop_const_raised: false,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();

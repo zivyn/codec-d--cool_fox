@@ -607,6 +607,17 @@ pub(crate) fn resident_async_on() -> bool {
     resq::on()
 }
 
+/// The state of `VICTORY_ONE_PASS` itself (on unless `=0` since integ55), for the line that says what is on by default.
+pub(crate) fn one_pass_on() -> bool {
+    onepass::on()
+}
+
+/// What `VICTORY_PRESENT_THREAD` is as read (3 unless set since integ55: bit 1 the call on its own thread, bit 2 the present's
+/// copy list without a round of the heaps' records; `=0` off), for the line that says what is on by default.
+pub(crate) fn present_thread_bits() -> u64 {
+    present_aside::thread_value()
+}
+
 /// Whether textures are made resident without a thread waiting for the system (`VICTORY_TEX_RESIDENT_ASYNC=1`, which
 /// needs `VICTORY_RESIDENT_ASYNC=1`: the engine and the queues it tells are the buffers'). May change while the title
 /// runs (`VICTORY_AB`): a texture asked for by one way is waited for by that way.
@@ -4279,6 +4290,7 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+mod ahead;
 pub(crate) mod aside;
 pub(crate) mod gens;
 mod askaside;
@@ -4453,11 +4465,13 @@ impl Host {
     }
 
     fn make_list(&self, compute: bool) -> windows::core::Result<HostList> {
-        let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
-        // SAFETY: plain object creation.
-        unsafe {
-            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
+        // (The object creation, which needed `unsafe`, is in [`ahead::pair`].)
+        {
+            // (`VICTORY_DRIVER_AHEAD=1`: one a helper made while nothing needed it, when it has one.)
+            let (allocator, list) = match ahead::list(compute) {
+                Some(made) => made,
+                None => ahead::pair(self, compute)?,
+            };
             crate::owners::allocator(&allocator);
             let prelude = OnceLock::new();
             if !lazy_prelude() {
@@ -5852,7 +5866,10 @@ impl HostList {
         if trim::budget_shared() {
             return shared_args::buffer(shared_args::Kind::Budget, self.compute, self.share_group());
         }
-        let buffer = host()?.uav_buffer(256)?;
+        let buffer = match ahead::budget() {
+            Some(made) => made,
+            None => host()?.uav_buffer(256)?,
+        };
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }

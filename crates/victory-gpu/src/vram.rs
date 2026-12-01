@@ -451,6 +451,7 @@ pub(crate) fn log() {
             },
         )
     );
+    tracing::info!("{}", crate::tilecap::line());
     crate::streamline::budget_line(parts.budget);
     os::start(host);
     os::log(

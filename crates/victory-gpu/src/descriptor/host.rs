@@ -205,7 +205,7 @@ pub(crate) struct HostHeap {
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    next: Mutex<(u32, super::slots::Taken)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -229,6 +229,12 @@ pub(crate) struct HostHeap {
     /// ([`HostHeap::pin_tail`]), which no table is given while the pin holds.
     /// Taken after `next`'s lock, never before.
     tail: Mutex<std::collections::BTreeMap<u32, u64>>,
+    /// How many are in `tail`. **Every change of `tail` is in [`HostHeap::pin_tail`], with `next`'s lock held, and ends
+    /// with a store of `tail.len()` here** (a `debug_assert` there checks it): [`HostHeap::release`] reads it with `next`'s
+    /// lock held and takes the lock of the pins only when it is not 0, so a pin is either seen (it was made before the
+    /// release took `next`) or comes after the slots are given back. A new place that inserts into or removes from `tail`
+    /// must hold `next` and store the count, or `release` gives back pinned slots.
+    tail_n: std::sync::atomic::AtomicUsize,
     /// Title slots past `count` that wait for a dynamic slot a table holds.
     tail_want: Mutex<Vec<u32>>,
     /// What the title does with its heap (see [`super::usage`]).
@@ -614,6 +620,11 @@ pub(crate) fn levels_waiting(start: u64, cap: u64, texture: std::sync::Weak<crat
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).insert(start, (crate::host::moment(), cap, texture));
 }
 
+/// How many placed textures wait for levels (`None`: the list is busy: a dump of a stuck title must not wait for a lock).
+pub(crate) fn levels_waiting_now() -> Option<usize> {
+    WAITING.try_lock().ok().map(|w| w.len())
+}
+
 /// Placed textures (by the start of their memory) filled while the runtime
 /// was remapping with less than was mapped of them
 /// (`crate::texture::fill_unlocked`), whose slots the next texture pass
@@ -980,6 +991,55 @@ pub(crate) fn remapped(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
+/// Title memory the runtime wrote (a file read, a landing of what shaders wrote) since a texture pass last took the
+/// ranges, as [`REMAPPED`] has them too (`VICTORY_ALIAS_NOTICES`): the pass makes due the slots at the other addresses of
+/// the same pages as well ([`HostHeap::texture_slots_remapped`]).
+static WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// [`remapped`] for memory the runtime is about to write or has written through the address `at`: with
+/// `VICTORY_ALIAS_NOTICES=1` the range is also kept as written, for the pass to expand to the addresses that show the
+/// same pages. Called with the runtime's own locks held, as [`remapped`] is: it locks one mutex of its own more, and calls
+/// nothing else.
+pub(crate) fn written(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    /// Ranges kept until a pass takes them.
+    const MOST: usize = 1 << 15;
+    remapped(at, len);
+    if !crate::mosaic4::alias_on() {
+        return;
+    }
+    // (Not only what lies among the placed textures: it is the pages that matter, and they may be shown there at
+    // another address than the one written.)
+    let (start, end) = (at as u64, at.saturating_add(len) as u64);
+    let mut ranges = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = ranges.last_mut()
+        && last.1 == start
+    {
+        last.1 = end;
+        return;
+    }
+    if ranges.len() >= MOST {
+        // Full (no pass for a while): the oldest half goes, counted; the newest are what the next pass wants.
+        ranges.drain(..MOST / 2);
+        crate::mosaic4::ALIAS[5].fetch_add((MOST / 2) as u64, Relaxed);
+    }
+    ranges.push((start, end));
+}
+
+/// [`written`] for the END of a write (the kernel's read has finished, a landing's copy is in): a slot made due at the
+/// pass after the note in front of the bytes may have seen half of them. Only with `VICTORY_ALIAS_NOTICES=1`.
+pub(crate) fn written_end(at: usize, len: usize) {
+    if crate::mosaic4::alias_on() {
+        written(at, len);
+    }
+}
+
+/// The ranges `written` the last passes left (the cap on the expansion) and the new ones, for the next pass.
+#[cfg(test)]
+fn take_written() -> Vec<(u64, u64)> {
+    std::mem::take(&mut *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
 /// several threads map and write, some 5,000 ranges a frame, the same
 /// textures' over and over, and each was looked up).
@@ -1035,6 +1095,21 @@ fn tabled_out() -> bool {
 struct Waiting {
     /// The frame from which the slot is due.
     due: u64,
+    /// The moment (`crate::mosaic4::clock`, never 0) from which a look at an uploaded slot is due as well, whichever
+    /// of the frame and the moment comes first (`VICTORY_RECHECK_MS`); 0: by the frame alone.
+    due_ms: u64,
+    /// The moment (`crate::mosaic4::clock`) the slot was uploaded from memory that read as blank (zeros), 0: it did not.
+    /// Such a source is followed closely (`crate::mosaic4::blank_gap_ms`) and counted when a look finds it filled.
+    blank: u64,
+    /// A re-upload held for stability (`VICTORY_UPLOAD_STABLE`): the fingerprint of the last sight of its changing memory
+    /// (0: none), the moment of the first sight and of the last.
+    stable: (u64, u64, u64),
+    /// After a re-upload held for the whole window (`Stable::Limit`) the slot is STREAMING until the first moment, and is
+    /// let through at most once every `STREAM_GAP_MS`, the second the moment of the last upload let through.
+    streaming: (u64, u64),
+    /// The moment a first upload of the slot was put off because its source was blank (`VICTORY_BLANK_DEFER`), 0: it
+    /// was not.
+    deferred: u64,
     /// The frame it was written in.
     written: u64,
     /// Which write of the queue put it here: the pass hands it back with
@@ -1053,6 +1128,45 @@ struct Waiting {
     checked: (u64, u64, u64, u8, u64),
 }
 
+/// What [`TextureQueue::stable`] says of a re-upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stable {
+    /// No such slot: nothing to hold.
+    Unknown,
+    /// The first sight of the change (or a second too soon after it): wait for another look.
+    First,
+    /// The memory differs from the last sight: it is still being filled; wait.
+    Moving,
+    /// Equal to the last sight, a short interval later: upload.
+    Steady,
+    /// Still changing at the end of the window: upload as it is.
+    Limit,
+    /// A streaming slot (it was held for the whole window once): let through, at a bounded cadence.
+    Streaming,
+    /// A streaming slot, too soon after the last one let through: wait.
+    Throttled,
+}
+
+impl Stable {
+    /// Whether the upload goes on.
+    pub(crate) fn go(self) -> bool {
+        !matches!(self, Stable::First | Stable::Moving | Stable::Throttled)
+    }
+}
+
+/// What [`TextureQueue::defer`] says of a first upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Defer {
+    /// Not put off (the source is not blank, and was not).
+    No,
+    /// Put off, to be looked at again by the clock (`true`: the first time).
+    Wait(bool),
+    /// Was put off and is filled now.
+    Filled,
+    /// Was put off for the whole wait and is blank still: uploaded as it is.
+    AsIs,
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -1069,6 +1183,8 @@ pub(crate) struct TextureQueue {
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
+    /// Slots whose first upload is put off now (`Waiting::deferred` not 0), for the cap on them.
+    deferred_n: usize,
 }
 
 impl TextureQueue {
@@ -1083,16 +1199,26 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         self.bits.put(index);
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        let old = self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, stable: (0, 0, 0), streaming: (0, 0), deferred: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.forget_deferred(old);
+    }
+
+    /// An entry that was put off for its first upload left the queue or was replaced: not counted any more.
+    fn forget_deferred(&mut self, old: Option<Waiting>) {
+        if old.is_some_and(|w| w.deferred != 0) {
+            self.deferred_n = self.deferred_n.saturating_sub(1);
+        }
     }
 
     fn remove(&mut self, index: u32) {
-        self.slots.remove(&index);
+        let old = self.slots.remove(&index);
+        self.forget_deferred(old);
     }
 
     /// [`TextureQueue::remove`], and the slot is no longer one that may be in the queue.
     fn remove_noted(&mut self, index: u32) {
-        self.slots.remove(&index);
+        let old = self.slots.remove(&index);
+        self.forget_deferred(old);
         self.bits.remove(index);
     }
 
@@ -1107,11 +1233,23 @@ impl TextureQueue {
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
     ///   first 3D frames).
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
+        self.due_timed(frame, 0, max, 0).0
+    }
+
+    /// [`TextureQueue::due`] and, in the same walk of the queue, the looks that are due at moment `clock` and not at frame
+    /// `frame` (`VICTORY_RECHECK_MS`; clock 0: none), at most `budget` of them, as [`pick_timed`] chooses: with their write
+    /// numbers, how many the budget left for a later pass, and how many ms overdue the oldest of those was.
+    fn due_timed(&self, frame: u64, clock: u64, max: usize, budget: usize) -> (Vec<(u32, u64)>, Vec<(u32, u64)>, usize, u64) {
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
-            class.push((w.written, index, w.write));
+        let mut timed: Vec<(u8, u64, u32, u64)> = Vec::new();
+        for (&index, w) in self.slots.iter() {
+            if w.due <= frame {
+                let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
+                class.push((w.written, index, w.write));
+            } else if clock != 0 && w.due_ms != 0 && w.due_ms <= clock {
+                timed.push((w.checked.3, w.due_ms, index, w.write));
+            }
         }
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
@@ -1128,7 +1266,8 @@ impl TextureQueue {
             }
         }
         order.truncate(max);
-        order
+        let (timed, left, oldest) = pick_timed(timed, clock, budget);
+        (order, timed, left, oldest)
     }
 
     /// The entry of `index` if it is still the write the pass was handed.
@@ -1139,7 +1278,8 @@ impl TextureQueue {
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
-            self.slots.remove(&index);
+            let old = self.slots.remove(&index);
+            self.forget_deferred(old);
         }
     }
 
@@ -1147,6 +1287,7 @@ impl TextureQueue {
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         if let Some(w) = self.same(index, write) {
+            w.due_ms = 0;
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
         }
@@ -1164,6 +1305,7 @@ impl TextureQueue {
     /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64, due: u64) {
         if let Some(w) = self.same(index, write) {
+            w.due_ms = 0;
             w.due = w.due.max(due);
             self.held.insert(index, write);
         }
@@ -1187,7 +1329,7 @@ impl TextureQueue {
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            (w.due, w.due_ms, w.looks, w.mapped) = (due, 0, 0, mapped.max(1));
         }
     }
 
@@ -1197,16 +1339,117 @@ impl TextureQueue {
     /// `looks`-th such look; `uploaded` is the upload's frame).
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
+        self.recheck_by(index, write, (due, 0), at, print, looks, uploaded);
+    }
+
+    /// [`TextureQueue::recheck`], the look due at frame `due.0` or at moment `due.1` (0: not by a moment), whichever
+    /// comes first (`crate::mosaic4::due`).
+    #[allow(clippy::too_many_arguments)]
+    fn recheck_by(&mut self, index: u32, write: u64, due: (u64, u64), at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
         if let Some(w) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 1, 0);
+            (w.due, w.due_ms, w.looks, w.mapped) = (due.0, due.1, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
         }
     }
 
+    /// The looks that [`TextureQueue::due_timed`] takes at `clock` within `budget` (for the tests): with the number left.
+    #[cfg(test)]
+    fn timed(&self, frame: u64, clock: u64, budget: usize) -> (Vec<(u32, u64)>, usize) {
+        let (_, timed, left, _) = self.due_timed(frame, clock, 0, budget);
+        (timed, left)
+    }
+
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
     /// waiting for such a look.
-    fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
-        self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
+    fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64, u64)> {
+        self.slots.get(&index).filter(|w| w.checked.2 != 0).map(|w| (w.checked.0, w.checked.1, w.checked.2, w.checked.3, w.checked.4, w.blank))
+    }
+
+    /// Slot `index` (as handed out with `write`) was uploaded from memory that read as blank at moment `since`; 0: it did
+    /// not.
+    /// Slot `index`, never uploaded, is about to have its first upload at moment `now`: with `blank` its source reads
+    /// blank. A blank one is put off ([`Defer::Wait`], looked at again by the clock) for `window` ms, then uploaded as it
+    /// is; one that is not blank is uploaded (`Filled` if it was put off before).
+    #[allow(clippy::too_many_arguments)]
+    fn defer(&mut self, index: u32, write: u64, now: u64, blank: bool, window: u64, gap: u64, most: usize) -> Defer {
+        let deferred_n = self.deferred_n;
+        let Some(w) = self.same(index, write) else {
+            return Defer::No;
+        };
+        if !blank {
+            if std::mem::take(&mut w.deferred) != 0 {
+                self.deferred_n = self.deferred_n.saturating_sub(1);
+                return Defer::Filled;
+            }
+            return Defer::No;
+        }
+        let first = w.deferred == 0;
+        if first {
+            // (At most `most` slots are put off at a time: a load has thousands of blank textures.)
+            if deferred_n >= most {
+                return Defer::No;
+            }
+            w.deferred = now;
+        }
+        if now.saturating_sub(w.deferred) >= window {
+            w.deferred = 0;
+            self.deferred_n = self.deferred_n.saturating_sub(1);
+            return Defer::AsIs;
+        }
+        (w.due, w.due_ms) = (u64::MAX, now + gap);
+        if first {
+            self.deferred_n += 1;
+        }
+        Defer::Wait(first)
+    }
+
+    /// Slot `index`'s memory reads `print` at moment `now` and the slot is to be uploaded again (`VICTORY_UPLOAD_STABLE`):
+    /// the first sight of a change, or one that differs from the last, waits for another look `gap` ms on (by the clock);
+    /// one equal to the last, at least `least` ms after it, or the end of `window` ms of change, lets the upload go.
+    #[allow(clippy::too_many_arguments)]
+    fn stable(&mut self, index: u32, write: u64, print: u64, now: u64, gap: u64, least: u64, window: u64) -> Stable {
+        let Some(w) = self.same(index, write) else {
+            return Stable::Unknown;
+        };
+        // A streaming slot (one that was held for the whole window once) goes through at a bounded cadence.
+        if w.streaming.0 != 0 {
+            if now >= w.streaming.0 {
+                w.streaming = (0, 0);
+            } else if now.saturating_sub(w.streaming.1) >= crate::mosaic4::STREAM_GAP_MS {
+                w.streaming.1 = now;
+                w.stable = (0, 0, 0);
+                return Stable::Streaming;
+            } else {
+                (w.due, w.due_ms) = (u64::MAX, w.streaming.1 + crate::mosaic4::STREAM_GAP_MS);
+                return Stable::Throttled;
+            }
+        }
+        let (last_print, first, last) = w.stable;
+        let (kind, keep) = if last_print == 0 {
+            (Stable::First, (print, now, now))
+        } else if now.saturating_sub(first) >= window {
+            w.streaming = (now + crate::mosaic4::STREAM_MS, now);
+            (Stable::Limit, (0, 0, 0))
+        } else if last_print == print {
+            if now.saturating_sub(last) >= least {
+                (Stable::Steady, (0, 0, 0))
+            } else {
+                (Stable::First, (print, first, last))
+            }
+        } else {
+            (Stable::Moving, (print, first, now))
+        };
+        w.stable = keep;
+        if matches!(kind, Stable::First | Stable::Moving) {
+            (w.due, w.due_ms) = (u64::MAX, now + gap);
+        }
+        kind
+    }
+
+    fn set_blank(&mut self, index: u32, write: u64, since: u64) {
+        if let Some(w) = self.same(index, write) {
+            w.blank = since;
+        }
     }
 
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
@@ -1216,9 +1459,13 @@ impl TextureQueue {
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
         self.writes += 1;
         let write = self.writes;
-        let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
+        let old = self.slots.get(&index).copied();
+        let due = old.map_or(due, |w| w.due.min(due));
         self.bits.put(index);
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        // The timers of the holds (`VICTORY_BLANK_DEFER`, `VICTORY_UPLOAD_STABLE`) and the mark of a suspicious source go on
+        // across a notice: a slot that gets a notice every frame is not given a new window each time (its 2 s are absolute).
+        let (blank, stable, streaming, deferred) = old.map_or((0, (0, 0, 0), (0, 0), 0), |w| (w.blank, w.stable, w.streaming, w.deferred));
+        self.slots.insert(index, Waiting { due, due_ms: 0, blank, stable, streaming, deferred, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1245,6 +1492,24 @@ impl TextureQueue {
         }
         c
     }
+}
+
+/// The looks due by their time alone (`(looks so far, due moment, slot, write)` each), at most `budget`, in the order to
+/// serve them: the young chains first (the first looks after an upload are where a late fill is caught, and an old chain
+/// has been looked at already), the longest overdue first within them. Returns them with their write numbers, how many the
+/// budget left, and how many ms overdue the oldest of those was at `clock`. Not a sort of all of them: the ones that are
+/// to wait are cut off first.
+fn pick_timed(mut found: Vec<(u8, u64, u32, u64)>, clock: u64, budget: usize) -> (Vec<(u32, u64)>, usize, u64) {
+    let left = found.len().saturating_sub(budget);
+    let mut oldest = 0;
+    if left > 0 {
+        let nth = budget.saturating_sub(1).min(found.len() - 1);
+        found.select_nth_unstable_by_key(nth, |t| (t.0, t.1));
+        oldest = found[budget..].iter().map(|t| clock.saturating_sub(t.1)).max().unwrap_or(0);
+        found.truncate(budget);
+    }
+    found.sort_unstable_by_key(|t| (t.0, t.1));
+    (found.into_iter().map(|(_, _, index, write)| (index, write)).collect(), left, oldest)
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -1442,7 +1707,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -1893,11 +2158,12 @@ impl HostHeap {
                 .collect(),
             kept: super::sparse::Pages::new(if lifetimes { 0 } else { (count + extra) as usize }, sparse),
             showing: lifetimes.then(|| super::lifetimes::registry().new_shown((count + extra) as usize)),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new((0, super::slots::Taken::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             peak: std::sync::atomic::AtomicU32::new(0),
             tail: Mutex::default(),
+            tail_n: std::sync::atomic::AtomicUsize::new(0),
             tail_want: Mutex::default(),
             usage: super::usage::Usage::new(),
             strides,
@@ -2035,30 +2301,17 @@ impl HostHeap {
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
         // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
+        // n - 1 so contiguous runs crossing the cursor are not missed), 64
+        // slots a step ([`super::slots::Taken::find_ring`]).
         let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { taken.find_ring(cursor, end, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
+            // (Nothing is said under the lock: the line goes through the stderr lock.)
+            drop(guard);
             if !quiet {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
@@ -2075,14 +2328,18 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        taken.fill(first, first + n, true);
         let free = self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed) - n as u32;
         *next = ((first + n) % end) as u32;
         // (Under the lock.)
         let used = self.dynamic - free;
         let peak = self.peak.load(std::sync::atomic::Ordering::Relaxed);
-        if used >= peak + 8192 {
+        let climbed = used >= peak + 8192;
+        if climbed {
             self.peak.store(used, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(guard);
+        if climbed {
             tracing::info!(used, of = self.dynamic, "dynamic descriptor slots taken at once, a new most");
         }
         Some(self.count + first as u32)
@@ -2143,10 +2400,11 @@ impl HostHeap {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let from = (self.dynamic - size) as usize;
         let taken = &mut guard.1;
-        if taken.get(from..)?.iter().any(|t| *t) {
+        if from > taken.len() || taken.any(from, taken.len()) {
             return None;
         }
-        taken[from..].fill(true);
+        let len = taken.len();
+        taken.fill(from, len, true);
         self.free.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
         Some(self.count + from as u32)
     }
@@ -2157,11 +2415,12 @@ impl HostHeap {
             return None;
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = guard.1.get_mut(from as usize..(from + size) as usize)?;
-        if taken.iter().any(|t| *t) {
+        let taken = &mut guard.1;
+        let (lo, hi) = (from as usize, (from + size) as usize);
+        if hi > taken.len() || taken.any(lo, hi) {
             return None;
         }
-        taken.fill(true);
+        taken.fill(lo, hi, true);
         self.free.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
         Some(self.count + from)
     }
@@ -2220,6 +2479,30 @@ impl HostHeap {
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
     }
 
+    /// [`HostHeap::texture_slots_due`] with the looks that are due by the clock `clock` (`crate::mosaic4::clock`; 0:
+    /// none) and not by the frame put first, at most the budget of them: the slots due by the frame follow, as
+    /// `texture_slots_due` has them. The last is how many the clock's looks are.
+    pub(crate) fn texture_slots_due_at(&self, frame: u64, clock: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5], usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let budget = if clock == 0 { 0 } else { crate::mosaic4::budget_now(clock) };
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let census = textures.census(frame);
+        if max == 0 {
+            return (Vec::new(), census, 0);
+        }
+        let (rest, mut due, left, oldest) = textures.due_timed(frame, clock, max, budget);
+        drop(textures);
+        let timed = due.len();
+        if timed != 0 || left != 0 {
+            crate::mosaic4::LOOKS[0].fetch_add(timed as u64, Relaxed);
+            crate::mosaic4::LOOKS[1].fetch_add(left as u64, Relaxed);
+            crate::mosaic4::LOOKS[2].fetch_max(oldest, Relaxed);
+            crate::mosaic4::LOOKS[3].fetch_add(budget as u64, Relaxed);
+        }
+        due.extend(rest);
+        (due, census, timed)
+    }
+
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
@@ -2270,9 +2553,68 @@ impl HostHeap {
         textures.recheck(index, write, due, at, print, looks, uploaded);
     }
 
+    /// [`HostHeap::texture_slot_recheck`] for a look due at frame `due.0` or at moment `due.1`, whichever comes first
+    /// (`crate::mosaic4::due`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn texture_slot_recheck_by(
+        &self,
+        index: u32,
+        write: u64,
+        due: (u64, u64),
+        at: (u64, u64),
+        print: u64,
+        looks: u8,
+        uploaded: u64,
+    ) {
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.recheck_by(index, write, due, at, print, looks, uploaded);
+    }
+
     /// See [`TextureQueue::checked`].
-    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
+    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64, u64)> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
+    }
+
+    /// See [`TextureQueue::defer`]: slot `index` (as handed out with `write`), whose source reads `blank` now, at the
+    /// first upload.
+    pub(crate) fn texture_slot_defer(&self, index: u32, write: u64, now: u64, blank: bool) -> Defer {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).defer(
+            index,
+            write,
+            now,
+            blank,
+            crate::mosaic4::DEFER_MS,
+            crate::mosaic4::DEFER_GAP_MS,
+            crate::mosaic4::DEFER_MOST,
+        )
+    }
+
+    /// See [`TextureQueue::stable`]; counts what it says.
+    pub(crate) fn texture_slot_stable(&self, index: u32, write: u64, print: u64, now: u64) -> Stable {
+        use std::sync::atomic::Ordering::Relaxed;
+        let kind = self.textures.lock().unwrap_or_else(|e| e.into_inner()).stable(
+            index,
+            write,
+            print,
+            now,
+            crate::mosaic4::STABLE_GAP_MS,
+            crate::mosaic4::STABLE_LEAST_MS,
+            crate::mosaic4::STABLE_MS,
+        );
+        match kind {
+            Stable::First => crate::mosaic4::STABLE[0].fetch_add(1, Relaxed),
+            Stable::Moving => crate::mosaic4::STABLE[1].fetch_add(1, Relaxed),
+            Stable::Steady => crate::mosaic4::STABLE[2].fetch_add(1, Relaxed),
+            Stable::Limit => crate::mosaic4::STABLE[3].fetch_add(1, Relaxed),
+            Stable::Streaming => crate::mosaic4::STABLE[4].fetch_add(1, Relaxed),
+            Stable::Unknown | Stable::Throttled => 0,
+        };
+        kind
+    }
+
+    /// See [`TextureQueue::set_blank`].
+    pub(crate) fn texture_slot_blank(&self, index: u32, write: u64, since: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).set_blank(index, write, since);
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -2313,17 +2655,56 @@ impl HostHeap {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
-        if ranges.is_empty() {
+        let mut written = std::mem::take(&mut *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        if ranges.is_empty() && written.is_empty() {
             return 0;
         }
         join(&mut ranges);
-        let mut slots: Vec<u32> = {
+        // `VICTORY_ALIAS_NOTICES`: what was written through one address was written at the others that show the
+        // same pages, where slots may lie (after `join`, with none of the runtime's locks held).
+        let aliased = if written.is_empty() || !crate::mosaic4::alias_on() {
+            Vec::new()
+        } else {
+            let began = std::time::Instant::now();
+            join(&mut written);
+            // Clipped to the views, at most `ALIAS_PAGES` pages a pass, and only what lies in the memory of the placed
+            // textures: a saturated length is a range to the end of the address space.
+            let views = crate::inplace::views_span().map_or((0, 0), |(a, b)| (a as u64, b as u64));
+            let spanned = (SPANNED[0].load(Relaxed), SPANNED[1].load(Relaxed));
+            let made = crate::mosaic4::expand(&written, views, spanned, crate::mosaic4::ALIAS_PAGES, |from, to| {
+                crate::inplace::shown_elsewhere(from, to)
+            });
+            if !made.rest.is_empty() {
+                crate::mosaic4::ALIAS[4].fetch_add(1, Relaxed);
+                WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).extend(made.rest);
+            }
+            crate::mosaic4::ALIAS[0].fetch_add(made.with_aliases, Relaxed);
+            crate::mosaic4::ALIAS[1].fetch_add(made.aliased.len() as u64, Relaxed);
+            crate::mosaic4::ALIAS[3].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            made.aliased
+        };
+        let (mut slots, mut by_alias): (Vec<u32>, Vec<u32>) = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+            (
+                ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect(),
+                aliased.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect(),
+            )
         };
         slots.sort_unstable();
         slots.dedup();
+        if !by_alias.is_empty() {
+            by_alias.sort_unstable();
+            by_alias.dedup();
+            by_alias.retain(|slot| slots.binary_search(slot).is_err());
+            slots.extend(by_alias.iter().copied());
+            slots.sort_unstable();
+        }
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        if !by_alias.is_empty() {
+            by_alias.retain(|slot| slots.binary_search(slot).is_ok());
+            crate::mosaic4::ALIAS[2].fetch_add(by_alias.len() as u64, Relaxed);
+            crate::mosaic4::alias_made_due(&by_alias);
+        }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
@@ -2338,7 +2719,7 @@ impl HostHeap {
     /// host copy holds and skips what is the same. Slots tables read are left to their draws. Returns how many it made
     /// due.
     pub(crate) fn texture_slots_watched(&self, frame: u64) -> usize {
-        if self.sampler || crate::texwatch::level() == 0 {
+        if self.sampler || (crate::texwatch::level() == 0 && !crate::mosaic4::watch_upload_on()) {
             return 0;
         }
         let mut slots = crate::texwatch::poll(frame);
@@ -2347,7 +2728,13 @@ impl HostHeap {
             return 0;
         }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let clock = crate::mosaic4::clock();
         for &slot in &slots {
+            // A suspicious source (blank at its upload) told by the watch: counted, and how long it showed the old bytes.
+            if let Some(since) = textures.slots.get(&slot).map(|w| w.blank).filter(|&b| b != 0) {
+                crate::mosaic4::SUSPECT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::mosaic4::SUSPECT[2].fetch_add(clock.saturating_sub(since), std::sync::atomic::Ordering::Relaxed);
+            }
             textures.changed(slot, frame, frame);
         }
         slots.len()
@@ -2521,6 +2908,13 @@ impl HostHeap {
                 crate::tiles::set_hot_want(0);
                 return 0;
             }
+            // TILE1: the cap on tile mappings is looked at again here (a scene that makes no mapping makes no other look), and just after it
+            // let go a pass asks again for the budget of one window, not for all that waited.
+            crate::tilecap::tick();
+            let (pass_count, pass_bytes) = match crate::tilecap::ramp() {
+                Some((count, bytes)) => (count.min(Self::WAITING_A_PASS), bytes.min(crate::priority::UPGRADE_PASS_BYTES)),
+                None => (Self::WAITING_A_PASS, crate::priority::UPGRADE_PASS_BYTES),
+            };
             // By priority ([`crate::priority`]): the textures draws read
             // through a table lately first, the largest shortfall first;
             // what hot textures lack is what the reclaim works toward. A
@@ -2566,9 +2960,9 @@ impl HostHeap {
             crate::tiles::set_hot_want(hot_want);
             let taken = if priority {
                 crate::priority::upgrade_order(&mut eligible);
-                crate::priority::upgrade_batch(&eligible, Self::WAITING_A_PASS, crate::priority::UPGRADE_PASS_BYTES)
+                crate::priority::upgrade_batch(&eligible, pass_count, pass_bytes)
             } else {
-                eligible.len().min(Self::WAITING_A_PASS)
+                eligible.len().min(pass_count)
             };
             let starts: Vec<u64> = eligible[..taken].iter().map(|w| w.id).collect();
             for start in &starts {
@@ -3432,20 +3826,25 @@ impl HostHeap {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
         // Pinned title slots ([`HostHeap::pin_tail`]) stay taken.
-        let pinned: Vec<usize> = self
-            .tail
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .range(self.count + at..self.count + end as u32)
-            .map(|(&index, _)| (index - self.count) as usize)
-            .collect();
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32 - pinned.len() as u32;
+        // (None pinned, the usual: the lock of the pins is not taken, and nothing is allocated, under this one.)
+        let pinned: Vec<usize> = if self.tail_n.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            Vec::new()
+        } else {
+            self.tail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .range(self.count + at..self.count + end as u32)
+                .map(|(&index, _)| (index - self.count) as usize)
+                .collect()
+        };
+        let taken = &mut guard.1;
+        if (at as usize) <= end && end <= taken.len() {
+            let given = taken.count(at as usize, end) as u32 - pinned.len() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+            taken.fill(at as usize, end, false);
             for slot in pinned {
-                guard.1[slot] = true;
+                taken.set(slot, true);
             }
         }
     }
@@ -3469,7 +3868,9 @@ impl HostHeap {
         let mut tail = self.tail.lock().unwrap_or_else(|e| e.into_inner());
         if key == 0 {
             if tail.remove(&index).is_some() {
-                guard.1[at as usize] = false;
+                guard.1.set(at as usize, false);
+                self.tail_n.store(tail.len(), std::sync::atomic::Ordering::Relaxed);
+                debug_assert_eq!(self.tail_n.load(std::sync::atomic::Ordering::Relaxed), tail.len());
                 self.free.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
                 drop((tail, guard));
@@ -3481,13 +3882,15 @@ impl HostHeap {
             Some(&made) if made == key => return TailPin::Done,
             Some(_) => {}
             None if tail.len() >= TAIL_MAX => return TailPin::Out,
-            None if guard.1[at as usize] => return TailPin::Busy,
+            None if guard.1.is_taken(at as usize) => return TailPin::Busy,
             None => {
-                guard.1[at as usize] = true;
+                guard.1.set(at as usize, true);
                 self.free.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         tail.insert(index, key);
+        self.tail_n.store(tail.len(), std::sync::atomic::Ordering::Relaxed);
+        debug_assert_eq!(self.tail_n.load(std::sync::atomic::Ordering::Relaxed), tail.len());
         drop((tail, guard));
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => self.make_at(index, &view),
@@ -5419,7 +5822,9 @@ fn make_twinned(
             // plane): they say which planes shaders write, and as what.
             if crate::resource::depth_and_unordered(resource) {
                 static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 512 {
+                // (The first 32 at info, the rest at debug: FIRSTBIND1; `VICTORY_LOG_EACH=1` for 33 to 512 too.)
+                let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 32 || (n < 512 && crate::eventlog::each()) {
                     tracing::info!(
                         ?resource,
                         view = ?desc,
@@ -6970,6 +7375,7 @@ mod tests {
     /// again from the next frame; a stale slot leaves the queue.
     #[test]
     fn remapped_memory_makes_its_texture_slots_due() {
+        let _one = REMAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
@@ -6996,6 +7402,424 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    /// The notes of memory the runtime maps or writes are one list for the whole process: the tests that take them
+    /// go one at a time.
+    use crate::mosaic4::TEST_LOCK as REMAP_TEST;
+
+    /// MOSAIC4 (`VICTORY_ALIAS_NOTICES`), the proof MOSAIC3 asked for: one pagefile section shown at two addresses, a
+    /// placed texture at the second, the runtime's kernel writing through the first. Today the slot at the second is
+    /// not made due (the notice is by address); with the switch it is, once, and only for the bytes of its texture.
+    #[test]
+    fn a_kernel_write_through_one_view_makes_the_texture_slot_at_another_view_due() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE,
+            UnmapViewOfFile,
+        };
+        const SIZE: usize = 1 << 16;
+        let _one = REMAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let frames = 10;
+        let Some(heap) = HostHeap::new(false, 16) else {
+            return; // no host GPU
+        };
+        // SAFETY: a fresh pagefile section mapped twice, both views known to the guards as views of the same pages;
+        // the views are unmapped and the handle closed at the end.
+        let (section, one, two) = unsafe {
+            let _map = crate::watch::title_memory_remapping();
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let one = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+            let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+            assert!(one != 0 && two != 0);
+            crate::inplace::title_memory_view(one, SIZE, section as usize, 0);
+            crate::inplace::title_memory_view(two, SIZE, section as usize, 0);
+            (section as usize, one, two)
+        };
+        let view = |address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        // The notes of memory are kept only for what lies between the lowest and the highest texture memory of the
+        // process: two textures at addresses that no one uses put both views inside.
+        assert!(heap.note_buffer(5, Some(&view(0x1000_0000)), false).is_empty());
+        assert!(heap.note_buffer(6, Some(&view(0x7ff0_0000_0000)), false).is_empty());
+        // The texture of slot 7 is at the second view's address, and uploaded: out of the queue.
+        assert!(heap.note_buffer(7, Some(&view(two as u64)), false).is_empty());
+        // (The notes the views made are taken first, so that what follows is the writes of the test alone.)
+        let _ = heap.texture_slots_remapped(frames - 1);
+        for (slot, write) in heap.texture_slots_due(u64::MAX, 8).0 {
+            heap.texture_slot_done(slot, write, None);
+        }
+        assert!(heap.texture_slots_due(u64::MAX, 8).0.is_empty());
+        let aliased = crate::mosaic4::ALIAS[2].load(std::sync::atomic::Ordering::Relaxed);
+        // The switch is forced off (whatever the environment says): the notice is by address, and the slot is not due.
+        crate::mosaic4::TEST_FORCE[1].store(2, std::sync::atomic::Ordering::SeqCst);
+        let writing = crate::watch::kernel_writing(one + 100, 13);
+        drop(writing);
+        assert_eq!(heap.texture_slots_remapped(frames), 0, "the notice is by address");
+        // The switch is on: the slot at the other address is due from the next frame.
+        crate::mosaic4::TEST_FORCE[1].store(1, std::sync::atomic::Ordering::SeqCst);
+        let writing = crate::watch::kernel_writing(one + 100, 13);
+        drop(writing);
+        let made = heap.texture_slots_remapped(frames + 1);
+        crate::mosaic4::TEST_FORCE[1].store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(made, 1, "the slot at the alias");
+        assert_eq!(heap.texture_slots_due(frames + 1, 8).0, []);
+        assert_eq!(heap.texture_slots_due(frames + 2, 8).0.into_iter().map(|d| d.0).collect::<Vec<_>>(), [7]);
+        assert!(crate::mosaic4::ALIAS[2].load(std::sync::atomic::Ordering::Relaxed) > aliased);
+        // A write to bytes of the page past the texture's own does not make it due, and a write through the
+        // texture's own address does so with the switch off.
+        let (_, write) = heap.texture_slots_due(frames + 2, 8).0[0];
+        heap.texture_slot_done(7, write, None);
+        crate::mosaic4::TEST_FORCE[1].store(1, std::sync::atomic::Ordering::SeqCst);
+        drop(crate::watch::kernel_writing(one + 8192, 100));
+        let far = heap.texture_slots_remapped(frames + 3);
+        drop(crate::watch::kernel_writing(two + 16, 100));
+        let own = heap.texture_slots_remapped(frames + 4);
+        crate::mosaic4::TEST_FORCE[1].store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((far, own), (0, 1));
+        for view in [one, two] {
+            crate::watch::title_memory_remapped(view, SIZE);
+            // SAFETY: a view mapped above.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        }
+        // SAFETY: the section's last reference.
+        unsafe { CloseHandle(section as *mut std::ffi::c_void) };
+    }
+
+    /// MOSAIC4 (`VICTORY_RECHECK_MS`): the looks of one slot with a fake clock. `fill_ms` after the upload the title
+    /// fills the memory: the look that finds it is the first one made after that. Returns the moments of the looks
+    /// (ms after the upload) up to it, or to the end of the schedule.
+    fn looks_of_one_slot(frame_ms: u64, clock_on: bool, fill_ms: u64) -> Vec<u64> {
+        let frames = [4u64, 12, 40, 120, 400];
+        let start = 1_000u64;
+        let mut q = TextureQueue::default();
+        q.written(1, 0, 0, false);
+        let write = q.due(0, 1)[0].1;
+        let ms = if clock_on { crate::mosaic4::gap_ms(0) } else { None };
+        q.recheck_by(1, write, crate::mosaic4::due(Some(frames[0]), ms, 0, start), (0x1000, 0x1000), 7, 0, 0);
+        let mut seen = Vec::new();
+        for frame in 1..1_000_000u64 {
+            let clock = start + frame * frame_ms;
+            let timed = q.timed(frame, if clock_on { clock } else { 0 }, 512).0;
+            let Some((_, write)) = timed.into_iter().chain(q.due(frame, 100)).find(|d| d.0 == 1) else {
+                continue;
+            };
+            seen.push(clock - start);
+            if clock - start >= fill_ms {
+                break;
+            }
+            // Clean: the next look, as the pass schedules it (the pass's own function).
+            let looks = q.checked(1).unwrap().3;
+            let blank = q.checked(1).unwrap().5 != 0;
+            let mode = u8::from(clock_on);
+            let Some((due, looks)) = crate::mosaic4::next_look(looks, blank, || false, None, Some(120), mode, &frames, frame, clock)
+            else {
+                break;
+            };
+            q.recheck_by(1, write, due, (0x1000, 0x1000), 7, looks, 0);
+        }
+        seen
+    }
+
+    /// In the opening cutscene a frame takes 240 ms: a fill 14 s after the upload is found 28 s late by looks counted
+    /// in frames (the defect), and about a second late by looks that also count time. At 10 ms a frame the looks that
+    /// the frames give are the same ones; at 80 ms (the dayroom) they come no later.
+    #[test]
+    fn the_looks_have_a_clock_that_matters_only_in_slow_frames() {
+        let late = |looks: &[u64], fill: u64| looks.last().unwrap() - fill;
+        let before = looks_of_one_slot(240, false, 14_000);
+        assert!(late(&before, 14_000) > 25_000, "{before:?}");
+        let after = looks_of_one_slot(240, true, 14_000);
+        assert!(late(&after, 14_000) < 3_000, "{after:?}");
+        // Whenever the fill comes in the first half minute, it is found within the longest gap of the table (ten
+        // seconds) and a frame.
+        for fill in [3_000, 9_000, 14_000, 25_000, 30_000] {
+            let on = looks_of_one_slot(240, true, fill);
+            assert!(late(&on, fill) <= 10_240, "fill {fill}: {on:?}");
+        }
+        // 10 ms a frame: the same five looks, and then the clock's own.
+        let (off, on) = (looks_of_one_slot(10, false, u64::MAX), looks_of_one_slot(10, true, u64::MAX));
+        assert_eq!(off.len(), 5);
+        assert_eq!(on.len(), crate::mosaic4::DEFAULT_TABLE_MS.len());
+        assert_eq!(&on[..5], &off[..]);
+        // 80 ms: no look is later than the frames give.
+        let (off, on) = (looks_of_one_slot(80, false, u64::MAX), looks_of_one_slot(80, true, u64::MAX));
+        assert!(on.iter().zip(&off).all(|(a, b)| a <= b), "{off:?} against {on:?}");
+    }
+
+    /// The looks due by their time alone are taken within a budget, the slots sampled first and then the longest
+    /// overdue; a slot due by its frame is not one of them; a flip of the clock to 0 takes none.
+    #[test]
+    fn the_looks_due_by_time_are_taken_within_a_budget_and_never_those_due_by_frame() {
+        let mut q = TextureQueue::default();
+        for slot in 1..=6u32 {
+            q.written(slot, 0, 0, false);
+        }
+        let due = q.due(0, 10);
+        assert_eq!(due.len(), 6);
+        for &(slot, write) in &due {
+            // Slot 6 is due by its frame; the others by their time, slot 1 the oldest.
+            let (frame, ms) = if slot == 6 { (5, 500) } else { (1_000, 100 * u64::from(slot)) };
+            q.recheck_by(slot, write, (frame, ms), (0x1000, 0x1000), 7, 0, 0);
+        }
+        let (taken, left) = q.timed(5, 10_000, 3);
+        assert_eq!((taken.iter().map(|t| t.0).collect::<Vec<_>>(), left), (vec![1, 2, 3], 2));
+        let (taken, left) = q.timed(5, 10_000, 100);
+        assert_eq!((taken.len(), left), (5, 0));
+        assert!(!taken.iter().any(|t| t.0 == 6));
+        assert_eq!(q.timed(5, 0, 100), (Vec::new(), 0));
+        assert!(q.timed(5, 250, 100).0.iter().map(|t| t.0).eq([1, 2]));
+        // A slot found again by a notice has no time.
+        q.changed(1, 6, 6);
+        assert!(!q.timed(7, 10_000, 100).0.iter().any(|t| t.0 == 1));
+    }
+
+    /// With a backlog of old looks overdue, a young chain (the first looks after an upload, where a late fill is caught) is
+    /// served in the first pass, new young ones in the pass they become due, and every look is served within a bound of
+    /// passes, none twice.
+    #[test]
+    fn young_looks_are_served_first_and_a_backlog_drains_within_a_bound() {
+        let mut q = TextureQueue::default();
+        for slot in 1..=3000u32 {
+            q.written(slot, 0, 0, false);
+        }
+        for (slot, write) in q.due(0, 5000) {
+            // Old chains (the sixth look), overdue since 100 + slot ms.
+            q.recheck_by(slot, write, (u64::MAX, 100 + u64::from(slot)), (0x1000, 0x1000), 7, 5, 0);
+        }
+        let mut served = std::collections::HashSet::new();
+        let (mut clock, mut passes) = (10_000u64, 0u32);
+        loop {
+            // A young slot comes due in this pass.
+            let young = 6000 + passes;
+            q.written(young, 0, 0, false);
+            let write = q.due(0, 10).iter().find(|d| d.0 == young).unwrap().1;
+            q.recheck_by(young, write, (u64::MAX, clock - 50), (0x1000, 0x1000), 7, 0, 0);
+            let (taken, left) = q.timed(1, clock, 100);
+            assert_eq!(taken[0].0, young, "the young chain is first, behind {left} old looks");
+            for &(slot, write) in &taken {
+                assert!(served.insert(slot), "slot {slot} served twice");
+                // Served: its next look is far.
+                q.recheck_by(slot, write, (u64::MAX, clock + 60_000), (0x1000, 0x1000), 7, 5, 0);
+            }
+            passes += 1;
+            clock += 240;
+            if left == 0 {
+                break;
+            }
+            assert!(passes < 100, "the backlog does not drain");
+        }
+        // 3000 old ones and the young ones of every pass: 100 a pass, so 31 or 32 passes, and every slot was served.
+        assert!((31..=33).contains(&passes), "{passes}");
+        assert!((1..=3000u32).all(|slot| served.contains(&slot)));
+    }
+
+    /// `VICTORY_BLANK_DEFER`: a first upload whose source reads blank waits, by the clock, for the title to fill it; after
+    /// the window it is uploaded as it is; one that is filled before is uploaded at once; a slot that was never put off is
+    /// not touched.
+    #[test]
+    fn a_blank_first_upload_waits_by_the_clock_and_is_uploaded_as_it_is_after_the_window() {
+        let mut q = TextureQueue::default();
+        q.written(1, 0, 0, false);
+        q.written(2, 0, 0, false);
+        let due = q.due(0, 10);
+        let write = |slot: u32| due.iter().find(|d| d.0 == slot).unwrap().1;
+        // Slot 1: blank at 1000, 1250 ... 2750; at 3000 the 2000 ms are over.
+        assert_eq!(q.defer(1, write(1), 1_000, true, 2_000, 250, 256), Defer::Wait(true));
+        assert!(q.due(100, 10).iter().all(|d| d.0 != 1), "not due by its frame");
+        assert!(q.timed(100, 1_100, 10).0.is_empty(), "not before its time");
+        assert_eq!(q.timed(100, 1_250, 10).0.iter().map(|t| t.0).collect::<Vec<_>>(), [1]);
+        for now in [1_250, 1_500, 2_750] {
+            assert_eq!(q.defer(1, write(1), now, true, 2_000, 250, 256), Defer::Wait(false), "at {now}");
+        }
+        assert_eq!(q.defer(1, write(1), 3_000, true, 2_000, 250, 256), Defer::AsIs);
+        // The wait is over and forgotten: a later blank source starts a new one.
+        assert_eq!(q.defer(1, write(1), 3_100, true, 2_000, 250, 256), Defer::Wait(true));
+        // Slot 2: put off, then filled.
+        assert_eq!(q.defer(2, write(2), 1_000, true, 2_000, 250, 256), Defer::Wait(true));
+        assert_eq!(q.defer(2, write(2), 1_500, false, 2_000, 250, 256), Defer::Filled);
+        // Not put off before and not blank: nothing; a stale write number: nothing.
+        assert_eq!(q.defer(2, write(2), 1_600, false, 2_000, 250, 256), Defer::No);
+        assert_eq!(q.defer(2, write(2) + 99, 1_600, true, 2_000, 250, 256), Defer::No);
+        // A notice (the slot written again) forgets the wait.
+        q.written(1, 5, 5, false);
+        let again = q.due(5, 10).iter().find(|d| d.0 == 1).unwrap().1;
+        assert_eq!(q.defer(1, again, 3_200, true, 2_000, 250, 256), Defer::Wait(true));
+    }
+
+    /// `VICTORY_UPLOAD_STABLE`: a changed memory is uploaded when two sights a short interval apart read the same, or
+    /// after the window; a sight that differs from the last, or comes too soon, waits (by the clock).
+    #[test]
+    fn a_changed_memory_is_uploaded_when_two_sights_apart_read_the_same() {
+        let mut q = TextureQueue::default();
+        q.written(1, 0, 0, false);
+        let write = q.due(0, 1)[0].1;
+        let sight = |q: &mut TextureQueue, print: u64, now: u64| q.stable(1, write, print, now, 100, 50, 2_000);
+        // First sight at 1000 (print 7): wait, due by the clock at 1100, not by its frame.
+        assert_eq!(sight(&mut q, 7, 1_000), Stable::First);
+        assert!(q.due(100, 10).is_empty());
+        assert!(q.timed(100, 1_050, 10).0.is_empty());
+        assert_eq!(q.timed(100, 1_100, 10).0.len(), 1);
+        // Still changing (print 9): wait again.
+        assert_eq!(sight(&mut q, 9, 1_100), Stable::Moving);
+        // Equal to the last sight, but too soon after it: wait.
+        assert_eq!(sight(&mut q, 9, 1_120), Stable::First);
+        // Equal, a short interval later: go, and the state is forgotten.
+        assert_eq!(sight(&mut q, 9, 1_250), Stable::Steady);
+        assert!(Stable::Steady.go() && !Stable::First.go() && !Stable::Moving.go());
+        assert_eq!(sight(&mut q, 9, 1_300), Stable::First, "a new change starts anew");
+        // Changing for the whole window: uploaded as it is.
+        let mut now = 1_300;
+        let kind = loop {
+            now += 100;
+            let kind = sight(&mut q, now, now);
+            if kind.go() {
+                break kind;
+            }
+            assert!(now < 10_000);
+        };
+        assert_eq!(kind, Stable::Limit);
+        assert!((3_300..=3_400).contains(&now), "{now}");
+        // A stale write number or an unknown slot: no hold.
+        assert_eq!(q.stable(1, write + 99, 5, 4_000, 100, 50, 2_000), Stable::Unknown);
+    }
+
+    /// A notice (`changed`) between two sights does not give the hold a new window: the 2 s are absolute from the first sight, and a slot
+    /// that reached the limit streams, at a bounded cadence, for ten seconds.
+    #[test]
+    fn a_notice_keeps_the_timers_of_the_holds_and_a_slot_that_hit_the_limit_streams() {
+        let mut q = TextureQueue::default();
+        q.written(1, 0, 0, false);
+        let write = |q: &TextureQueue, frame: u64| q.due(frame, 10).iter().find(|d| d.0 == 1).unwrap().1;
+        let w = write(&q, 0);
+        assert_eq!(q.stable(1, w, 7, 1_000, 100, 50, 2_000), Stable::First);
+        // A notice every so often: a new write number each, the window of 2 s from 1000 is not renewed.
+        q.changed(1, 3, 3);
+        let w = write(&q, 3);
+        assert_eq!(q.stable(1, w, 8, 3_100, 100, 50, 2_000), Stable::Limit);
+        // Streaming: through at a bounded cadence (250 ms), whatever the notices.
+        q.changed(1, 4, 4);
+        let w = write(&q, 4);
+        assert_eq!(q.stable(1, w, 9, 3_200, 100, 50, 2_000), Stable::Throttled);
+        assert!(!Stable::Throttled.go() && Stable::Streaming.go());
+        assert!(q.timed(4, 3_300, 10).0.is_empty());
+        assert_eq!(q.timed(4, 3_350, 10).0.len(), 1, "due by the clock when the cadence allows");
+        assert_eq!(q.stable(1, w, 9, 3_400, 100, 50, 2_000), Stable::Streaming);
+        assert_eq!(q.stable(1, w, 9, 3_500, 100, 50, 2_000), Stable::Throttled);
+        // Ten seconds on, the hold is as it was.
+        assert_eq!(q.stable(1, w, 9, 13_500, 100, 50, 2_000), Stable::First);
+    }
+
+    /// The put-off first uploads are capped, give their place back when they end, are removed or filled, and a notice carries
+    /// the deferral and its 2 s.
+    #[test]
+    fn at_most_the_cap_of_slots_are_put_off_and_a_notice_keeps_the_wait() {
+        let mut q = TextureQueue::default();
+        for slot in 1..=3u32 {
+            q.written(slot, 0, 0, false);
+        }
+        let due = q.due(0, 10);
+        let w = |slot: u32| due.iter().find(|d| d.0 == slot).unwrap().1;
+        assert_eq!(q.defer(1, w(1), 1_000, true, 2_000, 250, 2), Defer::Wait(true));
+        assert_eq!(q.defer(2, w(2), 1_000, true, 2_000, 250, 2), Defer::Wait(true));
+        assert_eq!(q.defer(3, w(3), 1_000, true, 2_000, 250, 2), Defer::No, "the cap");
+        assert_eq!(q.deferred_n, 2);
+        assert_eq!(q.defer(1, w(1), 3_000, true, 2_000, 250, 2), Defer::AsIs);
+        assert_eq!(q.defer(3, w(3), 3_000, true, 2_000, 250, 2), Defer::Wait(true));
+        q.remove(2);
+        assert_eq!(q.deferred_n, 1);
+        // A notice: the deferral goes on and its 2 s are those from 3000.
+        q.changed(3, 5, 5);
+        let again = q.due(5, 10).iter().find(|d| d.0 == 3).unwrap().1;
+        assert_eq!(q.defer(3, again, 3_500, true, 2_000, 250, 2), Defer::Wait(false));
+        assert_eq!(q.deferred_n, 1);
+        assert_eq!(q.defer(3, again, 5_100, true, 2_000, 250, 2), Defer::AsIs);
+        assert_eq!(q.deferred_n, 0);
+    }
+
+    /// A slot held for lack of room that waits for a look by time only (its frame is never) is brought back by `room`.
+    #[test]
+    fn a_held_slot_with_a_time_only_look_comes_back_when_there_is_room() {
+        let mut q = TextureQueue::default();
+        q.written(1, 0, 0, false);
+        let write = q.due(0, 1)[0].1;
+        q.recheck_by(1, write, (u64::MAX, 500), (0x1000, 0x1000), 7, 5, 0);
+        assert_eq!(q.timed(3, 600, 10).0.len(), 1);
+        q.hold(1, write, 1_000);
+        assert!(q.timed(3, 600, 10).0.is_empty(), "held: no look by time either");
+        assert!(q.due(999, 10).is_empty());
+        assert_eq!(q.room(7), 1);
+        assert_eq!(q.due(7, 10).len(), 1);
+        assert!(q.due(6, 10).is_empty());
+    }
+
+    /// A write at an address no placed texture lies near (below or above all of them) is still kept as written when the
+    /// switch is on: its alias may lie among them. The list that is full loses its oldest half, counted, and keeps the newest.
+    #[test]
+    fn written_ranges_are_kept_whatever_their_address_and_the_oldest_go_when_full() {
+        let _one = REMAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        crate::mosaic4::TEST_FORCE[1].store(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = take_written();
+        let _ = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        let far = usize::MAX - 0x40_0000;
+        written(far, 0x1000);
+        written(0x10, 0x10);
+        let kept = take_written();
+        let told = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        assert!(kept.contains(&(far as u64, far as u64 + 0x1000)) && kept.contains(&(0x10, 0x20)), "{kept:?}");
+        assert!(told.iter().all(|r| r.0 != far as u64 && r.0 != 0x10), "remapped leaves what lies outside the textures: {told:?}");
+        // Full: 32,768 ranges, then 10 more.
+        let dropped = crate::mosaic4::ALIAS[5].load(std::sync::atomic::Ordering::Relaxed);
+        for k in 0..(32_768 + 10) {
+            written(far - 0x1000_0000 + k * 0x2000, 0x1000);
+        }
+        let kept = take_written();
+        crate::mosaic4::TEST_FORCE[1].store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(kept.len() <= 32_768);
+        // (Other tests may note ranges of real addresses meanwhile: only ours, at the top of the address space.)
+        let mine: Vec<_> = kept.iter().filter(|r| r.0 >= (far - 0x1000_0000) as u64).collect();
+        assert_eq!(mine.last().unwrap().0, (far - 0x1000_0000 + (32_768 + 9) * 0x2000) as u64, "the newest is kept");
+        assert!(crate::mosaic4::ALIAS[5].load(std::sync::atomic::Ordering::Relaxed) >= dropped + 16_384);
+    }
+
+    /// Several threads note written ranges while another takes them: none is lost or told twice.
+    #[test]
+    fn written_ranges_noted_by_several_threads_while_a_pass_takes_them_are_all_taken_once() {
+        let _one = REMAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        crate::mosaic4::TEST_FORCE[1].store(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = take_written();
+        const THREADS: usize = 4;
+        const EACH: usize = 500;
+        let base = usize::MAX - (1 << 32);
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let mut taken: Vec<(u64, u64)> = Vec::new();
+        std::thread::scope(|scope| {
+            for t in 0..THREADS {
+                let done = &done;
+                scope.spawn(move || {
+                    for k in 0..EACH {
+                        written(base + t * (1 << 28) + k * 0x4000, 0x1000);
+                    }
+                    done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            while done.load(std::sync::atomic::Ordering::SeqCst) < THREADS {
+                taken.extend(take_written());
+                std::thread::yield_now();
+            }
+        });
+        taken.extend(take_written());
+        crate::mosaic4::TEST_FORCE[1].store(0, std::sync::atomic::Ordering::SeqCst);
+        // (Other tests may note ranges of real addresses meanwhile: only ours, at the top of the address space.)
+        taken.retain(|r| r.0 >= base as u64);
+        taken.sort_unstable();
+        let all = taken.len();
+        taken.dedup();
+        assert_eq!((all, taken.len()), (THREADS * EACH, THREADS * EACH), "none lost, none twice");
     }
 
     #[test]
@@ -7223,6 +8047,11 @@ mod tests {
                 unsafe { (handle(slot) as *mut [u32; 3]).write_unaligned([0; 3]) };
                 heap.mirror(slot, handle(slot), true);
                 assert!(!heap.tail.lock().unwrap().contains_key(&slot));
+                assert_eq!(
+                    heap.tail_n.load(std::sync::atomic::Ordering::Relaxed),
+                    heap.tail.lock().unwrap().len(),
+                    "the count of pins follows the pins"
+                );
                 assert!(heap.kept_in(slot).is_none());
             } else {
                 // At or past the null slot: not shown anywhere.

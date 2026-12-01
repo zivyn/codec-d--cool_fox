@@ -43,9 +43,12 @@ const OLD_PART: usize = 256;
 const PART: usize = 32;
 /// `VICTORY_REFRESH_PRUNE=1`: from how many spans.
 const DEFAULT_MIN: usize = 96;
+/// What `VICTORY_REFRESH_PRUNE` is when nothing sets it: [`DEFAULT_MIN`] since integ55 (SCR-A/B: worked -2.1 +-2.0 ms), as before
+/// (0, the old code) in this crate's own tests. `=0` turns it off.
+const UNSET: usize = if cfg!(test) { 0 } else { DEFAULT_MIN };
 
-/// From how many spans a flush is pruned across threads (0: as before; `VICTORY_REFRESH_PRUNE=<n>`, `=1` is
-/// [`DEFAULT_MIN`]). May change while the title runs (`VICTORY_AB`): each flush reads it once.
+/// From how many spans a flush is pruned across threads (0: as before, `=0`; `VICTORY_REFRESH_PRUNE=<n>`, `=1` and unset are
+/// [`DEFAULT_MIN`] since integ55). May change while the title runs (`VICTORY_AB`): each flush reads it once.
 pub(crate) fn prune_min() -> usize {
     #[cfg(test)]
     {
@@ -57,7 +60,7 @@ pub(crate) fn prune_min() -> usize {
         match text.map(str::trim).and_then(|t| t.parse::<usize>().ok()) {
             Some(1) => DEFAULT_MIN,
             Some(n) => n,
-            None => 0,
+            None => UNSET,
         }
     }
     crate::ab::live_value!("VICTORY_REFRESH_PRUNE", usize, of_text)

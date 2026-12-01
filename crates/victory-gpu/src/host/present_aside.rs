@@ -185,15 +185,24 @@ pub(super) fn failed(frame: u64, result: windows::core::HRESULT, swap_chain: &wi
     );
 }
 
-/// `VICTORY_PRESENT_THREAD` (PRESENT3; a number, live in the A/B): bit 1, the swap chain's call and what follows it are made
+/// What `VICTORY_PRESENT_THREAD` is when nothing sets it: 3 since integ55 (SCR-A/B: the one steadiest winner, the frame's end
+/// 0.82 +-0.27 ms sooner), as before (0) in this crate's own tests. `=0` turns it off.
+const UNSET: u64 = if cfg!(test) { 0 } else { 3 };
+
+/// `VICTORY_PRESENT_THREAD` (PRESENT3; a number, live in the A/B; 3 unless set since integ55): bit 1, the swap chain's call and what follows it are made
 /// by the thread `victory-present` (what `VICTORY_PRESENT_ASIDE` does); bit 2, the present's own copy list is sent
 /// without asking the heap-sync thread for a round of the heaps' records first ([`skip_round`]).
 pub(super) fn thread_bits(text: Option<&str>) -> u64 {
-    text.map(str::trim).and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) & 3
+    text.map(str::trim).and_then(|t| t.parse::<u64>().ok()).unwrap_or(UNSET) & 3
 }
 
 fn bits() -> u64 {
     crate::ab::live_value!("VICTORY_PRESENT_THREAD", u64, thread_bits)
+}
+
+/// The value in force, for the line that says what is on by default.
+pub(crate) fn thread_value() -> u64 {
+    bits()
 }
 
 /// Whether a present's call is made by the thread of its own: `VICTORY_PRESENT_THREAD` bit 1, `VICTORY_PRESENT_ASIDE=1`, or

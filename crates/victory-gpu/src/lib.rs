@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 mod ambient;
+mod eventlog;
 #[cfg(windows)]
 mod background;
 #[cfg(windows)]
@@ -166,6 +167,8 @@ mod sites;
 mod owners;
 #[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
+mod tilebatch;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
@@ -211,6 +214,8 @@ mod threadcpu;
 #[cfg(windows)]
 mod stuck;
 #[cfg(windows)]
+mod tilecap;
+#[cfg(windows)]
 mod sched;
 #[cfg(windows)]
 mod place;
@@ -238,6 +243,8 @@ mod texback;
 mod texwatch;
 #[cfg(windows)]
 mod mosaic;
+#[cfg(windows)]
+mod mosaic4;
 #[cfg(windows)]
 mod tilerest;
 

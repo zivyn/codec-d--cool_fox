@@ -23,9 +23,10 @@ use victory_shader::UsedResource;
 use super::{HostList, State, TESTED_DEPTH, View, readable};
 use crate::host::gens::{self, Deps, Gens, Stamp, Use};
 
-/// `VICTORY_TABLE_READY=1`: live in the A/B (diagnostics builds). Off by default.
-pub(super) fn on() -> bool {
-    crate::ab::live_flag!("VICTORY_TABLE_READY")
+/// `VICTORY_TABLE_READY`: live in the A/B (diagnostics builds). On unless `=0` since integ55 (SCR-A/B); off in this crate's own
+/// tests unless `=1`.
+pub(crate) fn on() -> bool {
+    crate::ab::live_flag_bundle!("VICTORY_TABLE_READY")
 }
 
 /// Entries of the memo (a power of two): the slot of an entry is made of its handle, a newer one takes the place of an

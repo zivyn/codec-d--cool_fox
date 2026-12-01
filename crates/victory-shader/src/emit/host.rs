@@ -641,6 +641,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_indexed_views: Vec::new(),
         bindless: Vec::new(),
         sparse: Vec::new(),
+        loop_const_raised: false,
     }
 }
 

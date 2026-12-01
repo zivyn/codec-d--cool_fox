@@ -84,6 +84,8 @@ pub(crate) struct Lowered {
     pub bindless: Vec<(u8, u32)>,
     /// The root slots whose tables are read only at the entries the resource list names ([`overlay`]).
     pub sparse: Vec<u8>,
+    /// Whether a loop of the program has a proven count over its stage's limit ([`super::loop_bound`]).
+    pub loop_const_raised: bool,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
     /// Heap handles made with a non-uniform index.
@@ -555,6 +557,10 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// The loops whose count is proven constant, by header: [`super::loop_bound`].
+    loop_trips: HashMap<usize, u32>,
+    /// Whether a loop asked about its limit had a proven count over its stage's.
+    loop_raised: std::cell::Cell<bool>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// `VICTORY_HANG_GUARD`: its settings and the shared memory it uses ([`hang_guard`]).
@@ -1426,6 +1432,8 @@ thread_local! {
     pub(super) static TEST_LOCAL_EXIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A test's `VICTORY_LOCAL_EXIT=2`, for its thread only.
     pub(super) static TEST_LOCAL_EXIT_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A test's `VICTORY_LOOP_CONST` and its cap, for its thread only.
+    pub(super) static TEST_LOOP_CONST: std::cell::Cell<Option<(bool, u32)>> = const { std::cell::Cell::new(None) };
     /// A test's `VICTORY_LOOP_LIMITS`, for its thread only.
     pub(super) static TEST_LOOP_LIMITS: std::cell::RefCell<Option<super::LoopLimits>> = const { std::cell::RefCell::new(None) };
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -2163,6 +2171,8 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            loop_trips: HashMap::new(),
+            loop_raised: std::cell::Cell::new(false),
             abort: None,
             guard,
             guard_wave: None,
@@ -2821,6 +2831,9 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        if !self.counters.is_empty() {
+            self.loop_trips = super::loop_bound::trips(p);
+        }
         if super::loop_why() {
             self.list_loops(&order);
         }
@@ -2902,6 +2915,7 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             bindless,
             sparse,
+            loop_const_raised: self.loop_raised.get(),
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -9825,10 +9839,15 @@ impl<'a> Lower<'a> {
                 };
                 break;
             }
+            // (a loop with a proven count is not over its limit for being long: the limit is its count)
+            if let Some(n) = self.loop_trips.get(&h) {
+                bound = format!("{} (proven {n})", bound.replace(" (over the limit)", ""));
+            }
             let id = self.loop_number(h);
             let limit = self.loop_limit_of(h);
+            let trips = self.loop_trips.get(&h).map_or_else(|| "unproven".to_string(), |n| n.to_string());
             eprintln!(
-                "LOOP program={:07x} id={id} offset={:#x} stage={stage} limit={limit} bound={bound} loads={loads} glc={glc} blocks={}",
+                "LOOP program={:07x} id={id} offset={:#x} stage={stage} limit={limit} bound={bound} trips={trips} loads={loads} glc={glc} blocks={}",
                 PROGRAM_TAG.get() & 0x0FFF_FFFF,
                 p.blocks[h].offset,
                 body.len()
@@ -9856,7 +9875,16 @@ impl<'a> Lower<'a> {
 
     /// The iteration limit of the loop whose header is `to` ([`super::loop_limit_for`]).
     fn loop_limit_of(&self, to: usize) -> u32 {
-        super::loop_limit_for(self.loop_stage(), PROGRAM_TAG.get(), || self.loop_number(to))
+        let (limit, raised) = super::loop_limit_for(
+            self.loop_stage(),
+            PROGRAM_TAG.get(),
+            || self.loop_number(to),
+            self.loop_trips.get(&to).copied(),
+        );
+        if raised {
+            self.loop_raised.set(true);
+        }
+        limit
     }
 
     /// The number of loop header `to` among the program's (by the order of the blocks).

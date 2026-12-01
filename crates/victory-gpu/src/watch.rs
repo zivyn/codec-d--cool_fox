@@ -3792,13 +3792,13 @@ fn open_for_writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
-    // A placed texture there changes with no descriptor written.
-    crate::descriptor::host::remapped(at, len);
+    // A placed texture there changes with no descriptor written (and at the other addresses of these pages).
+    crate::descriptor::host::written(at, len);
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
+pub struct KernelWrite(usize, usize, usize, usize);
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -3830,8 +3830,9 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             }
         }
     }
-    crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    // (A write: with `VICTORY_ALIAS_NOTICES` the slots at the other addresses of these pages are made due as well.)
+    crate::descriptor::host::written(at, len);
+    KernelWrite(first, if len == 0 { first } else { last }, at, len)
 }
 
 impl Drop for KernelWrite {
@@ -3840,6 +3841,9 @@ impl Drop for KernelWrite {
             return;
         }
         kernel_remove(self.0, self.1);
+        // The bytes are in: told again (`VICTORY_ALIAS_NOTICES`), for the pass that took the note made before the read
+        // while a slow read was still going on.
+        crate::descriptor::host::written_end(self.2, self.3);
     }
 }
 

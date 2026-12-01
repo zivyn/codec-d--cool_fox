@@ -1,4 +1,4 @@
-//! One walk over the steps of a submission's lists (`VICTORY_ONE_PASS=1`; off by default, with `VICTORY_LEAN_STEPS`).
+//! One walk over the steps of a submission's lists (`VICTORY_ONE_PASS`; on unless `=0` since integ55, with `VICTORY_LEAN_STEPS`).
 //!
 //! A submission's lists hold some 26,000 steps a frame, 21,800 of them refreshes of some 4,500 copies, and the
 //! submitting thread went over them four times, each time looking each copy up in a table by its address: what to ask
@@ -26,11 +26,12 @@ use super::*;
 use crate::shadow::Shadow;
 use std::sync::Arc;
 
-/// Whether the lists are looked through once (`VICTORY_ONE_PASS=1`, with `VICTORY_LEAN_STEPS`): 0.1 ms a frame of
-/// a pass's own, in place of four walks of the steps, each with a table of copies by address.
+/// Whether the lists are looked through once (on unless `VICTORY_ONE_PASS=0` since integ55, SCR-A/B; with `VICTORY_LEAN_STEPS`,
+/// which is on too): 0.1 ms a frame of a pass's own, in place of four walks of the steps, each with a table of copies by
+/// address. Off in this crate's own tests unless `=1`.
 pub(super) fn on() -> bool {
     // (May change while the title runs, `VICTORY_AB`: a submission reads it once, makes its pass and uses it to the end.)
-    crate::ab::live_flag!("VICTORY_ONE_PASS")
+    crate::ab::live_flag_bundle!("VICTORY_ONE_PASS")
 }
 
 /// Since the last frame-rate line: lists looked through, records made, copies met, microseconds spent making them, and

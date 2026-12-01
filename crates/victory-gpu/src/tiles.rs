@@ -523,6 +523,17 @@ struct Given {
     runs: Vec<(u32, usize, u32, u32)>,
 }
 
+/// Tiles taken from the pool for one level (or the packed tail) and not yet mapped ([`Tiled::map_taken`]): its
+/// subresource, tiles, the level if it has tiles of its own, the heap, its place in the pool and the runs.
+struct Taken {
+    subresource: u32,
+    tiles: u32,
+    level: Option<usize>,
+    heap: ID3D12Heap,
+    index: usize,
+    runs: Vec<(u32, u32)>,
+}
+
 /// A host texture made without memory, and the tiles its levels have been
 /// given.
 pub(crate) struct Tiled {
@@ -570,6 +581,9 @@ pub(crate) struct Tiled {
     /// The first level the texture may be given tiles for (`crate::lodfeed`: the levels below it are not sampled
     /// at; 0: all). The levels below it are not held as far as the tiles go.
     floor: AtomicU32,
+    /// The levels `crate::tilecap` left without tiles for later (a bit a level): not a want of room, so they are not a deficit
+    /// (`Tiled::deficit`, `Tiled::denied`) while the cap is engaged.
+    cap_deferred: AtomicU32,
 }
 
 impl Tiled {
@@ -645,6 +659,7 @@ impl Tiled {
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
             floor: AtomicU32::new(0),
+            cap_deferred: AtomicU32::new(0),
         })
     }
 
@@ -784,7 +799,7 @@ impl Tiled {
             STATS[11].fetch_add(1, Ordering::Relaxed);
             STATS[12].fetch_add(u64::from(kept.count_ones()), Ordering::Relaxed);
         }
-        let changed = self.give_locked(&mut given, queue, device, texture, named, may);
+        let changed = self.give_locked(&mut given, queue, device, texture, named, may, true);
         if extra_levels != 0 {
             self.priority_given(&given, extra_levels, reserved);
         }
@@ -879,6 +894,7 @@ impl Tiled {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         self.touched.store(stamp_now(), Ordering::Relaxed);
         let prev = self.card.load(Ordering::Relaxed);
+        // (Not capped by `crate::tilecap`: a write of the card's into a level without tiles is lost.)
         let changed = self.give_locked(
             &mut given,
             queue,
@@ -886,6 +902,7 @@ impl Tiled {
             texture,
             prev | levels | self.held.load(Ordering::Relaxed),
             levels,
+            false,
         );
         // Only levels that actually received tiles (or already had them) saw
         // the card's write; a level that got no tiles saw its zeros and write
@@ -975,9 +992,39 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.give_locked(&mut given, queue, device, texture, named, may)
+        self.give_locked(&mut given, queue, device, texture, named, may, false)
     }
 
+    /// Whether the step that gives `level` (`None`: the packed tail) `tiles` tiles may be made now, by `gate` (`crate::tilecap::admit`: its
+    /// `onscreen` is asked only while the cap is engaged). The card's own levels are not capped (a write of the card into a level without
+    /// tiles is lost). A level refused is noted in `cap_deferred`.
+    fn admitted(&self, level: Option<usize>, tiles: u32, gate: &dyn Fn(u32, bool, &dyn Fn() -> bool) -> bool) -> bool {
+        if let Some(level) = level
+            && level < 32
+            && self.card.load(Ordering::Relaxed) & (1 << level) != 0
+        {
+            return true;
+        }
+        let ok = gate(tiles, level.is_none(), &|| self.onscreen(crate::roomprio::onscreen_ms()));
+        if let Some(level) = level.filter(|&l| l < 32) {
+            if ok {
+                self.cap_deferred.fetch_and(!(1 << level), Ordering::Relaxed);
+            } else {
+                self.cap_deferred.fetch_or(1 << level, Ordering::Relaxed);
+            }
+        }
+        ok
+    }
+
+    /// The levels the cap left for later, while it is engaged (what is not a want of room).
+    fn deferred_by_cap(&self, engaged: bool) -> u32 {
+        if engaged { self.cap_deferred.load(Ordering::Relaxed) } else { 0 }
+    }
+
+    /// `capped`: the steps of an upload, which a level may wait for (`crate::tilecap`: while the card is full and the frames
+    /// are slow, the calls, tiles and runs of a window are bounded, and a level that does not fit is left without tiles for
+    /// later, as when the card has no room).
+    #[allow(clippy::too_many_arguments)]
     fn give_locked(
         &self,
         given: &mut Given,
@@ -986,6 +1033,7 @@ impl Tiled {
         texture: &ID3D12Resource,
         named: u32,
         may: u32,
+        capped: bool,
     ) -> bool {
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
@@ -999,59 +1047,77 @@ impl Tiled {
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
             wanted.push((first_packed, self.packed, None));
         }
+        // TILEB1: with `VICTORY_TILE_BATCH` the tiles of every level are taken first and the mappings are made in as few
+        // calls as the heaps allow (`crate::tilebatch`); without it, a level is taken and mapped before the next is taken
+        // (one call a level), as before.
+        let batch = crate::tilebatch::on();
+        let mut taken: Vec<Taken> = Vec::new();
         for (subresource, tiles, level) in wanted {
+            if capped && !self.admitted(level, tiles, &|tiles, always, onscreen| crate::tilecap::admit(tiles, always, || onscreen())) {
+                continue;
+            }
             let class = crate::relief::class_for(tiles, level.is_none(), (crate::priority::KEEP_BYTES / TILE) as u32);
             let Some((heap, index, runs)) = take(device, tiles, class) else {
                 continue;
             };
-            let at = D3D12_TILED_RESOURCE_COORDINATE {
-                X: 0,
-                Y: 0,
-                Z: 0,
-                Subresource: subresource,
+            let piece = Taken {
+                subresource,
+                tiles,
+                level,
+                heap,
+                index,
+                runs,
             };
-            let size = D3D12_TILE_REGION_SIZE {
-                NumTiles: tiles,
-                ..Default::default()
-            };
-            // One region, the subresource's tiles in order, on as many
-            // ranges of the heap as the runs taken.
-            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
-            let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
-            let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
-            let began = std::time::Instant::now();
-            // SAFETY: a live reserved texture and a live heap of ours; one
-            // region of `tiles` tiles from the subresource's first tile;
-            // `runs.len()` ranges whose counts add up to `tiles`, in three
-            // arrays of that length that live through the call.
-            unsafe {
-                queue.UpdateTileMappings(
-                    texture,
-                    1,
-                    Some(&raw const at),
-                    Some(&raw const size),
-                    &heap,
-                    runs.len() as u32,
-                    Some(flags.as_ptr()),
-                    Some(starts.as_ptr()),
-                    Some(counts.as_ptr()),
-                    D3D12_TILE_MAPPING_FLAG_NONE,
-                );
+            if batch {
+                taken.push(piece);
+            } else {
+                self.map_taken(given, queue, texture, std::slice::from_ref(&piece), false);
             }
-            STATS[6].fetch_add(1, Ordering::Relaxed);
-            STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-            match level {
-                Some(level) => given.levels[level] = true,
-                None => given.packed = true,
-            }
-            for &(start, count) in &runs {
-                given.runs.push((subresource, index, start, count));
-            }
-            self.given_at.store(stamp_now(), Ordering::Relaxed);
-            STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
-            STATS[5].fetch_add(1, Ordering::Relaxed);
+        }
+        if !taken.is_empty() {
+            self.map_taken(given, queue, texture, &taken, true);
         }
         self.reshown(given, named)
+    }
+
+    /// Maps the tiles taken for `taken` (`crate::tilebatch::plan_gives`: one call a piece, or with `merge` the pieces
+    /// of one heap in one call) and notes them as given. Called inside the submission-time step, so the mappings are on
+    /// the queue ahead of the list that writes the levels, as every call here always was.
+    fn map_taken(&self, given: &mut Given, queue: &ID3D12CommandQueue, texture: &ID3D12Resource, taken: &[Taken], merge: bool) {
+        use crate::tilebatch::{Kind, Piece, issue, note, plan_gives};
+        let pieces: Vec<Piece> = taken
+            .iter()
+            .map(|t| Piece {
+                sub: t.subresource,
+                tiles: t.tiles,
+                heap: windows::core::Interface::as_raw(&t.heap) as usize,
+                runs: &t.runs,
+            })
+            .collect();
+        for call in plan_gives(&pieces, merge, crate::tilebatch::max_regions()) {
+            let heap = &taken[call.members[0]].heap;
+            debug_assert_eq!(call.heap, pieces[call.members[0]].heap);
+            // SAFETY (in `issue`): a live reserved texture and a live heap of ours; the regions are the tiles of each
+            // member from its subresource's first tile; the ranges add up to the regions' tiles. `issue` notes the call while
+            // it lasts (TILE1: the hold on the title's watchdog and the dump of a stuck title read it) and counts it.
+            let micros = issue(queue, texture, Some(heap), &call.regions, &call.ranges, false);
+            STATS[6].fetch_add(1, Ordering::Relaxed);
+            STATS[7].fetch_add(micros, Ordering::Relaxed);
+            note(Kind::Give, call.regions.len() as u64, call.tiles(), call.ranges.len() as u64, micros);
+            for &m in &call.members {
+                let t = &taken[m];
+                match t.level {
+                    Some(level) => given.levels[level] = true,
+                    None => given.packed = true,
+                }
+                for &(start, count) in &t.runs {
+                    given.runs.push((t.subresource, t.index, start, count));
+                }
+                self.given_at.store(stamp_now(), Ordering::Relaxed);
+                STATS[2].fetch_add(u64::from(t.tiles) * TILE, Ordering::Relaxed);
+                STATS[5].fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// The first level a view may show, from the levels named (the title's
@@ -1185,7 +1251,12 @@ impl Tiled {
     /// How many held levels have no tiles (the packed ones count once), and the bytes of tiles the smallest of the
     /// levels with tiles of their own among them would take.
     pub(crate) fn denied(&self) -> (u32, Option<u64>) {
-        let held = self.held.load(Ordering::Relaxed);
+        self.denied_when(crate::tilecap::engaged())
+    }
+
+    /// [`Tiled::denied`] with the cap engaged or not (as [`Tiled::deficit`]).
+    fn denied_when(&self, engaged: bool) -> (u32, Option<u64>) {
+        let held = self.held.load(Ordering::Relaxed) & !self.deferred_by_cap(engaged);
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         let first_packed = self.standard.len() as u32;
         let mut count = 0;
@@ -1223,7 +1294,12 @@ impl Tiled {
 
     /// The bytes of tiles the held levels that have none would take.
     pub(crate) fn deficit(&self) -> u64 {
-        let held = self.held.load(Ordering::Relaxed);
+        self.deficit_when(crate::tilecap::engaged())
+    }
+
+    /// [`Tiled::deficit`] with the cap engaged or not: the levels it left for later are no shortfall of room.
+    fn deficit_when(&self, engaged: bool) -> u64 {
+        let held = self.held.load(Ordering::Relaxed) & !self.deferred_by_cap(engaged);
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         let first_packed = self.standard.len() as u32;
         let mut tiles = 0u64;
@@ -1327,67 +1403,57 @@ impl Tiled {
             going.push((first_packed, self.packed));
         }
         let mut freed = 0u64;
-        for (subresource, tiles) in going {
-            let at = D3D12_TILED_RESOURCE_COORDINATE {
-                X: 0,
-                Y: 0,
-                Z: 0,
-                Subresource: subresource,
-            };
-            let size = D3D12_TILE_REGION_SIZE {
-                NumTiles: tiles,
-                ..Default::default()
-            };
-            let flag = D3D12_TILE_RANGE_FLAG_NULL;
-            let start = 0u32;
+        // TILEB1: with `VICTORY_TILE_BATCH` the levels of the texture that go are one call (a region each, a null range
+        // each); without it one call a level, and the level's tiles go back to the pool before the next call.
+        for call in crate::tilebatch::plan_unmaps(&going, crate::tilebatch::on(), crate::tilebatch::max_regions()) {
             // The heap the subresource's first run lies in is named although
             // the range is null (ignored then): every other call of this
             // module names one, and the card test's first run with a null
             // mapping and no heap ended the process on the card.
-            let heap = given
-                .runs
-                .iter()
-                .find(|run| run.0 == subresource)
-                .and_then(|run| heap_at(run.1));
-            // SAFETY: a live reserved texture; one region of the
-            // subresource's `tiles` tiles, on one null range of that many.
-            unsafe {
-                queue.UpdateTileMappings(
-                    texture,
-                    1,
-                    Some(&raw const at),
-                    Some(&raw const size),
-                    heap.as_ref(),
-                    1,
-                    Some(&raw const flag),
-                    Some(&raw const start),
-                    Some(&raw const tiles),
-                    D3D12_TILE_MAPPING_FLAG_NONE,
-                );
-            }
-            STATS[6].fetch_add(1, Ordering::Relaxed);
-            let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = std::collections::BTreeMap::new();
-            given.runs.retain(|&(sub, index, first, count)| {
-                if sub == subresource {
-                    by_heap.entry(index).or_default().push((first, count));
-                    false
-                } else {
-                    true
-                }
+            let heap = call.regions.first().and_then(|&(subresource, _)| {
+                given
+                    .runs
+                    .iter()
+                    .find(|run| run.0 == subresource)
+                    .and_then(|run| heap_at(run.1))
             });
-            for (index, runs) in by_heap {
-                give_back_with(index, &runs, false);
-            }
-            if subresource < first_packed {
-                given.levels[subresource as usize] = false;
-                // Tiles given past the cap of everyone go back to the ledger of the priority.
-                if self.prio.fetch_and(!(1 << subresource), Ordering::Relaxed) & (1 << subresource) != 0 {
-                    crate::roomprio::HELD.release(u64::from(tiles) * TILE);
+            let tiles_in_call: u64 = call.regions.iter().map(|r| u64::from(r.1)).sum();
+            // (TILE1: noted while it lasts and counted by `issue`, not capped: it gives memory back. The ranges are null, so
+            // only their counts are read: the regions' own.)
+            let micros = crate::tilebatch::issue(queue, texture, heap.as_ref(), &call.regions, &call.regions, true);
+            crate::tilecap::STATS[crate::tilecap::UNMAPS].fetch_add(1, Ordering::Relaxed);
+            STATS[6].fetch_add(1, Ordering::Relaxed);
+            crate::tilebatch::note(
+                crate::tilebatch::Kind::Unmap,
+                call.regions.len() as u64,
+                tiles_in_call,
+                call.regions.len() as u64,
+                micros,
+            );
+            for &(subresource, tiles) in &call.regions {
+                let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = std::collections::BTreeMap::new();
+                given.runs.retain(|&(sub, index, first, count)| {
+                    if sub == subresource {
+                        by_heap.entry(index).or_default().push((first, count));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for (index, runs) in by_heap {
+                    give_back_with(index, &runs, false);
                 }
-            } else {
-                given.packed = false;
+                if subresource < first_packed {
+                    given.levels[subresource as usize] = false;
+                    // Tiles given past the cap of everyone go back to the ledger of the priority.
+                    if self.prio.fetch_and(!(1 << subresource), Ordering::Relaxed) & (1 << subresource) != 0 {
+                        crate::roomprio::HELD.release(u64::from(tiles) * TILE);
+                    }
+                } else {
+                    given.packed = false;
+                }
+                freed += u64::from(tiles) * TILE;
             }
-            freed += u64::from(tiles) * TILE;
         }
         STATS[2].fetch_sub(freed, Ordering::Relaxed);
         self.retiring.fetch_and(!mask, Ordering::Relaxed);
@@ -1560,6 +1626,11 @@ static CURSOR: AtomicU64 = AtomicU64::new(0);
 /// when they were, the time (stamp) from which their tiles may go, the
 /// texture, the levels.
 static RETIRING: Mutex<Vec<(u64, u64, std::sync::Arc<HostTexture>, u32)>> = Mutex::new(Vec::new());
+
+/// How many textures have levels on their way back (`None`: the list is busy; a dump of a stuck title must not wait for the lane).
+pub(crate) fn retiring_now() -> Option<usize> {
+    RETIRING.try_lock().ok().map(|r| r.len())
+}
 
 /// How long the views that showed a level taken back have to be made again
 /// (the next texture pass makes them) before its tiles go.
@@ -2153,6 +2224,7 @@ pub(crate) fn status() {
     if s[4] == 0 {
         return;
     }
+    crate::tilebatch::line();
     let heat = if crate::priority::enabled() { census() } else { [(0, 0, 0); 3] };
     let calls = s[6] - BEFORE[0].swap(s[6], Ordering::Relaxed);
     let micros = s[7] - BEFORE[1].swap(s[7], Ordering::Relaxed);
@@ -3020,7 +3092,57 @@ void look() {
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
             floor: AtomicU32::new(0),
+            cap_deferred: AtomicU32::new(0),
         }
+    }
+
+    /// TILE1, the product path with the cap engaged (the step of `give_locked` before its mapping call, which needs a card): a level the
+    /// cap refuses is noted, is no shortfall of room while the cap stands, waits under the cap's retry marker, is not asked again until
+    /// the cap lets go (by a look of its own: no step runs), and is admitted and counted again after.
+    #[test]
+    fn a_level_the_cap_defers_is_no_shortfall_waits_for_the_cap_and_is_given_after_it() {
+        use crate::tilecap::{Env, Gate, Limits, RETRY_BIT, retry_released, take_deferred, waiting_cap};
+        let l = Limits { calls: 4, ..Limits::DEFAULT };
+        let budget = 7189u64 << 20;
+        let env = |now: u64, frame: u64, used: u64| Env { now, frame, used, budget };
+        let full = budget * 98 / 100;
+        let gate = Gate::new();
+        let ask = |tiled: &Tiled, e: &Env, level: Option<usize>, tiles: u32| {
+            tiled.admitted(level, tiles, &|tiles, always, onscreen| gate.admit(&l, e, tiles, always, || onscreen()))
+        };
+        let tiled = four_levels();
+        tiled.held.store(0b1111, Ordering::Relaxed);
+        take_deferred();
+        // Not engaged: everything is admitted.
+        assert!(ask(&tiled, &env(1_000, 100, full), Some(0), 64));
+        // The frames are slow with the card at 98 %: engaged. This texture is not on screen: one call a window.
+        assert!(ask(&tiled, &env(1_700, 103, full), Some(0), 64));
+        assert!(gate.engaged());
+        gate.spent(64, 1);
+        assert!(!ask(&tiled, &env(1_700, 103, full), Some(1), 16));
+        assert_eq!(take_deferred(), 1);
+        assert_eq!(tiled.cap_deferred.load(Ordering::Relaxed), 0b10);
+        // The packed tail is always given; a level the card wrote is not capped.
+        assert!(ask(&tiled, &env(1_700, 103, full), None, 1));
+        tiled.card.store(0b100, Ordering::Relaxed);
+        assert!(ask(&tiled, &env(1_700, 103, full), Some(2), 4));
+        assert_eq!(take_deferred(), 0);
+        // The levels that lack tiles: all four. While the cap stands the one it deferred is not a shortfall of room (it would feed the
+        // reclaim of other textures); once it lets go, it is.
+        assert_eq!(tiled.deficit_when(false), 85 * TILE);
+        assert_eq!(tiled.deficit_when(true), 69 * TILE);
+        assert_eq!((tiled.denied_when(false).0, tiled.denied_when(true).0), (4, 3));
+        // It waits under the cap: the marker is set, whatever its own cap was, and it is not asked again while the cap stands.
+        let waits = waiting_cap(u64::MAX, true);
+        assert!(waits & RETRY_BIT != 0);
+        assert!(!retry_released(&gate, &l, &env(2_000, 103, full), waits));
+        // The frames got fast and no mapping is asked for: the cap lets go by the look of the retry itself, after the dwell.
+        assert!(retry_released(&gate, &l, &env(6_000, 400, full), waits));
+        assert!(!gate.engaged());
+        // Asked again, it is admitted and no longer noted.
+        assert!(ask(&tiled, &env(6_100, 401, full), Some(1), 16));
+        assert_eq!(tiled.cap_deferred.load(Ordering::Relaxed), 0);
+        assert_eq!(tiled.deficit_when(true), tiled.deficit_when(false));
     }
 
     /// `four_levels` with every level given its tiles, by hand.
@@ -3356,6 +3478,7 @@ void look() {
             short: AtomicU64::new(0),
             short_at: AtomicU64::new(0),
             floor: AtomicU32::new(0),
+            cap_deferred: AtomicU32::new(0),
         };
         assert_eq!(tiled.claim(1 << 0), 1 << 0);
         let changed = tiled.card_wrote_on(host.queue(), &host.device, &tex, 1 << 0);

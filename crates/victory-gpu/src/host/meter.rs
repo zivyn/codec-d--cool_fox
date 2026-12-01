@@ -230,6 +230,8 @@ impl Meter {
 impl Lines {
     /// Says the lines of `second`.
     fn say(&mut self, second: &Second) {
+        // The counts of the per-event lines of this second (`eventlog`): `n` of the line is the events since the last one.
+        crate::eventlog::flush();
         let (frames, ms, fps, draws) = (
             second.frames,
             second.ms(),
@@ -532,6 +534,9 @@ impl Lines {
                 }
                 if crate::mosaic::level() != 0 || crate::tilerest::rest_ms() != 0 {
                     tracing::info!(target: "victory_gpu::host", "{}", crate::mosaic::line());
+                }
+                if crate::mosaic4::used() {
+                    tracing::info!(target: "victory_gpu::host", "{}", crate::mosaic4::line());
                 }
             }
             if crate::resource::held_only() {

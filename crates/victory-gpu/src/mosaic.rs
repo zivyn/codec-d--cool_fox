@@ -36,7 +36,12 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-/// What `VICTORY_MOSAIC` says: 0 off, 1 count and log, 2 and look again at a noisy source every frame. Read once.
+/// What `VICTORY_MOSAIC` is when nothing sets it: 1 since integ55 (MOSAIC6: the noise score is what `VICTORY_RECHECK_MS=2`
+/// picks the suspicious sources by, and that mode is on by default), as before (0) in this crate's own tests.
+const UNSET: u8 = if cfg!(test) { 0 } else { 1 };
+
+/// What `VICTORY_MOSAIC` says: 0 off (`=0`), 1 count and log (the default since integ55), 2 and look again at a noisy source
+/// every frame. Read once.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| parse_level(std::env::var("VICTORY_MOSAIC").ok().as_deref()))
@@ -44,9 +49,10 @@ pub(crate) fn level() -> u8 {
 
 fn parse_level(text: Option<&str>) -> u8 {
     match text.map(str::trim) {
+        Some("0") => 0,
         Some("1") => 1,
         Some("2") => 2,
-        _ => 0,
+        _ => UNSET,
     }
 }
 
@@ -279,6 +285,15 @@ pub(crate) enum Verdict {
     },
 }
 
+/// Whether the last upload from the memory at `at` was noise and is not known to be a picture yet (MOSAIC4: a suspicious
+/// source for the clock's looks). Cheap when nothing is followed; with `VICTORY_MOSAIC` 1 or 2 only.
+pub(crate) fn is_suspect(at: u64) -> bool {
+    if FOLLOWED.load(Relaxed) == 0 {
+        return false;
+    }
+    SUSPECTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|map| map.contains_key(&at))
+}
+
 /// Whether the look of the pass at the memory at `at`, which found it as it was, is made again next frame: with
 /// `VICTORY_MOSAIC=2`, if the last upload of it was noise and that was less than [`GIVE_UP_MS`] ago.
 pub(crate) fn look_again(at: u64, now: u64) -> bool {
@@ -482,11 +497,12 @@ mod tests {
 
     #[test]
     fn the_level_is_read_from_the_variable() {
-        assert_eq!(parse_level(None), 0);
+        // `=0` is off whatever nothing-set is (1 in the executable since integ55, 0 in this crate's tests).
+        assert_eq!(parse_level(None), UNSET);
         assert_eq!(parse_level(Some("0")), 0);
         assert_eq!(parse_level(Some(" 1 ")), 1);
         assert_eq!(parse_level(Some("2")), 2);
-        assert_eq!(parse_level(Some("yes")), 0);
+        assert_eq!(parse_level(Some("yes")), UNSET);
     }
 
     #[test]

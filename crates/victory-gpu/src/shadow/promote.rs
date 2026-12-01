@@ -506,7 +506,10 @@ pub(crate) fn heat_pass() {
         if crate::placescore::on() {
             // (`VICTORY_PLACE_SCORE`: swaps at the same cadence, by the score; what it promoted is given back when it goes off.)
             st.was_score = true;
-            score_pass(&mut st, frames);
+            // (After an incident nothing is moved for a minute, as for the heat.)
+            if now >= st.halted_until {
+                score_pass(&mut st, frames);
+            }
             return;
         }
         if st.was_on || st.was_score {

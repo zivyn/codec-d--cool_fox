@@ -446,6 +446,27 @@ fn reserve_pct() -> u64 {
     })
 }
 
+/// Seconds after the first ask for a copy that the plan's members that have not asked still keep their room
+/// (`VICTORY_PLACE_SCORE_RESERVE_S`, 120): the world's burst of copies is over by then, and a member that never asked (a buffer
+/// no list binds) must not keep the cap unused for ever.
+fn reserve_secs() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_PLACE_SCORE_RESERVE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(120)
+    })
+}
+
+/// Pure: whether the reserve still applies `now_ms`, with the first ask at `first_ms`.
+pub(crate) fn reserve_active(first_ms: u64, now_ms: u64, secs: u64) -> bool {
+    now_ms.saturating_sub(first_ms) < secs.saturating_mul(1000)
+}
+
+/// The time of the first ask (ms, plus one: 0 is none yet).
+static FIRST_ASK: AtomicU64 = AtomicU64::new(0);
+
 /// Pure: a copy of `feat` with the rank `rank`, when the cap's `held` bytes are made and the plan is `plan`.
 pub(crate) fn verdict(
     rank: Rank,
@@ -495,7 +516,16 @@ pub(crate) fn admit(
     };
     let rank = Rank::new(prior_score(feat, m), feat.size, key.0);
     let class = Class::of(feat, m) as usize;
-    let v = verdict(rank, size, held, most, &plan, reserve_pct());
+    let first = match FIRST_ASK.compare_exchange(0, now_ms + 1, Relaxed, Relaxed) {
+        Ok(_) => now_ms,
+        Err(at) => at - 1,
+    };
+    let pct = if reserve_active(first, now_ms, reserve_secs()) {
+        reserve_pct()
+    } else {
+        0
+    };
+    let v = verdict(rank, size, held, most, &plan, pct);
     let table = if v == Verdict::Admit { &MADE } else { &AWAY };
     table[class][0].fetch_add(1, Relaxed);
     table[class][1].fetch_add(size, Relaxed);
@@ -1382,6 +1412,16 @@ mod tests {
         }
         assert_eq!(total, 2, "the minute's allowance is 2");
         assert!(mach.held.minute > 0);
+    }
+
+    #[test]
+    fn the_reserve_lasts_a_while_after_the_first_ask_and_no_longer() {
+        assert!(reserve_active(5_000, 5_000, 120));
+        assert!(reserve_active(5_000, 124_999, 120));
+        assert!(!reserve_active(5_000, 125_000, 120));
+        // A clock that went back is the start of it.
+        assert!(reserve_active(9_000, 1_000, 120));
+        assert!(!reserve_active(0, 0, 0));
     }
 
     #[test]

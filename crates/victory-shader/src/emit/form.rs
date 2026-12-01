@@ -64,7 +64,8 @@ pub(super) enum Mode {
     /// (no barrier behind a branch that differs or is read from memory), and every loop that
     /// holds a group barrier ends by a condition all the threads of the group agree on, or is
     /// bounded (nested ones cut at the group's size), so that it cannot run to its limit with a
-    /// barrier in each round. `VICTORY_KEPT_SKIPS_ONLY=<hash digits>,...` names the programs.
+    /// barrier in each round. `VICTORY_KEPT_SKIPS_ONLY=<hash digits>,...` names the programs (none if unset), and only the
+    /// shape of [`super::kept_wide::shape_gate`] is taken even then.
     Audited,
     /// `=all`: whatever the classes say (to see the form the title lost the card in).
     All,

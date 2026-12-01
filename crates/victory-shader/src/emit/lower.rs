@@ -5130,14 +5130,23 @@ impl<'a> Lower<'a> {
         // A half whose other half is gone (it left where this one did not) does not hang the
         // card: the wait gives up after a while, with what is there, and says so.
         let next = self.s.m.bin(wait, Bin::Add, spins, k1);
-        // (with the guard the wait is as short as the guard's, which the card survives)
-        let limit = self.s.m.i32(super::hang::guard().map_or(PAIR_SPINS, |g| g.spins.min(PAIR_SPINS)));
+        // (with the guard the wait is as short as the guard's, which the card survives; in the
+        // audited kept skips' form it is short as well, `hang::PAIR_SPINS_AUDITED`)
+        let audited = super::hang::audited_pair_spins();
+        let bound = audited.unwrap_or(PAIR_SPINS);
+        let limit = self.s.m.i32(super::hang::guard().map_or(bound, |g| g.spins.min(bound)));
         let early = self.s.m.cmp(wait, pred::IULT, next, limit);
         let again = self.s.m.bin(wait, Bin::And, behind, early);
         self.s.m.set_phi(spins, vec![(z, head), (next, wait)]);
         let (gave_up, note) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(wait, Term::CondBr(again, wait, gave_up));
         self.s.m.terminate(gave_up, Term::CondBr(behind, note, at));
+        if audited.is_some() {
+            // (the other half is gone: it is far ahead in its own counter now, so that every later
+            // wait of this half goes by at once, `hang::PAIR_GONE`)
+            let gone = self.s.m.i32(super::hang::PAIR_GONE);
+            self.s.m.store(note, theirs, gone);
+        }
         let tag = PROGRAM_TAG.get();
         if tag != 0 {
             let faults = self.s.root_uav_handle(super::shader::SLOT_FAULTS);

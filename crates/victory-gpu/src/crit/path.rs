@@ -538,7 +538,7 @@ mod tests {
             // The lane waited for the card 100..130 (30 ms), for the heap-sync thread 150..156, idle for the title 170..171.
             lane_wait(130.0, 30.0, 12, 0),
             lane_wait(156.0, 6.0, 9, 3),
-            lane_wait(171.0, 1.0, 20, 2),
+            lane_wait(171.0, 1.0, 22, 2),
             // The card ran 90..118 and 125..135: 18 + 5 = 23 ms of the 30 ms wait.
             send(90.0, 1),
             done(118.0, 1),

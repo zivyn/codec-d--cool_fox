@@ -859,7 +859,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 
 fn retire_resource_unbatched(started: u64, object: ID3D12Resource) {
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired_queue().lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    waits::lock_stamped(waits::Wait::LockOther, retired_queue()).push_back((started, Retired::Resource(object)));
 }
 
 /// The resources a thread retired and has not yet put in [`RETIRED`]. They wait for the same submissions they would have
@@ -876,7 +876,7 @@ impl RetireBatch {
             return;
         }
         // (The queue of this thread's own, as one object at a time goes to: the batch keeps what is retired, not where.)
-        let n = self.flush_into(&mut retired_queue().lock().unwrap_or_else(|e| e.into_inner()));
+        let n = self.flush_into(&mut waits::lock_stamped(waits::Wait::LockOther, retired_queue()));
         RETIREMENTS[1].fetch_add(n as u64, Ordering::Relaxed);
     }
 
@@ -3357,7 +3357,7 @@ fn late_blocked_counted(runs: &[&HostList], count: bool) -> Option<usize> {
 /// ends alone, and nothing it does touches the others'. With one submission
 /// at a time it answers as the one asking does; it is the ground for
 /// preparing two submissions at once.
-fn ask_tokens() -> bool {
+pub(crate) fn ask_tokens() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_TOKENS").is_some_and(|v| v == "1"))
 }
@@ -3365,7 +3365,7 @@ fn ask_tokens() -> bool {
 /// What a submission's one asking is about ([`crate::watch::once`]): per host copy the span of the ranges its lists
 /// refresh, if the copy is asked ahead; with `lean` ([`lean_steps`]) in tables the thread keeps.
 fn ask_spans(runs: &[&HostList], lean: bool) -> Vec<(usize, usize)> {
-    ask_spans_where(runs, lean, |shadow| shadow.asked_ahead())
+    ask_spans_where(runs, lean, |shadow| shadow.asked_for_submission())
 }
 
 /// [`ask_spans`] for the copies `asked` says yes to (of each, at each of its refreshes), over any lists of steps.
@@ -3376,7 +3376,7 @@ fn ask_spans_where<L: onepass::StepList>(runs: &[L], lean: bool, asked: impl Fn(
 /// [`ask_spans`] without the refreshes the thread of the entry takes as done (`VICTORY_STAGE_A_FRONT2`: a range that lies
 /// whole inside a span the second thread of stage A asked about and refreshed).
 fn ask_spans_skipping(runs: &[&HostList], lean: bool, skip: &front2::Certified) -> Vec<(usize, usize)> {
-    ask_spans_each(runs, lean, |shadow| shadow.asked_ahead(), (!skip.is_empty()).then_some(skip))
+    ask_spans_each(runs, lean, |shadow| shadow.asked_for_submission(), (!skip.is_empty()).then_some(skip))
 }
 
 /// [`ask_spans_where`], leaving out the ranges `skip` covers.
@@ -3390,6 +3390,9 @@ fn ask_spans_each<L: onepass::StepList>(
         static ASKED: std::cell::RefCell<ByCopy<(usize, usize)>> = std::cell::RefCell::new(ByCopy::default());
     }
     let mut spans = scratch::Lean::of(&ASKED, lean);
+    // The ranges of copies in guarded view memory, each as the lists refresh it (`VICTORY_GUARD_AHEAD`), not the span of the copy:
+    // the guards would guard every block of a gap between them, and every store to it would fault for nothing.
+    let mut guarded: Vec<(usize, usize)> = Vec::new();
     for list in runs {
         list.steps(|steps| {
             for step in steps {
@@ -3397,6 +3400,10 @@ fn ask_spans_each<L: onepass::StepList>(
                     && asked(&**shadow)
                     && !skip.is_some_and(|skip| skip.covers(std::sync::Arc::as_ptr(shadow) as usize, *address, *address + *len))
                 {
+                    if shadow.asked_on_guards() {
+                        guarded.push((*address, *address + *len));
+                        continue;
+                    }
                     let span = spans
                         .entry(std::sync::Arc::as_ptr(shadow) as usize)
                         .or_insert((*address, *address + *len));
@@ -3405,7 +3412,9 @@ fn ask_spans_each<L: onepass::StepList>(
             }
         });
     }
-    spans.values().copied().collect()
+    let mut out: Vec<(usize, usize)> = spans.values().copied().collect();
+    out.extend(guarded);
+    out
 }
 
 /// The write watch asked about `ranges` for a submission, in place of its
@@ -6435,6 +6444,7 @@ pub(crate) fn spans_by_copy(copies: impl Iterator<Item = usize>) -> Vec<Vec<usiz
 /// for each copy: the spans of one copy are done one after the other by the
 /// thread that has the copy (they would wait for each other's lock), those of
 /// other copies at the same time. `work` gets the number of a span.
+#[track_caller]
 pub(crate) fn wide_each_by_copy(copies: impl Iterator<Item = usize>, work: impl Fn(usize) + Send + Sync + 'static) {
     wide_each_by_copy_by(copies, None, work);
 }
@@ -6442,6 +6452,7 @@ pub(crate) fn wide_each_by_copy(copies: impl Iterator<Item = usize>, work: impl 
 /// [`wide_each_by_copy`], the copies given to the threads costliest first if `cost` (what each span is expected to take,
 /// by its number) is given: the thread that waits for the last one has the shortest left to wait for
 /// (`VICTORY_WAIT_ORDER`). The spans are the same ones and those of a copy still run in turn.
+#[track_caller]
 pub(crate) fn wide_each_by_copy_by(
     copies: impl Iterator<Item = usize>,
     cost: Option<Vec<u64>>,

@@ -37,6 +37,7 @@ mod rearm;
 mod small;
 pub(crate) mod skipcheck;
 mod snap;
+mod strict;
 mod whole;
 pub(crate) mod zero;
 #[cfg(test)]
@@ -2206,20 +2207,70 @@ fn wide(jobs: Vec<Job>) {
         return;
     }
     let _wide = crate::timeline::span("work spread over threads");
-    drop(queue_jobs(jobs));
+    drop(queue_jobs_for(jobs, true));
+}
+
+/// What is left of a call of [`wide`] to do: the number of jobs, and who is parked for the last of them. The end of a call is
+/// a counter (`VICTORY_JOIN_FAST` bit 1: the last job takes the lock only if a thread is parked on it) or the counter changed
+/// under the lock (as it was: every job takes the lock).
+struct Left {
+    n: std::sync::atomic::AtomicUsize,
+    lock: Mutex<()>,
+    done: std::sync::Condvar,
+    /// A thread is parked, or about to park, for the last job.
+    waiting: std::sync::atomic::AtomicBool,
+}
+
+impl Left {
+    fn new(n: usize) -> Left {
+        Left {
+            n: std::sync::atomic::AtomicUsize::new(n),
+            lock: Mutex::new(()),
+            done: std::sync::Condvar::new(),
+            waiting: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// One job is done.
+    fn finished(&self, lean: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if lean {
+            // (Sequentially consistent, with the parker's `waiting` and its look at `n` below: either this sees `waiting` and
+            // takes the lock, so the parker is in its wait or has not looked at `n` yet, or the parker's look at `n` sees 0.)
+            if self.n.fetch_sub(1, SeqCst) == 1 && self.waiting.load(SeqCst) {
+                drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+                self.done.notify_all();
+            }
+        } else {
+            let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.n.fetch_sub(1, SeqCst) == 1 {
+                self.done.notify_all();
+            }
+        }
+    }
+
+    fn over(&self) -> bool {
+        self.n.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
 }
 
 /// Jobs given to the kept threads ([`queue_jobs`]) whose end the caller waits for later: when it drops this, or at
 /// [`Aside::wait`] before.
 pub(crate) struct Aside {
     call: u64,
-    left: Arc<(Mutex<usize>, std::sync::Condvar)>,
+    left: Arc<Left>,
 }
 
 /// Gives `jobs` to the kept threads and returns; they run in the order given, whoever is free first, until the
 /// caller waits ([`Aside::wait`], or dropping it), which takes the rest of them on its own thread, and returns
 /// when all have run.
 fn queue_jobs(jobs: Vec<Job>) -> Aside {
+    queue_jobs_for(jobs, false)
+}
+
+/// [`queue_jobs`]; `helps`: the caller waits at once, so it runs jobs of its own (one of them, at least) and the kept threads
+/// that are woken (`VICTORY_JOIN_FAST` bit 2) are one fewer.
+fn queue_jobs_for(jobs: Vec<Job>, helps: bool) -> Aside {
     let workers = workers();
     // The number of this call: the thread that waits takes only the
     // jobs of its own call. A job of another call may want a lock that this
@@ -2228,7 +2279,10 @@ fn queue_jobs(jobs: Vec<Job>) -> Aside {
     // outer `wide_each`), and then nobody ever gets out of it.
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let fast = crate::join1::fast();
+    let lean = fast & crate::join1::COMPLETE != 0;
+    let total = jobs.len();
+    let left = Arc::new(Left::new(total));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
@@ -2238,16 +2292,23 @@ fn queue_jobs(jobs: Vec<Job>) -> Aside {
                 call,
                 Box::new(move || {
                     job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
+                    left.finished(lean);
                 }),
             ));
         }
     }
-    workers.more.notify_all();
+    let wake_some = fast & crate::join1::WAKE != 0;
+    let woken = if wake_some { total.saturating_sub(usize::from(helps)).clamp(1, wide_threads()) } else { wide_threads() };
+    if wake_some {
+        for _ in 0..woken {
+            workers.more.notify_one();
+        }
+    } else {
+        workers.more.notify_all();
+    }
+    if crate::join1::counting() {
+        crate::join1::pooled(total, woken);
+    }
     Aside { call, left }
 }
 
@@ -2274,14 +2335,50 @@ impl Aside {
             }
         }
         let left = &self.left;
-        spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-        let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *n > 0 {
-            let waiting = std::time::Instant::now();
-            while *n > 0 {
-                n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        if left.over() {
+            return;
+        }
+        // The lane's whole time from here is its wait at the join, whichever way it ends: the spin (`VICTORY_JOIN_FAST` bit 1: looks
+        // at the counter for a few microseconds before the park, as `VICTORY_WIDE_SPIN` does for all the waits of the pool) and the
+        // park both.
+        let began = std::time::Instant::now();
+        let spin_us = if crate::join1::fast() & crate::join1::COMPLETE != 0 { crate::join1::spin_us() } else { 0 };
+        let mut spun_ns = 0;
+        if spin_us > 0 {
+            while !left.over() && (began.elapsed().as_micros() as u64) < spin_us {
+                for _ in 0..16 {
+                    std::hint::spin_loop();
+                }
             }
-            crate::host::waits::joined(waiting.elapsed().as_nanos() as u64);
+            spun_ns = began.elapsed().as_nanos() as u64;
+            if left.over() {
+                crate::host::waits::joined(spun_ns);
+                if crate::join1::counting() {
+                    crate::join1::spun(spun_ns);
+                }
+                return;
+            }
+        } else {
+            spin(|| left.over());
+        }
+        let mut parked = false;
+        let mut held = left.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !left.over() {
+            parked = true;
+            left.waiting.store(true, std::sync::atomic::Ordering::SeqCst);
+            while !left.over() {
+                held = left.done.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        drop(held);
+        let ns = began.elapsed().as_nanos() as u64;
+        crate::host::waits::joined(ns);
+        if crate::join1::counting() {
+            if parked {
+                crate::join1::waited(ns, spun_ns, crate::host::waits::lane());
+            } else {
+                crate::join1::spun(ns);
+            }
         }
     }
 }
@@ -2294,32 +2391,129 @@ impl Drop for Aside {
 
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
+///
+/// (`VICTORY_JOIN_INLINE_US`: a call from a site whose jobs have taken so little, lately, that the call is expected to take
+/// less than that, and none of them has been long, is done by the caller, one job after the other.)
+#[track_caller]
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
-    wide(jobs);
+    let limit = crate::join1::inline_us();
+    if limit == 0 || jobs.len() < 2 {
+        wide(jobs);
+        return;
+    }
+    let site = std::panic::Location::caller() as *const _ as usize;
+    let items = jobs.len();
+    if crate::join1::inline_wanted(site, items, limit) {
+        let (mut total, mut longest) = (0u64, 0u64);
+        for job in jobs {
+            let began = std::time::Instant::now();
+            job();
+            let ns = began.elapsed().as_nanos() as u64;
+            total += ns;
+            longest = longest.max(ns);
+        }
+        crate::join1::inlined(site, items, total, longest);
+        return;
+    }
+    // (Each job timed by itself: what the threads were busy for, and the longest, is what the next call from here is expected
+    // to take.)
+    let busy = Arc::new((std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)));
+    let timed: Vec<Job> = jobs
+        .into_iter()
+        .map(|job| {
+            let busy = busy.clone();
+            Box::new(move || {
+                let began = std::time::Instant::now();
+                job();
+                let ns = began.elapsed().as_nanos() as u64;
+                busy.0.fetch_add(ns, Ordering::Relaxed);
+                busy.1.fetch_max(ns, Ordering::Relaxed);
+            }) as Job
+        })
+        .collect();
+    wide(timed);
+    crate::join1::learn(site, items, busy.0.load(Ordering::Relaxed), busy.1.load(Ordering::Relaxed));
 }
 
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+///
+/// (`VICTORY_JOIN_INLINE_US`: as [`wide_run`], a call from a site whose numbers have taken so little lately, and none of them
+/// long, that all of them are expected to take less than that is done by the caller alone.)
+#[track_caller]
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    let limit = crate::join1::inline_us();
+    let site = if limit > 0 { std::panic::Location::caller() as *const _ as usize } else { 0 };
+    each(n, work, limit, site);
+}
+
+/// [`wide_each`] for a `n` that is not a count of work but of threads that each drive a whole plan: never done by the caller
+/// alone, whatever `VICTORY_JOIN_INLINE_US` says.
+pub(crate) fn wide_each_pooled(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    each(n, work, 0, 0);
+}
+
+/// Items of a call are timed one by one up to this many (the longest of them is what the inline decision looks at).
+const TIMED_ITEMS: usize = 32;
+
+fn each(n: usize, work: impl Fn(usize) + Send + Sync + 'static, limit: u64, site: usize) {
+    if limit > 0 && n > 0 && crate::join1::inline_wanted(site, n, limit) {
+        let (mut total, mut longest) = (0u64, 0u64);
+        if n <= TIMED_ITEMS {
+            for i in 0..n {
+                let began = std::time::Instant::now();
+                work(i);
+                let ns = began.elapsed().as_nanos() as u64;
+                total += ns;
+                longest = longest.max(ns);
+            }
+        } else {
+            let began = std::time::Instant::now();
+            for i in 0..n {
+                work(i);
+            }
+            total = began.elapsed().as_nanos() as u64;
+            longest = total / n as u64;
+        }
+        crate::join1::inlined(site, n, total, longest);
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let busy = Arc::new((std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
+    let timed_each = limit > 0 && n <= TIMED_ITEMS;
     let jobs = (0..threads)
         .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
+            let (next, work, busy) = (next.clone(), work.clone(), busy.clone());
             Box::new(move || {
+                let began = (limit > 0).then(std::time::Instant::now);
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
                         break;
                     }
-                    work(i);
+                    if timed_each {
+                        let item = std::time::Instant::now();
+                        work(i);
+                        busy.1.fetch_max(item.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    } else {
+                        work(i);
+                    }
+                }
+                if let Some(began) = began {
+                    busy.0.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             }) as Job
         })
         .collect();
     wide(jobs);
+    if limit > 0 {
+        let total = busy.0.load(Ordering::Relaxed);
+        let longest = if timed_each { busy.1.load(Ordering::Relaxed) } else { total / n.max(1) as u64 };
+        crate::join1::learn(site, n, total, longest);
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -2665,6 +2859,86 @@ mod wide_tests {
             .collect();
         drop(queue_jobs(jobs));
         assert_eq!(ran.load(Ordering::Relaxed), 40);
+    }
+
+    /// The tests that force a switch of the joins (perf/lane15) take turns.
+    static FORCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Every call ends once all its jobs have run, whichever way the end is made (the counter and the spin, the lesser wake), with
+    /// calls from several threads at once, jobs of uneven length, and a call whose jobs are given away and waited for later.
+    #[test]
+    fn every_call_ends_whichever_way_the_end_is_made() {
+        let _one = FORCING.lock().unwrap_or_else(|e| e.into_inner());
+        let _unforce = crate::join1::Forcing(crate::join1::Forcing::FAST);
+        for fast in 0..=3u64 {
+            crate::join1::force_fast(Some(fast));
+            std::thread::scope(|scope| {
+                for t in 0..4usize {
+                    scope.spawn(move || {
+                        for round in 0..250usize {
+                            let n = 2 + (round + t) % 8;
+                            let ran = Arc::new(AtomicUsize::new(0));
+                            let jobs: Vec<Job> = (0..n)
+                                .map(|i| {
+                                    let ran = ran.clone();
+                                    Box::new(move || {
+                                        if (round + i) % 5 == 0 {
+                                            std::thread::sleep(std::time::Duration::from_micros(30));
+                                        }
+                                        ran.fetch_add(i + 1, Ordering::Relaxed);
+                                    }) as Job
+                                })
+                                .collect();
+                            if round % 3 == 0 {
+                                let aside = queue_jobs(jobs);
+                                std::thread::yield_now();
+                                aside.wait();
+                            } else {
+                                wide(jobs);
+                            }
+                            assert_eq!(ran.load(Ordering::Relaxed), n * (n + 1) / 2, "fast {fast}, {n} jobs");
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    /// A call from a site whose items took little is done by the thread that calls, all of it; the first is pooled (the site is
+    /// not known), a call with many items is expected to take longer than the limit and is pooled; the numbers each run once.
+    #[test]
+    fn a_small_call_is_done_by_its_caller_once_its_site_is_known() {
+        let _one = FORCING.lock().unwrap_or_else(|e| e.into_inner());
+        let _unforce = crate::join1::Forcing(crate::join1::Forcing::INLINE);
+        crate::join1::force_inline(Some(5_000_000));
+        let me = std::thread::current().id();
+        let mut inline_last = false;
+        for round in 0..30 {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let into = seen.clone();
+            super::wide_each(6, move |i| {
+                into.lock().unwrap().push((i, std::thread::current().id()));
+            });
+            let mut got = seen.lock().unwrap().clone();
+            got.sort_by_key(|g| g.0);
+            assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), (0..6).collect::<Vec<_>>(), "round {round}");
+            inline_last = got.iter().all(|g| g.1 == me);
+        }
+        assert!(inline_last, "the site is known after a call and the six numbers are cheap");
+        // Jobs of `wide_run` the same way.
+        let ran = Arc::new(AtomicUsize::new(0));
+        for _ in 0..30 {
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..4)
+                .map(|_| {
+                    let ran = ran.clone();
+                    Box::new(move || {
+                        ran.fetch_add(1, Ordering::Relaxed);
+                    }) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
+            super::wide_run(jobs);
+        }
+        assert_eq!(ran.load(Ordering::Relaxed), 120);
     }
 
     /// Snapshots copied by jobs given away hold the same bytes as those copied by `wide`, when the wait is over.
@@ -4990,8 +5264,18 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// For the frame-rate line: what the refresh check did (nothing said unless it is on).
+pub(crate) fn refresh_check_line(frames: f64) {
+    strict::line(frames, refresh_check_on());
+}
+
 /// Whether `VICTORY_REFRESH_CHECK=1` (see [`Shadow::refresh_check`]).
 fn refresh_check_on() -> bool {
+    // (A test that runs the check inside the refresh on its own thread.)
+    #[cfg(test)]
+    if strict::CHECK_IN_TEST.with(|c| c.get()) {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1"))
 }
@@ -5090,6 +5374,18 @@ impl Shadow {
     pub(crate) fn asked_ahead(&self) -> bool {
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
+    }
+
+    /// Whether the copy is in view memory the guards hold (the kernel refuses to be asked about it): a submission's asking names its
+    /// ranges, each as the lists refresh it, only with `VICTORY_GUARD_AHEAD`.
+    pub(crate) fn asked_on_guards(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED && crate::watch::light()
+    }
+
+    /// [`Shadow::asked_ahead`], and with `VICTORY_GUARD_AHEAD` a copy in view memory guarded by our hand too: the asking made for
+    /// a submission asks the guards about it, on the thread that asks beside the planning (`watch::ask_into`).
+    pub(crate) fn asked_for_submission(&self) -> bool {
+        self.asked_ahead() || (self.watched.load(Ordering::Relaxed) == GUARDED && crate::watch::guard_ahead_asks())
     }
 
     /// The copy's own number (see the field).
@@ -6600,6 +6896,8 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED || probing {
             // (Read once: the switch may change while the title runs.)
             let mode = crate::pagedrive::mode();
+            // (`VICTORY_REFRESH_CHECK`: the blocks of guarded memory open before the asking, which it must tell written.)
+            let open = if refresh_check_on() { self.open_blocks(from, to) } else { Vec::new() };
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
             let asked = crate::watch::writes_with(from, to, true, mode != 2);
@@ -6633,6 +6931,9 @@ impl Shadow {
                     sc.written = written;
                 }
                 crate::rpool1::give(scratch);
+                if !open.is_empty() {
+                    self.retake_check(&open, from, to, now);
+                }
                 self.refresh_check(from, to, now);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -7043,7 +7344,8 @@ impl Shadow {
 
     /// The look of [`Shadow::refresh_check`] (the switch is the caller's); the blocks it found stale for the third time.
     fn look_for_stale(&self, from: usize, to: usize, now: u64) -> usize {
-        let mut found = 0;
+        // (What an earlier look found different with its guard up, a frame ago or more: looked at again.)
+        let mut found = self.confirm_pending();
         const SAMPLE: usize = 256;
         // Blocks found differing: how many refreshes in a row.
         static DIFFERING: Mutex<Option<std::collections::HashMap<usize, (u32, u64)>>> = Mutex::new(None);
@@ -7055,6 +7357,13 @@ impl Shadow {
             // A block whose card side was given another copy's bytes on the card holds title memory's bytes there, and its CPU
             // side does not: looked at against the copy it was given them from ([`Shadow::look_ahead_blocks`]).
             if self.ahead_n() != 0 && self.is_ahead(at / PAGE) {
+                at = (at / PAGE + 1) * PAGE;
+                continue;
+            }
+            // A block whose guard is up (the journal at or below `now` for it and all its views, before and after the look) is
+            // compared in every byte (`strict`); the others, the sampled look below.
+            if self.strict_block(at, ((at / PAGE + 1) * PAGE).min(to), now, "the refresh check") {
+                // The next 64 KiB block.
                 at = (at / PAGE + 1) * PAGE;
                 continue;
             }
@@ -7221,7 +7530,7 @@ impl Shadow {
             let at = &mut copied[page - base];
             let taken = (*at).max(ranged);
             let whole = (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to;
-            if taken == 0 || write > taken {
+            if (taken == 0 || write > taken) && !strict::left_out(page) {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 if whole {
@@ -7268,6 +7577,11 @@ impl Shadow {
                     runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
                 }
             }
+        }
+        // (`VICTORY_REFRESH_CHECK`: the copy must hold every note of the journal up to this asking, for each whole block of the range:
+        // no bytes, so it sees the blocks the title rewrites every frame as well. `ranged` is what the range held before this refresh.)
+        if refresh_check_on() {
+            self.behind_the_journal(from, to, now, &copied, ranged, since, "the refresh");
         }
         if mode > 0 {
             if mode == 1 {

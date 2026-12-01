@@ -72,6 +72,10 @@ pub(crate) enum Wait {
     CardFence,
     /// The present path (`show_planes`): the display's call.
     Present,
+    /// The join with the thread that asks the write watch beside the planning (`askaside::Offered`'s drop).
+    JoinAsk,
+    /// A lock of ours the lane found taken that had no stamp of its own: the ledger's drain, the queue of retired resources.
+    LockOther,
     /// Idle: nothing in the line (the title has not submitted).
     IdleTitle,
     /// Idle: the first entry stands at lists that are not translated yet.
@@ -80,7 +84,7 @@ pub(crate) enum Wait {
     IdleGate,
 }
 
-const KINDS: usize = 23;
+const KINDS: usize = 25;
 /// How many kinds there are (`crate::crit` keeps a table of them: a test holds the two together).
 #[cfg(test)]
 pub(crate) const KIND_COUNT: usize = KINDS;
@@ -115,6 +119,8 @@ const NAMES: [&str; KINDS] = [
     "the thread of stage A",
     "the card's fence, waited for directly",
     "the present path",
+    "the thread that asks the write watch beside the planning",
+    "a lock of ours with no stamp of its own (the ledger's drain, the queue of retired resources)",
     "idle: nothing in the line (the title has not submitted)",
     "idle: lists not translated yet",
     "idle: a fence or a memory value not met",
@@ -179,6 +185,8 @@ const DEFAULT_WHO: [Who; KINDS] = [
     Who::StageA,
     Who::Card,
     Who::Display,
+    Who::Other,
+    Who::Other,
     Who::Title,
     Who::Translators,
     Who::Card,
@@ -312,6 +320,30 @@ pub(crate) fn acquire<G>(what: Wait, who: Who, try_it: impl FnOnce() -> Option<G
     let got = block();
     note_who(what, who, began.elapsed().as_nanos() as u64);
     got
+}
+
+/// `lock`, taken at once or else waited for; what the lane waited is its wait for `what` (a `Mutex` that is not the lane's own,
+/// whose holders are other threads of ours).
+pub(crate) fn lock_stamped<'a, T>(what: Wait, lock: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+    use std::sync::TryLockError;
+    if !LANE.get() {
+        return lock.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    match lock.try_lock() {
+        Ok(held) => held,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let began = Instant::now();
+            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            note(what, began.elapsed().as_nanos() as u64);
+            held
+        }
+    }
+}
+
+/// The lane waited `ns` for the thread that asks the write watch.
+pub(crate) fn joined_ask(ns: u64) {
+    note(Wait::JoinAsk, ns);
 }
 
 /// The calling thread's joins are counted as `what` until this is dropped.

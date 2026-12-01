@@ -290,6 +290,7 @@ impl Lines {
         crate::shadow::skipcheck::line(frames);
         crate::refresh1::line(frames);
         crate::rpool1::line(frames);
+        crate::join1::line(frames);
         super::pieces::line(frames);
         crate::refresh3::line(frames);
         crate::refresh4::line(frames);

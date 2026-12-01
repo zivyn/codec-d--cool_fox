@@ -926,10 +926,15 @@ mod tests {
     #[test]
     fn the_wait_kinds_and_whos_the_lane_counts_are_the_ones_the_groups_assume() {
         assert_eq!(crate::host::waits::KIND_COUNT, math::WAIT_KINDS);
-        assert_eq!(Wait::IdleTitle as usize, 20);
-        assert_eq!(Wait::IdleTranslate as usize, 21);
-        assert_eq!(Wait::IdleGate as usize, 22);
+        assert_eq!(Wait::IdleTitle as usize, 22);
+        assert_eq!(Wait::IdleTranslate as usize, 23);
+        assert_eq!(Wait::IdleGate as usize, 24);
         assert_eq!(Wait::Present as usize, 19);
+        assert_eq!(Wait::JoinAsk as usize, 20);
+        assert_eq!(Wait::LockOther as usize, 21);
+        assert_eq!(math::KIND_NAMES[Wait::JoinAsk as usize], "join_ask");
+        assert_eq!(math::KIND_NAMES[Wait::LockOther as usize], "locks_other");
+        assert_eq!(math::KIND_NAMES[Wait::IdleTitle as usize], "idle_title");
         assert_eq!(Wait::FlightsRead as usize, 12);
         assert_eq!(Wait::Heaps as usize, 9);
         assert_eq!(Wait::Guards as usize, 2);

@@ -628,10 +628,23 @@ impl Pass {
     pub(super) fn asks(&mut self, lists: std::ops::Range<usize>) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         self.spans_of(
-            lists,
+            lists.clone(),
             |shadow| shadow.asked_ahead(),
             |_, from, to| out.push((from, to)),
         );
+        // The copies in guarded view memory (`VICTORY_GUARD_AHEAD`): each range as the lists refresh it, not the copy's span (the
+        // guards would guard every block of a gap, and every store to it would fault for nothing).
+        for list in lists {
+            let (from, to) = self.lists[list];
+            for rec in &self.recs[from as usize..to as usize] {
+                if rec.what & (WRITE | TEXTURE | EVENT) == 0 {
+                    let shadow = &*self.copies[rec.what as usize];
+                    if shadow.asked_on_guards() && shadow.asked_for_submission() {
+                        out.push((rec.from, rec.to));
+                    }
+                }
+            }
+        }
         out
     }
 

@@ -417,7 +417,7 @@ impl Plane {
         if self.held.load(Acquire) == 0 {
             return;
         }
-        let _one = self.draining.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = crate::host::waits::lock_stamped(crate::host::waits::Wait::LockOther, &self.draining);
         let notes = std::mem::take(&mut *self.noted.lock().unwrap_or_else(|e| e.into_inner()));
         if notes.is_empty() {
             return;
@@ -451,7 +451,7 @@ impl Plane {
         if self.held.load(Acquire) == 0 {
             return;
         }
-        let mut spare = self.draining.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare = crate::host::waits::lock_stamped(crate::host::waits::Wait::LockOther, &self.draining);
         {
             let mut noted = self.noted.lock().unwrap_or_else(|e| e.into_inner());
             if noted.is_empty() {

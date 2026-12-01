@@ -675,7 +675,11 @@ fn stress(layout: Layout) {
         }
         drop(fly_to);
     });
-    assert!(ahead_seen > 0, "{layout:?}: the landings never gave the twin a block: the test proves nothing");
+    // (Seen ahead at a moment after a round, or only given: a refresh of whole pages takes a block before the round ends.)
+    assert!(
+        ahead_seen > 0 || carded[1].shadow.ahead_given() > 0,
+        "{layout:?}: the landings never gave the twin a block: the test proves nothing"
+    );
     assert_eq!(
         crate::shadow::skipcheck::totals(crate::shadow::skipcheck::Skip::Prop)[3],
         stale_before,

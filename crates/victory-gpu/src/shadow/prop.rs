@@ -161,6 +161,8 @@ struct Entry {
 pub(crate) struct Ahead {
     /// How many (read without the lock).
     n: AtomicUsize,
+    /// How many marks this copy was ever given (the tests' proof that a stress ran the lever).
+    given: AtomicU64,
     /// By block number (title address / 64 KiB). A leaf lock, taken inside the copy's stamps.
     blocks: Mutex<BTreeMap<usize, Entry>>,
 }
@@ -421,6 +423,12 @@ impl Shadow {
         self.card.is_some() && self.place.is_none() && !self.mapped
     }
 
+    /// For tests: how many marks the copy was ever given.
+    #[cfg(test)]
+    pub(crate) fn ahead_given(&self) -> u64 {
+        self.ahead.given.load(Ordering::Relaxed)
+    }
+
     /// How many blocks of this copy are ahead (the card side holds another copy's bytes, the CPU side does not).
     pub(crate) fn ahead_n(&self) -> usize {
         self.ahead.n.load(Ordering::Acquire)
@@ -562,6 +570,7 @@ impl Shadow {
         let stamped = *stamp;
         drop(copied);
         self.ledger.settle(&[(block, stamped)]);
+        self.ahead.given.fetch_add(1, Ordering::Relaxed);
         let bytes = (hi - lo) as u64;
         add(DONE, 1);
         add(DONE_BYTES, bytes);

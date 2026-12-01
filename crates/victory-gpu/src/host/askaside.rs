@@ -200,11 +200,17 @@ impl Drop for Offered {
         let chan = self.0;
         let began = std::time::Instant::now();
         let mut state = chan.lock();
+        let mut stood = false;
         while state.work.is_some() || state.busy {
+            stood = true;
             state = chan.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         drop(state);
         STATS[if chan.front { FRONT_WAITED } else { WAITED }].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        // (The lane's own: the thread of stage A's join is not counted by `note`.)
+        if stood && !chan.front {
+            waits::joined_ask(began.elapsed().as_nanos() as u64);
+        }
     }
 }
 

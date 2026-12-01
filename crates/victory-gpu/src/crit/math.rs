@@ -13,7 +13,7 @@
 #![allow(dead_code)]
 
 /// Number of kinds of wait the lane counts (`host::waits::Wait`).
-pub const WAIT_KINDS: usize = 23;
+pub const WAIT_KINDS: usize = 25;
 /// Groups the lane's waits are put in.
 pub const GROUPS: usize = 11;
 pub const G_CARD: usize = 0;
@@ -200,7 +200,7 @@ pub const PHASE_NAMES: [&str; PHASES] = [
 ];
 
 /// The first idle kind of `host::waits::Wait`.
-const IDLE_FROM: usize = 20;
+const IDLE_FROM: usize = 22;
 
 /// The group of a wait of `kind` (the index of `host::waits::Wait`) for `who` (the index of `host::waits::Who`: card 0,
 /// relay 1, title 2, heap-sync 3, kept 4, stage A 5, translators 6, display 7, other 8). The idle kinds are groups of
@@ -377,6 +377,8 @@ pub const KIND_NAMES: [&str; WAIT_KINDS] = [
     "stage_a",
     "card_fence",
     "present_path",
+    "join_ask",
+    "locks_other",
     "idle_title",
     "idle_translate",
     "idle_gate",
@@ -1123,9 +1125,11 @@ mod tests {
         assert_eq!(group(2, 2), G_TITLE_LOCKS);
         assert_eq!(group(19, 7), G_DISPLAY);
         assert_eq!(group(0, 8), G_OTHER);
-        assert_eq!(group(20, 2), G_IDLE_TITLE);
-        assert_eq!(group(21, 6), G_IDLE_TRANSLATE);
-        assert_eq!(group(22, 0), G_IDLE_GATE);
+        assert_eq!(group(20, 8), G_OTHER);
+        assert_eq!(group(21, 8), G_OTHER);
+        assert_eq!(group(22, 2), G_IDLE_TITLE);
+        assert_eq!(group(23, 6), G_IDLE_TRANSLATE);
+        assert_eq!(group(24, 0), G_IDLE_GATE);
         for kind in 0..WAIT_KINDS {
             for who in 0..9 {
                 assert!(group(kind, who) < GROUPS);

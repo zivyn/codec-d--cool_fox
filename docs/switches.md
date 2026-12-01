@@ -196,6 +196,7 @@ switch is read.
 | `VICTORY_ASK_EARLY` | off | yes | Milliseconds between rounds that ask early about pages the title wrote lately; unset is off. |
 | `VICTORY_ASK_GAP_MB` | 8 | yes | Gap in MiB under which ranges of one submission are asked about together. |
 | `VICTORY_ASK_MERGE` | on (=0 turns off) | yes | Asks the write watch about all ranges in one sorted pass instead of per range. |
+| `VICTORY_ASK_SPLIT` | off | yes | (perf/lane15) The write watch's asking about a submission (`watch::ask_into`) is made in runs, one `GetWriteWatch` each; with that many runs or more (`=1`: 4) they are asked on the kept threads and the asking thread together and the answers put together in the order of the runs, so the journal gets what it got before. The ask-aside thread worked 4.1 ms a frame and the lane waited 2.8-3.8 ms for it (tasks\lane15.md). Needs `VICTORY_ASK_MERGE` (on). |
 | `VICTORY_ASYNC_COMPUTE` | off | yes | Runs the title's compute lists on a compute queue (stage 1 or 2; 2 needs submit line, relay). |
 | `VICTORY_ASYNC_SUBMIT` | on (via VICTORY_THIN default 1) | no | Prepares and sends submissions on a separate thread of ours instead of the title's thread. |
 | `VICTORY_BATCH_STORES` | off | no | A dispatch whose program stores to no buffer (textures only, or nothing) does not make the open clamp batch give itself up at the title's next wait: arguments live in buffers, so nothing it did can have changed a record the batch clamped, and the pass of a new batch (a wait of ours, a state change, a dispatch, the root signature and pipeline set again) is saved (perf/cmd1). |
@@ -252,6 +253,10 @@ switch is read.
 | `VICTORY_INDIRECT_PREDICATE` | off | yes | Predicates an indirect execution of a batched clamp on the clamp's word that says its record runs work, so the card's command processor leaves out the empty ones (perf/card4). |
 | `VICTORY_JOIN_PARTS` | on, 8 | no | How many list parts are joined into one host submission; 1 turns joining off. |
 | `VICTORY_JOIN_RAMP` | off | yes | After a present, lets joined parts ramp up in number instead of taking the full count. |
+| `VICTORY_JOIN_FAST` | off | yes | (perf/lane15) The end of a call of the kept pools (`shadow::wide`): `=complete` (bit 1) an atomic counter, the last job takes the lock only if a thread is parked on it, and the joining thread looks at the counter for `VICTORY_JOIN_SPIN_US` before it parks; `=wake` (bit 2) a call wakes as many kept threads as it has jobs for (one fewer when the caller runs jobs of its own), not all; `=1` or `=all`: both. |
+| `VICTORY_JOIN_INLINE_US` | off | yes | (perf/lane15) A call of `shadow::wide_each` or `wide_run` (about 95 a frame, 870 jobs) from a site whose items have taken so little lately that the whole call is expected to take at most that many microseconds (`=1`: 60) is done by the calling thread, with no job queued and no thread woken. The cost is learned per call site (busy time over items, going up at once and down slowly); the first call from a site is always pooled. |
+| `VICTORY_JOIN_SPIN_US` | 40 | yes | (perf/lane15) With `VICTORY_JOIN_FAST` bit 1: microseconds a thread at a join looks at the counter before it parks (40). |
+| `VICTORY_JOIN_STATS` | off | yes | (perf/lane15) `=1`: the counters of the joins (`the joins of the kept pools per frame`) are kept in any build (diagnostics builds always keep them). |
 | `VICTORY_JOIN_WAITS` | off | yes | Takes along a part behind a wait met in a way not seen before. |
 | `VICTORY_JOIN_WIDE_MB` | off | yes | Joins parts whose upload fills read up to this many MiB; 0 refuses such parts. |
 | `VICTORY_KEEP_SHOWN` | 1 | no | When a slot gets a view of another texture: 0 show nothing, 1 keep a similar one, 2 any same-dimension one. |
@@ -487,6 +492,7 @@ translation of shaders.
 | `VICTORY_ASK_EARLY` | off | number |  | live |  | Milliseconds between rounds that ask early about pages the title wrote lately; unset is off. |
 | `VICTORY_ASK_GAP_MB` | 8 | number |  | live |  | Gap in MiB under which ranges of one submission are asked about together. |
 | `VICTORY_ASK_MERGE` | on (=0 turns off) | flag |  | live |  | Asks the write watch about all ranges in one sorted pass instead of per range. |
+| `VICTORY_ASK_SPLIT` | off | number |  | live |  | (perf/lane15) The write watch's asking about a submission (`watch::ask_into`) is made in runs, one `GetWriteWatch` each; with that many runs or more (`=1`: 4) they are asked on the kept threads and the asking thread together and the answers put together in the order of the runs, so the journal gets what it got before. The ask-aside thread worked 4.1 ms a frame and the lane waited 2.8-3.8 ms for it (tasks\lane15.md). Needs `VICTORY_ASK_MERGE` (on). |
 | `VICTORY_ASK_ONCE` | on (=0 turns off) | flag |  |  |  | A submission asks the kernel once about every range its lists refresh, before the first refresh. |
 | `VICTORY_ASK_TOKENS` | off | flag |  |  |  | Lets a submission's write-watch asking stand beside another's, ground for preparing two submissions at once. |
 | `VICTORY_ASYNC_COMPUTE` | off | number |  | live |  | Runs the title's compute lists on a compute queue (stage 1 or 2; 2 needs submit line, relay). |
@@ -778,6 +784,10 @@ translation of shaders.
 | `VICTORY_JOIN_LISTS` | 96 | number |  |  |  | Most lists that may be joined into one host submission. |
 | `VICTORY_JOIN_PARTS` | on, 8 | number |  | live |  | How many list parts are joined into one host submission; 1 turns joining off. |
 | `VICTORY_JOIN_RAMP` | off | flag |  | live |  | After a present, lets joined parts ramp up in number instead of taking the full count. |
+| `VICTORY_JOIN_FAST` | off | mode |  | live |  | (perf/lane15) The end of a call of the kept pools (`shadow::wide`): `=complete` (bit 1) an atomic counter, the last job takes the lock only if a thread is parked on it, and the joining thread looks at the counter for `VICTORY_JOIN_SPIN_US` before it parks; `=wake` (bit 2) a call wakes as many kept threads as it has jobs for (one fewer when the caller runs jobs of its own), not all; `=1` or `=all`: both. |
+| `VICTORY_JOIN_INLINE_US` | off | number |  | live |  | (perf/lane15) A call of `shadow::wide_each` or `wide_run` (about 95 a frame, 870 jobs) from a site whose items have taken so little lately that the whole call is expected to take at most that many microseconds (`=1`: 60) is done by the calling thread, with no job queued and no thread woken. The cost is learned per call site (busy time over items, going up at once and down slowly); the first call from a site is always pooled. |
+| `VICTORY_JOIN_SPIN_US` | 40 | number |  | live |  | (perf/lane15) With `VICTORY_JOIN_FAST` bit 1: microseconds a thread at a join looks at the counter before it parks (40). |
+| `VICTORY_JOIN_STATS` | off | flag |  |  |  | (perf/lane15) `=1`: the counters of the joins (`the joins of the kept pools per frame`) are kept in any build (diagnostics builds always keep them). |
 | `VICTORY_JOIN_RAMP_FIRST` | 1 | number |  |  |  | With the join ramp on, how many parts the first submission after a present may join. |
 | `VICTORY_JOIN_WAITS` | off | flag |  | live |  | Takes along a part behind a wait met in a way not seen before. |
 | `VICTORY_JOIN_WIDE_MB` | off | number |  | live |  | Joins parts whose upload fills read up to this many MiB; 0 refuses such parts. |

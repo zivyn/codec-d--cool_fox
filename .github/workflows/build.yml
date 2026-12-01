@@ -337,6 +337,9 @@ jobs:
           VICTORY_REFRESH_FASTGATE: ${{ matrix.mode == '2f' && '1' || '0' }}
           VICTORY_REFRESH_WHOLE: ${{ matrix.mode == '2w' && '1' || '0' }}
           VICTORY_RPOOL: ${{ matrix.mode == '2r' && '1' || '0' }}
+          VICTORY_JOIN_FAST: ${{ matrix.mode == '2r' && 'all' || '0' }}
+          VICTORY_JOIN_INLINE_US: ${{ matrix.mode == '2r' && '60' || '0' }}
+          VICTORY_ASK_SPLIT: ${{ matrix.mode == '2r' && '2' || '0' }}
         run: |
           set -o pipefail
           # Mode 2w (VICTORY_REFRESH_WHOLE=1 for every copy) fails two models of exact bytes BY DESIGN (perf/refresh4, refresh4.md

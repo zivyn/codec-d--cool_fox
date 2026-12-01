@@ -2202,20 +2202,70 @@ fn wide(jobs: Vec<Job>) {
         return;
     }
     let _wide = crate::timeline::span("work spread over threads");
-    drop(queue_jobs(jobs));
+    drop(queue_jobs_for(jobs, true));
+}
+
+/// What is left of a call of [`wide`] to do: the number of jobs, and who is parked for the last of them. The end of a call is
+/// a counter (`VICTORY_JOIN_FAST` bit 1: the last job takes the lock only if a thread is parked on it) or the counter changed
+/// under the lock (as it was: every job takes the lock).
+struct Left {
+    n: std::sync::atomic::AtomicUsize,
+    lock: Mutex<()>,
+    done: std::sync::Condvar,
+    /// A thread is parked, or about to park, for the last job.
+    waiting: std::sync::atomic::AtomicBool,
+}
+
+impl Left {
+    fn new(n: usize) -> Left {
+        Left {
+            n: std::sync::atomic::AtomicUsize::new(n),
+            lock: Mutex::new(()),
+            done: std::sync::Condvar::new(),
+            waiting: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// One job is done.
+    fn finished(&self, lean: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if lean {
+            // (Sequentially consistent, with the parker's `waiting` and its look at `n` below: either this sees `waiting` and
+            // takes the lock, so the parker is in its wait or has not looked at `n` yet, or the parker's look at `n` sees 0.)
+            if self.n.fetch_sub(1, SeqCst) == 1 && self.waiting.load(SeqCst) {
+                drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+                self.done.notify_all();
+            }
+        } else {
+            let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.n.fetch_sub(1, SeqCst) == 1 {
+                self.done.notify_all();
+            }
+        }
+    }
+
+    fn over(&self) -> bool {
+        self.n.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
 }
 
 /// Jobs given to the kept threads ([`queue_jobs`]) whose end the caller waits for later: when it drops this, or at
 /// [`Aside::wait`] before.
 pub(crate) struct Aside {
     call: u64,
-    left: Arc<(Mutex<usize>, std::sync::Condvar)>,
+    left: Arc<Left>,
 }
 
 /// Gives `jobs` to the kept threads and returns; they run in the order given, whoever is free first, until the
 /// caller waits ([`Aside::wait`], or dropping it), which takes the rest of them on its own thread, and returns
 /// when all have run.
 fn queue_jobs(jobs: Vec<Job>) -> Aside {
+    queue_jobs_for(jobs, false)
+}
+
+/// [`queue_jobs`]; `helps`: the caller waits at once, so it runs jobs of its own (one of them, at least) and the kept threads
+/// that are woken (`VICTORY_JOIN_FAST` bit 2) are one fewer.
+fn queue_jobs_for(jobs: Vec<Job>, helps: bool) -> Aside {
     let workers = workers();
     // The number of this call: the thread that waits takes only the
     // jobs of its own call. A job of another call may want a lock that this
@@ -2224,7 +2274,10 @@ fn queue_jobs(jobs: Vec<Job>) -> Aside {
     // outer `wide_each`), and then nobody ever gets out of it.
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let fast = crate::join1::fast();
+    let lean = fast & crate::join1::COMPLETE != 0;
+    let total = jobs.len();
+    let left = Arc::new(Left::new(total));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
@@ -2234,16 +2287,23 @@ fn queue_jobs(jobs: Vec<Job>) -> Aside {
                 call,
                 Box::new(move || {
                     job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
+                    left.finished(lean);
                 }),
             ));
         }
     }
-    workers.more.notify_all();
+    let wake_some = fast & crate::join1::WAKE != 0;
+    let woken = if wake_some { total.saturating_sub(usize::from(helps)).clamp(1, wide_threads()) } else { wide_threads() };
+    if wake_some {
+        for _ in 0..woken {
+            workers.more.notify_one();
+        }
+    } else {
+        workers.more.notify_all();
+    }
+    if crate::join1::counting() {
+        crate::join1::pooled(total, woken);
+    }
     Aside { call, left }
 }
 
@@ -2270,15 +2330,42 @@ impl Aside {
             }
         }
         let left = &self.left;
-        spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-        let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *n > 0 {
-            let waiting = std::time::Instant::now();
-            while *n > 0 {
-                n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-            }
-            crate::host::waits::joined(waiting.elapsed().as_nanos() as u64);
+        if left.over() {
+            return;
         }
+        // (`VICTORY_JOIN_FAST` bit 1: looks at the counter for a few microseconds before the park, as `VICTORY_WIDE_SPIN` does
+        // for all the waits of the pool.)
+        let spin_us = if crate::join1::fast() & crate::join1::COMPLETE != 0 { crate::join1::spin_us() } else { 0 };
+        if spin_us > 0 {
+            let began = std::time::Instant::now();
+            while !left.over() && (began.elapsed().as_micros() as u64) < spin_us {
+                for _ in 0..16 {
+                    std::hint::spin_loop();
+                }
+            }
+            if left.over() {
+                if crate::join1::counting() {
+                    crate::join1::spun(began.elapsed().as_nanos() as u64);
+                }
+                return;
+            }
+        } else {
+            spin(|| left.over());
+        }
+        let mut held = left.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !left.over() {
+            let waiting = std::time::Instant::now();
+            left.waiting.store(true, std::sync::atomic::Ordering::SeqCst);
+            while !left.over() {
+                held = left.done.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+            let ns = waiting.elapsed().as_nanos() as u64;
+            crate::host::waits::joined(ns);
+            if crate::join1::counting() {
+                crate::join1::waited(ns, crate::host::waits::lane());
+            }
+        }
+        drop(held);
     }
 }
 
@@ -2290,21 +2377,70 @@ impl Drop for Aside {
 
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
+///
+/// (`VICTORY_JOIN_INLINE_US`: a call from a site whose jobs have taken so little, lately, that the call is expected to take
+/// less than that is done by the caller, one job after the other.)
+#[track_caller]
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
-    wide(jobs);
+    let limit = crate::join1::inline_us();
+    if limit == 0 || jobs.len() < 2 {
+        wide(jobs);
+        return;
+    }
+    let site = std::panic::Location::caller() as *const _ as usize;
+    let items = jobs.len();
+    if crate::join1::inline_wanted(site, items, limit) {
+        let began = std::time::Instant::now();
+        for job in jobs {
+            job();
+        }
+        crate::join1::inlined(site, items, began.elapsed().as_nanos() as u64);
+        return;
+    }
+    // (Each job timed by itself: what the threads were busy for is what the next call from here is expected to take.)
+    let busy = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let timed: Vec<Job> = jobs
+        .into_iter()
+        .map(|job| {
+            let busy = busy.clone();
+            Box::new(move || {
+                let began = std::time::Instant::now();
+                job();
+                busy.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }) as Job
+        })
+        .collect();
+    wide(timed);
+    crate::join1::learn(site, items, busy.load(Ordering::Relaxed));
 }
 
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+///
+/// (`VICTORY_JOIN_INLINE_US`: as [`wide_run`], a call from a site whose numbers have taken so little lately that all of
+/// them are expected to take less than that is done by the caller alone.)
+#[track_caller]
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    let limit = crate::join1::inline_us();
+    let site = if limit > 0 { std::panic::Location::caller() as *const _ as usize } else { 0 };
+    if limit > 0 && n > 0 && crate::join1::inline_wanted(site, n, limit) {
+        let began = std::time::Instant::now();
+        for i in 0..n {
+            work(i);
+        }
+        crate::join1::inlined(site, n, began.elapsed().as_nanos() as u64);
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let busy = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
     let jobs = (0..threads)
         .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
+            let (next, work, busy) = (next.clone(), work.clone(), busy.clone());
             Box::new(move || {
+                let began = (limit > 0).then(std::time::Instant::now);
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
@@ -2312,10 +2448,16 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
                     }
                     work(i);
                 }
+                if let Some(began) = began {
+                    busy.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
             }) as Job
         })
         .collect();
     wide(jobs);
+    if limit > 0 {
+        crate::join1::learn(site, n, busy.load(Ordering::Relaxed));
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -2661,6 +2803,86 @@ mod wide_tests {
             .collect();
         drop(queue_jobs(jobs));
         assert_eq!(ran.load(Ordering::Relaxed), 40);
+    }
+
+    /// The tests that force a switch of the joins (perf/lane15) take turns.
+    static FORCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Every call ends once all its jobs have run, whichever way the end is made (the counter and the spin, the lesser wake), with
+    /// calls from several threads at once, jobs of uneven length, and a call whose jobs are given away and waited for later.
+    #[test]
+    fn every_call_ends_whichever_way_the_end_is_made() {
+        let _one = FORCING.lock().unwrap_or_else(|e| e.into_inner());
+        for fast in 0..=3u64 {
+            crate::join1::force_fast(Some(fast));
+            std::thread::scope(|scope| {
+                for t in 0..4usize {
+                    scope.spawn(move || {
+                        for round in 0..250usize {
+                            let n = 2 + (round + t) % 8;
+                            let ran = Arc::new(AtomicUsize::new(0));
+                            let jobs: Vec<Job> = (0..n)
+                                .map(|i| {
+                                    let ran = ran.clone();
+                                    Box::new(move || {
+                                        if (round + i) % 5 == 0 {
+                                            std::thread::sleep(std::time::Duration::from_micros(30));
+                                        }
+                                        ran.fetch_add(i + 1, Ordering::Relaxed);
+                                    }) as Job
+                                })
+                                .collect();
+                            if round % 3 == 0 {
+                                let aside = queue_jobs(jobs);
+                                std::thread::yield_now();
+                                aside.wait();
+                            } else {
+                                wide(jobs);
+                            }
+                            assert_eq!(ran.load(Ordering::Relaxed), n * (n + 1) / 2, "fast {fast}, {n} jobs");
+                        }
+                    });
+                }
+            });
+        }
+        crate::join1::force_fast(None);
+    }
+
+    /// A call from a site whose items took little is done by the thread that calls, all of it; the first is pooled (the site is
+    /// not known), a call with many items is expected to take longer than the limit and is pooled; the numbers each run once.
+    #[test]
+    fn a_small_call_is_done_by_its_caller_once_its_site_is_known() {
+        let _one = FORCING.lock().unwrap_or_else(|e| e.into_inner());
+        crate::join1::force_inline(Some(5_000_000));
+        let me = std::thread::current().id();
+        let mut inline_last = false;
+        for round in 0..30 {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let into = seen.clone();
+            super::wide_each(6, move |i| {
+                into.lock().unwrap().push((i, std::thread::current().id()));
+            });
+            let mut got = seen.lock().unwrap().clone();
+            got.sort_by_key(|g| g.0);
+            assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), (0..6).collect::<Vec<_>>(), "round {round}");
+            inline_last = got.iter().all(|g| g.1 == me);
+        }
+        assert!(inline_last, "the site is known after a call and the six numbers are cheap");
+        // Jobs of `wide_run` the same way.
+        let ran = Arc::new(AtomicUsize::new(0));
+        for _ in 0..30 {
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..4)
+                .map(|_| {
+                    let ran = ran.clone();
+                    Box::new(move || {
+                        ran.fetch_add(1, Ordering::Relaxed);
+                    }) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
+            super::wide_run(jobs);
+        }
+        assert_eq!(ran.load(Ordering::Relaxed), 120);
+        crate::join1::force_inline(None);
     }
 
     /// Snapshots copied by jobs given away hold the same bytes as those copied by `wide`, when the wait is over.

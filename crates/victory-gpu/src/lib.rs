@@ -152,6 +152,8 @@ mod refresh3;
 #[cfg(windows)]
 mod refresh4;
 #[cfg(windows)]
+mod join1;
+#[cfg(windows)]
 mod rpool1;
 #[cfg(windows)]
 mod placedcache;

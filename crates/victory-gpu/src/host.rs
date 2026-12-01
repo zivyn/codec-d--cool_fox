@@ -838,7 +838,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 
 fn retire_resource_unbatched(started: u64, object: ID3D12Resource) {
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired_queue().lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    waits::lock_stamped(waits::Wait::LockOther, retired_queue()).push_back((started, Retired::Resource(object)));
 }
 
 /// The resources a thread retired and has not yet put in [`RETIRED`]. They wait for the same submissions they would have
@@ -855,7 +855,7 @@ impl RetireBatch {
             return;
         }
         // (The queue of this thread's own, as one object at a time goes to: the batch keeps what is retired, not where.)
-        let n = self.flush_into(&mut retired_queue().lock().unwrap_or_else(|e| e.into_inner()));
+        let n = self.flush_into(&mut waits::lock_stamped(waits::Wait::LockOther, retired_queue()));
         RETIREMENTS[1].fetch_add(n as u64, Ordering::Relaxed);
     }
 
@@ -6413,6 +6413,7 @@ pub(crate) fn spans_by_copy(copies: impl Iterator<Item = usize>) -> Vec<Vec<usiz
 /// for each copy: the spans of one copy are done one after the other by the
 /// thread that has the copy (they would wait for each other's lock), those of
 /// other copies at the same time. `work` gets the number of a span.
+#[track_caller]
 pub(crate) fn wide_each_by_copy(copies: impl Iterator<Item = usize>, work: impl Fn(usize) + Send + Sync + 'static) {
     wide_each_by_copy_by(copies, None, work);
 }
@@ -6420,6 +6421,7 @@ pub(crate) fn wide_each_by_copy(copies: impl Iterator<Item = usize>, work: impl 
 /// [`wide_each_by_copy`], the copies given to the threads costliest first if `cost` (what each span is expected to take,
 /// by its number) is given: the thread that waits for the last one has the shortest left to wait for
 /// (`VICTORY_WAIT_ORDER`). The spans are the same ones and those of a copy still run in turn.
+#[track_caller]
 pub(crate) fn wide_each_by_copy_by(
     copies: impl Iterator<Item = usize>,
     cost: Option<Vec<u64>>,

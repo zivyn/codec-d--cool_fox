@@ -845,6 +845,53 @@ fn ask_run_each(
     ask_run_each(b, asked, written);
 }
 
+/// The runs of `pieces` (sorted pages, as `(first, last)`): each is the index range `(i, k)` of pieces that lie within `gap` of the
+/// one before, no longer than [`AHEAD_MAX`] pages from the first to the last, and is asked in one call.
+fn runs_of(pieces: &[(usize, usize)], gap: usize) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len() && pieces[k].0 <= last + gap && last.max(pieces[k].1) - first <= AHEAD_MAX {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push((i, k));
+        i = k;
+    }
+    runs
+}
+
+/// What one run answered: the ranges asked and the pages found written.
+type Answer = (Vec<(usize, usize)>, Vec<(usize, u16)>);
+
+/// `ask` for every run of `runs` (of [`runs_of`], over `pieces`), on the kept threads and on this one, and the answers put
+/// together in the order of the runs: the same `asked` and `written` as the runs asked one after the other give. The caller
+/// holds the ranges ([`Asking`]); the kernel's answer is per range and does not depend on the thread that asks.
+fn ask_runs_wide<F>(pieces: Vec<(usize, usize)>, runs: Vec<(usize, usize)>, ask: F) -> Answer
+where
+    F: Fn(&[(usize, usize)], &mut Vec<(usize, usize)>, &mut Vec<(usize, u16)>) + Send + Sync + 'static,
+{
+    let n = runs.len();
+    let answers: std::sync::Arc<Vec<Mutex<Answer>>> = std::sync::Arc::new((0..n).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect());
+    let (put, pieces, runs) = (answers.clone(), std::sync::Arc::new(pieces), std::sync::Arc::new(runs));
+    crate::shadow::wide_each(n, move |r| {
+        let (i, k) = runs[r];
+        let mut mine = put[r].lock().unwrap_or_else(|e| e.into_inner());
+        let (asked, written) = &mut *mine;
+        ask(&pieces[i..k], asked, written);
+    });
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    for slot in answers.iter() {
+        let mut mine = slot.lock().unwrap_or_else(|e| e.into_inner());
+        asked.append(&mut mine.0);
+        written.append(&mut mine.1);
+    }
+    (asked, written)
+}
+
 /// One asking about `ranges` that stands for a submission, in one pass ([`merged`]). With `more`, what the asking
 /// that stands holds already (`Journal::ahead`) is left alone and what is asked is added to it ([`ask_more`]);
 /// without, it is the whole asking, begun after [`ask_once_end`].
@@ -875,22 +922,23 @@ fn ask_into(ranges: &[(usize, usize)], more: bool, since: u64) {
     let covered = preask::split(&mut pieces, since, &mut seen);
     let wanted = preask::union_len(&pieces);
     let gap = ask_gap();
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + gap
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
+    let runs = runs_of(&pieces, gap);
+    // (`VICTORY_ASK_SPLIT`: the runs are asked on the kept threads and this one, the answers in the order of the runs.)
+    let split = crate::join1::ask_split();
+    let (asked, written) = if split > 0 && runs.len() as u64 >= split {
+        let began = std::time::Instant::now();
+        let got = ask_runs_wide(pieces.clone(), runs.clone(), ask_run_each);
+        if crate::join1::counting() {
+            crate::join1::split(runs.len(), began.elapsed().as_nanos() as u64);
         }
-        ask_run_each(&pieces[i..k], &mut asked, &mut written);
-        i = k;
-    }
+        got
+    } else {
+        let (mut asked, mut written) = (Vec::new(), Vec::new());
+        for &(i, k) in &runs {
+            ask_run_each(&pieces[i..k], &mut asked, &mut written);
+        }
+        (asked, written)
+    };
     note_hot(&written);
     preask::count_walk(wanted, asked.iter().map(|&(a, b)| b - a).sum());
     if preask::on() {
@@ -8175,7 +8223,26 @@ mod ask_pass_tests {
     /// writes came before and between.
     #[test]
     fn what_is_written_before_an_asking_is_in_the_copies_whichever_way_it_asks() {
+        written_before_an_asking(None);
+    }
+
+    /// The same, with the runs of the one pass asked on the kept threads (`VICTORY_ASK_SPLIT=2`): the journal and the copies
+    /// are what they are when the runs are asked one after the other.
+    #[test]
+    fn what_is_written_before_an_asking_is_in_the_copies_with_the_runs_asked_on_the_pool() {
+        written_before_an_asking(Some(2));
+    }
+
+    fn written_before_an_asking(split: Option<u64>) {
         let _asking = crate::watch::ASKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        crate::join1::force_split(split);
+        struct Unforce;
+        impl Drop for Unforce {
+            fn drop(&mut self) {
+                crate::join1::force_split(None);
+            }
+        }
+        let _unforce = Unforce;
         let mut memory = Memory::new(96);
         let mut held: Vec<Held> = vec![None; memory.pages];
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
@@ -8264,6 +8331,68 @@ mod ask_pass_tests {
                 "{first:?} in {both:?}"
             );
             assert!(holds(&both, at(20, 22)), "{both:?}");
+        }
+    }
+
+    /// The runs cover every piece once, in order, each starting within the gap of what comes before it and none longer than the
+    /// most one call may ask.
+    #[test]
+    fn the_runs_of_an_asking_cover_the_pieces_once() {
+        let mut random = Random(0x1234_5678_9abc_def1);
+        for round in 0..300 {
+            let n = random.below(40);
+            let mut at = 0;
+            let pieces: Vec<(usize, usize)> = (0..n)
+                .map(|_| {
+                    at += random.below(40);
+                    let len = 1 + random.below(8);
+                    (at, at + len)
+                })
+                .collect();
+            let gap = [0, 2, 16][round % 3];
+            let runs = runs_of(&pieces, gap);
+            let mut next = 0;
+            for &(i, k) in &runs {
+                assert_eq!(i, next);
+                assert!(k > i);
+                next = k;
+            }
+            assert_eq!(next, pieces.len());
+        }
+    }
+
+    /// Runs asked on the pool give the same answer as the same runs asked one after the other, in the same order.
+    #[test]
+    fn runs_asked_on_the_pool_answer_as_when_asked_in_turn() {
+        let ask = |pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>| {
+            let first = pieces[0].0;
+            let last = pieces.iter().map(|p| p.1).max().unwrap();
+            asked.push((first, last));
+            for page in first..last {
+                if page % 3 != 1 {
+                    written.push((page, (page % 7) as u16));
+                }
+            }
+            // (Some work, so that the threads overlap.)
+            std::hint::black_box((0..200u64).sum::<u64>());
+        };
+        let mut random = Random(0x0bad_cafe_f00d_1234);
+        for round in 0..200 {
+            let n = random.below(60);
+            let mut at = 0;
+            let pieces: Vec<(usize, usize)> = (0..n)
+                .map(|_| {
+                    at += 1 + random.below(30);
+                    (at, at + 1 + random.below(5))
+                })
+                .collect();
+            let runs = runs_of(&pieces, [0, 4, 64][round % 3]);
+            let (mut want_asked, mut want_written) = (Vec::new(), Vec::new());
+            for &(i, k) in &runs {
+                ask(&pieces[i..k], &mut want_asked, &mut want_written);
+            }
+            let (asked, written) = ask_runs_wide(pieces.clone(), runs.clone(), ask);
+            assert_eq!((asked, written), (want_asked, want_written), "round {round}, {} runs", runs.len());
         }
     }
 

@@ -2764,6 +2764,27 @@ impl HostHeap {
         slots.len()
     }
 
+    /// `VICTORY_RELOOK_AT_S` (`crate::flat`): makes every slot that holds a placed texture view due from the next frame, as
+    /// if the title had written it, so the pass compares the whole memory with what the host copy holds and uploads what
+    /// differs. Slots tables read lately are left to their draws, as for any notice. Returns the slots made due.
+    pub(crate) fn texture_slots_relook(&self, frame: u64) -> Vec<u32> {
+        if self.sampler {
+            return Vec::new();
+        }
+        let mut slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.slots_in(0, u64::MAX)
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in &slots {
+            textures.changed(slot, frame, frame + 1);
+        }
+        slots
+    }
+
     /// Takes the ranges of title memory written behind the guards' back
     /// since the last call ([`page_written`]) and finds the slots whose
     /// placed texture holds bytes of them ([`Spans::slots_holding`]). A
@@ -6569,6 +6590,42 @@ mod tests {
         // The view from level 1 goes: the texture is viewed from level 3.
         spans.forget(2);
         assert_eq!(spans.first_viewed(0x1_0000), Some(3));
+    }
+
+    /// `VICTORY_RELOOK_AT_S`: every slot that holds a placed view is found by the whole address range, a texture seen
+    /// by two slots gives both, and a slot that left (`forget`) is not there.
+    #[test]
+    fn the_whole_address_range_names_every_placed_slot() {
+        let mut spans = Spans::default();
+        spans.note(1, 0x1_0000, 0x1_0000 + 0x5_6000, true);
+        spans.note(2, 0x1_0000, 0x1_0000 + 0x5_6000, true);
+        spans.note(3, 0x9_0000, 0x9_0000 + 0x1_0000, true);
+        spans.note(4, 0x4000_0000_0000, 0x4000_0000_0000 + 0x1_0000, true);
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all, [1, 2, 3, 4]);
+        spans.forget(3);
+        let mut left = spans.slots_in(0, u64::MAX);
+        left.sort_unstable();
+        assert_eq!(left, [1, 2, 4]);
+    }
+
+    /// The forced look makes a slot due by `changed`, which drops what the queue knew of its upload (the fingerprint of
+    /// the last look), so the pass takes the whole-memory comparison and not the 48 KiB shortcut; a blank mark stays.
+    #[test]
+    fn a_slot_made_due_for_the_forced_look_loses_its_look_but_keeps_its_blank_mark() {
+        let mut q = TextureQueue::default();
+        q.written(8, 3, 0, false);
+        let write = q.due(u64::MAX, 10)[0].1;
+        q.set_blank(8, write, 5_000);
+        q.recheck(8, write, 99, (0x1000, 0x10000), 0xabcd, 2, 3);
+        assert!(q.checked(8).is_some());
+        assert!(!q.due(10, 10).iter().any(|d| d.0 == 8), "its next look is far off");
+        q.changed(8, 10, 11);
+        assert!(q.checked(8).is_none(), "no fingerprint to compare by the windows any more");
+        assert!(q.due(11, 10).iter().any(|d| d.0 == 8), "due from the next frame");
+        assert_eq!(q.slots.get(&8).map(|w| w.blank), Some(5_000));
     }
 
     /// Views of one placed texture are told from views of others by the

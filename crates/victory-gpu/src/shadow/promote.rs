@@ -69,6 +69,9 @@ struct State {
     /// `VICTORY_PLACE_SCORE`: the swaps' state machine, and whether it was on at the last pass.
     score: crate::placescore::Machine,
     was_score: bool,
+    /// The buffers whose copies a swap put back in the PC's memory (key, end), the latest 512: an incident puts them on the card
+    /// again.
+    demoted: Vec<(Key, u64)>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -79,6 +82,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     said: 0,
     score: crate::placescore::Machine::new(),
     was_score: false,
+    demoted: Vec::new(),
 });
 
 /// Whether a shader's write to the copy makes it unfit to move (see the module).
@@ -366,6 +370,51 @@ fn release_all(frames: f64, p: &Params) {
     }
 }
 
+/// An incident (a write was declared to a copy a swap had replaced): the copies the swaps put back in the PC's memory go to the
+/// card again, as far as they are still read-only and there is room, so that nothing a swap did is left in place on a copy that
+/// shaders may write.
+fn restore_demoted(st: &mut State) {
+    let list = std::mem::take(&mut st.demoted);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let p = heat::params();
+    let mut n = 0u64;
+    for (key, end) in list {
+        let Key::Buffer { start, resource } = key else {
+            continue;
+        };
+        let current = buffers_read()
+            .get(&(start, resource))
+            .and_then(|e| e.shadow.clone());
+        let Some(current) = current else { continue };
+        if current.card.is_some() || !movable(&current) {
+            continue;
+        }
+        let seen = Seen {
+            cand: Cand {
+                id: current.id,
+                bytes: card_bytes_of(&current),
+                us: 0.0,
+                idle: 0,
+                on_card: false,
+                promoted: false,
+                movable: true,
+            },
+            key,
+            end,
+        };
+        if room_for(host, seen.cand.bytes, p) && promote(&seen).is_ok() {
+            n += 1;
+        }
+    }
+    if n > 0 {
+        tracing::info!(
+            "place score: {n} copies the swaps had put back in the PC's memory are on the card again (an incident)"
+        );
+    }
+}
+
 /// What the machine of `VICTORY_PLACE_SCORE` held back, for the line.
 pub(super) fn score_held() -> crate::placescore::Held {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).score.held
@@ -406,23 +455,39 @@ fn score_pass(st: &mut State, frames: f64) {
         tex_room: crate::resource::headroom_over_tail(Some(memory)),
     };
     let pressure = inputs.used > heat::ceiling(p, &inputs) || crate::room::distressed();
-    let items: Vec<crate::placescore::Item> = seen
+    // The buffers, by the key the title's table has them under (it stays when a swap gives a buffer a new copy), and whether the
+    // title made each with unordered access (one lock for all).
+    let keyed: Vec<(&Seen, (u64, usize))> = seen
         .iter()
-        .filter(|s| matches!(s.key, Key::Buffer { .. }))
-        .map(|s| crate::placescore::Item {
+        .filter_map(|s| match s.key {
+            Key::Buffer { start, resource } => Some((s, (start, resource))),
+            Key::Window { .. } => None,
+        })
+        .collect();
+    let keys: Vec<(u64, usize)> = keyed.iter().map(|(_, k)| *k).collect();
+    let uavs = crate::placescore::uav_flags(&keys);
+    let items: Vec<crate::placescore::Item> = keyed
+        .iter()
+        .zip(uavs)
+        .map(|((s, key), uav)| crate::placescore::Item {
             id: s.cand.id,
+            key: *key,
             bytes: s.cand.bytes,
             us: s.cand.us,
             on_card: s.cand.on_card,
             movable: s.cand.movable,
+            uav,
         })
         .collect();
-    // What the cap leaves free (the general cap, as `card_room_for` counts it).
+    // What the cap leaves free: counted as `card_room_for` counts it (first-come and promoted bytes), less what the plan keeps for
+    // its members that have not asked.
     let (_, most) = card_limits();
-    let held = CARD_BYTES[0]
-        .load(Ordering::Relaxed)
-        .saturating_add(heat::promoted_bytes());
-    let slack = most.saturating_sub(held);
+    let slack = crate::placescore::slack_of(
+        most,
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        heat::promoted_bytes(),
+        crate::placescore::reserved(crate::host::now_ms()),
+    );
     let moves = st.score.step(&items, slack, pressure, m, c);
     if moves.is_empty() {
         return;
@@ -432,7 +497,8 @@ fn score_pass(st: &mut State, frames: f64) {
         .enumerate()
         .map(|(i, s)| (s.cand.id, i))
         .collect();
-    for mv in moves {
+    let mut counted_pressure = false;
+    'moves: for mv in moves {
         use crate::placescore as ps;
         let (id, victims) = match mv {
             ps::Move::Fill { promote } => (promote, Vec::new()),
@@ -441,7 +507,11 @@ fn score_pass(st: &mut State, frames: f64) {
         let Some(&at) = by_id.get(&id) else { continue };
         let s = &seen[at];
         if !room_for(host, s.cand.bytes, p) {
-            st.score.held.pressure += 1;
+            // (Once a pass.)
+            if !counted_pressure {
+                counted_pressure = true;
+                st.score.held.pressure += 1;
+            }
             continue;
         }
         match promote(s) {
@@ -467,8 +537,18 @@ fn score_pass(st: &mut State, frames: f64) {
                     ps::count(ps::DEMOTED, 1);
                     ps::count(ps::DEMOTED_BYTES, vs.cand.bytes);
                     say(st, "score: put back in the PC's memory", vs, "");
+                    // (Kept to be put back on the card if an incident says a demoted copy was written.)
+                    if st.demoted.len() >= 512 {
+                        st.demoted.remove(0);
+                    }
+                    st.demoted.push((vs.key, vs.end));
                 }
-                Err(Why::Lost) => ps::count(ps::LOST, 1),
+                // A victim that was written meanwhile stays on the card, and the card now holds the new copy as well: no more
+                // swaps this pass (a later pass pays it back).
+                Err(Why::Lost) => {
+                    ps::count(ps::LOST, 1);
+                    break 'moves;
+                }
                 Err(Why::Failed) => ps::count(ps::FAILED, 1),
             }
         }
@@ -501,9 +581,12 @@ pub(crate) fn heat_pass() {
             "heat: a write was declared to a copy a promotion had replaced; everything promoted is put back and nothing is promoted for a minute"
         );
         release_all(frames, p);
+        if st.was_score {
+            restore_demoted(&mut st);
+        }
     }
     if !heat::on() {
-        if crate::placescore::on() {
+        if crate::placescore::swaps() {
             // (`VICTORY_PLACE_SCORE`: swaps at the same cadence, by the score; what it promoted is given back when it goes off.)
             st.was_score = true;
             // (After an incident nothing is moved for a minute, as for the heat.)

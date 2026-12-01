@@ -386,26 +386,44 @@ fn book() -> std::sync::MutexGuard<'static, Book> {
     BOOK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The time of the last registration or card copy noted (ms plus one: 0 is none yet): the reserve for the plan's members that
+/// have not asked ends when nothing has been noted for [`reserve_secs`].
+static LAST_NOTE: AtomicU64 = AtomicU64::new(0);
+
+fn touch(now_ms: u64) {
+    LAST_NOTE.store(now_ms + 1, Relaxed);
+}
+
 /// A title buffer was registered (`uav`: made with unordered access). Only buffers a card copy may be made for are kept.
-pub(crate) fn note_registered(start: u64, resource: usize, len: u64, uav: bool) {
+pub(crate) fn note_registered(start: u64, resource: usize, len: u64, uav: bool, now_ms: u64) {
     if !on() {
         return;
     }
     let size = len.next_multiple_of(1 << 16);
     book().add((start, resource), Feat { size, uav });
+    touch(now_ms);
 }
 
 pub(crate) fn note_unregistered(start: u64, resource: usize) {
-    if book().len() > 0 {
+    if on() {
         book().remove((start, resource));
     }
 }
 
 /// A copy of the buffer was made with a card side.
-pub(crate) fn note_carded(start: u64, resource: usize) {
-    if book().len() > 0 {
+pub(crate) fn note_carded(start: u64, resource: usize, now_ms: u64) {
+    if on() {
         book().carded((start, resource));
+        touch(now_ms);
     }
+}
+
+/// Whether each of the buffers `keys` was made with unordered access (false for one the book does not know), under one lock.
+pub(crate) fn uav_flags(keys: &[(u64, usize)]) -> Vec<bool> {
+    let b = book();
+    keys.iter()
+        .map(|k| b.map.get(k).is_some_and(|e| e.feat.uav))
+        .collect()
 }
 
 /// The plan now (made again if the book moved and the last is old enough).
@@ -446,26 +464,55 @@ fn reserve_pct() -> u64 {
     })
 }
 
-/// Seconds after the first ask for a copy that the plan's members that have not asked still keep their room
-/// (`VICTORY_PLACE_SCORE_RESERVE_S`, 120): the world's burst of copies is over by then, and a member that never asked (a buffer
-/// no list binds) must not keep the cap unused for ever.
+/// Seconds of quiet (no buffer registered, no card copy made) after which the plan's members that have not asked stop keeping
+/// their room from the copies outside the plan (`VICTORY_PLACE_SCORE_RESERVE_S`, 60): the world's burst is over, and a member
+/// that never asks (a buffer no list binds, one that stays in place) must not keep the cap unused for ever.
 fn reserve_secs() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
         std::env::var("VICTORY_PLACE_SCORE_RESERVE_S")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(120)
+            .unwrap_or(60)
     })
 }
 
-/// Pure: whether the reserve still applies `now_ms`, with the first ask at `first_ms`.
-pub(crate) fn reserve_active(first_ms: u64, now_ms: u64, secs: u64) -> bool {
-    now_ms.saturating_sub(first_ms) < secs.saturating_mul(1000)
+/// Pure: whether the reserve still applies at `now_ms`, with the last note at `last_ms`.
+pub(crate) fn reserve_active(last_ms: u64, now_ms: u64, secs: u64) -> bool {
+    now_ms.saturating_sub(last_ms) < secs.saturating_mul(1000)
 }
 
-/// The time of the first ask (ms, plus one: 0 is none yet).
-static FIRST_ASK: AtomicU64 = AtomicU64::new(0);
+/// The bytes of the plan's waiting members when the reserve ended (`u64::MAX`: it has not).
+static ENDED_WAITING: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether the reserve applies now.
+fn reserve_now(now_ms: u64) -> bool {
+    match LAST_NOTE.load(Relaxed) {
+        0 => true,
+        at => reserve_active(at - 1, now_ms, reserve_secs()),
+    }
+}
+
+/// The bytes the reserve keeps free of the cap now: what the plan's waiting members need (the share the switch says), while it
+/// applies; 0 when no plan was made. Read by the swaps, so that a promotion into free room does not take what the plan keeps.
+pub(crate) fn reserved(now_ms: u64) -> u64 {
+    if !on() || !reserve_now(now_ms) {
+        return 0;
+    }
+    let last = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+    last.1.map_or(0, |p| p.waiting / 100 * reserve_pct())
+}
+
+/// The cap's bytes held, counted one way at creation and in the swaps: the first-come copies and the promoted ones.
+pub(crate) fn held_of(card_bytes: u64, promoted: u64) -> u64 {
+    card_bytes.saturating_add(promoted)
+}
+
+/// What the cap leaves free for a promotion that no copy pays for: the cap less the bytes held and less what the reserve keeps.
+pub(crate) fn slack_of(most: u64, card_bytes: u64, promoted: u64, reserved: u64) -> u64 {
+    most.saturating_sub(held_of(card_bytes, promoted))
+        .saturating_sub(reserved)
+}
 
 /// Pure: a copy of `feat` with the rank `rank`, when the cap's `held` bytes are made and the plan is `plan`.
 pub(crate) fn verdict(
@@ -516,13 +563,10 @@ pub(crate) fn admit(
     };
     let rank = Rank::new(prior_score(feat, m), feat.size, key.0);
     let class = Class::of(feat, m) as usize;
-    let first = match FIRST_ASK.compare_exchange(0, now_ms + 1, Relaxed, Relaxed) {
-        Ok(_) => now_ms,
-        Err(at) => at - 1,
-    };
-    let pct = if reserve_active(first, now_ms, reserve_secs()) {
+    let pct = if reserve_now(now_ms) {
         reserve_pct()
     } else {
+        let _ = ENDED_WAITING.compare_exchange(u64::MAX, plan.waiting, Relaxed, Relaxed);
         0
     };
     let v = verdict(rank, size, held, most, &plan, pct);
@@ -532,17 +576,27 @@ pub(crate) fn admit(
     v == Verdict::Admit
 }
 
+/// A buffer as the book and the tables key it: (start address, resource). It stays when a swap gives the buffer a new copy
+/// (and a new copy id), which is what the machine's memory of a buffer must follow.
+pub(crate) type BufKey = (u64, usize);
+
 /// One copy at run time as the machine sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Item {
+    /// The copy's own number (the executor's name for it: a swap changes it).
     pub id: u64,
+    /// The buffer the copy is of (what rest, dwell and streaks are kept by).
+    pub key: BufKey,
     /// The bytes it takes of the card's memory when it is there.
     pub bytes: u64,
     /// What the lists bind of it a frame, as [`crate::heat`]'s cell says it (microseconds at the bus's rate).
     pub us: f64,
     pub on_card: bool,
-    /// No shader is declared to write it (only such copies move).
+    /// No shader is declared to write it yet.
     pub movable: bool,
+    /// The title made the buffer with unordered access: a shader may write it any time. Such a copy is never a victim (when a
+    /// shader writes it in the PC's memory the lane pays 1.6 ms a MB looked at, and a written copy cannot go back).
+    pub uav: bool,
 }
 
 impl Item {
@@ -559,18 +613,25 @@ pub(crate) struct Cfg {
     pub margin: f64,
     /// Passes in a row a candidate must have been better (`..._CONFIRM`, 6: 3 s at the heat thread's pace).
     pub confirm: u32,
-    /// Passes a copy must have been seen before it may be a victim or a candidate (`..._DWELL`, 40).
+    /// Passes a buffer must have been seen before its copy may be a victim or a candidate (`..._DWELL`, 40).
     pub dwell: u32,
-    /// Passes a copy that moved rests (`..._REST`, 240: 2 min).
+    /// Passes a buffer whose copy moved rests (`..._REST`, 240: 2 min).
     pub rest: u32,
-    /// Swaps in one pass at most (`..._PAIRS`, 2).
+    /// Swaps (a copy replaces others) in one pass at most (`..._PAIRS`, 2). 0: no swaps at all, and the run time does not count
+    /// binds or scan (the arm that carries the choice at creation only).
     pub pairs: usize,
     /// The least lane ms a frame a swap must gain (`..._MIN_GAIN_MS`, 0.01).
     pub min_gain_ms: f64,
     /// The least score of a candidate, lane ms a frame per MiB (`..._MIN_SCORE`, 0.0005).
     pub min_score: f64,
-    /// Swaps in a minute at most, whatever the passes say (`..._PER_MIN`, 12).
+    /// Swaps in a minute at most, whatever the passes say (`..._PER_MIN`, 12; 0 as `pairs` 0). Fills into free room are not
+    /// swaps and are bounded by `fill_bytes`.
     pub per_minute: u32,
+    /// Bytes a pass may put on the card into room the cap leaves free (`..._FILL_MB`, 16).
+    pub fill_bytes: u64,
+    /// Whether a copy of a buffer made with unordered access may be put on the card by a pass (`..._UAV_CAND=1`; off: such a
+    /// copy that the plan turned down stays where it is).
+    pub uav_candidates: bool,
     /// Passes in a minute (the window of `per_minute`).
     pub minute: u32,
 }
@@ -586,6 +647,8 @@ impl Default for Cfg {
             min_gain_ms: 0.01,
             min_score: 0.0005,
             per_minute: 12,
+            fill_bytes: 16 << 20,
+            uav_candidates: false,
             minute: 120,
         }
     }
@@ -611,18 +674,35 @@ impl Cfg {
             confirm: num("VICTORY_PLACE_SCORE_CONFIRM", d.confirm, 1),
             dwell: num("VICTORY_PLACE_SCORE_DWELL", d.dwell, 0),
             rest: num("VICTORY_PLACE_SCORE_REST", d.rest, 0),
-            pairs: num("VICTORY_PLACE_SCORE_PAIRS", d.pairs as u32, 1) as usize,
+            pairs: num("VICTORY_PLACE_SCORE_PAIRS", d.pairs as u32, 0) as usize,
             min_gain_ms: float("VICTORY_PLACE_SCORE_MIN_GAIN_MS", d.min_gain_ms),
             min_score: float("VICTORY_PLACE_SCORE_MIN_SCORE", d.min_score),
-            per_minute: num("VICTORY_PLACE_SCORE_PER_MIN", d.per_minute, 1),
+            per_minute: num("VICTORY_PLACE_SCORE_PER_MIN", d.per_minute, 0),
+            fill_bytes: u64::from(num(
+                "VICTORY_PLACE_SCORE_FILL_MB",
+                (d.fill_bytes >> 20) as u32,
+                0,
+            )) << 20,
+            uav_candidates: get("VICTORY_PLACE_SCORE_UAV_CAND").is_some_and(|v| v == "1"),
             minute: d.minute,
         }
+    }
+
+    /// Whether the passes may move anything.
+    pub(crate) fn swaps(&self) -> bool {
+        self.pairs > 0 && self.per_minute > 0
     }
 }
 
 pub(crate) fn cfg() -> &'static Cfg {
     static CFG: std::sync::OnceLock<Cfg> = std::sync::OnceLock::new();
     CFG.get_or_init(|| Cfg::from(&|name| std::env::var(name).ok()))
+}
+
+/// Whether the run-time half is on: the switch, and a configuration that may move something (`..._PAIRS=0` is the arm with the
+/// choice at creation only: no bind is counted for it and no thread scans).
+pub(crate) fn swaps() -> bool {
+    on() && cfg().swaps()
 }
 
 /// What the machine asks for.
@@ -642,11 +722,11 @@ pub(crate) struct Held {
     pub margin: u64,
     /// Not confirmed for enough passes yet.
     pub confirm: u64,
-    /// Under pressure: nothing is put on the card.
+    /// Passes under pressure that had a candidate: nothing is put on the card.
     pub pressure: u64,
     /// Too many swaps this minute.
     pub minute: u64,
-    /// No victims to pay for it (all too new, resting, or not movable).
+    /// No victims to pay for it (all too new, resting, written or made with unordered access).
     pub victims: u64,
 }
 
@@ -654,12 +734,12 @@ pub(crate) struct Held {
 #[derive(Debug, Default)]
 pub(crate) struct Machine {
     pass: u32,
-    /// Pass a copy was first seen.
-    seen: BTreeMap<u64, u32>,
-    /// Pass a copy last moved.
-    moved: BTreeMap<u64, u32>,
+    /// Pass a buffer was first seen.
+    seen: BTreeMap<BufKey, u32>,
+    /// Pass a buffer's copy last moved.
+    moved: BTreeMap<BufKey, u32>,
     /// Consecutive passes a candidate was better than the victims it would replace.
-    streak: BTreeMap<u64, u32>,
+    streak: BTreeMap<BufKey, u32>,
     /// Passes of the swaps made in the last minute.
     recent: Vec<u32>,
     pub held: Held,
@@ -683,20 +763,21 @@ impl Machine {
         }
     }
 
-    fn rested(&self, id: u64, c: &Cfg) -> bool {
+    fn rested(&self, key: BufKey, c: &Cfg) -> bool {
         self.moved
-            .get(&id)
+            .get(&key)
             .is_none_or(|&at| self.pass.saturating_sub(at) >= c.rest)
     }
 
-    fn settled(&self, id: u64, c: &Cfg) -> bool {
+    fn settled(&self, key: BufKey, c: &Cfg) -> bool {
         self.seen
-            .get(&id)
+            .get(&key)
             .is_some_and(|&at| self.pass.saturating_sub(at) >= c.dwell)
     }
 
-    /// One pass. `slack` is what the cap leaves free of the card's bytes (bytes a promotion may take without a copy leaving),
-    /// `pressure` that the card is under pressure (over its line, the textures short of room): nothing is put on the card.
+    /// One pass. `slack` is what the cap leaves free of the card's bytes (bytes a promotion may take without a copy leaving;
+    /// see [`slack_of`]), `pressure` that the card is under pressure (over its line, the textures short of room): nothing is put
+    /// on the card.
     pub(crate) fn step(
         &mut self,
         items: &[Item],
@@ -708,50 +789,72 @@ impl Machine {
         self.pass += 1;
         let pass = self.pass;
         for it in items {
-            self.seen.entry(it.id).or_insert(pass);
+            self.seen.entry(it.key).or_insert(pass);
         }
         // Forget what is gone.
         if pass.is_multiple_of(64) {
-            let alive: std::collections::BTreeSet<u64> = items.iter().map(|i| i.id).collect();
-            self.seen.retain(|id, _| alive.contains(id));
-            self.moved.retain(|id, at| {
-                alive.contains(id) && pass.saturating_sub(*at) < c.rest.saturating_add(c.minute)
+            let alive: std::collections::BTreeSet<BufKey> = items.iter().map(|i| i.key).collect();
+            self.seen.retain(|k, _| alive.contains(k));
+            self.moved.retain(|k, at| {
+                alive.contains(k) && pass.saturating_sub(*at) < c.rest.saturating_add(c.minute)
             });
-            self.streak.retain(|id, _| alive.contains(id));
+            self.streak.retain(|k, _| alive.contains(k));
         }
         self.recent.retain(|&at| pass.saturating_sub(at) < c.minute);
+        if !c.swaps() {
+            return Vec::new();
+        }
 
         let mut candidates: Vec<(&Item, f64)> = items
             .iter()
-            .filter(|i| !i.on_card && i.movable)
+            .filter(|i| !i.on_card && i.movable && (c.uav_candidates || !i.uav))
             .map(|i| (i, i.score(m)))
             .filter(|(_, s)| *s >= c.min_score)
             .collect();
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
-        // Victims, the cheapest to lose first (a copy with no binds is first).
+        if candidates.is_empty() {
+            self.streak.clear();
+            return Vec::new();
+        }
+        if pressure {
+            // (Once a pass: the line says how many passes were held, not how many candidates.)
+            self.held.pressure += 1;
+            self.streak.clear();
+            return Vec::new();
+        }
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.key.cmp(&b.0.key)));
+        // Victims, the cheapest to lose first (a copy with no binds is first). A copy of a buffer made with unordered access is
+        // never one: nothing says no shader will write it.
         let mut victims: Vec<(&Item, f64)> = items
             .iter()
-            .filter(|i| i.on_card && i.movable && self.rested(i.id, c) && self.settled(i.id, c))
+            .filter(|i| {
+                i.on_card && i.movable && !i.uav && self.rested(i.key, c) && self.settled(i.key, c)
+            })
             .map(|i| (i, i.score(m)))
             .collect();
-        victims.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.id.cmp(&b.0.id)));
-        let mut taken: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        victims.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.key.cmp(&b.0.key)));
+        let mut taken: std::collections::BTreeSet<BufKey> = std::collections::BTreeSet::new();
         let mut slack = slack;
+        let mut fill_left = c.fill_bytes;
+        let mut swaps = 0usize;
+        // The least bytes a swap failed to find victims for in this pass: a candidate that needs as many cannot find them either.
+        let mut failed_need: Option<u64> = None;
         let mut out: Vec<Move> = Vec::new();
-        let mut kept_streak: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut kept_streak: BTreeMap<BufKey, u32> = BTreeMap::new();
         for (cand, cscore) in candidates {
-            if out.len() >= c.pairs {
+            let is_fill = cand.bytes <= slack;
+            let blocked = if is_fill {
+                cand.bytes > fill_left
+            } else {
+                swaps >= c.pairs
+            };
+            if blocked {
                 // (Those not looked at keep their streak: they were better, and are not worse for waiting.)
-                if let Some(&s) = self.streak.get(&cand.id) {
-                    kept_streak.insert(cand.id, s);
+                if let Some(&s) = self.streak.get(&cand.key) {
+                    kept_streak.insert(cand.key, s);
                 }
                 continue;
             }
-            if !self.settled(cand.id, c) || !self.rested(cand.id, c) {
-                continue;
-            }
-            if pressure {
-                self.held.pressure += 1;
+            if !self.settled(cand.key, c) || !self.rested(cand.key, c) {
                 continue;
             }
             // The victims that pay for it: the cheapest not taken yet, until the bytes are there (what the cap leaves free
@@ -760,7 +863,13 @@ impl Machine {
             let mut pay: Vec<(&Item, f64)> = Vec::new();
             let mut worst = 0.0f64;
             if need > 0 {
-                for &(v, vs) in victims.iter().filter(|(v, _)| !taken.contains(&v.id)) {
+                if failed_need.is_some_and(|f| need >= f) {
+                    self.held.victims += 1;
+                    self.streak.remove(&cand.key);
+                    continue;
+                }
+                let asked = need;
+                for &(v, vs) in victims.iter().filter(|(v, _)| !taken.contains(&v.key)) {
                     if need == 0 {
                         break;
                     }
@@ -770,7 +879,8 @@ impl Machine {
                 }
                 if need > 0 {
                     self.held.victims += 1;
-                    self.streak.remove(&cand.id);
+                    self.streak.remove(&cand.key);
+                    failed_need = Some(failed_need.map_or(asked, |f| f.min(asked)));
                     continue;
                 }
             }
@@ -779,37 +889,40 @@ impl Machine {
             let better = cscore >= worst * c.margin && gain_ms >= c.min_gain_ms;
             if !better {
                 self.held.margin += 1;
-                self.streak.remove(&cand.id);
+                self.streak.remove(&cand.key);
                 continue;
             }
-            let streak = self.streak.get(&cand.id).copied().unwrap_or(0) + 1;
+            let streak = self.streak.get(&cand.key).copied().unwrap_or(0) + 1;
             if streak < c.confirm {
                 self.held.confirm += 1;
-                kept_streak.insert(cand.id, streak);
+                kept_streak.insert(cand.key, streak);
                 continue;
             }
-            if self.recent.len() as u32 >= c.per_minute {
+            if !is_fill && self.recent.len() as u32 >= c.per_minute {
                 self.held.minute += 1;
-                kept_streak.insert(cand.id, streak);
+                kept_streak.insert(cand.key, streak);
                 continue;
             }
             // Go. (The cap's free room is spent first, then the victims'.)
             for (v, _) in &pay {
-                taken.insert(v.id);
-                self.moved.insert(v.id, pass);
+                taken.insert(v.key);
+                self.moved.insert(v.key, pass);
             }
-            slack = slack.saturating_sub(cand.bytes.min(slack));
             let promote = cand.id;
-            self.moved.insert(promote, pass);
-            self.recent.push(pass);
-            out.push(if pay.is_empty() {
-                Move::Fill { promote }
+            self.moved.insert(cand.key, pass);
+            if is_fill {
+                slack -= cand.bytes;
+                fill_left -= cand.bytes;
+                out.push(Move::Fill { promote });
             } else {
-                Move::Swap {
+                slack = slack.saturating_sub(cand.bytes.min(slack));
+                swaps += 1;
+                self.recent.push(pass);
+                out.push(Move::Swap {
                     promote,
                     demote: pay.iter().map(|(v, _)| v.id).collect(),
-                }
-            });
+                });
+            }
         }
         self.streak = kept_streak;
         out
@@ -1124,10 +1237,26 @@ mod tests {
     fn item(id: u64, mib: u64, us: f64, on_card: bool) -> Item {
         Item {
             id,
+            key: (id, 0),
             bytes: mib * M,
             us,
             on_card,
             movable: true,
+            uav: false,
+        }
+    }
+
+    /// What the shadow code does with a swap: the copies change places, and both get a number no copy had (the buffers keep
+    /// their keys).
+    fn apply(items: &mut [Item], promote: u64, demote: &[u64]) {
+        for it in items.iter_mut() {
+            if it.id == promote {
+                it.on_card = true;
+                it.id += 10_000;
+            } else if demote.contains(&it.id) {
+                it.on_card = false;
+                it.id += 10_000;
+            }
         }
     }
 
@@ -1206,15 +1335,7 @@ mod tests {
             for mv in mach.step(&items, 0, false, &m, &c) {
                 swaps += 1;
                 if let Move::Swap { promote, demote } = mv {
-                    // (What the shadow code does: the copies change places.)
-                    for it in items.iter_mut() {
-                        if it.id == promote {
-                            it.on_card = true;
-                        }
-                        if demote.contains(&it.id) {
-                            it.on_card = false;
-                        }
-                    }
+                    apply(&mut items, promote, &demote);
                 }
             }
         }
@@ -1270,23 +1391,13 @@ mod tests {
                             let on = by(&items, promote);
                             assert!(on <= off + slack, "slack {slack}: on {on} off {off}");
                             slack = (slack + off).saturating_sub(on);
-                            for it in items.iter_mut() {
-                                if it.id == promote {
-                                    it.on_card = true;
-                                }
-                                if demote.contains(&it.id) {
-                                    it.on_card = false;
-                                }
-                            }
+                            apply(&mut items, promote, &demote);
                         }
                         Move::Fill { promote } => {
                             let on = by(&items, promote);
                             assert!(on <= slack, "slack {slack}: on {on}");
                             slack -= on;
-                            items
-                                .iter_mut()
-                                .filter(|i| i.id == promote)
-                                .for_each(|i| i.on_card = true);
+                            apply(&mut items, promote, &[]);
                         }
                     }
                 }
@@ -1415,13 +1526,189 @@ mod tests {
     }
 
     #[test]
-    fn the_reserve_lasts_a_while_after_the_first_ask_and_no_longer() {
+    fn the_reserve_lasts_while_things_are_still_being_noted_and_ends_after_the_quiet() {
         assert!(reserve_active(5_000, 5_000, 120));
         assert!(reserve_active(5_000, 124_999, 120));
         assert!(!reserve_active(5_000, 125_000, 120));
         // A clock that went back is the start of it.
         assert!(reserve_active(9_000, 1_000, 120));
         assert!(!reserve_active(0, 0, 0));
+    }
+
+    #[test]
+    fn a_copy_made_with_unordered_access_is_never_a_victim_and_not_a_candidate_unless_asked() {
+        let (m, c) = (Model::default(), quick());
+        // Every copy on the card is idle and writable-class; a hot read table waits off the card.
+        let mut items = world(9000.0);
+        for it in items.iter_mut().filter(|i| i.on_card) {
+            it.uav = true;
+        }
+        let mut mach = Machine::new();
+        for _ in 0..40 {
+            assert!(mach.step(&items, 0, false, &m, &c).is_empty());
+        }
+        assert!(mach.held.victims > 0);
+        // A writable-class copy off the card is not put on it by a pass, unless the switch says so.
+        let mut items = world(9000.0);
+        for it in items.iter_mut().filter(|i| !i.on_card) {
+            it.uav = true;
+        }
+        let mut mach = Machine::new();
+        for _ in 0..40 {
+            assert!(mach.step(&items, 0, false, &m, &c).is_empty());
+        }
+        let allowed = Cfg {
+            uav_candidates: true,
+            ..quick()
+        };
+        let mut mach = Machine::new();
+        let got: Vec<Move> = (0..40)
+            .flat_map(|_| mach.step(&items, 0, false, &m, &allowed))
+            .collect();
+        assert!(!got.is_empty());
+    }
+
+    #[test]
+    fn pairs_or_per_minute_at_zero_move_nothing_and_say_so() {
+        let table = |name: &str| match name {
+            "VICTORY_PLACE_SCORE_PAIRS" => Some("0".to_string()),
+            _ => None,
+        };
+        let c = Cfg::from(&table);
+        assert_eq!(c.pairs, 0);
+        assert!(!c.swaps());
+        let table = |name: &str| match name {
+            "VICTORY_PLACE_SCORE_PER_MIN" => Some("0".to_string()),
+            _ => None,
+        };
+        assert!(!Cfg::from(&table).swaps());
+        assert!(Cfg::default().swaps());
+        let (m, c) = (
+            Model::default(),
+            Cfg {
+                pairs: 0,
+                ..quick()
+            },
+        );
+        let mut mach = Machine::new();
+        let items = world(9000.0);
+        for _ in 0..40 {
+            assert!(mach.step(&items, 100 * M, false, &m, &c).is_empty());
+        }
+    }
+
+    #[test]
+    fn fills_into_free_room_do_not_use_the_minutes_swaps_and_are_bounded_by_bytes() {
+        let (m, c) = (
+            Model::default(),
+            Cfg {
+                per_minute: 1,
+                pairs: 1,
+                fill_bytes: 8 * M,
+                ..quick()
+            },
+        );
+        let mut mach = Machine::new();
+        let mut items: Vec<Item> = (0..20).map(|i| item(100 + i, 1, 9000.0, false)).collect();
+        let mut slack = 100 * M;
+        let mut per_pass = Vec::new();
+        for _ in 0..30 {
+            let mut bytes = 0;
+            for mv in mach.step(&items, slack, false, &m, &c) {
+                match mv {
+                    Move::Fill { promote } => {
+                        bytes += M;
+                        slack -= M;
+                        apply(&mut items, promote, &[]);
+                    }
+                    Move::Swap { .. } => panic!("a swap with free room"),
+                }
+            }
+            per_pass.push(bytes);
+        }
+        // Never over the pass's bytes, and all 20 copies (20 MiB) come, many more than the one swap a minute.
+        assert!(per_pass.iter().all(|&b| b <= 8 * M), "{per_pass:?}");
+        assert_eq!(per_pass.iter().sum::<u64>(), 20 * M);
+    }
+
+    #[test]
+    fn the_cap_is_counted_one_way_and_the_reserve_comes_off_the_free_room() {
+        // 512 MB cap, 400 MB first come, 60 MB promoted: 52 MB are free, less what the reserve keeps.
+        assert_eq!(held_of(400 * M, 60 * M), 460 * M);
+        assert_eq!(slack_of(512 * M, 400 * M, 60 * M, 0), 52 * M);
+        assert_eq!(slack_of(512 * M, 400 * M, 60 * M, 40 * M), 12 * M);
+        assert_eq!(slack_of(512 * M, 400 * M, 60 * M, 80 * M), 0);
+        assert_eq!(slack_of(512 * M, 600 * M, 0, 0), 0);
+        // Creation sees the same bytes as the swaps: a promotion does not leave the creation check a room the swaps took.
+        let (card, promoted) = (300 * M, 100 * M);
+        let m = Model::default();
+        let plan = Plan {
+            edge: Rank::new(prior_score(f(8 * M, true), &m), 8 * M, 0),
+            waiting: 0,
+            bytes: 0,
+            members: 0,
+        };
+        let outside = Rank::new(-1.0, 1, 1);
+        assert_eq!(
+            verdict(
+                outside,
+                64 * K,
+                held_of(card, promoted),
+                512 * M,
+                &plan,
+                100
+            ),
+            Verdict::Admit
+        );
+        assert_eq!(
+            verdict(
+                outside,
+                120 * M,
+                held_of(card, promoted),
+                512 * M,
+                &plan,
+                100
+            ),
+            Verdict::Reserved
+        );
+        assert_eq!(
+            verdict(outside, 120 * M, held_of(card, 0), 512 * M, &plan, 100),
+            Verdict::Admit
+        );
+    }
+
+    #[test]
+    fn a_pass_under_pressure_with_candidates_counts_once() {
+        let (m, c) = (Model::default(), quick());
+        let mut mach = Machine::new();
+        let items = world(9000.0);
+        for _ in 0..10 {
+            assert!(mach.step(&items, 100 * M, true, &m, &c).is_empty());
+        }
+        assert_eq!(mach.held.pressure, 10);
+    }
+
+    #[test]
+    fn a_candidate_that_needs_more_than_the_victims_left_stops_the_search_for_the_rest_of_the_pass()
+    {
+        let (m, c) = (Model::default(), quick());
+        let mut mach = Machine::new();
+        // One 2 MiB victim; candidates of 4 MiB (cannot be paid for) and a 2 MiB one (can).
+        let items = vec![
+            item(1, 2, 10.0, true),
+            item(10, 4, 9000.0, false),
+            item(11, 4, 8000.0, false),
+            item(12, 2, 7000.0, false),
+        ];
+        let mut got = Vec::new();
+        for _ in 0..10 {
+            got.extend(mach.step(&items, 0, false, &m, &c));
+        }
+        assert!(
+            matches!(got.first(), Some(Move::Swap { promote: 12, .. })),
+            "{got:?}"
+        );
+        assert!(mach.held.victims >= 2);
     }
 
     #[test]

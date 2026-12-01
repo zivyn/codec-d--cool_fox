@@ -29,7 +29,7 @@ pub(crate) fn on() -> bool {
 /// Whether the lists' binds and declared writes are counted per copy: the heat switch, or `VICTORY_PLACE_SCORE`, whose swaps
 /// rank the copies by them.
 pub(crate) fn collecting() -> bool {
-    on() || crate::placescore::on()
+    on() || crate::placescore::swaps()
 }
 
 const MIB: f64 = 1_048_576.0;
@@ -643,8 +643,9 @@ pub(crate) fn poke() {
     if STARTED.load(Ordering::Relaxed)
         || !(on()
             || crate::ab::bit("VICTORY_HEAT").is_some()
-            || crate::placescore::on()
-            || crate::ab::bit("VICTORY_PLACE_SCORE").is_some())
+            || crate::placescore::swaps()
+            || (crate::placescore::cfg().swaps()
+                && crate::ab::bit("VICTORY_PLACE_SCORE").is_some()))
     {
         return;
     }

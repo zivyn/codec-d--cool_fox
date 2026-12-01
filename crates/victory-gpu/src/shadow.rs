@@ -772,7 +772,15 @@ fn card_room_for(size: u64, key: (u64, usize)) -> Option<ID3D12Resource> {
     // `VICTORY_PLACE_SCORE`: the cap goes to the copies that save the lane the most (`crate::placescore`), whatever the order
     // they are asked for in; a copy outside the plan is made only into the room the plan's members do not need.
     if crate::placescore::on()
-        && !crate::placescore::admit(key, size, CARD_BYTES[0].load(Ordering::Relaxed), most, big_copy(), least, crate::host::now_ms())
+        && !crate::placescore::admit(
+            key,
+            size,
+            crate::placescore::held_of(CARD_BYTES[0].load(Ordering::Relaxed), crate::heat::promoted_bytes()),
+            most,
+            big_copy(),
+            least,
+            crate::host::now_ms(),
+        )
     {
         CARD_LEFT[0].fetch_add(size, Ordering::Relaxed);
         return None;
@@ -794,8 +802,10 @@ fn card_room_for(size: u64, key: (u64, usize)) -> Option<ID3D12Resource> {
         held.saturating_sub(small_held)
     };
     // (Off, the very check that was here before.)
+    // (`VICTORY_PLACE_SCORE`: the copies a swap put on the card count against the cap here as they do in the swaps.)
+    let promoted = if crate::placescore::on() { crate::heat::promoted_bytes() } else { 0 };
     let admitted = if limits.most == 0 {
-        within_cap(held, size, most)
+        within_cap(held.saturating_add(promoted), size, most)
     } else {
         small::admit(size, general_held, small_held, most, big_copy(), limits)
     };
@@ -8973,7 +8983,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     if !made_aside() {
         let shadow = make_copy(key, blen, size, gpu_only)?;
         if shadow.card.is_some() {
-            crate::placescore::note_carded(key.0, key.1);
+            crate::placescore::note_carded(key.0, key.1, crate::host::now_ms());
         }
         entry.shadow = Some(shadow);
         return entry.shadow.clone();
@@ -8990,7 +9000,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     drop(held);
     let made = make_copy(key, blen, size, gpu_only);
     if made.as_ref().is_some_and(|m| m.card.is_some()) {
-        crate::placescore::note_carded(key.0, key.1);
+        crate::placescore::note_carded(key.0, key.1, crate::host::now_ms());
     }
     let mut map = buffers_for(4);
     let entry = map.get_mut(&key)?;

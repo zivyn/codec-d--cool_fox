@@ -205,7 +205,7 @@ pub(crate) struct HostHeap {
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
-    next: Mutex<(u32, super::slots::Taken)>,
+    next: crate::lockstat::Mutex<(u32, super::slots::Taken)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -2173,7 +2173,7 @@ impl HostHeap {
                 .collect(),
             kept: super::sparse::Pages::new(if lifetimes { 0 } else { (count + extra) as usize }, sparse),
             showing: lifetimes.then(|| super::lifetimes::registry().new_shown((count + extra) as usize)),
-            next: Mutex::new((0, super::slots::Taken::new(extra as usize))),
+            next: crate::lockstat::Mutex::new(crate::lockstat::id::DYNAMIC, (0, super::slots::Taken::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             peak: std::sync::atomic::AtomicU32::new(0),
@@ -2306,6 +2306,7 @@ impl HostHeap {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
+        let _time = crate::opcost::time(crate::opcost::Op::Dynamic);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -3959,6 +3960,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        let _time = crate::opcost::time(crate::opcost::Op::MakeAt);
         super::window::clear();
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_none() {
@@ -4067,6 +4069,7 @@ impl HostHeap {
         }) {
             return;
         }
+        let _time = crate::opcost::time(crate::opcost::Op::CopyDesc);
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
@@ -4467,6 +4470,7 @@ impl HostHeap {
         } else {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         };
+        let _time = crate::opcost::time(crate::opcost::Op::CopyDesc);
         // SAFETY: a slot of our heap, and one of this thread's heap slots.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) };
     }
@@ -4757,6 +4761,7 @@ impl HostHeap {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
         let Some(host) = host() else { return };
+        let _time = crate::opcost::time(crate::opcost::Op::CopyDesc);
         // SAFETY: a slot of our heap, and one of the cache's heap (its entry is locked by the caller).
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
@@ -5736,6 +5741,7 @@ fn make_twinned(
                 BufferLocation: gpu,
                 SizeInBytes: constant_bytes(size),
             };
+            let _view = crate::opcost::time(crate::opcost::Op::CreateView);
             // SAFETY: slots of our heap; the range lies in the host copy.
             unsafe {
                 device.CreateConstantBufferView(Some(&desc), at);
@@ -5812,6 +5818,7 @@ fn make_twinned(
                 {
                     from_base(desc, copy.base);
                 }
+                let _view = crate::opcost::time(crate::opcost::Op::CreateView);
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(

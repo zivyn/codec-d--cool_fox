@@ -5345,6 +5345,7 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let _time = crate::opcost::time(crate::opcost::Op::Refresh);
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -8808,25 +8809,80 @@ fn snap_still(stamp: u64) -> bool {
 
 /// The snapshot of the table as of now or later, made once for all threads.
 fn snapshot_shared(now: u64) -> Arc<BufferSnap> {
+    let _time = crate::opcost::time(crate::opcost::Op::SnapBuild);
     let mut shared = SNAP_SHARED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = shared.as_ref()
         && s.stamp() >= now
     {
         return s.clone();
     }
-    // (The count before the table is read: a change meanwhile leaves a snapshot that is said to be old.)
+    build_shared(&mut shared)
+}
+
+/// Makes the snapshot of the table and puts it in `shared`.
+fn build_shared(shared: &mut Option<Arc<BufferSnap>>) -> Arc<BufferSnap> {
+    // (The counts before the table is read: a change meanwhile leaves a snapshot that is said to be old.)
     let stamp = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let log = CHANGES.stamp();
     let fresh = {
         let map = buffers_read();
-        Arc::new(BufferSnap::build(stamp, map.iter().map(|(key, entry)| (key.0, entry.end))))
+        crate::opcost::bump(crate::opcost::Extra::SnapBuilds, 1);
+        crate::opcost::bump(crate::opcost::Extra::SnapBuffers, map.len() as u64);
+        Arc::new(BufferSnap::build(stamp, map.iter().map(|(key, entry)| (key.0, entry.end))).with_log(log))
     };
     *shared = Some(fresh.clone());
     fresh
 }
 
+/// Whether the asks that find a copy made already are answered from a snapshot of the table that is behind it while
+/// nothing logged since lies in their range (`VICTORY_SNAP_RANGE`, off; live in the A/B). The table changes 200 to 2,000
+/// times a second at a cutscene's entry (buffers registered and let go), and each change makes the snapshot and what the
+/// threads remember of their asks (`FOUND`) old for every ask, whichever buffer it is in: nearly every ask then walks the
+/// table under its reader lock (XLATE2).
+fn snap_range() -> bool {
+    crate::ab::live_flag!("VICTORY_SNAP_RANGE")
+}
+
+/// Whether a snapshot is at most `RANGE_SLACK` changes of the log behind it (`VICTORY_SNAP_RANGE`).
+fn range_usable(s: &BufferSnap) -> bool {
+    CHANGES.stamp().saturating_sub(s.log()) <= snap::RANGE_SLACK as u64
+}
+
+/// The snapshot all threads share, made again when it is more than `RANGE_SLACK` changes behind.
+fn snapshot_shared_ranged() -> Arc<BufferSnap> {
+    let _time = crate::opcost::time(crate::opcost::Op::SnapBuild);
+    let mut shared = SNAP_SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = shared.as_ref()
+        && range_usable(s)
+    {
+        return s.clone();
+    }
+    build_shared(&mut shared)
+}
+
+/// [`by_snapshot`] for `VICTORY_SNAP_RANGE`: the copy the snapshot knows, if nothing logged since it was made lies in the ask's range
+/// (a buffer registered or let go there, a copy let go) and it is not far behind.
+fn by_snapshot_ranged(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    let still = |log: u64| !CHANGES.changed_since(log, address, end);
+    SNAP_MINE.with(|mine| {
+        if let Some(s) = mine.borrow().as_ref()
+            && range_usable(s)
+        {
+            return s.answer_ranged(address, end, still);
+        }
+        let fresh = snapshot_shared_ranged();
+        let answer = fresh.answer_ranged(address, end, still);
+        *mine.borrow_mut() = Some(fresh);
+        answer
+    })
+}
+
 /// The copy of the buffer that holds `[address, end)`, if the snapshot knows it ([`lookup`]'s answer, as the walk of the
 /// table gives it).
 fn by_snapshot(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    if snap_range() {
+        return by_snapshot_ranged(address, end);
+    }
     let now = BUFFERS_CHANGED.load(Ordering::SeqCst);
     SNAP_MINE.with(|mine| {
         if let Some(s) = mine.borrow().as_ref()
@@ -8845,8 +8901,10 @@ fn by_snapshot(address: u64, end: u64) -> Option<Arc<Shadow>> {
 /// snapshot keeps a hold on it if it is the snapshot of the table as it is.
 fn snapshot_learns(address: u64, end: u64, start: u64, buffer_end: u64, copy: &Arc<Shadow>) {
     SNAP_MINE.with(|mine| {
+        // (With `VICTORY_SNAP_RANGE` a snapshot behind the table learns too: the map was held while it answered, and `resolve`
+        // takes the copy only when the snapshot's walk lands on the very buffer the map's did.)
         if let Some(s) = mine.borrow().as_ref()
-            && snap_still(s.stamp())
+            && (snap_still(s.stamp()) || snap_range() && range_usable(s))
         {
             s.resolve(address, end, start, buffer_end, copy);
         }
@@ -8860,7 +8918,7 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64, gpu_only: bool) {
     let mut map = buffers_for(0);
-    map.insert(
+    let replaced = map.insert(
         (start, resource),
         Entry {
             end: start + len,
@@ -8869,7 +8927,8 @@ pub(crate) fn register(resource: usize, start: u64, len: u64, gpu_only: bool) {
             cpu_written: false,
         },
     );
-    changed(start, start + len);
+    // (A buffer registered anew at the same place may be shorter: what asks found in the old one's range changes too.)
+    changed(start, start + len.max(replaced.map_or(0, |old| old.end.saturating_sub(start))));
 }
 
 /// The buffer registered at (`start`, `resource`) lies in a heap the title's CPU writes and no shader can write
@@ -9041,11 +9100,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        crate::opcost::bump(crate::opcost::Extra::LookupFound, 1);
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
     let snapped = buffer_snap();
     if snapped && let Some(shadow) = by_snapshot(address, end) {
+        crate::opcost::bump(crate::opcost::Extra::LookupSnap, 1);
         return Some(shadow);
     }
     {
@@ -9061,15 +9122,18 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, found_stamp(), shadow);
                 }
+                crate::opcost::bump(crate::opcost::Extra::LookupMap, 1);
                 return Some(shadow.clone());
             }
             Some(_) => {}
             None => {
                 drop(map);
+                crate::opcost::bump(crate::opcost::Extra::LookupLoose, 1);
                 return loose(address, end, len <= 1, any);
             }
         }
     }
+    crate::opcost::bump(crate::opcost::Extra::LookupMake, 1);
     let mut map = buffers_for(3);
     let key = map
         .range(..=(address, usize::MAX))
@@ -9229,6 +9293,7 @@ impl Making {
     fn claim(&self, key: (u64, usize), release: impl FnOnce()) -> Option<Claim<'_>> {
         let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
         if keys.contains(&key) {
+            let _time = crate::opcost::time(crate::opcost::Op::Claim);
             release();
             while keys.contains(&key) {
                 keys = self.done.wait(keys).unwrap_or_else(|e| e.into_inner());
@@ -9260,6 +9325,7 @@ fn keep_quiet(shadow: &Shadow, gpu_only: bool) {
 /// rounded up to 64 KiB in the PC's memory), in the PC's memory and, when
 /// [`card_for`] gives one, in the card's.
 fn make_copy(start: u64, len: u64, size: u64, gpu_only: bool) -> Option<Arc<Shadow>> {
+    let _time = crate::opcost::time(crate::opcost::Op::MakeCopy);
     let (buffer, data) = host()?.shared_buffer(size)?;
     crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", start));
     // A big one, with `cards`: shaders get a buffer in the card's own

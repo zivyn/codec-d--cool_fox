@@ -13,6 +13,10 @@
 //!
 //! Off, an operation costs one load and one branch.
 
+mod spread;
+
+pub(crate) use spread::{Extra, bump, chunk, lock_waited, wants_lock_waits};
+
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
@@ -49,9 +53,47 @@ pub(crate) enum Op {
     Staging,
     /// `host::retire_resource`: a resource a slot let go is handed to the line of retired objects.
     Retire,
+    /// `HostHeap::dynamic` and `dynamic_run`: free dynamic slots asked for (the wait for the lock of the slots is in it).
+    Dynamic,
+    /// `RecordHash::of_table` and `of_named`: the title's descriptor records of a table read and hashed.
+    RecordKey,
+    /// The driver's `CreateConstantBufferView` / `CreateShaderResourceView` of a view made in the host's heap (in `make_twinned`).
+    CreateView,
+    /// The driver's `CopyDescriptorsSimple` of one slot made from a descriptor already made (`copy_from`, `copy_to`).
+    CopyDesc,
+    /// One chunk of a recording's calls translated (`thin::Recording::run`): everything a translator does for it, inclusive.
+    Translate,
+    /// `State::prepare_for`: a draw's pipeline, `bind`, vertex and index buffers.
+    Prepare,
+    /// `pipeline::host_pipeline`: the host pipeline of a title pipeline asked for (it may be made then, or waited for).
+    Pipeline,
+    /// `Shadow::refresh`: a copy of title memory brought up to date for a list.
+    Refresh,
+    /// `thin::back_list`: a list of ours for a recording (a new one is made in the driver).
+    BackList,
+    /// `list::summarize`: a closed list's summary.
+    Close,
+    /// `overlay::fill_entry`: one entry of a table made afresh.
+    Fill,
+    /// `HostList::scratch_held`: upload memory for a constant buffer's bytes.
+    Scratch,
+    /// `HostHeap::make_at`: a view made at a slot.
+    MakeAt,
+    /// `State::early_textures`: the textures picked by index, before anything asks for them.
+    EarlyTextures,
+    /// `State::memory_ready`: what a shader reads of title memory by address.
+    MemoryReady,
+    /// `State::root_srv_index`: a root SRV given a slot of the view heap.
+    RootSrv,
+    /// `shadow::snapshot_shared`: the flat copy of the table of title buffers made (its wait for the mutex is not in it).
+    SnapBuild,
+    /// `shadow::make_copy`: the copy of a title buffer made (the driver's calls are in it).
+    MakeCopy,
+    /// `shadow::Making::claim`: a thread waits for another's making of the same copy.
+    Claim,
 }
 
-const N: usize = 14;
+const N: usize = 33;
 const NAMES: [&str; N] = [
     "view_at",
     "shadow lookup",
@@ -67,6 +109,25 @@ const NAMES: [&str; N] = [
     "placed_at",
     "staging",
     "retire",
+    "dynamic_slots",
+    "record_key",
+    "create_view",
+    "copy_descriptor",
+    "translate_chunk",
+    "prepare",
+    "pipeline_ready",
+    "refresh",
+    "back_list",
+    "close_list",
+    "fill_entry",
+    "scratch",
+    "make_at",
+    "early_textures",
+    "memory_ready",
+    "root_srv",
+    "snapshot_build",
+    "make_copy",
+    "claim_wait",
 ];
 
 /// One call in this many reads the thread's cycle counter (`VICTORY_LIST_OPS=2`); a power of two.
@@ -111,11 +172,19 @@ struct Local {
     tick: [u32; N],
     /// Calls added since the tallies were last put in the totals.
     since: u32,
+    /// The tails, the waits for counted locks, the longest calls and the chunk in hand (XLATE2).
+    spread: spread::Spread,
 }
 
 thread_local! {
     static LOCAL: RefCell<Local> = const {
-        RefCell::new(Local { tally: [(0, 0); N], cpu: [(0, 0, 0); N], tick: [0; N], since: 0 })
+        RefCell::new(Local {
+            tally: [(0, 0); N],
+            cpu: [(0, 0, 0); N],
+            tick: [0; N],
+            since: 0,
+            spread: spread::Spread::new(),
+        })
     };
 }
 
@@ -123,15 +192,20 @@ thread_local! {
 const FLUSH: u32 = 256;
 
 /// Times an operation until it is dropped: the operation, when it began, and the thread's cycles then if this call is
-/// one of the sample.
-pub(crate) struct Timer(Option<(Op, Instant, Option<u64>)>);
+/// one of the sample, what the thread had waited for counted locks then, and whether the watcher follows it.
+pub(crate) struct Timer(Option<(Op, Instant, Option<u64>, u64, bool)>);
 
+#[track_caller]
 pub(crate) fn time(op: Op) -> Timer {
     if !on() {
         return Timer(None);
     }
     let cycles = (split() && sampled(op)).then(thread_cycles);
-    Timer(Some((op, Instant::now(), cycles)))
+    let followed = spread::tracked(op);
+    if followed {
+        spread::enter(op, std::panic::Location::caller().line());
+    }
+    Timer(Some((op, Instant::now(), cycles, spread::lock_wait_now(), followed)))
 }
 
 /// Whether this call of `op` on this thread is one of the sample (the first, then every [`SAMPLE`]th).
@@ -149,10 +223,14 @@ fn sampled(op: Op) -> bool {
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        if let Some((op, begun, cycles)) = self.0.take() {
+        if let Some((op, begun, cycles, lock0, followed)) = self.0.take() {
             let ns = begun.elapsed().as_nanos() as u64;
             let on_cpu = cycles.map(|from| (ns, cycles_between(from, thread_cycles())));
-            add(op, ns, on_cpu);
+            let lock = spread::lock_wait_now().saturating_sub(lock0);
+            if followed {
+                spread::leave();
+            }
+            add(op, ns, on_cpu, lock);
         }
     }
 }
@@ -207,12 +285,13 @@ fn ghz() -> f64 {
     })
 }
 
-fn add(op: Op, ns: u64, on_cpu: Option<(u64, u64)>) {
+fn add(op: Op, ns: u64, on_cpu: Option<(u64, u64)>, lock: u64) {
     let _ = LOCAL.try_with(|local| {
         let mut local = local.borrow_mut();
         let slot = &mut local.tally[op as usize];
         slot.0 += 1;
         slot.1 += ns;
+        local.spread.record(op as usize, ns, lock);
         if let Some((wall, cycles)) = on_cpu {
             let sample = &mut local.cpu[op as usize];
             sample.0 += 1;
@@ -233,6 +312,7 @@ fn add(op: Op, ns: u64, on_cpu: Option<(u64, u64)>) {
                 total.2.fetch_add(mine.2, Relaxed);
                 *mine = (0, 0, 0);
             }
+            local.spread.flush();
             local.since = 0;
         }
     });
@@ -309,6 +389,7 @@ pub(crate) fn line(frames: f64) {
             "list translation by operation per frame (VICTORY_LIST_OPS; each inside the next is in both, the clock's own 25-30 ns in each): {text}"
         );
     }
+    spread::line(frames, &counts);
     if let Some(text) = sites_text(&take_sites(), frames, SITES_SHOWN) {
         tracing::info!(
             "new memory made resident by the line that asked, per frame (VICTORY_LIST_OPS; wall time of the call with its wait in the one-at-a-time batch, all threads; card = the card's own memory, PC = system memory the card reads): {text}"
@@ -556,7 +637,15 @@ mod tests {
         assert_eq!(NAMES[Op::PlacedAt as usize], "placed_at");
         assert_eq!(NAMES[Op::Staging as usize], "staging");
         assert_eq!(NAMES[Op::Retire as usize], "retire");
-        assert_eq!(Op::Retire as usize + 1, N);
+        assert_eq!(NAMES[Op::Dynamic as usize], "dynamic_slots");
+        assert_eq!(NAMES[Op::RecordKey as usize], "record_key");
+        assert_eq!(NAMES[Op::CreateView as usize], "create_view");
+        assert_eq!(NAMES[Op::CopyDesc as usize], "copy_descriptor");
+        assert_eq!(NAMES[Op::Translate as usize], "translate_chunk");
+        assert_eq!(NAMES[Op::Pipeline as usize], "pipeline_ready");
+        assert_eq!(NAMES[Op::Fill as usize], "fill_entry");
+        assert_eq!(NAMES[Op::Claim as usize], "claim_wait");
+        assert_eq!(Op::Claim as usize + 1, N);
     }
 
     #[test]
@@ -632,7 +721,7 @@ mod tests {
         let before = TOTAL[Op::Keep as usize].0.load(Relaxed);
         std::thread::spawn(|| {
             for _ in 0..FLUSH {
-                add(Op::Keep, 10, None);
+                add(Op::Keep, 10, None, 0);
             }
         })
         .join()
@@ -650,7 +739,7 @@ mod tests {
         let before = read();
         std::thread::spawn(|| {
             for i in 0..FLUSH {
-                add(Op::Retire, 100, (i % 2 == 0).then_some((100, 40)));
+                add(Op::Retire, 100, (i % 2 == 0).then_some((100, 40)), 0);
             }
         })
         .join()

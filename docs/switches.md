@@ -926,6 +926,8 @@ translation of shaders.
 | `VICTORY_ONE_CALL` | off | flag |  | live |  | A submission joined of several parts is given to the queue in one call of `ExecuteCommandLists`, not one for each part. |
 | `VICTORY_ONE_PASS` | off | flag |  | live |  | Prepare a submission from one pass over the steps instead of four walks. |
 | `VICTORY_OPEN_ONE_VIEW` | on (=0 turns off) | flag |  | live |  | Open only the guarded block a write faults on instead of all views of it. |
+| `VICTORY_OP_SLOW_MS` | 200 | number |  |  | diag | (perf/xlate2, with `VICTORY_LIST_OPS`) A chunk of a recording that takes this many milliseconds or more to translate says, once (100 lines a run at most), which operations its time went to: each one's time, calls, longest call and wait in counted locks. |
+| `VICTORY_OP_WATCH_MS` | 250 | number |  |  | diag | (perf/xlate2, with `VICTORY_LIST_OPS`) A thread of ours that stays inside one timed operation for this many milliseconds says where it is (the outermost operation and the innermost, with the line of each call), and again each time the stay has doubled (400 lines a run at most). |
 | `VICTORY_OPUS_PITCH` | off | flag |  | live |  | Resample audio packets to the pitch the title asks for (48000.0 is unity; above 64 is Hz over 48000). |
 | `VICTORY_OVERLAY_HOST` | off | flag |  | live |  | The host side of `VICTORY_TABLE_OVERLAY`: the list keeps a base table for each overlaid group and a call makes only the entries that differ from it. |
 | `VICTORY_OWED_CHECK` | off | flag |  |  |  | Compare what a lazy landing wrote with what was fetched. |
@@ -1168,6 +1170,7 @@ translation of shaders.
 | `VICTORY_SNAPSHOT_POOL` | 1024 | number |  |  |  | How many snapshot buffers are kept for reuse. |
 | `VICTORY_SMT_ECO` | off | flag |  | live |  | With `VICTORY_PLACE=7`: the list translators and the pipeline workers (the threads nothing waits for) are marked EcoQoS (`ThreadPowerThrottling`, execution speed); put back when off, when the mode changes, or while a thread of them is starved. |
 | `VICTORY_SMT_LANE` | 1 | number |  |  |  | With `VICTORY_PLACE=7`: 0 the lane has no core of its own, 1 it has one while it is on the path (above 0.4 core of processor time to get it, under 0.3 to lose it), 2 always; read once. |
+| `VICTORY_SNAP_RANGE` | off | flag |  | live |  | (perf/xlate2) The snapshot of the table of title buffers is kept while nothing logged since lies in an ask's range (`changes::ChangeLog`) and it is at most 16 changes behind, instead of being old at every change of the table (200 to 2,000 a second at a cutscene's entry); it answers from the 48 nearest buffers only. Same copy as the walk of the table gives. |
 | `VICTORY_SNAP_ASIDE` | on (=0 turns off) | flag |  | live |  | Gives snapshots to kept threads and waits for them before sending, saving about 3.5 ms. |
 | `VICTORY_SPANS_RUN` | off | flag |  | live |  | The heap pass joins runs of slots that show one host copy before making the copies' spans. |
 | `VICTORY_SPARSE_TABLES` | off | flag |  | live |  | The host side of `HostShader::sparse`: of a table made afresh for a program that reads it only at the entries it names, only those entries are made (an indirect dispatch's fresh tables span 62.9 slots for 19.8 entries it names). |

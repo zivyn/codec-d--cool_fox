@@ -219,6 +219,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_SHAPE_CACHE", Kind::Flag),
     ("VICTORY_SMT_ECO", Kind::Flag),
     ("VICTORY_SNAP_ASIDE", Kind::OnByDefault),
+    ("VICTORY_SNAP_RANGE", Kind::Flag),
     ("VICTORY_SPANS_RUN", Kind::Flag),
     ("VICTORY_SPARSE_TABLES", Kind::Flag),
     ("VICTORY_STAGE_A", Kind::Flag),

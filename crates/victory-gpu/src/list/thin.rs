@@ -515,6 +515,8 @@ impl Recording {
     /// Translates what there is.
     fn run(&self) {
         loop {
+            // (What the chunk's operations took is said if it took long: `VICTORY_LIST_OPS`, `VICTORY_OP_SLOW_MS`.)
+            let _account = crate::opcost::chunk();
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
@@ -525,6 +527,7 @@ impl Recording {
                 if inner.back == 0 {
                     // (The first chunk: the list of ours is made, in the driver, with this recording's lock held.)
                     at_phase(Phase::MakingList);
+                    let _time = crate::opcost::time(crate::opcost::Op::BackList);
                     inner.back = back_list(self.kind) as usize;
                     self.noting(inner.back, &mut tag_back);
                 }
@@ -533,10 +536,14 @@ impl Recording {
             at_phase(Phase::Translating);
             let began = std::time::Instant::now();
             let began_stamp = crate::crit::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed) = {
+                let _time = crate::opcost::time(crate::opcost::Op::Translate);
+                translate(back, &chunk, || self.abandoned.load(Acquire))
+            };
             crate::crit::translated(self.born.0, began_stamp);
             if closed {
                 // (Before it is said to be done: from then on the submitting thread may take its host side.)
+                let _time = crate::opcost::time(crate::opcost::Op::Close);
                 super::summarize(back);
             }
             STATS[0].fetch_add(calls, Relaxed);

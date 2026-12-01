@@ -3993,6 +3993,8 @@ impl State {
         let bake_ahead = sync.is_some() && bake_async();
         let _in_a_bakes_pass = bake_ahead.then(crate::texture::ahead::bake_pass);
         for (index, write) in due {
+            // `VICTORY_RELOOK_ROLL`: the time the pass spends on a slot of the roll.
+            let _roll_time = crate::flat::roll_timer(index);
             // `VICTORY_RECHECK_MS`: the byte budget of uploads stops the uploads, not the looks (a look reads 48 KiB and
             // uploads nothing; a look that finds a change leaves its slot for a pass with bytes to spare). The time of
             // the pass stops both.
@@ -4422,8 +4424,8 @@ impl State {
                 continue;
             }
             // `VICTORY_RELOOK_AT_S`: a slot the forced look made due and whose memory differs from the host copy's.
-            if !tabled && crate::flat::relook_active() {
-                crate::flat::relook_found(index, crate::texture::title_span(resource, first));
+            if !tabled && crate::flat::looking() {
+                crate::flat::relook_found(index, crate::texture::title_span(resource, first), onscreen.contains(&index));
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.

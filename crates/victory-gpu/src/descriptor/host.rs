@@ -2785,6 +2785,42 @@ impl HostHeap {
         slots
     }
 
+    /// `VICTORY_RELOOK_ROLL` (`crate::flat`): the slots that hold a placed texture view, sorted.
+    pub(crate) fn texture_slots_placed(&self) -> Vec<u32> {
+        if self.sampler {
+            return Vec::new();
+        }
+        let mut slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.slots_in(0, u64::MAX)
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    /// `VICTORY_RELOOK_ROLL`: makes the slots of `batch` due from the next frame, as [`HostHeap::texture_slots_relook`]
+    /// does for all, except the ones a table read lately and the ones already due (the pass is about to look at those).
+    /// Returns the slots made due with the path that should have had them if the memory differs: 0 write watch armed
+    /// and the follow still on, 1 armed and the follow ended, 2 not armed and followed, 3 neither.
+    pub(crate) fn texture_slots_roll(&self, batch: &[u32], frame: u64) -> Vec<(u32, u8)> {
+        if self.sampler {
+            return Vec::new();
+        }
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = Vec::with_capacity(batch.len());
+        for &slot in batch {
+            if self.tabled_lately(slot, frame) || textures.slots.get(&slot).is_some_and(|w| w.due <= frame + 1) {
+                continue;
+            }
+            let followed = textures.checked(slot).is_some();
+            let class = u8::from(!followed) + 2 * u8::from(!crate::texwatch::armed(slot));
+            textures.changed(slot, frame, frame + 1);
+            made.push((slot, class));
+        }
+        made
+    }
+
     /// Takes the ranges of title memory written behind the guards' back
     /// since the last call ([`page_written`]) and finds the slots whose
     /// placed texture holds bytes of them ([`Spans::slots_holding`]). A

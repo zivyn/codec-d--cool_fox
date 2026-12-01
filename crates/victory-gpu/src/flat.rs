@@ -17,7 +17,14 @@
 //!   changed and were uploaded again. If the face and the ceiling heal in the shots after it, they were fills nothing looked
 //!   at; if not, the memory itself is still blank, or the levels have no tiles.
 //!
-//! Nothing here changes what is uploaded except the one forced look of the second switch.
+//! - `VICTORY_RELOOK_ROLL=<s>` (TEXDEBT1): the forced look made rolling. A rotating batch of the placed slots is made due
+//!   each pass so that every slot is compared with the memory once every `<s>` seconds, the pass's own time and byte budget
+//!   spreading the work over frames. A slot found changed is uploaded by the ordinary pass; one found the same has its
+//!   follow (the looks and the write watch) started again. Counters say what the roll compared, found changed (and of
+//!   those, which were on screen and which path had them: armed or not, still followed or ended), uploaded, and what it
+//!   cost in the pass.
+//!
+//! Nothing here changes what is uploaded except the forced look of the second switch and the roll of the third.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -638,53 +645,69 @@ pub(crate) enum Outcome {
     Tabled,
 }
 
-/// Whether the forced look has been made and slots of it may be waiting.
-pub(crate) fn relook_active() -> bool {
-    RELOOK_ACTIVE.load(Relaxed)
+/// Whether the forced look or the roll has slots that may be waiting in the pass.
+pub(crate) fn looking() -> bool {
+    RELOOK_ACTIVE.load(Relaxed) || ROLL_ACTIVE.load(Relaxed)
 }
 
 /// The pass looked at `index` and `outcome`: counted if the forced look made it due.
 pub(crate) fn relooked(index: u32, outcome: Outcome) {
-    if !RELOOK_ACTIVE.load(Relaxed) {
-        return;
+    if RELOOK_ACTIVE.load(Relaxed) {
+        let mut set = RELOOK_SET.lock().unwrap_or_else(|e| e.into_inner());
+        count_outcome(&mut set, index, outcome);
     }
-    let mut set = RELOOK_SET.lock().unwrap_or_else(|e| e.into_inner());
-    count_outcome(&mut set, index, outcome);
+    if ROLL_ACTIVE.load(Relaxed) {
+        let mut roll = ROLL.lock().unwrap_or_else(|e| e.into_inner());
+        roll.outcome(index, outcome);
+    }
 }
 
 pub(crate) fn count_outcome(set: &mut HashMap<u32, bool>, index: u32, outcome: Outcome) -> bool {
+    count_outcome_in(set, &RELOOK, index, outcome)
+}
+
+/// [`count_outcome`] into `counters` (slots made due is index 0 and is not counted here: same, changed, uploaded, tabled).
+pub(crate) fn count_outcome_in(
+    set: &mut HashMap<u32, bool>,
+    counters: &[AtomicU64; 5],
+    index: u32,
+    outcome: Outcome,
+) -> bool {
     let Some(changed) = set.get_mut(&index) else {
         return false;
     };
     match outcome {
         Outcome::Same => {
             set.remove(&index);
-            RELOOK[1].fetch_add(1, Relaxed);
+            counters[1].fetch_add(1, Relaxed);
         }
         Outcome::Changed => {
             if !*changed {
                 *changed = true;
-                RELOOK[2].fetch_add(1, Relaxed);
+                counters[2].fetch_add(1, Relaxed);
             }
         }
         Outcome::Uploaded => {
             let was = *changed;
             set.remove(&index);
             if !was {
-                RELOOK[2].fetch_add(1, Relaxed);
+                counters[2].fetch_add(1, Relaxed);
             }
-            RELOOK[3].fetch_add(1, Relaxed);
+            counters[3].fetch_add(1, Relaxed);
         }
         Outcome::Tabled => {
             set.remove(&index);
-            RELOOK[4].fetch_add(1, Relaxed);
+            counters[4].fetch_add(1, Relaxed);
         }
     }
     true
 }
 
 /// The pass found slot `index`, made due by the forced look, changed: a line about the texture (`memory`: where it is).
-pub(crate) fn relook_found(index: u32, memory: Option<(u64, u64)>) {
+pub(crate) fn relook_found(index: u32, memory: Option<(u64, u64)>, on_screen: bool) {
+    if ROLL_ACTIVE.load(Relaxed) {
+        roll_found(index, memory, on_screen);
+    }
     if !RELOOK_ACTIVE.load(Relaxed) {
         return;
     }
@@ -721,14 +744,237 @@ pub(crate) fn relook_found(index: u32, memory: Option<(u64, u64)>) {
     );
 }
 
-/// Every pass that has nothing better: the forced look at its second, the sweep, and the census lines.
+// ---- VICTORY_RELOOK_ROLL (TEXDEBT1) ----
+
+/// `VICTORY_RELOOK_ROLL=<s>`: seconds for the roll to compare every placed slot once (may have a fraction; 0 or text: off).
+pub(crate) fn roll_cycle_ms() -> Option<u64> {
+    static AT: OnceLock<Option<u64>> = OnceLock::new();
+    *AT.get_or_init(|| parse_relook(std::env::var("VICTORY_RELOOK_ROLL").ok().as_deref()))
+}
+
+/// The roll never makes more than this many slots due in one pass, and makes none while this many are waiting for the
+/// pass (a slow frame, or a card with no room, must not pile the compares up).
+pub(crate) const ROLL_MAX_PER_PASS: usize = 512;
+pub(crate) const ROLL_MAX_WAITING: usize = 2048;
+/// The least gap between two batches (ms).
+pub(crate) const ROLL_GAP_MS: u64 = 50;
+
+static ROLL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ROLL: LazyLock<Mutex<Roll>> = LazyLock::new(|| Mutex::new(Roll::default()));
+static ROLL_GATE: Mutex<Gate> = Mutex::new(Gate::new(5, 10_000, 100));
+
+/// Counters of the roll: made due, same, found changed, uploaded again, left to the draws (tabled).
+pub(crate) static ROLL_COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// 0 changed on screen (the room's note); 1..=4 changed by the path that should have had them: write watch armed and the
+/// follow still on / armed and the follow ended / not armed and the follow on / not armed and the follow ended;
+/// 5 cycles completed; 6 batches made; 7 batches skipped for a backlog; 8 ns spent in the pass on rolled slots.
+pub(crate) static ROLL_MORE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// What the roll keeps between passes.
+#[derive(Default)]
+pub(crate) struct Roll {
+    /// The placed slots of this cycle (a snapshot taken when it began) and the next one to take.
+    slots: Vec<u32>,
+    cursor: usize,
+    /// The moment of the last batch (0: none yet) and the fraction of a slot owed.
+    last_ms: u64,
+    owed: f64,
+    /// Slots made due that the pass has not finished: whether it found them changed, and the class of the path.
+    set: HashMap<u32, bool>,
+    class: HashMap<u32, u8>,
+}
+
+/// How many slots are due at `now` for a cycle of `cycle_ms` over `total` slots since `last` (a fraction carried in
+/// `owed`), at most `ROLL_MAX_PER_PASS`: the batch size and the fraction left.
+pub(crate) fn roll_batch(total: usize, cycle_ms: u64, elapsed_ms: u64, owed: f64) -> (usize, f64) {
+    if total == 0 || cycle_ms == 0 {
+        return (0, 0.0);
+    }
+    let due = owed + total as f64 * elapsed_ms as f64 / cycle_ms as f64;
+    let take = (due.floor() as usize).min(ROLL_MAX_PER_PASS);
+    // What the cap left over is dropped, not carried: a long stall does not become a burst afterwards.
+    (
+        take,
+        if take == ROLL_MAX_PER_PASS {
+            0.0
+        } else {
+            due - take as f64
+        },
+    )
+}
+
+/// The next `take` of `len` slots from `cursor`: the range, the cursor after it and whether the cycle ended.
+pub(crate) fn roll_next(
+    cursor: usize,
+    len: usize,
+    take: usize,
+) -> (std::ops::Range<usize>, usize, bool) {
+    let from = cursor.min(len);
+    let to = (from + take).min(len);
+    (from..to, if to >= len { 0 } else { to }, to >= len)
+}
+
+impl Roll {
+    fn outcome(&mut self, index: u32, outcome: Outcome) {
+        let before = self.set.get(&index).copied();
+        if !count_outcome_in(&mut self.set, &ROLL_COUNT, index, outcome) {
+            return;
+        }
+        // The class of a slot is counted once, when it is first found changed.
+        if matches!(outcome, Outcome::Changed | Outcome::Uploaded) && before == Some(false) {
+            if let Some(&c) = self.class.get(&index) {
+                ROLL_MORE[1 + usize::from(c.min(3))].fetch_add(1, Relaxed);
+            }
+        }
+        if !self.set.contains_key(&index) {
+            self.class.remove(&index);
+        }
+    }
+}
+
+/// One pass of the roll: makes the next batch of placed slots due (`texture_slots_roll`).
+pub(crate) fn roll_tick(
+    host: &crate::descriptor::host::HostHeap,
+    frame: u64,
+    now: u64,
+    cycle_ms: u64,
+) {
+    let mut roll = ROLL.lock().unwrap_or_else(|e| e.into_inner());
+    if roll.last_ms == 0 {
+        roll.last_ms = now.max(1);
+        ROLL_ACTIVE.store(true, Relaxed);
+        return;
+    }
+    let elapsed = now.saturating_sub(roll.last_ms);
+    if elapsed >= ROLL_GAP_MS {
+        if roll.set.len() > ROLL_MAX_WAITING {
+            ROLL_MORE[7].fetch_add(1, Relaxed);
+            roll.last_ms = now;
+            roll.owed = 0.0;
+        } else {
+            if roll.slots.is_empty() {
+                roll.slots = host.texture_slots_placed();
+                roll.cursor = 0;
+            }
+            let (take, owed) = roll_batch(roll.slots.len(), cycle_ms, elapsed, roll.owed);
+            roll.owed = owed;
+            roll.last_ms = now;
+            if take > 0 {
+                let (range, cursor, ended) = roll_next(roll.cursor, roll.slots.len(), take);
+                roll.cursor = cursor;
+                let batch: Vec<u32> = roll.slots[range].to_vec();
+                if ended {
+                    roll.slots = Vec::new();
+                    ROLL_MORE[5].fetch_add(1, Relaxed);
+                }
+                let made = host.texture_slots_roll(&batch, frame);
+                ROLL_MORE[6].fetch_add(1, Relaxed);
+                ROLL_COUNT[0].fetch_add(made.len() as u64, Relaxed);
+                for (slot, class) in made {
+                    roll.set.insert(slot, false);
+                    roll.class.insert(slot, class);
+                }
+            }
+        }
+    }
+    drop(roll);
+    static LAST_LINE: AtomicU64 = AtomicU64::new(0);
+    if now >= LAST_LINE.load(Relaxed) + 10_000 {
+        let first = LAST_LINE.swap(now, Relaxed) == 0;
+        if !first {
+            let waiting = ROLL.lock().unwrap_or_else(|e| e.into_inner()).set.len();
+            let ns = ROLL_MORE[8].load(Relaxed);
+            tracing::info!(
+                cycle_s = cycle_ms / 1000,
+                compared = ROLL_COUNT[0].load(Relaxed),
+                same = ROLL_COUNT[1].load(Relaxed),
+                found_changed = ROLL_COUNT[2].load(Relaxed),
+                uploaded_again = ROLL_COUNT[3].load(Relaxed),
+                left_to_draws_tabled = ROLL_COUNT[4].load(Relaxed),
+                changed_on_screen = ROLL_MORE[0].load(Relaxed),
+                changed_armed_followed = ROLL_MORE[1].load(Relaxed),
+                changed_armed_follow_ended = ROLL_MORE[2].load(Relaxed),
+                changed_unarmed_followed = ROLL_MORE[3].load(Relaxed),
+                changed_unarmed_follow_ended = ROLL_MORE[4].load(Relaxed),
+                cycles = ROLL_MORE[5].load(Relaxed),
+                batches = ROLL_MORE[6].load(Relaxed),
+                batches_skipped_for_backlog = ROLL_MORE[7].load(Relaxed),
+                still_waiting = waiting,
+                ms_in_pass_total = ns / 1_000_000,
+                ms_in_pass_per_process_s = ns as f64 / 1e6 / (now.max(1) as f64 / 1e3),
+                frame,
+                "flat: VICTORY_RELOOK_ROLL counters"
+            );
+        }
+    }
+}
+
+/// The pass found a slot of the roll changed: counted (on screen by the room's note), a few lines about the textures.
+fn roll_found(index: u32, memory: Option<(u64, u64)>, on_screen: bool) {
+    let first = {
+        let mut roll = ROLL.lock().unwrap_or_else(|e| e.into_inner());
+        let first = roll.set.get(&index).is_some_and(|&changed| !changed);
+        roll.outcome(index, Outcome::Changed);
+        first
+    };
+    if !first {
+        return;
+    }
+    if on_screen {
+        ROLL_MORE[0].fetch_add(1, Relaxed);
+    }
+    let now = crate::host::now_ms();
+    if !gate(&ROLL_GATE, now) {
+        return;
+    }
+    let (at, len) = memory.unwrap_or((0, 0));
+    let info = info_of(at).unwrap_or_default();
+    tracing::info!(
+        slot = index,
+        address = format_args!("{at:#x}"),
+        bytes = len,
+        format = info.format,
+        width = info.width,
+        height = info.height,
+        levels = info.levels,
+        tiled = info.tiled,
+        on_screen,
+        "flat: VICTORY_RELOOK_ROLL: the memory of this texture differs from what was uploaded (found by the roll)"
+    );
+}
+
+/// Times the pass's work on a slot of the roll: dropped at the end of its turn, adds the time to the counter.
+pub(crate) struct RollTimer(std::time::Instant);
+
+impl Drop for RollTimer {
+    fn drop(&mut self) {
+        ROLL_MORE[8].fetch_add(self.0.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
+/// A timer for slot `index` if the roll made it due and has not seen it finished (None: no cost beyond the flag).
+pub(crate) fn roll_timer(index: u32) -> Option<RollTimer> {
+    if !ROLL_ACTIVE.load(Relaxed) {
+        return None;
+    }
+    let roll = ROLL.lock().unwrap_or_else(|e| e.into_inner());
+    roll.set
+        .contains_key(&index)
+        .then(|| RollTimer(std::time::Instant::now()))
+}
+
+/// Every pass that has nothing better: the forced look at its second, the roll, the sweep, and the census lines.
 pub(crate) fn tick(host: &crate::descriptor::host::HostHeap, frame: u64) {
     let detect = detect_on();
     let relook = relook_at_ms();
-    if !detect && relook.is_none() {
+    let roll = roll_cycle_ms();
+    if !detect && relook.is_none() && roll.is_none() {
         return;
     }
     let now = crate::host::now_ms();
+    if let Some(cycle) = roll {
+        roll_tick(host, frame, now, cycle);
+    }
     if let Some(at) = relook
         && now >= at
         && !RELOOK_DONE.swap(true, Relaxed)
@@ -1047,6 +1293,62 @@ mod tests {
         assert_eq!(relook_at_ms(), None);
         // The hooks of the pass cost nothing and change nothing while the forced look is not active.
         relooked(1, Outcome::Same);
-        relook_found(1, None);
+        relook_found(1, None, false);
+        assert_eq!(roll_cycle_ms(), None);
+        assert!(roll_timer(1).is_none());
+    }
+
+    #[test]
+    fn the_roll_batch_follows_the_cycle_and_is_capped_without_a_burst_after_a_stall() {
+        // 24,000 slots in 20 s: 1,200 a second, 60 in 50 ms.
+        let (take, owed) = roll_batch(24_000, 20_000, 50, 0.0);
+        assert_eq!((take, owed), (60, 0.0));
+        // A fraction is carried: 12 slots in a cycle of 1.2 s is 0.5 a pass of 50 ms, one every two passes.
+        let (take, owed) = roll_batch(12, 1_200, 50, 0.0);
+        assert_eq!(take, 0);
+        let (take, owed2) = roll_batch(12, 1_200, 50, owed);
+        assert_eq!(take, 1);
+        assert!(owed2 < 1e-9, "{owed2}");
+        // A stall of 3 s: the cap, and nothing carried.
+        assert_eq!(
+            roll_batch(24_000, 20_000, 3_000, 0.0),
+            (ROLL_MAX_PER_PASS, 0.0)
+        );
+        assert_eq!(roll_batch(0, 20_000, 50, 0.0), (0, 0.0));
+        assert_eq!(roll_batch(10, 0, 50, 0.0), (0, 0.0));
+    }
+
+    #[test]
+    fn the_roll_cursor_walks_the_slots_in_turn_and_wraps() {
+        assert_eq!(roll_next(0, 10, 4), (0..4, 4, false));
+        assert_eq!(roll_next(4, 10, 4), (4..8, 8, false));
+        assert_eq!(roll_next(8, 10, 4), (8..10, 0, true));
+        assert_eq!(roll_next(0, 10, 10), (0..10, 0, true));
+        assert_eq!(
+            roll_next(50, 10, 4),
+            (10..10, 0, true),
+            "a shorter snapshot than the cursor"
+        );
+        assert_eq!(roll_next(0, 0, 4), (0..0, 0, true));
+    }
+
+    #[test]
+    fn the_roll_counts_into_its_own_counters_and_the_class_once() {
+        let counters: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+        let mut set: HashMap<u32, bool> =
+            [(1, false), (2, false), (3, false)].into_iter().collect();
+        assert!(count_outcome_in(&mut set, &counters, 1, Outcome::Same));
+        assert!(count_outcome_in(&mut set, &counters, 2, Outcome::Changed));
+        assert!(count_outcome_in(&mut set, &counters, 2, Outcome::Uploaded));
+        assert!(count_outcome_in(&mut set, &counters, 3, Outcome::Tabled));
+        assert!(!count_outcome_in(&mut set, &counters, 9, Outcome::Same));
+        let got: Vec<u64> = counters.iter().map(|c| c.load(Relaxed)).collect();
+        assert_eq!(got, [0, 1, 1, 1, 1]);
+        // The roll's own table forgets a finished slot and its class.
+        let mut roll = Roll::default();
+        roll.set.insert(5, false);
+        roll.class.insert(5, 2);
+        roll.outcome(5, Outcome::Same);
+        assert!(roll.set.is_empty() && roll.class.is_empty());
     }
 }

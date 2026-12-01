@@ -1130,6 +1130,24 @@ fn ask_guarded_ahead(ranges: &[(usize, usize)]) {
     GA[GA_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
 }
 
+/// The blocks of `[first, last)` that the guards would report written now: neither clean (with nothing put beside) nor known absent,
+/// by their bits alone (no lock), at most `limit` of them. What the refresh check records before an asking (`Shadow::open_blocks`).
+pub(crate) fn blocks_open(first: usize, last: usize, limit: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    if !light() || first >= last {
+        return out;
+    }
+    for word in first / 64..last.div_ceil(64) {
+        let known = SETS.clean.word(word) & !BESIDE.word(word) | SETS.absent.word(word);
+        out.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
+        if out.len() >= limit {
+            out.truncate(limit);
+            break;
+        }
+    }
+    out
+}
+
 /// With the switch on, a lane's look at a range of guarded memory found it published: no stripe taken, no guard asked (the blocks
 /// the asking ahead published are among them, with those no store has reached since an earlier asking).
 fn count_guard_hit(first: usize, last: usize) {

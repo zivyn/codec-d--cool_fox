@@ -275,7 +275,15 @@ impl Shadow {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let mut title = [0u8; SAMPLE];
         let mut at = from;
+        // (What an earlier look found different with its guard up, a frame ago or more: looked at again.)
+        self.confirm_pending();
         while at < to {
+            // A rotating sixteenth of the blocks whose guard is up, which the decision's asking says nothing wrote since: compared in
+            // every byte (`strict`), the rest sampled as before.
+            if self.strict_skipped(at, ((at / PAGE + 1) * PAGE).min(to), bound, lever.name()) {
+                at = (at / PAGE + 1) * PAGE;
+                continue;
+            }
             let n = SAMPLE.min(to - at);
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
                 // SAFETY: `[from, to)` lies inside the buffer, so these bytes are inside the copy's mapping.

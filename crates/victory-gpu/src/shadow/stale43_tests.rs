@@ -147,10 +147,10 @@ fn a_block_the_title_rewrites_after_each_asking_is_not_stale() {
 }
 
 /// A store through a view the runtime does not know is noted nowhere and leaves the guard up: the copy stays behind it under
-/// every asking, and the look, which compares the whole block while the guard is up, says so at the FIRST look and at every
-/// one after (no streak of three, no 256-byte sample).
+/// every asking. The look compares the whole block while the guard is up and remembers the difference at the first look; a frame
+/// later it looks again, and says it (and says it again at every look after: the copy never catches up).
 #[test]
-fn a_write_nothing_notes_is_said_at_the_first_look() {
+fn a_write_nothing_notes_is_said_a_frame_after_the_first_look() {
     let _one = super::narrow_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -163,6 +163,7 @@ fn a_write_nothing_notes_is_said_at_the_first_look() {
     // (Askings of their own, one a round, as the submissions of the game are; nothing here notes a write.)
     let first = crate::watch::asked_so_far() + 1000;
     for i in 1..=6u32 {
+        crate::frame::test_advance();
         let (now, found) = round(&copy, g, len, Some(first + u64::from(i)), || {
             // SAFETY: a dword of the view.
             unsafe { ((silent + 2 * PAGE + 16) as *mut u32).write_volatile(0xB000 + i) };
@@ -178,7 +179,7 @@ fn a_write_nothing_notes_is_said_at_the_first_look() {
         );
         said.push(found);
     }
-    assert_eq!(said, [1; 6], "said at every look, the first included");
+    assert_eq!(said, [0, 1, 1, 1, 1, 1], "remembered at the first look, said a frame later and at every look after");
 }
 
 /// Far from the head of the block (the old look read its first 256 bytes), and in its last byte.
@@ -194,11 +195,15 @@ fn a_write_nothing_notes_is_said_wherever_in_the_block_it_lies() {
         let mut side = vec![0u8; len];
         let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
         let first = crate::watch::asked_so_far() + 1000;
+        crate::frame::test_advance();
         let (_, found) = round(&copy, g, len, Some(first), || {
             // SAFETY: a byte of the view.
             unsafe { ((silent + PAGE + offset) as *mut u8).write_volatile(0x5A) };
         });
-        assert_eq!(found, 1, "a store in {what} of a block whose guard is up is said at once");
+        assert_eq!(found, 0, "a store in {what} of a block whose guard is up is only remembered at the first look");
+        crate::frame::test_advance();
+        let (_, found) = round(&copy, g, len, Some(first + 1), || {});
+        assert_eq!(found, 1, "and said a frame later");
     }
 }
 
@@ -215,6 +220,7 @@ fn a_write_through_a_known_view_far_from_the_head_of_the_block_is_not_said() {
     let mut side = vec![0u8; len];
     let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
     for i in 1..=5usize {
+        crate::frame::test_advance();
         let first = crate::watch::asked_so_far() + 1000 + i as u64;
         let (_, found) = round(&copy, g, len, Some(first), || {
             // SAFETY: a byte of the view.
@@ -242,7 +248,7 @@ fn a_writer_and_the_asking_beside_the_planning_never_make_the_whole_block_look_s
         let mut side = vec![0u8; len];
         let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
         let stop = AtomicBool::new(false);
-        let (before_equal, before_stale) = (super::STRICT[0].load(Relaxed), super::STRICT[1].load(Relaxed));
+        let (before_equal, before_stale) = (super::strict::COUNT[super::strict::EQUAL].load(Relaxed), super::strict::COUNT[super::strict::CONFIRMED].load(Relaxed));
         let mut taken = vec![0u64; blocks];
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -276,6 +282,7 @@ fn a_writer_and_the_asking_beside_the_planning_never_make_the_whole_block_look_s
                         taken[block] = now;
                     }
                 }
+                crate::frame::test_advance();
                 let found = copy.look_for_stale(g, g + len, now);
                 assert_eq!(found, 0, "round {round}, guard ahead {ahead}: a copy said stale under the asking {now}");
                 std::thread::yield_now();
@@ -283,8 +290,8 @@ fn a_writer_and_the_asking_beside_the_planning_never_make_the_whole_block_look_s
             crate::watch::force_guard_ahead(None);
             stop.store(true, Relaxed);
         });
-        assert_eq!(super::STRICT[1].load(Relaxed), before_stale, "no whole-block look found a difference");
-        assert!(super::STRICT[0].load(Relaxed) > before_equal, "the whole-block look ran (guard ahead {ahead})");
+        assert_eq!(super::strict::COUNT[super::strict::CONFIRMED].load(Relaxed), before_stale, "no difference was confirmed");
+        assert!(super::strict::COUNT[super::strict::EQUAL].load(Relaxed) > before_equal, "the whole-block look ran (guard ahead {ahead})");
     }
 }
 
@@ -315,4 +322,130 @@ fn a_block_the_runtime_remaps_after_the_asking_ahead_is_in_the_copy_at_once() {
     crate::watch::ask_once_end();
     crate::watch::force_guard_ahead(None);
     assert_eq!(&side[PAGE + 64..PAGE + 68], &0xAB_CDEFu32.to_le_bytes(), "the copy holds what the title wrote into the block the runtime opened");
+}
+
+fn count(what: usize) -> u64 {
+    super::strict::COUNT[what].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// REVIEW75 S2.1: bytes put in first and announced after (a landing, DirectStorage, a `put_beside` that was preempted) look like a
+/// stale copy at the first look. A frame later the announcement has come (here a store through a known view, which opens the guard
+/// and is noted by the next asking): the difference is explained, not said.
+#[test]
+fn a_difference_that_an_announcement_explains_a_frame_later_is_counted_and_not_said() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, alias, silent) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    let first = crate::watch::asked_so_far() + 1000;
+    crate::frame::test_advance();
+    let (differed, explained, confirmed) = (count(super::strict::DIFFERED), count(super::strict::EXPLAINED), count(super::strict::CONFIRMED));
+    let (_, found) = round(&copy, g, len, Some(first), || {
+        // The bytes first (through a view nothing is told of) ...
+        // SAFETY: a dword of the view.
+        unsafe { ((silent + PAGE + 64) as *mut u32).write_volatile(0xC0DE) };
+    });
+    assert_eq!(found, 0);
+    assert!(count(super::strict::DIFFERED) > differed, "the difference is remembered");
+    // ... the announcement after: the block's guard opens (and the next asking would note it).
+    // SAFETY: a dword of the view; a store to a read-only block faults into the handler, which opens it.
+    unsafe { ((alias + PAGE + 128) as *mut u32).write_volatile(1) };
+    crate::frame::test_advance();
+    let found = copy.look_for_stale(g, g + len, first);
+    assert_eq!(found, 0, "explained, not said");
+    assert!(count(super::strict::EXPLAINED) > explained, "and counted as explained");
+    assert_eq!(count(super::strict::CONFIRMED), confirmed);
+}
+
+/// The bound of a frame and the turn of a block.
+#[test]
+fn the_bound_of_a_frame_and_the_turn_of_a_block_are_what_they_say() {
+    use super::strict::its_turn;
+    // A quarter of the blocks have their turn in a frame, and every block has it once in four frames.
+    for page in 0..64usize {
+        let turns = (0..4u64).filter(|&frame| its_turn(page, 100 + frame, 4)).count();
+        assert_eq!(turns, 1, "block {page}");
+    }
+    assert!((0..64usize).all(|page| its_turn(page, 7, 1)), "no rotation: every block");
+}
+
+/// A block found equal and that nothing has stamped since is not compared again.
+#[test]
+fn a_block_found_equal_and_untouched_is_not_compared_again() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, _, _) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    let first = crate::watch::asked_so_far() + 1000;
+    crate::frame::test_advance();
+    round(&copy, g, len, Some(first), || {});
+    let (equal, quiet) = (count(super::strict::EQUAL), count(super::strict::QUIET));
+    crate::frame::test_advance();
+    let found = copy.look_for_stale(g, g + len, first);
+    assert_eq!(found, 0);
+    assert!(count(super::strict::QUIET) > quiet, "blocks nothing stamped are not compared again");
+    assert_eq!(count(super::strict::EQUAL), equal, "none was compared again");
+}
+
+/// REVIEW75 S2.2: the blocks open before the asking are recorded with the number the copy holds them by; after the asking each must
+/// have been told written above it. The refresh does it; a refresh that skipped one is said.
+#[test]
+fn an_open_block_the_refresh_did_not_retake_is_said() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, alias, _) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    let first = crate::watch::asked_so_far() + 1000;
+    round(&copy, g, len, Some(first), || {});
+    // A store opens block 1; the check records it as open, with the asking the copy holds it by.
+    // SAFETY: a dword of the view; a store to a read-only block faults into the handler, which opens it.
+    unsafe { ((alias + PAGE + 8) as *mut u32).write_volatile(7) };
+    let open = copy.open_blocks(g, g + len);
+    assert!(open.iter().any(|&(page, held)| page == g / PAGE + 1 && held > 0), "block 1 is open and held: {open:?}");
+    let (looked, missed) = (count(super::strict::RETAKE_LOOKED), count(super::strict::RETAKE_MISSED));
+    copy.update(g, len);
+    copy.retake_check(&open, g, g + len, first);
+    assert!(count(super::strict::RETAKE_LOOKED) > looked, "the open block was looked at");
+    assert_eq!(count(super::strict::RETAKE_MISSED), missed, "the refresh retook it");
+    // A refresh that left a block alone: the journal's number for it is not above what the copy holds it by.
+    copy.retake_check(&[(g / PAGE + 2, u64::MAX / 2)], g, g + len, first);
+    assert_eq!(count(super::strict::RETAKE_MISSED), missed + 1, "an open block that was not retaken is counted");
+}
+
+/// REVIEW75 S2.2: the span a lever left out gets the whole-block look too (every block in tests, a sixteenth in the game).
+#[test]
+fn a_left_out_span_is_compared_whole_and_a_difference_is_said_a_frame_later() {
+    use super::skipcheck::Skip;
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, _, silent) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    let bound = crate::watch::asked_so_far() + 1000;
+    crate::frame::test_advance();
+    round(&copy, g, len, Some(bound), || {
+        // SAFETY: a dword of the view.
+        unsafe { ((silent + 3 * PAGE + 4000) as *mut u32).write_volatile(0xFEED) };
+    });
+    let confirmed = count(super::strict::CONFIRMED);
+    copy.look_skipped(g, g + len, Skip::Lane, bound);
+    assert_eq!(count(super::strict::CONFIRMED), confirmed, "remembered at the first look");
+    crate::frame::test_advance();
+    copy.look_skipped(g, g + len, Skip::Lane, bound);
+    assert!(count(super::strict::CONFIRMED) > confirmed, "said a frame later");
 }

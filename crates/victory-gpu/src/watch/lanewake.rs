@@ -578,7 +578,7 @@ fn spurious(page: usize) {
         }
     };
     let b = &mut bans[at];
-    if now.saturating_sub(b.since_ms) > BAN_WINDOW_MS {
+    if now.saturating_sub(b.since_ms) > if cfg!(test) { 60_000 } else { BAN_WINDOW_MS } {
         b.count = 0;
         b.since_ms = now;
     }

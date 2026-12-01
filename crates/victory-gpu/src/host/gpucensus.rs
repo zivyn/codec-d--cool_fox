@@ -28,7 +28,7 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Host, made_host};
+use super::{HOST, Host};
 
 /// The kinds of bracket.
 pub(crate) mod class {
@@ -124,7 +124,7 @@ pub(crate) fn mark(class: u8) -> Option<usize> {
     if !on() {
         return None;
     }
-    let census = CENSUS.get_or_init(|| made_host().and_then(Host::make_census)).as_ref()?;
+    let census = CENSUS.get_or_init(|| HOST.get().and_then(|h| h.as_ref()).and_then(Host::make_census)).as_ref()?;
     let ticket = NEXT.fetch_add(1, Relaxed);
     let slot = ticket % SLOTS;
     // SAFETY: inside the mapping; the slot's last bracket was read long ago (the ring is 30 frames deep).

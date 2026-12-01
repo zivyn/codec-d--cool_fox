@@ -576,7 +576,18 @@ pub(crate) fn card_room_kept() -> u64 {
         kept
     };
     // (`VICTORY_PLACE_AUTO`: what is left of the windows' pool is kept as well, so that the textures do not fill it first.)
-    kept + window_reserve()
+    // (`VICTORY_CARD_SHELF`: what the shelf holds for these copies is in the card's use already: not kept twice.)
+    (kept + window_reserve()).saturating_sub(crate::shelf::free_bytes())
+}
+
+/// What the shelf (`VICTORY_CARD_SHELF`) is planned by: the most bytes of copies the card takes (big copies go half as much
+/// again over the cap) and the bytes the copies made so far hold. `None` without card copies.
+pub(crate) fn shelf_plan() -> Option<(u64, u64)> {
+    if !cards() {
+        return None;
+    }
+    let most = card_limits().1 + small::limits().most;
+    (most > 0).then(|| (most, CARD_BYTES[0].load(Ordering::Relaxed)))
 }
 
 /// The bytes of the windows' pool of `VICTORY_PLACE_AUTO` that no copy holds yet (0 with the switch off).
@@ -723,7 +734,11 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     let hundredths = copy_line(size, card_room_kept_on(), big_first());
     // (And, while the layer's budget is lowered, `crate::room`: nothing new that takes the card past it. The buffer is
     // served from its copy in the PC's memory, which the card reads over the bus.)
-    let memory = host.video_memory();
+    // (`VICTORY_CARD_SHELF`: the blocks of the card's memory made ahead for these copies are in the card's use already, and
+    // the copy takes its buffer out of them: they are no one's use here, so the decision is the one it was without the shelf.)
+    let memory = host
+        .video_memory()
+        .map(|[budget, used, a, b]| [budget, used.saturating_sub(crate::shelf::free_bytes()), a, b]);
     if let Some([budget, used, ..]) = memory
         && (used + size > budget / 100 * hundredths
             || crate::room::denies(memory, size, crate::room::Kind::CardCopy))
@@ -806,7 +821,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    let buffer = host.uav_buffer(size);
+    // (`VICTORY_CARD_SHELF`: a buffer placed in a block made ahead, of the width asked for; none: made as before.)
+    let buffer = crate::shelf::take(host, size).or_else(|| host.uav_buffer(size));
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         if is_small {

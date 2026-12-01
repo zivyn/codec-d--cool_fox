@@ -258,7 +258,8 @@ pub(crate) fn log(used: u64) {
         blocks,
         tile_heaps: heaps,
         committed_textures: committed + outside,
-        buffers: totals[1],
+        // (The shelf's blocks of the card's memory, `VICTORY_CARD_SHELF`: heaps the copies' buffers are placed in.)
+        buffers: totals[1] + crate::shelf::block_bytes(),
     };
     let rest = used.saturating_sub(named.sum());
     let c = crate::pool::COMPACTED

@@ -125,6 +125,8 @@ impl Heap {
                     // The heap is known: with `VICTORY_HEAP_EARLY=1` a helper begins to make what the first pass over its
                     // buffer views would make.
                     crate::draw::early::start();
+                    // (`VICTORY_CARD_SHELF=1`: the card's side of the copies the first pass will make is made ahead, in blocks.)
+                    crate::shelf::start();
                 }
                 Some(h)
             })

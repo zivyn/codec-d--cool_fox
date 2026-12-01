@@ -1626,6 +1626,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let resident_before = crate::host::resident_totals();
     let copies_before = crate::shadow::copy_made();
     let placed_before = crate::shadow::placed_stats();
+    let shelf_before = crate::shelf::stats();
     // What the title wrote and a round has not made yet (`VICTORY_BINDLESS_LAZY`) is noted first: the pass looks at
     // the slots written since the last one.
     heap.flush_lazy();
@@ -1804,6 +1805,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             resident_ms = (crate::host::resident_totals()[1] - resident_before[1].min(crate::host::resident_totals()[1])) / 1000,
             "buffer views of the heap made ready for shaders that pick them by index"
         );
+        // (SHELF1: what the pass took from the card's shelf; nothing with the switch off.)
+        crate::shelf::pass_line(shelf_before, started.elapsed().as_millis() as u64, crate::shadow::copy_made()[2].saturating_sub(copies_before[2]) / 1000);
     }
     found
 }

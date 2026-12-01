@@ -2228,6 +2228,12 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     })
 }
 
+/// Whether the host copy of `resource` holds the bytes of an earlier upload from title memory (something to compare the
+/// memory with): `VICTORY_BAKE_WAKE`'s counters tell a slot found changed from a first upload by it.
+pub(crate) fn uploaded_before(resource: This) -> bool {
+    crate::resource::made_copy(resource).is_some_and(|copy| copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+}
+
 /// `VICTORY_UPLOAD_LEVELS` (TEXUP2): what the host copy of a texture made level by level holds of the levels the title
 /// holds now, against the title's memory: the levels to write (0: none, the upload is left out), as [`levels::look`]
 /// says. `None`: not asked (the switch is off, the copy is not made level by level or not made yet, a layout whose

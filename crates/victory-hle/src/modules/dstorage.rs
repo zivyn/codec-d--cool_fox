@@ -1864,6 +1864,8 @@ fn into_destination(
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {
             victory_gpu::kernel_will_write(request.destination as usize, len);
+            // (The bytes are there: `VICTORY_BAKE_WAKE`'s list.)
+            victory_gpu::kernel_wrote(request.destination as usize, len);
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }

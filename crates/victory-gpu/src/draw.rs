@@ -3643,6 +3643,8 @@ impl State {
                 host.texture_views_remade();
                 host.texture_slots_flip();
                 drop(sync.keep);
+                // (Its uploads have run and their sources were scored: the inputs of the bake are judged.)
+                crate::bakewake::bake_end(frame);
                 if run_pass && served && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
@@ -3842,12 +3844,21 @@ impl State {
         if room {
             host.texture_slots_room(frame);
         }
+        let baking = crate::texture::BAKING.get();
+        // `VICTORY_BAKE_WAKE=1`: the slots a fill notice names are made due now, first of all (the look below would make
+        // them due at the next frame, and reset what the wake-up needs to find), in every pass: a bake draw that is not
+        // recognised has no pass of its own.
+        // (`VICTORY_BAKE_WAKE=2`: in the passes ahead of a bake alone.)
+        let wake = crate::bakewake::wake_on();
+        let wake_here = crate::bakewake::wake_in(baking);
+        if wake_here {
+            host.texture_slots_bake_written(frame, baking);
+        }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
         host.texture_slots_remapped(frame);
-        let baking = crate::texture::BAKING.get();
-        if baking {
-            host.texture_slots_bake_written(frame);
+        if baking && !wake_here {
+            host.texture_slots_bake_written(frame, true);
         }
         host.texture_slots_short(frame);
         // Slots whose texture's memory was written after they were looked at clean (`VICTORY_TEX_WATCH`, `crate::texwatch`):
@@ -3981,7 +3992,15 @@ impl State {
         // that changed half way must not leave a slot unpublished.
         let bake_ahead = sync.is_some() && bake_async();
         let _in_a_bakes_pass = bake_ahead.then(crate::texture::ahead::bake_pass);
+        // `VICTORY_BAKE_INPUT_DIAG=1`: what the pass finds of each slot of a bake; `VICTORY_BAKE_WAKE=1`: of the woken.
+        let input_diag = sync.is_some() && crate::bakewake::diag_on();
+        if input_diag {
+            crate::bakewake::pass_begin(due.len());
+        }
         for (index, write) in due {
+            if input_diag {
+                crate::bakewake::walked();
+            }
             // `VICTORY_RECHECK_MS`: the byte budget of uploads stops the uploads, not the looks (a look reads 48 KiB and
             // uploads nothing; a look that finds a change leaves its slot for a pass with bytes to spare). The time of
             // the pass stops both.
@@ -4024,6 +4043,11 @@ impl State {
                 if now == print {
                     changed::baseline(index, parts);
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                    // (A look: the slot had an upload, and it is the same.)
+                    let woke = wake && crate::bakewake::woken_result(index, false, || true).is_some();
+                    if input_diag {
+                        crate::bakewake::input(at as u64, crate::bakewake::Class::SameLook, woke);
+                    }
                     // As it was: from here on a write to its memory is told (`VICTORY_TEX_WATCH`), the looks go on as a
                     // backstop. A pass that has armed enough looks again in two frames, at the same look.
                     if crate::texwatch::arm(index, at, len, frame) == crate::texwatch::Arm::Later {
@@ -4358,6 +4382,18 @@ impl State {
                     Some(verdict) => verdict.mask == 0,
                     None => crate::texture::unchanged(resource, first),
                 };
+            // The pass compared the copy with memory: the woken slots told apart, and what the bake's input is.
+            if !tabled {
+                let woke = wake
+                    && crate::bakewake::woken_result(index, !same, || crate::texture::uploaded_before(resource))
+                        == Some(true);
+                if input_diag && let Some((memory, _)) = crate::resource::texture_memory(resource) {
+                    let class = if same { crate::bakewake::Class::Same } else { crate::bakewake::Class::Differs };
+                    crate::bakewake::input(memory as u64, class, woke);
+                }
+            } else if input_diag && let Some((memory, _)) = crate::resource::texture_memory(resource) {
+                crate::bakewake::input(memory as u64, crate::bakewake::Class::Tabled, false);
+            }
             if crate::texprio::on()
                 && onscreen.contains(&index)
                 && let Some(copy) = crate::resource::made_copy(resource)

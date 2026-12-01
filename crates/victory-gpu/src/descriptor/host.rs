@@ -1045,6 +1045,25 @@ pub(crate) fn page_written(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
+/// `VICTORY_BAKE_WAKE` (`crate::bakewake`): the bytes of a fill are in title memory `[at, at + len)` (told by
+/// `crate::watch::wrote`, from the callers that say it AFTER the bytes): kept for the wake-up of the next pass
+/// ([`HostHeap::texture_slots_bake_written`]), which until now was fed by `VICTORY_STREAM_NOTICE=0`'s path alone
+/// ([`page_written`]). At its cap the list loses its oldest half, counted. Locks one mutex of its own and calls nothing.
+pub(crate) fn bake_noted(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    /// Ranges kept until a pass takes them.
+    const MOST: usize = 1 << 14;
+    let (start, end) = (at as u64, at.saturating_add(len) as u64);
+    if len == 0 || end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+        return;
+    }
+    let mut ranges = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let dropped = crate::bakewake::keep(&mut ranges, start, end, MOST);
+    if dropped != 0 {
+        crate::bakewake::WAKE[crate::bakewake::DROPPED].fetch_add(dropped as u64, Relaxed);
+    }
+}
+
 /// Title memory the runtime mapped, unmapped or is about to write since a
 /// texture pass last took the ranges ([`remapped`]).
 static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -2919,7 +2938,11 @@ impl HostHeap {
             slots.extend(by_alias.iter().copied());
             slots.sort_unstable();
         }
+        let before = slots.len();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        if crate::bakewake::used() {
+            crate::bakewake::TABLED_SKIPPED.fetch_add((before - slots.len()) as u64, Relaxed);
+        }
         if !by_alias.is_empty() {
             by_alias.retain(|slot| slots.binary_search(slot).is_ok());
             crate::mosaic4::ALIAS[2].fetch_add(by_alias.len() as u64, Relaxed);
@@ -3021,7 +3044,22 @@ impl HostHeap {
     /// Wakes uploaded placed-texture slots touched by recent physical-page
     /// writes (DirectStorage completions) immediately (`due = frame`) right
     /// before a one-shot ped/decoration bake draw.
-    pub(crate) fn texture_slots_bake_written(&self, frame: u64) -> usize {
+    ///
+    /// `VICTORY_BAKE_WAKE` (`crate::bakewake`): the list holds the ranges of every fill notice after its bytes
+    /// ([`bake_noted`]), not only those of `VICTORY_STREAM_NOTICE=0`; the slot a notice already made due for the next
+    /// frame (the notices' own pass, `texture_slots_remapped`, takes the ranges from the next list and makes them due
+    /// at `frame + 1`) is made due now, and one that is due already is told apart and not touched here; the pass runs
+    /// this first, before that look resets the slots' state. (The notices' look that follows calls `changed` for the
+    /// slots of the same notice again, as it always did: a slot due already stays due, `changed` keeps the earlier due,
+    /// and the state it resets is what that look has always reset.) The slots made due NOW are named, to say whether the
+    /// pass found their copy changed, once they are compared. `bake`: this is the pass ahead of a bake.
+    pub(crate) fn texture_slots_bake_written(&self, frame: u64, bake: bool) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let wake = crate::bakewake::wake_on();
+        if wake {
+            // (A write of `VICTORY_STREAM_NOTICE=0`'s path is kept for the list too, as before.)
+            self.texture_slots_page_written(frame);
+        }
         let mut ranges = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return 0;
@@ -3031,18 +3069,50 @@ impl HostHeap {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
         };
+        if wake {
+            crate::bakewake::WAKE[if bake { crate::bakewake::WAKES_BAKE } else { crate::bakewake::WAKES_OTHER }]
+                .fetch_add(1, Relaxed);
+            crate::bakewake::WAKE[crate::bakewake::RANGES].fetch_add(ranges.len() as u64, Relaxed);
+        }
         if slots.is_empty() {
             return 0;
         }
         slots.sort_unstable();
         slots.dedup();
+        let held = slots.len();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let tabled = held - slots.len();
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
+        // Uploaded before (out of the queue, or in it after an upload), and with the switch also the slot a notice made due
+        // for the next frame (it kept nothing of what it held: `changed` reset it), and one that is due already.
+        slots.retain(|slot| {
+            textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0 || (wake && w.due <= frame + 1))
+        });
+        let mut woken = Vec::new();
+        let mut already = 0u64;
+        let mut made = 0usize;
         for &slot in &slots {
+            if wake {
+                if textures.slots.get(&slot).is_some_and(|w| w.due <= frame) {
+                    // Due and walked at the front with or without the wake-up: told apart, not named (it says nothing of it).
+                    already += 1;
+                    continue;
+                }
+                woken.push(slot);
+            }
             textures.changed(slot, frame, frame);
+            made += 1;
         }
-        slots.len()
+        if wake {
+            drop(textures);
+            let w = &crate::bakewake::WAKE;
+            w[crate::bakewake::HELD].fetch_add(held as u64, Relaxed);
+            w[crate::bakewake::TABLED].fetch_add(tabled as u64, Relaxed);
+            w[crate::bakewake::REFRESHED].fetch_add(made as u64, Relaxed);
+            w[crate::bakewake::ALREADY].fetch_add(already, Relaxed);
+            crate::bakewake::woken_begin(&woken);
+        }
+        made + already as usize
     }
 
     /// [`HostHeap::texture_slots_page_written`] for `ranges` (start, end):
@@ -7727,6 +7797,90 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    /// `VICTORY_BAKE_WAKE` (`crate::bakewake`): a fill notice after its bytes (`written` and `bake_noted`, as
+    /// `crate::watch::wrote` calls them under the default `VICTORY_STREAM_NOTICE`) fills the wake-up's list, which was empty
+    /// under that notice; the pass's wake-up makes the slot due now, whether the notices' own look has made it due for the
+    /// next frame already (it resets the state) or has not, and the counters say what it found. The mode is forced for
+    /// this thread alone (`bakewake::ForceWake`): the tests that run beside it do not see it.
+    #[test]
+    fn a_fill_notice_wakes_the_slot_of_its_texture_for_the_pass() {
+        use crate::bakewake::{ALREADY, CHANGED, ForceWake, HELD, REFRESHED, WAKE, WAKES_BAKE, WAKES_OTHER};
+        use std::sync::atomic::Ordering::Relaxed;
+        let _one = REMAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(heap) = HostHeap::new(false, 8) else {
+            // The adapter is WARP on the CI runner (the other tests of this file that need the host run there): a runner
+            // that has none fails this test, so that a skipped test is seen and not taken for a passed one.
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no host GPU on the runner: this test cannot run here");
+            return;
+        };
+        let slots = |at: u64| -> Vec<u32> { heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect() };
+        let at = 0x7fed_0000_0000u64;
+        let view = |address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        assert!(heap.note_buffer(1, Some(&view(at)), false).is_empty());
+        let (queued, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
+        assert_eq!(queued, 1);
+        heap.texture_slot_done(1, write, None);
+        assert_eq!(slots(u64::MAX), []);
+        // (The notes the setup made are taken first, so that what follows is the notice of the test alone.)
+        let _ = heap.texture_slots_remapped(1);
+        let _ = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let count = |i: usize| WAKE[i].load(Relaxed);
+        crate::bakewake::woken_begin(&[]);
+        // Off: a notice that nobody tells the wake-up of finds nothing, and the wake-up with the switch off finds nothing.
+        {
+            let _off = ForceWake::new(0);
+            written(at as usize, 0x1000);
+            assert_eq!(heap.texture_slots_bake_written(50, true), 0);
+            let _ = heap.texture_slots_remapped(50);
+            for (slot, write) in heap.texture_slots_due(u64::MAX, 8).0 {
+                heap.texture_slot_done(slot, write, None);
+            }
+        }
+        let _on = ForceWake::new(1);
+        let (wakes, others, refreshed, held, changed) =
+            (count(WAKES_BAKE), count(WAKES_OTHER), count(REFRESHED), count(HELD), count(CHANGED));
+        // On, the wake-up first: the slot is due at this very frame, not the next, and it is named for the comparison.
+        written(at as usize, 0x1000);
+        bake_noted(at as usize, 0x1000);
+        assert_eq!(heap.texture_slots_bake_written(60, true), 1);
+        assert_eq!(slots(60), [1]);
+        assert_eq!((count(WAKES_BAKE) - wakes, count(REFRESHED) - refreshed, count(HELD) - held), (1, 1, 1));
+        // (It had an upload and its copy differed: counted as changed. Without a copy it would be a first upload.)
+        assert_eq!(crate::bakewake::woken_result(1, true, || true), Some(true));
+        assert_eq!(count(CHANGED) - changed, 1);
+        // The notices' own look first, as the passes ran before: it made the slot due for the next frame, and reset its
+        // state; the wake-up then makes it due now and does not lose it.
+        let (_, write) = heap.texture_slots_due(60, 8).0[0];
+        heap.texture_slot_done(1, write, None);
+        written(at as usize, 0x1000);
+        bake_noted(at as usize, 0x1000);
+        assert_eq!(heap.texture_slots_remapped(70), 1);
+        assert_eq!(slots(70), []);
+        assert_eq!(slots(71), [1]);
+        assert_eq!(heap.texture_slots_bake_written(70, false), 1);
+        assert_eq!(slots(70), [1]);
+        assert_eq!(count(REFRESHED) - refreshed, 2);
+        assert_eq!(count(WAKES_OTHER) - others, 1, "a pass that is not a bake's");
+        // A slot already due is told apart and not named; the notices' look right after it (the same notice is in its
+        // list) does not push it to the next frame: `changed` keeps the earlier due.
+        let (already, refreshed) = (count(ALREADY), count(REFRESHED));
+        written(at as usize, 0x1000);
+        bake_noted(at as usize, 0x1000);
+        assert_eq!(heap.texture_slots_bake_written(70, true), 1);
+        assert_eq!((count(ALREADY) - already, count(REFRESHED) - refreshed), (1, 0));
+        assert_eq!(crate::bakewake::woken_result(1, true, || true), None, "not named: due with or without the wake-up");
+        assert_eq!(heap.texture_slots_remapped(70), 1);
+        assert_eq!(slots(70), [1], "still due at this frame");
+        // A write elsewhere wakes nothing.
+        bake_noted((at + 0x10_0000) as usize, 0x1000);
+        assert_eq!(heap.texture_slots_bake_written(70, true), 0);
+        crate::bakewake::woken_begin(&[]);
     }
 
     /// The notes of memory the runtime maps or writes are one list for the whole process: the tests that take them

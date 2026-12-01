@@ -1101,6 +1101,15 @@ struct Waiting {
     /// The moment (`crate::mosaic4::clock`) the slot was uploaded from memory that read as blank (zeros), 0: it did not.
     /// Such a source is followed closely (`crate::mosaic4::blank_gap_ms`) and counted when a look finds it filled.
     blank: u64,
+    /// A re-upload held for stability (`VICTORY_UPLOAD_STABLE`): the fingerprint of the last sight of its changing memory
+    /// (0: none), the moment of the first sight and of the last.
+    stable: (u64, u64, u64),
+    /// After a re-upload held for the whole window (`Stable::Limit`) the slot is STREAMING until the first moment, and is
+    /// let through at most once every `STREAM_GAP_MS`, the second the moment of the last upload let through.
+    streaming: (u64, u64),
+    /// The moment a first upload of the slot was put off because its source was blank (`VICTORY_BLANK_DEFER`), 0: it
+    /// was not.
+    deferred: u64,
     /// The frame it was written in.
     written: u64,
     /// Which write of the queue put it here: the pass hands it back with
@@ -1119,6 +1128,45 @@ struct Waiting {
     checked: (u64, u64, u64, u8, u64),
 }
 
+/// What [`TextureQueue::stable`] says of a re-upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stable {
+    /// No such slot: nothing to hold.
+    Unknown,
+    /// The first sight of the change (or a second too soon after it): wait for another look.
+    First,
+    /// The memory differs from the last sight: it is still being filled; wait.
+    Moving,
+    /// Equal to the last sight, a short interval later: upload.
+    Steady,
+    /// Still changing at the end of the window: upload as it is.
+    Limit,
+    /// A streaming slot (it was held for the whole window once): let through, at a bounded cadence.
+    Streaming,
+    /// A streaming slot, too soon after the last one let through: wait.
+    Throttled,
+}
+
+impl Stable {
+    /// Whether the upload goes on.
+    pub(crate) fn go(self) -> bool {
+        !matches!(self, Stable::First | Stable::Moving | Stable::Throttled)
+    }
+}
+
+/// What [`TextureQueue::defer`] says of a first upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Defer {
+    /// Not put off (the source is not blank, and was not).
+    No,
+    /// Put off, to be looked at again by the clock (`true`: the first time).
+    Wait(bool),
+    /// Was put off and is filled now.
+    Filled,
+    /// Was put off for the whole wait and is blank still: uploaded as it is.
+    AsIs,
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -1135,6 +1183,8 @@ pub(crate) struct TextureQueue {
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
+    /// Slots whose first upload is put off now (`Waiting::deferred` not 0), for the cap on them.
+    deferred_n: usize,
 }
 
 impl TextureQueue {
@@ -1149,16 +1199,26 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         self.bits.put(index);
-        self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        let old = self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, stable: (0, 0, 0), streaming: (0, 0), deferred: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.forget_deferred(old);
+    }
+
+    /// An entry that was put off for its first upload left the queue or was replaced: not counted any more.
+    fn forget_deferred(&mut self, old: Option<Waiting>) {
+        if old.is_some_and(|w| w.deferred != 0) {
+            self.deferred_n = self.deferred_n.saturating_sub(1);
+        }
     }
 
     fn remove(&mut self, index: u32) {
-        self.slots.remove(&index);
+        let old = self.slots.remove(&index);
+        self.forget_deferred(old);
     }
 
     /// [`TextureQueue::remove`], and the slot is no longer one that may be in the queue.
     fn remove_noted(&mut self, index: u32) {
-        self.slots.remove(&index);
+        let old = self.slots.remove(&index);
+        self.forget_deferred(old);
         self.bits.remove(index);
     }
 
@@ -1218,7 +1278,8 @@ impl TextureQueue {
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
-            self.slots.remove(&index);
+            let old = self.slots.remove(&index);
+            self.forget_deferred(old);
         }
     }
 
@@ -1306,6 +1367,85 @@ impl TextureQueue {
 
     /// Slot `index` (as handed out with `write`) was uploaded from memory that read as blank at moment `since`; 0: it did
     /// not.
+    /// Slot `index`, never uploaded, is about to have its first upload at moment `now`: with `blank` its source reads
+    /// blank. A blank one is put off ([`Defer::Wait`], looked at again by the clock) for `window` ms, then uploaded as it
+    /// is; one that is not blank is uploaded (`Filled` if it was put off before).
+    #[allow(clippy::too_many_arguments)]
+    fn defer(&mut self, index: u32, write: u64, now: u64, blank: bool, window: u64, gap: u64, most: usize) -> Defer {
+        let deferred_n = self.deferred_n;
+        let Some(w) = self.same(index, write) else {
+            return Defer::No;
+        };
+        if !blank {
+            if std::mem::take(&mut w.deferred) != 0 {
+                self.deferred_n = self.deferred_n.saturating_sub(1);
+                return Defer::Filled;
+            }
+            return Defer::No;
+        }
+        let first = w.deferred == 0;
+        if first {
+            // (At most `most` slots are put off at a time: a load has thousands of blank textures.)
+            if deferred_n >= most {
+                return Defer::No;
+            }
+            w.deferred = now;
+        }
+        if now.saturating_sub(w.deferred) >= window {
+            w.deferred = 0;
+            self.deferred_n = self.deferred_n.saturating_sub(1);
+            return Defer::AsIs;
+        }
+        (w.due, w.due_ms) = (u64::MAX, now + gap);
+        if first {
+            self.deferred_n += 1;
+        }
+        Defer::Wait(first)
+    }
+
+    /// Slot `index`'s memory reads `print` at moment `now` and the slot is to be uploaded again (`VICTORY_UPLOAD_STABLE`):
+    /// the first sight of a change, or one that differs from the last, waits for another look `gap` ms on (by the clock);
+    /// one equal to the last, at least `least` ms after it, or the end of `window` ms of change, lets the upload go.
+    #[allow(clippy::too_many_arguments)]
+    fn stable(&mut self, index: u32, write: u64, print: u64, now: u64, gap: u64, least: u64, window: u64) -> Stable {
+        let Some(w) = self.same(index, write) else {
+            return Stable::Unknown;
+        };
+        // A streaming slot (one that was held for the whole window once) goes through at a bounded cadence.
+        if w.streaming.0 != 0 {
+            if now >= w.streaming.0 {
+                w.streaming = (0, 0);
+            } else if now.saturating_sub(w.streaming.1) >= crate::mosaic4::STREAM_GAP_MS {
+                w.streaming.1 = now;
+                w.stable = (0, 0, 0);
+                return Stable::Streaming;
+            } else {
+                (w.due, w.due_ms) = (u64::MAX, w.streaming.1 + crate::mosaic4::STREAM_GAP_MS);
+                return Stable::Throttled;
+            }
+        }
+        let (last_print, first, last) = w.stable;
+        let (kind, keep) = if last_print == 0 {
+            (Stable::First, (print, now, now))
+        } else if now.saturating_sub(first) >= window {
+            w.streaming = (now + crate::mosaic4::STREAM_MS, now);
+            (Stable::Limit, (0, 0, 0))
+        } else if last_print == print {
+            if now.saturating_sub(last) >= least {
+                (Stable::Steady, (0, 0, 0))
+            } else {
+                (Stable::First, (print, first, last))
+            }
+        } else {
+            (Stable::Moving, (print, first, now))
+        };
+        w.stable = keep;
+        if matches!(kind, Stable::First | Stable::Moving) {
+            (w.due, w.due_ms) = (u64::MAX, now + gap);
+        }
+        kind
+    }
+
     fn set_blank(&mut self, index: u32, write: u64, since: u64) {
         if let Some(w) = self.same(index, write) {
             w.blank = since;
@@ -1319,9 +1459,13 @@ impl TextureQueue {
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
         self.writes += 1;
         let write = self.writes;
-        let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
+        let old = self.slots.get(&index).copied();
+        let due = old.map_or(due, |w| w.due.min(due));
         self.bits.put(index);
-        self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        // The timers of the holds (`VICTORY_BLANK_DEFER`, `VICTORY_UPLOAD_STABLE`) and the mark of a suspicious source go on
+        // across a notice: a slot that gets a notice every frame is not given a new window each time (its 2 s are absolute).
+        let (blank, stable, streaming, deferred) = old.map_or((0, (0, 0, 0), (0, 0), 0), |w| (w.blank, w.stable, w.streaming, w.deferred));
+        self.slots.insert(index, Waiting { due, due_ms: 0, blank, stable, streaming, deferred, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2353,6 +2497,7 @@ impl HostHeap {
             crate::mosaic4::LOOKS[0].fetch_add(timed as u64, Relaxed);
             crate::mosaic4::LOOKS[1].fetch_add(left as u64, Relaxed);
             crate::mosaic4::LOOKS[2].fetch_max(oldest, Relaxed);
+            crate::mosaic4::LOOKS[3].fetch_add(budget as u64, Relaxed);
         }
         due.extend(rest);
         (due, census, timed)
@@ -2428,6 +2573,43 @@ impl HostHeap {
     /// See [`TextureQueue::checked`].
     pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64, u64)> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
+    }
+
+    /// See [`TextureQueue::defer`]: slot `index` (as handed out with `write`), whose source reads `blank` now, at the
+    /// first upload.
+    pub(crate) fn texture_slot_defer(&self, index: u32, write: u64, now: u64, blank: bool) -> Defer {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).defer(
+            index,
+            write,
+            now,
+            blank,
+            crate::mosaic4::DEFER_MS,
+            crate::mosaic4::DEFER_GAP_MS,
+            crate::mosaic4::DEFER_MOST,
+        )
+    }
+
+    /// See [`TextureQueue::stable`]; counts what it says.
+    pub(crate) fn texture_slot_stable(&self, index: u32, write: u64, print: u64, now: u64) -> Stable {
+        use std::sync::atomic::Ordering::Relaxed;
+        let kind = self.textures.lock().unwrap_or_else(|e| e.into_inner()).stable(
+            index,
+            write,
+            print,
+            now,
+            crate::mosaic4::STABLE_GAP_MS,
+            crate::mosaic4::STABLE_LEAST_MS,
+            crate::mosaic4::STABLE_MS,
+        );
+        match kind {
+            Stable::First => crate::mosaic4::STABLE[0].fetch_add(1, Relaxed),
+            Stable::Moving => crate::mosaic4::STABLE[1].fetch_add(1, Relaxed),
+            Stable::Steady => crate::mosaic4::STABLE[2].fetch_add(1, Relaxed),
+            Stable::Limit => crate::mosaic4::STABLE[3].fetch_add(1, Relaxed),
+            Stable::Streaming => crate::mosaic4::STABLE[4].fetch_add(1, Relaxed),
+            Stable::Unknown | Stable::Throttled => 0,
+        };
+        kind
     }
 
     /// See [`TextureQueue::set_blank`].
@@ -2537,7 +2719,7 @@ impl HostHeap {
     /// host copy holds and skips what is the same. Slots tables read are left to their draws. Returns how many it made
     /// due.
     pub(crate) fn texture_slots_watched(&self, frame: u64) -> usize {
-        if self.sampler || crate::texwatch::level() == 0 {
+        if self.sampler || (crate::texwatch::level() == 0 && !crate::mosaic4::watch_upload_on()) {
             return 0;
         }
         let mut slots = crate::texwatch::poll(frame);
@@ -2546,7 +2728,13 @@ impl HostHeap {
             return 0;
         }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let clock = crate::mosaic4::clock();
         for &slot in &slots {
+            // A suspicious source (blank at its upload) told by the watch: counted, and how long it showed the old bytes.
+            if let Some(since) = textures.slots.get(&slot).map(|w| w.blank).filter(|&b| b != 0) {
+                crate::mosaic4::SUSPECT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::mosaic4::SUSPECT[2].fetch_add(clock.saturating_sub(since), std::sync::atomic::Ordering::Relaxed);
+            }
             textures.changed(slot, frame, frame);
         }
         slots.len()
@@ -7327,7 +7515,8 @@ mod tests {
             // Clean: the next look, as the pass schedules it (the pass's own function).
             let looks = q.checked(1).unwrap().3;
             let blank = q.checked(1).unwrap().5 != 0;
-            let Some((due, looks)) = crate::mosaic4::next_look(looks, blank, || false, None, Some(120), clock_on, &frames, frame, clock)
+            let mode = u8::from(clock_on);
+            let Some((due, looks)) = crate::mosaic4::next_look(looks, blank, || false, None, Some(120), mode, &frames, frame, clock)
             else {
                 break;
             };
@@ -7427,6 +7616,129 @@ mod tests {
         // 3000 old ones and the young ones of every pass: 100 a pass, so 31 or 32 passes, and every slot was served.
         assert!((31..=33).contains(&passes), "{passes}");
         assert!((1..=3000u32).all(|slot| served.contains(&slot)));
+    }
+
+    /// `VICTORY_BLANK_DEFER`: a first upload whose source reads blank waits, by the clock, for the title to fill it; after
+    /// the window it is uploaded as it is; one that is filled before is uploaded at once; a slot that was never put off is
+    /// not touched.
+    #[test]
+    fn a_blank_first_upload_waits_by_the_clock_and_is_uploaded_as_it_is_after_the_window() {
+        let mut q = TextureQueue::default();
+        q.written(1, 0, 0, false);
+        q.written(2, 0, 0, false);
+        let due = q.due(0, 10);
+        let write = |slot: u32| due.iter().find(|d| d.0 == slot).unwrap().1;
+        // Slot 1: blank at 1000, 1250 ... 2750; at 3000 the 2000 ms are over.
+        assert_eq!(q.defer(1, write(1), 1_000, true, 2_000, 250, 256), Defer::Wait(true));
+        assert!(q.due(100, 10).iter().all(|d| d.0 != 1), "not due by its frame");
+        assert!(q.timed(100, 1_100, 10).0.is_empty(), "not before its time");
+        assert_eq!(q.timed(100, 1_250, 10).0.iter().map(|t| t.0).collect::<Vec<_>>(), [1]);
+        for now in [1_250, 1_500, 2_750] {
+            assert_eq!(q.defer(1, write(1), now, true, 2_000, 250, 256), Defer::Wait(false), "at {now}");
+        }
+        assert_eq!(q.defer(1, write(1), 3_000, true, 2_000, 250, 256), Defer::AsIs);
+        // The wait is over and forgotten: a later blank source starts a new one.
+        assert_eq!(q.defer(1, write(1), 3_100, true, 2_000, 250, 256), Defer::Wait(true));
+        // Slot 2: put off, then filled.
+        assert_eq!(q.defer(2, write(2), 1_000, true, 2_000, 250, 256), Defer::Wait(true));
+        assert_eq!(q.defer(2, write(2), 1_500, false, 2_000, 250, 256), Defer::Filled);
+        // Not put off before and not blank: nothing; a stale write number: nothing.
+        assert_eq!(q.defer(2, write(2), 1_600, false, 2_000, 250, 256), Defer::No);
+        assert_eq!(q.defer(2, write(2) + 99, 1_600, true, 2_000, 250, 256), Defer::No);
+        // A notice (the slot written again) forgets the wait.
+        q.written(1, 5, 5, false);
+        let again = q.due(5, 10).iter().find(|d| d.0 == 1).unwrap().1;
+        assert_eq!(q.defer(1, again, 3_200, true, 2_000, 250, 256), Defer::Wait(true));
+    }
+
+    /// `VICTORY_UPLOAD_STABLE`: a changed memory is uploaded when two sights a short interval apart read the same, or
+    /// after the window; a sight that differs from the last, or comes too soon, waits (by the clock).
+    #[test]
+    fn a_changed_memory_is_uploaded_when_two_sights_apart_read_the_same() {
+        let mut q = TextureQueue::default();
+        q.written(1, 0, 0, false);
+        let write = q.due(0, 1)[0].1;
+        let sight = |q: &mut TextureQueue, print: u64, now: u64| q.stable(1, write, print, now, 100, 50, 2_000);
+        // First sight at 1000 (print 7): wait, due by the clock at 1100, not by its frame.
+        assert_eq!(sight(&mut q, 7, 1_000), Stable::First);
+        assert!(q.due(100, 10).is_empty());
+        assert!(q.timed(100, 1_050, 10).0.is_empty());
+        assert_eq!(q.timed(100, 1_100, 10).0.len(), 1);
+        // Still changing (print 9): wait again.
+        assert_eq!(sight(&mut q, 9, 1_100), Stable::Moving);
+        // Equal to the last sight, but too soon after it: wait.
+        assert_eq!(sight(&mut q, 9, 1_120), Stable::First);
+        // Equal, a short interval later: go, and the state is forgotten.
+        assert_eq!(sight(&mut q, 9, 1_250), Stable::Steady);
+        assert!(Stable::Steady.go() && !Stable::First.go() && !Stable::Moving.go());
+        assert_eq!(sight(&mut q, 9, 1_300), Stable::First, "a new change starts anew");
+        // Changing for the whole window: uploaded as it is.
+        let mut now = 1_300;
+        let kind = loop {
+            now += 100;
+            let kind = sight(&mut q, now, now);
+            if kind.go() {
+                break kind;
+            }
+            assert!(now < 10_000);
+        };
+        assert_eq!(kind, Stable::Limit);
+        assert!((3_300..=3_400).contains(&now), "{now}");
+        // A stale write number or an unknown slot: no hold.
+        assert_eq!(q.stable(1, write + 99, 5, 4_000, 100, 50, 2_000), Stable::Unknown);
+    }
+
+    /// A notice (`changed`) between two sights does not give the hold a new window: the 2 s are absolute from the first sight, and a slot
+    /// that reached the limit streams, at a bounded cadence, for ten seconds.
+    #[test]
+    fn a_notice_keeps_the_timers_of_the_holds_and_a_slot_that_hit_the_limit_streams() {
+        let mut q = TextureQueue::default();
+        q.written(1, 0, 0, false);
+        let write = |q: &TextureQueue, frame: u64| q.due(frame, 10).iter().find(|d| d.0 == 1).unwrap().1;
+        let w = write(&q, 0);
+        assert_eq!(q.stable(1, w, 7, 1_000, 100, 50, 2_000), Stable::First);
+        // A notice every so often: a new write number each, the window of 2 s from 1000 is not renewed.
+        q.changed(1, 3, 3);
+        let w = write(&q, 3);
+        assert_eq!(q.stable(1, w, 8, 3_100, 100, 50, 2_000), Stable::Limit);
+        // Streaming: through at a bounded cadence (250 ms), whatever the notices.
+        q.changed(1, 4, 4);
+        let w = write(&q, 4);
+        assert_eq!(q.stable(1, w, 9, 3_200, 100, 50, 2_000), Stable::Throttled);
+        assert!(!Stable::Throttled.go() && Stable::Streaming.go());
+        assert!(q.timed(4, 3_300, 10).0.is_empty());
+        assert_eq!(q.timed(4, 3_350, 10).0.len(), 1, "due by the clock when the cadence allows");
+        assert_eq!(q.stable(1, w, 9, 3_400, 100, 50, 2_000), Stable::Streaming);
+        assert_eq!(q.stable(1, w, 9, 3_500, 100, 50, 2_000), Stable::Throttled);
+        // Ten seconds on, the hold is as it was.
+        assert_eq!(q.stable(1, w, 9, 13_500, 100, 50, 2_000), Stable::First);
+    }
+
+    /// The put-off first uploads are capped, give their place back when they end, are removed or filled, and a notice carries
+    /// the deferral and its 2 s.
+    #[test]
+    fn at_most_the_cap_of_slots_are_put_off_and_a_notice_keeps_the_wait() {
+        let mut q = TextureQueue::default();
+        for slot in 1..=3u32 {
+            q.written(slot, 0, 0, false);
+        }
+        let due = q.due(0, 10);
+        let w = |slot: u32| due.iter().find(|d| d.0 == slot).unwrap().1;
+        assert_eq!(q.defer(1, w(1), 1_000, true, 2_000, 250, 2), Defer::Wait(true));
+        assert_eq!(q.defer(2, w(2), 1_000, true, 2_000, 250, 2), Defer::Wait(true));
+        assert_eq!(q.defer(3, w(3), 1_000, true, 2_000, 250, 2), Defer::No, "the cap");
+        assert_eq!(q.deferred_n, 2);
+        assert_eq!(q.defer(1, w(1), 3_000, true, 2_000, 250, 2), Defer::AsIs);
+        assert_eq!(q.defer(3, w(3), 3_000, true, 2_000, 250, 2), Defer::Wait(true));
+        q.remove(2);
+        assert_eq!(q.deferred_n, 1);
+        // A notice: the deferral goes on and its 2 s are those from 3000.
+        q.changed(3, 5, 5);
+        let again = q.due(5, 10).iter().find(|d| d.0 == 3).unwrap().1;
+        assert_eq!(q.defer(3, again, 3_500, true, 2_000, 250, 2), Defer::Wait(false));
+        assert_eq!(q.deferred_n, 1);
+        assert_eq!(q.defer(3, again, 5_100, true, 2_000, 250, 2), Defer::AsIs);
+        assert_eq!(q.deferred_n, 0);
     }
 
     /// A slot held for lack of room that waits for a look by time only (its frame is never) is brought back by `room`.

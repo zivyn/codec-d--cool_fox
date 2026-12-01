@@ -3407,7 +3407,7 @@ void main() {
             let seen = [warp.default_uav(4096), warp.default_uav(4096)];
             let (back, back_ptr, _) = warp.shared_buffer(2 * 4096);
             // The commands: the address of the own CBV, the dwords of the constants that differ, the dispatch.
-            let (args, args_ptr, _) = warp.shared_buffer(u64::from(batch::SLOT) * CALLS as u64);
+            let (commands, args_ptr, _) = warp.shared_buffer(u64::from(batch::SLOT) * CALLS as u64);
             let call = |k: usize| [k as u32, if extra_varies { 700 + 11 * k as u32 } else { 9 }];
             let layout = [(0u32, 2u32)];
             let head = call(0);
@@ -3465,7 +3465,7 @@ void main() {
                 warp.list.SetComputeRoot32BitConstants(0, 2, head.as_ptr().cast(), 0);
                 warp.list.SetComputeRootConstantBufferView(2, own(0));
                 warp.list.SetComputeRootConstantBufferView(3, shared);
-                warp.list.ExecuteIndirect(&folded, CALLS as u32, &args, 0, None, 0);
+                warp.list.ExecuteIndirect(&folded, CALLS as u32, &commands, 0, None, 0);
                 warp.list.ResourceBarrier(&[uav_barrier()]);
                 for (i, s) in seen.iter().enumerate() {
                     warp.list.ResourceBarrier(&[transition(s, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);

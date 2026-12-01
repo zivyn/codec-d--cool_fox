@@ -250,6 +250,8 @@ mod mosaic4;
 #[cfg(windows)]
 mod bakeclean;
 #[cfg(windows)]
+mod flat;
+#[cfg(windows)]
 mod tilerest;
 
 #[cfg(windows)]

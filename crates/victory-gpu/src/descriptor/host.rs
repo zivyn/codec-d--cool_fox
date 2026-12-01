@@ -938,6 +938,18 @@ impl Spans {
         self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
     }
 
+    /// Every placed slot with where its texture starts and the bytes its span takes at full size, by slot.
+    fn snapshot(&self) -> Vec<(u32, u64, u64)> {
+        let mut all: Vec<(u32, u64, u64)> = self
+            .by_start
+            .iter()
+            .flat_map(|(&start, span)| span.1.iter().map(move |&slot| (slot, start, span.0.saturating_sub(start))))
+            .collect();
+        all.sort_unstable();
+        all.dedup_by_key(|t| t.0);
+        all
+    }
+
     /// The slots that hold a view of the texture at `start`.
     fn slots_at(&self, start: u64) -> Vec<u32> {
         self.by_start.get(&start).map(|span| span.1.iter().copied().collect()).unwrap_or_default()
@@ -1266,6 +1278,9 @@ struct Waiting {
     checked: (u64, u64, u64, u8, u64),
 }
 
+/// The bit of the write number of a slot the roll made due (`VICTORY_RELOOK_ROLL`).
+pub(crate) const ROLL_WRITE: u64 = 1 << 62;
+
 /// What [`TextureQueue::stable`] says of a re-upload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stable {
@@ -1321,6 +1336,8 @@ fn texq_chunk() -> usize {
 pub(crate) struct Scan {
     again: Vec<(u64, u32, u64)>,
     fresh: Vec<(u64, u32, u64)>,
+    /// `VICTORY_RELOOK_ROLL`: the slots the roll made due, served behind the slots the title wrote.
+    rolled: Vec<(u64, u32, u64)>,
     timed: Vec<(u8, u64, u32, u64)>,
     pub(crate) census: [u64; 5],
 }
@@ -1432,7 +1449,14 @@ impl TextureQueue {
                 found.census[1] += 1;
                 found.census[4] = found.census[4].max(frame.saturating_sub(w.written));
                 if collect {
-                    let class = if w.looks > 0 || w.mapped > 0 { &mut found.again } else { &mut found.fresh };
+                    let class = if w.looks > 0 || w.mapped > 0 {
+                        &mut found.again
+                    } else if w.write & ROLL_WRITE != 0 {
+                        // `VICTORY_RELOOK_ROLL`: slots made due by the roll, behind every slot the title wrote.
+                        &mut found.rolled
+                    } else {
+                        &mut found.fresh
+                    };
                     class.push((w.written, index, w.write));
                 }
             } else if collect && clock != 0 && w.due_ms != 0 && w.due_ms <= clock {
@@ -1444,7 +1468,7 @@ impl TextureQueue {
 
     /// What a walk found, put in the order to serve it (no lock needed): [`TextureQueue::due_timed`]'s result.
     fn finish(found: Scan, max: usize, clock: u64, budget: usize) -> (Vec<(u32, u64)>, Vec<(u32, u64)>, usize, u64) {
-        let Scan { mut again, mut fresh, timed, .. } = found;
+        let Scan { mut again, mut fresh, mut rolled, timed, .. } = found;
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
         again.sort_unstable_by(newest_first);
@@ -1458,6 +1482,13 @@ impl TextureQueue {
                 old -= 1;
                 order.push((fresh[old].1, fresh[old].2));
             }
+        }
+        rolled.sort_unstable_by_key(|r| r.2);
+        for &(_, index, write) in &rolled {
+            if order.len() >= max {
+                break;
+            }
+            order.push((index, write));
         }
         order.truncate(max);
         let (timed, left, oldest) = pick_timed(timed, clock, budget);
@@ -1651,8 +1682,15 @@ impl TextureQueue {
     /// written now, whatever was known of it (a pass at work on it does
     /// not take it out).
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
+        self.changed_with(index, frame, due, false);
+    }
+
+    /// [`TextureQueue::changed`]; `rolled` (`VICTORY_RELOOK_ROLL`): the write number carries [`ROLL_WRITE`], which puts
+    /// the slot behind every slot the title wrote in the order of the pass (a notice for it later replaces the entry
+    /// with an ordinary write).
+    fn changed_with(&mut self, index: u32, frame: u64, due: u64, rolled: bool) {
         self.writes += 1;
-        let write = self.writes;
+        let write = if rolled { self.writes | ROLL_WRITE } else { self.writes };
         let old = self.slots.get(&index).copied();
         let due = old.map_or(due, |w| w.due.min(due));
         self.bits.put(index);
@@ -3005,6 +3043,76 @@ impl HostHeap {
             textures.changed(slot, frame, frame + 1);
         }
         slots.len()
+    }
+
+    /// `VICTORY_RELOOK_AT_S` (`crate::flat`): makes every slot that holds a placed texture view due from the next frame, as
+    /// if the title had written it, so the pass compares the whole memory with what the host copy holds and uploads what
+    /// differs. Slots tables read lately are left to their draws, as for any notice. Returns the slots made due.
+    pub(crate) fn texture_slots_relook(&self, frame: u64) -> Vec<u32> {
+        if self.sampler {
+            return Vec::new();
+        }
+        let mut slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.slots_in(0, u64::MAX)
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in &slots {
+            textures.changed(slot, frame, frame + 1);
+        }
+        slots
+    }
+
+    /// `VICTORY_RELOOK_ROLL` (`crate::flat`): the slots that hold a placed texture view, each with where its texture
+    /// starts and the bytes of its span, sorted by slot.
+    pub(crate) fn texture_slots_placed(&self) -> Vec<(u32, u64, u64)> {
+        if self.sampler {
+            return Vec::new();
+        }
+        self.placed.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
+    }
+
+    /// `VICTORY_RELOOK_ROLL`: makes the slots of `batch` (from a snapshot of the placed ones) due from the next frame, as
+    /// [`HostHeap::texture_slots_relook`] does for all, but behind the slots the title wrote (`ROLL_WRITE`) and only for a
+    /// slot that still holds a placed view of the texture at the snapshot's address (else counted `dead`). Left alone:
+    /// slots a table read lately, slots already due (the pass is about to look at those) and slots in the middle of a wait
+    /// for their memory (`waiting`). Each slot made due comes back with the path that should have had it if its memory
+    /// differs: 0 write watch armed and the follow still on, 1 armed and the follow ended, 2 not armed and followed, 3
+    /// neither.
+    pub(crate) fn texture_slots_roll(&self, batch: &[(u32, u64, u64)], frame: u64) -> crate::flat::Made {
+        let mut out = crate::flat::Made::default();
+        if self.sampler {
+            return out;
+        }
+        let alive: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let (alive, dead) = crate::flat::alive_of(batch, |slot, start| placed.by_slot.get(&slot) == Some(&start));
+            out.dead = dead;
+            alive
+        };
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in alive {
+            if self.tabled_lately(slot, frame) {
+                continue;
+            }
+            if let Some(w) = textures.slots.get(&slot) {
+                if w.due <= frame + 1 {
+                    continue;
+                }
+                if (w.looks > 0 || w.mapped > 0) && w.checked.2 == 0 {
+                    out.waiting += 1;
+                    continue;
+                }
+            }
+            let followed = textures.checked(slot).is_some();
+            let class = u8::from(!followed) + 2 * u8::from(!crate::texwatch::armed(slot));
+            textures.changed_with(slot, frame, frame + 1, true);
+            out.made.push((slot, class));
+        }
+        out
     }
 
     /// Takes the ranges of title memory written behind the guards' back
@@ -6922,6 +7030,42 @@ mod tests {
         assert_eq!(spans.first_viewed(0x1_0000), Some(3));
     }
 
+    /// `VICTORY_RELOOK_AT_S`: every slot that holds a placed view is found by the whole address range, a texture seen
+    /// by two slots gives both, and a slot that left (`forget`) is not there.
+    #[test]
+    fn the_whole_address_range_names_every_placed_slot() {
+        let mut spans = Spans::default();
+        spans.note(1, 0x1_0000, 0x1_0000 + 0x5_6000, true);
+        spans.note(2, 0x1_0000, 0x1_0000 + 0x5_6000, true);
+        spans.note(3, 0x9_0000, 0x9_0000 + 0x1_0000, true);
+        spans.note(4, 0x4000_0000_0000, 0x4000_0000_0000 + 0x1_0000, true);
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all, [1, 2, 3, 4]);
+        spans.forget(3);
+        let mut left = spans.slots_in(0, u64::MAX);
+        left.sort_unstable();
+        assert_eq!(left, [1, 2, 4]);
+    }
+
+    /// The forced look makes a slot due by `changed`, which drops what the queue knew of its upload (the fingerprint of
+    /// the last look), so the pass takes the whole-memory comparison and not the 48 KiB shortcut; a blank mark stays.
+    #[test]
+    fn a_slot_made_due_for_the_forced_look_loses_its_look_but_keeps_its_blank_mark() {
+        let mut q = TextureQueue::default();
+        q.written(8, 3, 0, false);
+        let write = q.due(u64::MAX, 10)[0].1;
+        q.set_blank(8, write, 5_000);
+        q.recheck(8, write, 99, (0x1000, 0x10000), 0xabcd, 2, 3);
+        assert!(q.checked(8).is_some());
+        assert!(!q.due(10, 10).iter().any(|d| d.0 == 8), "its next look is far off");
+        q.changed(8, 10, 11);
+        assert!(q.checked(8).is_none(), "no fingerprint to compare by the windows any more");
+        assert!(q.due(11, 10).iter().any(|d| d.0 == 8), "due from the next frame");
+        assert_eq!(q.slots.get(&8).map(|w| w.blank), Some(5_000));
+    }
+
     /// Views of one placed texture are told from views of others by the
     /// address and the resource description, not by what they show.
     #[test]
@@ -7375,6 +7519,41 @@ mod tests {
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
+    /// `VICTORY_RELOOK_ROLL`: the slots the roll made due are served after every slot the title wrote, and a notice for one
+    /// puts it back among the others.
+    #[test]
+    fn the_slots_of_the_roll_are_served_behind_the_title_writes() {
+        let mut q = TextureQueue::default();
+        q.written(10, 1, 0, false);
+        q.changed_with(20, 2, 2, true);
+        q.written(11, 3, 0, false);
+        q.changed_with(21, 4, 4, true);
+        q.written(12, 5, 0, false);
+        let order: Vec<u32> = q.due(9, 100).into_iter().map(|d| d.0).collect();
+        // The title's slots newest / oldest in turns, then the roll's, the earlier one first.
+        assert_eq!(order, [12, 10, 11, 20, 21]);
+        assert_eq!(q.due(9, 4).len(), 4);
+        // The title writes slot 20: an ordinary write now.
+        q.written(20, 6, 0, false);
+        let order: Vec<u32> = q.due(9, 100).into_iter().map(|d| d.0).collect();
+        assert_eq!(order, [20, 10, 12, 11, 21]);
+        // The write numbers of the roll stay unique.
+        let w = |q: &TextureQueue, i: u32| q.slots[&i].write;
+        assert_ne!(w(&q, 21) & ROLL_WRITE, 0);
+        assert_eq!(w(&q, 20) & ROLL_WRITE, 0);
+    }
+
+    #[test]
+    fn the_snapshot_of_the_placed_slots_names_start_and_bytes_by_slot() {
+        let mut spans = Spans::default();
+        spans.note(7, 0x10000, 0x30000, true);
+        spans.note(3, 0x40000, 0x44000, true);
+        spans.note(9, 0x10000, 0x30000, false);
+        assert_eq!(spans.snapshot(), [(3, 0x40000, 0x4000), (7, 0x10000, 0x20000), (9, 0x10000, 0x20000)]);
+        spans.forget(7);
+        assert_eq!(spans.snapshot().len(), 2);
+    }
+
     #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();

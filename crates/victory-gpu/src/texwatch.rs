@@ -327,6 +327,11 @@ pub(crate) fn disarm(index: u32) {
     remove_locked(&mut lock(), index);
 }
 
+/// Whether slot `index` is armed on the write watch now (`VICTORY_FLAT_DETECT`'s line says it).
+pub(crate) fn armed(index: u32) -> bool {
+    ever() && lock().slots.contains_key(&index)
+}
+
 /// What the journal says of a slot's pages, as [`resolve`] needs it: asked about `[start, end)` (guarding, or not), the
 /// asking's number and the pages it lists with the asking that last found each written. A test says it with a
 /// journal of its own.

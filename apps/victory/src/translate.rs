@@ -704,7 +704,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                     *counter(t, p.stage, 0) += 1;
                     match emit::emit(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
-                            census_line(&label(), &p, &program, &shader);
+                            census_line(&label(), &p, &program, &shader, &r, &s);
                             *counter(t, p.stage, 1) += 1;
                             check(shader, t, checks, label);
                         }
@@ -729,18 +729,35 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
 
 /// `VICTORY_SHADER_CENSUS=<file>`: one line per emitted program, appended:
 /// its label, the console program's instructions by encoding class (a
-/// static count of the whole program, not of one thread's path), and the
-/// host module's instructions by kind (`emit::census::KINDS`).
-fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &emit::HostShader) {
+/// static count of the whole program, not of one thread's path), the
+/// host module's instructions by kind (`emit::census::KINDS`), and the
+/// program's shape (`shape_columns`, the `x_` columns). With `-` as the file
+/// the lines go to stderr behind a `CENSUS` tab (a run whose stderr comes back
+/// but whose files do not: the corpus box).
+fn census_line(
+    label: &str,
+    native: &NativeProgram,
+    p: &ir::Program,
+    shader: &emit::HostShader,
+    res: &resource::Resources,
+    st: &structure::Structured,
+) {
     use std::io::Write;
     use victory_shader::gfx10::Fields;
     static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
-    let Some(out) = OUT.get_or_init(|| {
-        let path = std::env::var_os("VICTORY_SHADER_CENSUS")?;
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
-        Some(Mutex::new(file))
-    }) else {
-        return;
+    static STDERR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let to_stderr = *STDERR.get_or_init(|| std::env::var_os("VICTORY_SHADER_CENSUS").is_some_and(|v| v == "-"));
+    let out = if to_stderr {
+        None
+    } else {
+        let Some(out) = OUT.get_or_init(|| {
+            let path = std::env::var_os("VICTORY_SHADER_CENSUS")?;
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+            Some(Mutex::new(file))
+        }) else {
+            return;
+        };
+        Some(out)
     };
     let Some(census) = emit::census::take(&shader.dxil) else {
         return;
@@ -768,8 +785,200 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
         line.push_str(&format!("\t{name}={n}"));
     }
+    for (name, n) in shape_columns(native, p, shader, res, st) {
+        line.push_str(&format!("\t{name}={n}"));
+    }
     line.push('\n');
-    let _ = lock(out).write_all(line.as_bytes());
+    match out {
+        Some(out) => {
+            let _ = lock(out).write_all(line.as_bytes());
+        }
+        None => {
+            // One write, so the lines of two threads do not mix.
+            let _ = std::io::stderr().lock().write_all(format!("CENSUS\t{line}").as_bytes());
+        }
+    }
+}
+
+/// The `x_` columns of a census line: what the console program does that the
+/// host pays for in a particular way (a column's name says which cost it
+/// points at). Counts of the whole program, not of one thread's path. None of
+/// it reads the emitted module, so none of it is in the shader cache's key.
+fn shape_columns(
+    native: &NativeProgram,
+    p: &ir::Program,
+    shader: &emit::HostShader,
+    res: &resource::Resources,
+    st: &structure::Structured,
+) -> Vec<(&'static str, u32)> {
+    use victory_shader::ResourceType;
+    use victory_shader::gfx10::Fields;
+    // Every column is always written, so the file is a table.
+    const NAMES: [&str; 32] = [
+        "x_readfirstlane", // v_readfirstlane_b32: a waterfall's read (or a uniform's)
+        "x_readlane",      // v_readlane_b32, v_writelane_b32: a lane picked by number
+        "x_dpp",           // a vector ALU with a DPP modifier: a lane exchange
+        "x_permlane",      // v_permlane*, ds_swizzle, ds_(b)permute
+        "x_mbcnt",         // v_mbcnt_*: the lane's index among the active ones
+        "x_f64",           // 64-bit float or integer vector ALU
+        "x_pk16",          // packed 16-bit and mixed-precision vector ALU
+        "x_f16",           // other 16-bit vector ALU
+        "x_legacy",        // v_*_legacy_f32: the 0 * anything = 0 products
+        "x_trans",         // quarter rate: rcp, rsq, sqrt, sin, cos, exp, log
+        "x_div",           // v_div_scale, v_div_fmas, v_div_fixup: a division
+        "x_cndmask",       // v_cndmask_b32
+        "x_vcmp",          // v_cmp*: a lane mask
+        "x_sbuf_insts",    // s_buffer_load_dword*: instructions
+        "x_sbuf_dwords",   // ... and the dwords they read
+        "x_sload",         // s_load_dword*: descriptors and pointers
+        "x_img_sample",    // image_sample*
+        "x_img_gather",    // image_gather4*
+        "x_img_load",      // image_load*, image_get_resinfo
+        "x_img_store",     // image_store*
+        "x_img_atomic",    // image_atomic*
+        "x_bvh",           // image_bvh*_intersect_ray
+        "x_buf_load",      // buffer_load*, tbuffer_load*
+        "x_buf_store",     // buffer_store*, tbuffer_store*
+        "x_buf_atomic",    // buffer_atomic*
+        "x_ds_atomic",     // ds_ atomics
+        "x_saveexec",      // s_*_saveexec_*: an EXEC mask taken and restored
+        "x_execbr",        // s_cbranch_execz / execnz
+        "x_backward",      // branches backward: loops
+        "x_branch",        // every other branch
+        "x_barrier",       // s_barrier
+        "x_gds",           // GDS ds_ ops
+    ];
+    let mut c = [0u32; 32];
+    macro_rules! hit {
+        ($i:expr) => {
+            c[$i] += 1
+        };
+    }
+    for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+        let name = inst.name();
+        match &inst.fields {
+            Fields::Valu(v) => {
+                if v.dpp.is_some() {
+                    hit!(2);
+                }
+                match name {
+                    "v_readfirstlane_b32" => hit!(0),
+                    "v_readlane_b32" | "v_writelane_b32" => hit!(1),
+                    "v_cndmask_b32" => hit!(11),
+                    n if n.starts_with("v_permlane") => hit!(3),
+                    n if n.starts_with("v_mbcnt") => hit!(4),
+                    n if n.starts_with("v_pk_") || n.contains("_mix") => hit!(6),
+                    n if n.contains("legacy") => hit!(8),
+                    n if n.starts_with("v_cmp") => hit!(12),
+                    n if n.starts_with("v_div_") => hit!(10),
+                    n if ["v_rcp_", "v_rsq_", "v_sqrt_", "v_sin_", "v_cos_", "v_exp_", "v_log_"]
+                        .iter()
+                        .any(|t| n.starts_with(t)) =>
+                    {
+                        hit!(9)
+                    }
+                    _ => {}
+                }
+                if name.contains("_f64") || name.contains("_u64") || name.contains("_i64") {
+                    hit!(5);
+                } else if name.contains("_f16") && !name.starts_with("v_pk_") {
+                    hit!(7);
+                }
+            }
+            Fields::Smem { .. } => {
+                if let Some(rest) = name.strip_prefix("s_buffer_load_dword") {
+                    hit!(13);
+                    c[14] += match rest {
+                        "x2" => 2,
+                        "x4" => 4,
+                        "x8" => 8,
+                        "x16" => 16,
+                        _ => 1,
+                    };
+                } else if name.starts_with("s_load") {
+                    hit!(15);
+                }
+            }
+            Fields::Image { .. } => match name {
+                n if n.starts_with("image_sample") => hit!(16),
+                n if n.starts_with("image_gather") => hit!(17),
+                n if n.starts_with("image_load") || n.starts_with("image_get_resinfo") => hit!(18),
+                n if n.starts_with("image_store") => hit!(19),
+                n if n.starts_with("image_atomic") => hit!(20),
+                n if n.starts_with("image_bvh") => hit!(21),
+                _ => {}
+            },
+            Fields::Buffer { .. } => match name {
+                n if n.contains("atomic") => hit!(24),
+                n if n.contains("load") => hit!(22),
+                n if n.contains("store") => hit!(23),
+                _ => {}
+            },
+            Fields::Ds { gds, .. } => {
+                if name.contains("swizzle") || name.contains("permute") {
+                    hit!(3);
+                }
+                let atomic_token = ["_add_", "_sub_", "_inc_", "_dec_", "_and_", "_or_", "_xor_", "_min_", "_max_", "_cmpst_", "_wrxchg", "_mskor"]
+                    .iter()
+                    .any(|t| name.contains(t));
+                if atomic_token && !name.starts_with("ds_write") && !name.starts_with("ds_read") {
+                    hit!(25);
+                }
+                if *gds {
+                    hit!(31);
+                }
+            }
+            Fields::Sop { .. } if name.contains("saveexec") => hit!(26),
+            Fields::Sopp { imm } => {
+                if name.starts_with("s_cbranch_exec") {
+                    hit!(27);
+                } else if name.starts_with("s_cbranch") || name == "s_branch" {
+                    if (*imm as i16) < 0 {
+                        hit!(28);
+                    } else {
+                        hit!(29);
+                    }
+                } else if name == "s_barrier" {
+                    hit!(30);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<(&'static str, u32)> = NAMES.iter().copied().zip(c).collect();
+    let kinds = |k: ResourceType| native.used.iter().filter(|u| u.kind == k).count() as u32;
+    let guarded = st.guards.iter().flatten().filter(|g| g.is_some()).count() as u32;
+    let (mut lane, mut uniform) = (0u32, 0u32);
+    for exit in &st.exits {
+        if let LaneExit::Branch { when, .. } = *exit {
+            if st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
+                uniform += 1;
+            } else {
+                lane += 1;
+            }
+        }
+    }
+    out.extend([
+        ("x_vgprs", u32::from(native.vgprs)),
+        ("x_blocks_isa", p.blocks.len() as u32),
+        ("x_used_srv", kinds(ResourceType::Srv)),
+        ("x_used_uav", kinds(ResourceType::Uav)),
+        ("x_used_cbv", kinds(ResourceType::Cbv)),
+        ("x_used_smp", kinds(ResourceType::Sampler)),
+        ("x_root_cbv", shader.root_cbvs.len() as u32),
+        ("x_root_srv", shader.root_srvs.len() as u32),
+        ("x_root_uav", shader.root_uavs.len() as u32),
+        ("x_imm_samplers", shader.samplers.len() as u32),
+        ("x_descriptors", res.descriptors.len() as u32),
+        ("x_lane_copied", res.lane_copied.len() as u32),
+        ("x_wf_reads", res.waterfall.reads.len() as u32),
+        ("x_wf_compares", res.waterfall.compares.len() as u32),
+        ("x_wf_loads", res.waterfall.loads.len() as u32),
+        ("x_guarded", guarded),
+        ("x_lane_branches", lane),
+        ("x_uniform_branches", uniform),
+    ]);
+    out
 }
 
 /// Validates an emitted shader if asked to.

@@ -6245,6 +6245,13 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        let bytes = self.update_taking(address, len);
+        // What the title's CPU changed in this copy, for what a card side would be sent (`crate::heat`, `VICTORY_HEAT_NET`).
+        self.heat.took(bytes as u64);
+        bytes
+    }
+
+    fn update_taking(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;

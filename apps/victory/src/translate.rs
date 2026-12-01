@@ -945,7 +945,24 @@ fn shape_columns(
             _ => {}
         }
     }
+    // Waterfall-shaped loops: a block that branches back to itself on EXEC and reads the first
+    // lane, and how many of them the tracker proved (`x_wf_blocks`): the rest run as loops.
+    let (mut shaped, mut sendmsg) = (0u32, 0u32);
+    for (b, block) in p.blocks.iter().enumerate() {
+        let looped = matches!(block.exit, ir::Exit::Branch { taken, not_taken } if taken == b && not_taken != b)
+            && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz");
+        if looped && block.insts.iter().any(|i| i.name() == "v_readfirstlane_b32") {
+            shaped += 1;
+        }
+        sendmsg += block.insts.iter().filter(|i| i.name().starts_with("s_sendmsg")).count() as u32;
+    }
+    let mut proven_blocks: Vec<usize> = res.waterfall.compares.iter().map(|s| s.0).collect();
+    proven_blocks.sort_unstable();
+    proven_blocks.dedup();
     let mut out: Vec<(&'static str, u32)> = NAMES.iter().copied().zip(c).collect();
+    out.push(("x_wf_loops", shaped));
+    out.push(("x_wf_blocks", proven_blocks.len() as u32));
+    out.push(("x_sendmsg", sendmsg));
     let kinds = |k: ResourceType| native.used.iter().filter(|u| u.kind == k).count() as u32;
     let guarded = st.guards.iter().flatten().filter(|g| g.is_some()).count() as u32;
     let (mut lane, mut uniform) = (0u32, 0u32);

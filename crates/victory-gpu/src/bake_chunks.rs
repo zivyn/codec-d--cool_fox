@@ -1040,6 +1040,43 @@ mod tests {
         delay_ms: AtomicU64,
         /// The order of events: `s<lists>` submitted, `w` waited, `r<list>` reset.
         events: Mutex<Vec<String>>,
+        /// A submission stands at `submit_gate`, and the card's wait at `card_gate`, until a test opens it (FLAKE8: tests of
+        /// what the pass does not wait for must not depend on what a clock says about a sleep). Open unless a test closes it.
+        submit_gate: Gate,
+        card_gate: Gate,
+    }
+
+    /// Something threads wait at until a test opens it.
+    struct Gate(Mutex<bool>, std::sync::Condvar);
+
+    impl Gate {
+        fn new() -> Self {
+            Gate(Mutex::new(true), std::sync::Condvar::new())
+        }
+        fn close(&self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        }
+        fn open(&self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.1.notify_all();
+        }
+        /// Waits while it is closed. A limit so that a test that fails before it opens does not leave the thread standing for
+        /// ever.
+        fn pass(&self) {
+            let open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self
+                .1
+                .wait_timeout_while(open, Duration::from_secs(120), |open| !*open);
+        }
+    }
+
+    /// Waits until `done` says so (a limit of no progress, not of speed: a loaded runner is slow, and that is no failure).
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < Duration::from_secs(120), "stuck waiting for {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     impl Driver<u32> for Fake {
@@ -1060,6 +1097,7 @@ mod tests {
             if self.slow.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(self.delay_ms.load(Ordering::SeqCst)));
             }
+            self.submit_gate.pass();
             self.submissions
                 .lock()
                 .unwrap()
@@ -1072,6 +1110,7 @@ mod tests {
             })
         }
         fn wait(&self, number: u64) -> bool {
+            self.card_gate.pass();
             std::thread::sleep(Duration::from_millis(self.wait_ms.load(Ordering::SeqCst)));
             self.waits.lock().unwrap().push(number);
             self.events.lock().unwrap().push("w".into());
@@ -1105,6 +1144,8 @@ mod tests {
             wait_ms: AtomicU64::new(0),
             delay_ms: AtomicU64::new(20),
             events: Mutex::new(Vec::new()),
+            submit_gate: Gate::new(),
+            card_gate: Gate::new(),
         })
     }
 
@@ -1306,9 +1347,10 @@ mod tests {
 
     #[test]
     fn a_chunk_that_never_comes_back_ends_the_wait_with_a_failure() {
-        let host = fake(true);
-        // (Far longer than a timer's granularity on a busy machine: the wait gives up at its first poll.)
-        host.delay_ms.store(400, Ordering::SeqCst);
+        // The submission stands at a gate until the test opens it: whatever the machine does with the clock (a pass that is not
+        // run for 400 ms, a short sleep), it has not come back when the wait looks, and the first look is past the limit.
+        let host = fake(false);
+        host.submit_gate.close();
         let mut c = chunker(&host, 10);
         c.poll = Duration::from_millis(10);
         c.limit = Duration::from_millis(5);
@@ -1316,9 +1358,11 @@ mod tests {
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.finish(vec![(1, 0, 0)], Vec::new());
         }));
+        // (Before the assert, so that a failure does not leave the thread standing.)
+        host.submit_gate.open();
         assert!(
             failed.is_err(),
-            "a 20 ms submission was waited for past a 5 ms limit"
+            "a submission that never came back was waited for past a 5 ms limit"
         );
     }
 
@@ -1354,28 +1398,23 @@ mod tests {
     fn a_chunk_is_published_when_it_is_on_the_queue_and_its_list_is_reset_only_after_the_card_was_waited_for() {
         let host = fake(false);
         host.ordered.store(7, Ordering::SeqCst);
-        // The card takes 300 ms: far longer than the pass needs to see the answer.
-        host.wait_ms.store(300, Ordering::SeqCst);
+        // The card does not answer until the test opens its gate: if the pass waited for it, `finish` would not return (it is
+        // not a matter of 300 ms against 250: no clock is read).
+        host.card_gate.close();
         let mut c = chunker(&host, 1000);
         c.note(10);
-        let began = Instant::now();
         let out = c.finish(vec![(5, 1, 2), (6, 1, 2)], Vec::new());
-        let took = began.elapsed();
         assert_eq!(out, vec![(5, 1, 2), (6, 1, 2)]);
-        assert!(took < Duration::from_millis(250), "the pass waited {took:?} for a card that takes 300 ms");
-        // Nothing was reset when the slots came out: the card had not been waited for.
+        // Nothing was reset when the slots came out, and the card was not waited for (it cannot have been: it is held).
         assert!(host.reset.lock().unwrap().is_empty(), "a list was reset before the card was waited for");
+        assert!(host.waits.lock().unwrap().is_empty(), "the pass waited for the card");
         let s = c.summary();
         assert_eq!(s.unwaited, 1);
         // (The pass is gone: the answer with the list has nobody to go to.)
         drop(c);
-        // The pass is over: the list comes back to the host's stash after the wait and the reset.
-        for _ in 0..400 {
-            if !host.stashed.lock().unwrap().is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // The card answers; the pass is over: the list comes back to the host's stash after the wait and the reset.
+        host.card_gate.open();
+        wait_until("the list to come back to the stash", || !host.stashed.lock().unwrap().is_empty());
         let events = host.events.lock().unwrap().clone();
         assert_eq!(events, vec!["s1".to_string(), "w".to_string(), "r0".to_string()], "{events:?}");
         assert_eq!(*host.waits.lock().unwrap(), vec![7]);
@@ -1425,13 +1464,10 @@ mod tests {
         // (The last chunk is sealed with no list after it: all RING lists can be with the thread at the end.)
         assert!(most <= RING, "{most} lists were with the card at once: {events:?}");
         // The lists that were with the thread at the end come back through the stash or are in the chunker.
-        for _ in 0..400 {
-            if host.stashed.lock().unwrap().len() + c.ring.free.len() + usize::from(c.cur.is_some()) >= made {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        wait_until("the lists that were with the thread to come back", || {
             c.drain();
-        }
+            host.stashed.lock().unwrap().len() + c.ring.free.len() + usize::from(c.cur.is_some()) >= made
+        });
         c.drain();
         let stashed = host.stashed.lock().unwrap().len();
         let mine = c.into_lists().len();

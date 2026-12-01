@@ -124,9 +124,10 @@ impl<P> Tracker<P> {
         self.sealed.iter().filter(|s| !s.done).count()
     }
 
-    /// Whether the next chunk has no list: the ring's lists are all sealed ones in flight (call after [`Tracker::seal`]).
+    /// Whether the next chunk has no list: the ring's other lists (the one the pass records into is one) are all sealed
+    /// ones in flight.
     pub(crate) fn must_wait(&self) -> bool {
-        self.in_flight() >= self.ring
+        self.in_flight() + 1 >= self.ring
     }
 
     /// The open chunk is closed with the `slots` it holds the copies of; its number. Nothing of it is published until

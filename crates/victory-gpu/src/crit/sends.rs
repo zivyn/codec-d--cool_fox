@@ -201,6 +201,8 @@ struct Acc {
     since_send: u64,
     since_cycles: u64,
     counters: [u64; 4],
+    /// The number of the last send this thread closed (a tail says it, so that a reader can number the sends of a frame).
+    last_number: u64,
 }
 
 impl Acc {
@@ -216,6 +218,7 @@ impl Acc {
             since_send: 0,
             since_cycles: 0,
             counters: [0; 4],
+            last_number: 0,
         }
     }
 
@@ -416,12 +419,16 @@ pub(super) fn boundary(
     let counters = counters();
     let mut guard = lock();
     let ring = guard.get_or_insert_with(Ring::new);
-    let closed = ACC
+    let (closed, number_) = ACC
         .try_with(|a| {
-            a.borrow_mut()
-                .close(ring.place(), kind, now, cycles, counters)
+            let mut a = a.borrow_mut();
+            let closed = a.close(ring.place(), kind, now, cycles, counters);
+            if kind == SEND {
+                a.last_number = number_;
+            }
+            (closed, a.last_number)
         })
-        .unwrap_or(false);
+        .unwrap_or((false, 0));
     if closed {
         let rec = ring.place();
         rec.frame = frame;
@@ -1165,7 +1172,10 @@ mod tests {
         taken(4096);
         sent_up(1 << 20, 9);
         boundary(SEND, 9002, 77, 4, F_LATE | F_STAGED, 6_000, 8_010);
+        // A tail says the number of the last send of the thread.
+        boundary(TAIL, 9003, 0, 0, 0, 7_000, 8_020);
         force(false);
+        assert_eq!(in_ring(9003).map(|r| (r.kind, r.number)), Some((TAIL, 77)));
         let rec = in_ring(9002).expect("the second boundary of the thread wrote a record");
         assert_eq!(
             (rec.number, rec.lists, rec.flags),

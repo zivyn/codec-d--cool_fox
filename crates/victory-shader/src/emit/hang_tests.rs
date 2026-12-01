@@ -85,6 +85,10 @@ enum Body {
     /// The walk with a retry loop in each round: `s1` rounds, each a loop of `s2` rounds (at least
     /// one) with an exchange in each (a compare-and-swap that the lanes repeat until it takes).
     SerialNested,
+    /// A loop no one but its limit ends (the exit waits for the fourth root constant to be 1, which
+    /// the tests never make so), one exchange in each round: with a small limit, every thread that
+    /// goes into it is cut at the limit and leaves the program.
+    Spin,
 }
 
 /// A loop of the counter `s<counter>` against the root constant `s<limit>`, round `body`.
@@ -177,6 +181,12 @@ fn region(body: Body) -> Vec<u32> {
             let inner = counted(21, 2, &exchange_words());
             w.extend(counted_or_none(22, 1, &inner));
         }
+        Body::Spin => {
+            let round = exchange_words();
+            w.extend_from_slice(&round);
+            w.push(0xBF06_8103); // s_cmp_eq_u32 s3, 1
+            w.push(0xBF84_0000 | (-(round.len() as i32 + 2) as u16 as u32)); // s_cbranch_scc0 back to the round
+        }
         Body::Counted => {
             w.push(0xBE95_0380); // s_mov_b32 s21, 0
             w.extend(exchange_words());
@@ -222,7 +232,8 @@ fn lane_branch_with(over: Over, body: Body, threads: u32, reverse: bool, later: 
         words.extend_from_slice(&[
             0xBEFE_040C, // s_mov_b64 exec, s[12:13]
             0x7E10_0214, // v_mov_b32 v8, s20
-            0xE070_1100, // buffer_store_dword v8, v3, s[8:11], 0 offen offset:256
+            // buffer_store_dword v8, v3, s[8:11], 0 offen offset:<4 * threads> (past every thread's own dword)
+            0xE070_1000 | 4 * threads,
             0x8002_0803,
         ]);
         if later {
@@ -237,7 +248,7 @@ fn lane_branch_with(over: Over, body: Body, threads: u32, reverse: bool, later: 
     }
     let mut native = native_of(&words, threads);
     if let StageIo::Cs(cs) = &mut native.io {
-        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+        cs.rsrc2 |= threads.div_ceil(128).max(1) << 15; // a dword of LDS for each thread, in 512-byte units
     }
     native
 }
@@ -847,6 +858,213 @@ fn a_program_the_list_does_not_name_is_translated_as_without_the_switch() {
     }
 }
 
+/// `f` with the shape gate of the audited form on or off for this thread (the older tests of the
+/// form run with it off: they are about the audit and the model, on groups of 64).
+fn gated<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let was = super::kept_wide::TEST_GATE.replace(on);
+    let r = f();
+    super::kept_wide::TEST_GATE.set(was);
+    r
+}
+
+/// The program `lane_branch_with` makes (a skip over `body` with a group barrier after it) lowered
+/// in the audited form with the shape gate on, and the module that came out.
+fn gated_module(body: Body, threads: u32, later: bool) -> Module {
+    let native = lane_branch_with(Over::Skip, body, threads, false, later);
+    let (result, form, module) = gated(true, || lowered(&native, Mode::Audited, None));
+    assert!(result.is_ok(), "{body:?} {threads} threads: {:?}", result.err());
+    let module = module.expect("a module");
+    assert_eq!(form, Form::KeptSkipsWide, "{body:?} {threads} threads: {}", module.audit_barriers().describe());
+    module
+}
+
+/// The selection of the programs fails closed: `VICTORY_KEPT_SKIPS_ONLY` unset, empty, mistyped or
+/// shorter than a program's seven digits takes no program, whatever the mode; `*` takes every
+/// program the mode takes. (The guard's own list, `VICTORY_HANG_GUARD_ONLY`, is another matter: unset
+/// is every program there.)
+#[test]
+fn the_selection_of_programs_for_the_audited_form_fails_closed() {
+    let tag = 0xF000_0000 | 0x0AB_CDE1;
+    let selected = super::kept_wide::selected_in;
+    assert!(!selected(tag, None), "unset takes nothing");
+    assert!(!selected(tag, Some("")), "empty takes nothing");
+    assert!(!selected(tag, Some(" , ,")), "blank takes nothing");
+    for short in ["0", "02", "0abcd", "0abcde", "0x0abcde1", "x"] {
+        assert!(!selected(tag, Some(short)), "{short:?} is no prefix match");
+    }
+    assert!(!selected(tag, Some("0abcde2")), "a typo takes nothing");
+    assert!(!selected(tag, Some("0abcde10")), "more digits than the tag has name no program");
+    assert!(!selected(tag, Some("1234567,7654321")));
+    assert!(selected(tag, Some("0abcde1")));
+    assert!(selected(tag, Some("1234567, 0ABCDE1")), "any case, spaces around the commas");
+    assert!(selected(tag, Some("*")));
+    assert!(selected(tag, Some("1234567,*")));
+    // (the guard's list)
+    assert!(super::kept_wide::named_in(tag, None));
+}
+
+/// The shape gate of the audited form: no loop that holds a group barrier, whole console waves,
+/// waits of the host waves, six group barriers at most. (And with the gate off, as the older tests
+/// have it, the audit's own limit of two loops deep.)
+#[test]
+fn the_audited_form_has_a_shape_gate() {
+    use super::bitcode::together::Audit;
+    let gate = super::kept_wide::shape_gate;
+    let ok = Audit { barriers: 6, waits: 78, barrier_nest: 0, ..Audit::default() };
+    gated(true, || {
+        assert!(gate(&ok, 128) && gate(&ok, 256) && gate(&ok, 64 * 3));
+        assert!(!gate(&ok, 0) && !gate(&ok, 96) && !gate(&ok, 100), "whole console waves only");
+        assert!(!gate(&Audit { barrier_nest: 1, ..ok.clone() }, 128), "a barrier in a loop");
+        assert!(!gate(&Audit { waits: 0, ..ok.clone() }, 128), "no wait of the host waves");
+        assert!(!gate(&Audit { barriers: 7, ..ok.clone() }, 128), "seven group barriers");
+        assert!(gate(&Audit { barriers: 0, ..ok.clone() }, 128), "no group barrier at all is fewer than six");
+    });
+    gated(false, || {
+        assert!(gate(&Audit { barrier_nest: 2, ..ok.clone() }, 64));
+        assert!(!gate(&Audit { barrier_nest: 3, ..ok.clone() }, 64));
+    });
+}
+
+/// A group of 64 has no waits of the host waves (they meet at a group barrier), so the gate does not
+/// take it even where it is named and the audit proves it; the same program in 128 and 256 threads
+/// does, with the waits.
+#[test]
+fn the_audited_form_with_the_gate_takes_the_groups_of_several_console_waves_only() {
+    for body in [Body::Serial, Body::SerialNested] {
+        let native = lane_branch_with(Over::Skip, body, 64, false, true);
+        let (_, ungated, _) = gated(false, || lowered(&native, Mode::Audited, None));
+        assert_eq!(ungated, Form::KeptSkipsWide, "{body:?}: the gate is the only thing that refuses it");
+        let (result, form, _) = gated(true, || lowered(&native, Mode::Audited, None));
+        assert!(result.is_ok(), "{body:?}");
+        assert_ne!(form, Form::KeptSkipsWide, "{body:?}: 64 threads have no wait of the host waves");
+        for threads in [128, 256] {
+            let module = gated_module(body, threads, true);
+            let audit = module.audit_barriers();
+            assert!(
+                audit.safe(false) && audit.waits > 0 && audit.barrier_nest == 0 && audit.barriers <= 6,
+                "{body:?} {threads}: {}",
+                audit.describe()
+            );
+        }
+    }
+}
+
+/// The program names itself to the lowering by a tag: a program the list does not name is not
+/// tried with the gate on either.
+#[test]
+fn a_program_the_list_does_not_name_is_not_tried_with_the_gate_on_either() {
+    let native = lane_branch_with(Over::Skip, Body::Serial, 128, false, true);
+    let (_, off, _) = lowered(&native, Mode::Off, None);
+    let digits = format!("{:07x}", lower::program_tag() & 0x0FFF_FFFF);
+    for (only, takes) in [("", false), ("0", false), ("*", true), (digits.as_str(), true)] {
+        super::kept_wide::TEST_ONLY.set(Some(only.to_string()));
+        let (_, form, _) = gated(true, || lowered(&native, Mode::Audited, None));
+        super::kept_wide::TEST_ONLY.set(None);
+        assert_eq!(form == Form::KeptSkipsWide, takes, "list {only:?}");
+        if !takes {
+            assert_eq!(form, off, "list {only:?}: as without the switch");
+        }
+    }
+}
+
+/// The shape of the first pilot in the model: every thread of a group of several console waves
+/// passes the same barriers and comes to the one after the walk, whatever the count, the retries and the
+/// lanes that have work, in every interleaving tried, and the waits of the host waves of a console wave
+/// give up on no one.
+#[test]
+fn the_audited_form_in_groups_of_several_console_waves_passes_every_barrier_alike() {
+    for threads in [128u32, 256] {
+        for body in [Body::Serial, Body::SerialNested] {
+            let module = gated_module(body, threads, true);
+            for s0 in [0, 1, 32, 33, 64, 65, 96, 127, 128, 200, 256] {
+                if s0 > threads {
+                    continue;
+                }
+                for count in [0, 1, 3] {
+                    for seed in 1..=2 {
+                        let r = sim::run(&module, threads as usize, &[s0, count, 2, 0], seed)
+                            .unwrap_or_else(|e| panic!("{body:?} {threads} s0={s0} count={count}: {e}"));
+                        assert!(
+                            r.problems.is_empty() && r.alike(),
+                            "{body:?} {threads} s0={s0} count={count} seed={seed}: {:?} alike={}",
+                            r.problems,
+                            r.alike()
+                        );
+                        let after = r.stores.values().filter(|&&v| v == u64::from(AFTER_THE_BARRIER)).count();
+                        assert_eq!(after, threads as usize, "{body:?} {threads} s0={s0} count={count}: {after} threads came past the barrier");
+                        assert!(
+                            !r.placed.iter().any(|&n| n >= u64::from(lower::PAIR_NOTE)),
+                            "{body:?} {threads} s0={s0} count={count}: a wait gave up"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A console wave whose half is gone (here: a host wave that never takes a place, or leaves) costs the
+/// half that is left ONE bounded wait, not one for each of the waits that are left: the first wait
+/// that gives up leaves the other half far ahead in its counter, and every wait after goes by. The
+/// notes of the give-up (the program's tag, one for each lane of the half) say it once.
+#[test]
+fn a_half_whose_partner_is_gone_waits_once_in_the_audited_form() {
+    for threads in [128u32, 256] {
+        let native = lane_branch_with(Over::Skip, Body::Serial, threads, false, false);
+        super::hang::TEST_PAIR_SPINS.set(Some(48));
+        let (result, form, module) = gated(true, || lowered(&native, Mode::Audited, None));
+        super::hang::TEST_PAIR_SPINS.set(None);
+        assert!(result.is_ok(), "{threads}: {:?}", result.err());
+        let module = module.expect("a module");
+        assert_eq!(form, Form::KeptSkipsWide, "{threads}: {}", module.audit_barriers().describe());
+        let tag = u64::from(lower::program_tag());
+        for seed in 1..=3 {
+            // (a host wave leaves once the group has passed its first barrier)
+            let r = sim::run_with(&module, threads as usize, &[threads, 5, 2, 0], seed, Some((1, 32..64)))
+                .unwrap_or_else(|e| panic!("{threads} seed={seed}: {e}"));
+            assert!(!r.problems.iter().any(|p| p.contains("hang")), "{threads} seed={seed}: the group hung: {:?}", r.problems);
+            let gave_up = r.placed.iter().filter(|&&n| n == tag).count();
+            assert_eq!(gave_up, 32, "{threads} seed={seed}: the lone half gave up {gave_up} times (lanes) in 5 rounds of waits");
+        }
+    }
+}
+
+/// A thread that a loop's limit cuts before a group barrier that the others reach (the assumption of
+/// the audit: it counts as arrived, as it does on the form main has) in a group of several console
+/// waves: the console waves that went into the loop are cut, whole (both halves, the same round),
+/// the others come to the barrier, the cut leaves a note of the loop in the faults buffer without
+/// `VICTORY_LOOP_NOTES`, and no wait gives up. The model says the barrier was reached by fewer threads
+/// than the group: that is the line the card has to answer ([`on_the_card`]).
+#[test]
+fn a_console_wave_cut_at_its_loop_limit_before_a_group_barrier_is_noted_and_the_others_pass_it() {
+    for threads in [128u32, 256] {
+        let native = lane_branch_with(Over::Skip, Body::Spin, threads, false, true);
+        lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = Some(super::LoopLimits::parse("cs=8")));
+        let (result, form, module) = gated(true, || lowered(&native, Mode::Audited, None));
+        lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = None);
+        assert!(result.is_ok(), "{threads}: {:?}", result.err());
+        let module = module.expect("a module");
+        assert_eq!(form, Form::KeptSkipsWide, "{threads}: {}", module.audit_barriers().describe());
+        let audit = module.audit_barriers();
+        assert!(audit.safe(false) && audit.cuts > 0 && audit.waits > 0, "{threads}: {}", audit.describe());
+        for s0 in [0, 1, 32, 64, 65, threads] {
+            let cut_waves = (s0 as usize).div_ceil(64);
+            let r = sim::run(&module, threads as usize, &[s0, 0, 0, 0], 3).unwrap_or_else(|e| panic!("{threads} s0={s0}: {e}"));
+            // (the only thing wrong is the barrier that threads left before)
+            assert!(
+                r.problems.iter().all(|p| p.contains("left the program before a barrier")),
+                "{threads} s0={s0}: {:?}",
+                r.problems
+            );
+            let after = r.stores.values().filter(|&&v| v == u64::from(AFTER_THE_BARRIER)).count();
+            assert_eq!(after, threads as usize - 64 * cut_waves, "{threads} s0={s0}: the threads that came past the barrier");
+            let cuts = r.placed.iter().filter(|&&n| (u64::from(lower::LOOP_NOTE)..u64::from(lower::PAIR_NOTE)).contains(&n)).count();
+            assert_eq!(cuts > 0, s0 > 0, "{threads} s0={s0}: {cuts} notes of a cut loop");
+            assert!(!r.placed.iter().any(|&n| n >= u64::from(lower::PAIR_NOTE)), "{threads} s0={s0}: a wait gave up");
+        }
+    }
+}
+
 /// On the card (they lose it if the hardware hangs on what they test: run them one at a time, and
 /// not on a machine whose picture matters).
 #[cfg(windows)]
@@ -854,28 +1072,22 @@ mod on_the_card {
     use super::*;
     use crate::emit::host::{Dispatch, Host, Root, View};
 
-    fn run(shader: &HostShader, host: &Host, below: u32, groups: u32) -> Result<Option<Vec<u32>>, String> {
-        let Ok((root, pso)) = host.compute_pipeline(shader) else {
-            return Ok(None);
-        };
-        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-        for u in &shader.user_data {
-            if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
-                ud[u.index as usize] = below;
-            }
-        }
-        let out = host.dispatch(
-            &root,
-            &pso,
-            &Dispatch { roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(128)], samplers: &[], groups: [groups, 1, 1] },
-        )?;
-        Ok(Some(out[0][..128].to_vec()))
+    /// Dwords of the view every dispatch gets: a dword for each thread of the biggest group (256) and
+    /// as many again, past them, for the stores before the barrier.
+    const VIEW: u32 = 512;
+
+    /// What a dispatch gave back.
+    struct Ran {
+        /// The first [`VIEW`] dwords of the view.
+        out: Vec<u32>,
+        /// The faults buffer (the notes of the loops that were cut and of the waits that gave up),
+        /// empty for a shader that has none.
+        notes: Vec<u32>,
     }
 
     /// A run with the root constants `vals` (the first of them is the number of lanes in the branch,
-    /// the second a walk's count, the third its retries), `groups` groups; the first 128 dwords of
-    /// the view.
-    fn run_with(shader: &HostShader, host: &Host, vals: [u32; 4], groups: u32) -> Result<Option<Vec<u32>>, String> {
+    /// the second a walk's count, the third its retries), `groups` groups.
+    fn run_full(shader: &HostShader, host: &Host, vals: [u32; 4], groups: u32) -> Result<Option<Ran>, String> {
         let Ok((root, pso)) = host.compute_pipeline(shader) else {
             return Ok(None);
         };
@@ -885,12 +1097,41 @@ mod on_the_card {
                 ud[u.index as usize] = vals.get(u.dword as usize).copied().unwrap_or(0);
             }
         }
-        let out = host.dispatch(
-            &root,
-            &pso,
-            &Dispatch { roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(128)], samplers: &[], groups: [groups, 1, 1] },
-        )?;
-        Ok(Some(out[0][..128].to_vec()))
+        let mut roots = vec![(0, Root::Constants(ud))];
+        // (a shader that leaves notes is given the buffer for them, its only root view, and they
+        // come back: the dispatch's own say on what was cut and who gave up)
+        let noted = shader.root_uavs.contains(&super::super::SLOT_FAULTS);
+        if noted {
+            roots.push((1, Root::UavRead(super::super::MEMORY_FAULTS, 0)));
+        }
+        let out = host.dispatch(&root, &pso, &Dispatch { roots, views: &[View::RawUav(VIEW)], samplers: &[], groups: [groups, 1, 1] })?;
+        let notes = if noted { out[1].clone() } else { Vec::new() };
+        Ok(Some(Ran { out: out[0][..VIEW as usize].to_vec(), notes }))
+    }
+
+    fn run_with(shader: &HostShader, host: &Host, vals: [u32; 4], groups: u32) -> Result<Option<Vec<u32>>, String> {
+        Ok(run_full(shader, host, vals, groups)?.map(|r| r.out))
+    }
+
+    fn run(shader: &HostShader, host: &Host, below: u32, groups: u32) -> Result<Option<Vec<u32>>, String> {
+        run_with(shader, host, [below, 0, 0, 0], groups)
+    }
+
+    /// The numbers of lanes in the branch a group of `threads` is run with: none, one, a half of a
+    /// console wave and around it, and the same around each console wave of the group, and all.
+    fn lanes_in(threads: u32) -> Vec<u32> {
+        let mut v = vec![0, 1, 16, 31, 32, 33, 48, 63, 64];
+        for wave in (64..=threads).step_by(64) {
+            v.extend([wave - 1, wave, wave + 1, wave + 32, wave + 33].into_iter().filter(|&n| n <= threads));
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// The numbers of groups a dispatch has for a group of `threads` (fewer of the big ones).
+    fn groups_of(threads: u32) -> Vec<u32> {
+        if threads <= 64 { vec![1, 64] } else { vec![1, 16] }
     }
 
     /// Ends the test binary if the dispatches of a test do not come back (a group that waits for
@@ -924,37 +1165,58 @@ mod on_the_card {
 
     /// A skip over a loop (the walk of a list for a count from the data, alone and with a retry
     /// loop in each round) with a group barrier after it, in the audited form, with and without
-    /// the guard, with every number of lanes in the branch and counts of 0 to 9, in one group and in
-    /// many: every dispatch finishes and every thread comes past the barrier.
-    fn the_skip_over_a_loop_with_a_later_barrier_finishes_on(host: &Host, label: &str) {
+    /// the guard, in groups of each of `sizes` threads (64: the barrier is the meeting of the halves;
+    /// 128 and 256: the waits of the halves of each console wave, the shape of the first pilot), with
+    /// every number of lanes in the branch and counts of 0 to 9, in one group and in many: every
+    /// dispatch finishes, every thread comes past the barrier, and no wait of the halves gives up.
+    fn the_skip_over_a_loop_with_a_later_barrier_finishes_on(host: &Host, label: &str, sizes: &[u32]) {
         let guard = hang::Guard { spins: 1 << 12, budget: 1 << 16, loops: 1 << 12 };
-        let _watching = Watchdog::new("a skip over a loop with a later group barrier", 240);
-        for body in [Body::Serial, Body::SerialNested] {
-            for guard in [None, Some(guard)] {
-                let native = lane_branch_with(Over::Skip, body, 64, false, true);
-                let (result, form, _) = lowered(&native, Mode::Audited, guard);
-                let shader = result.unwrap_or_else(|e| panic!("{body:?}: {e:?}"));
-                assert_eq!(form, Form::KeptSkipsWide, "{body:?} guard={}", guard.is_some());
-                for below in [64u32, 48, 33, 32, 31, 16, 1, 0] {
-                    for count in [0u32, 1, 3, 9] {
-                        for groups in [1u32, 64] {
-                            match run_with(&shader, host, [below, count, 2, 0], groups) {
-                                Ok(Some(out)) => assert!(
-                                    out[..64].iter().all(|&w| w == AFTER_THE_BARRIER),
-                                    "{label} {body:?} guard={} {below} lanes, count {count}, {groups} groups: not every thread came past the barrier: {:x?}",
-                                    guard.is_some(),
-                                    &out[..64]
-                                ),
-                                Ok(None) => {
-                                    eprintln!("{label}: the pipeline was not made; not run");
-                                    return;
+        let _watching = Watchdog::new("a skip over a loop with a later group barrier", 600);
+        for &threads in sizes {
+            for body in [Body::Serial, Body::SerialNested] {
+                for guard in [None, Some(guard)] {
+                    let native = lane_branch_with(Over::Skip, body, threads, false, true);
+                    let (result, form, _) = gated(threads > 64, || lowered(&native, Mode::Audited, guard));
+                    let shader = result.unwrap_or_else(|e| panic!("{body:?} {threads}: {e:?}"));
+                    if form != Form::KeptSkipsWide && threads > 64 && guard.is_some() {
+                        eprintln!("{label} {body:?} {threads} threads guard=true: the form was not taken; not run");
+                        continue;
+                    }
+                    assert_eq!(form, Form::KeptSkipsWide, "{body:?} {threads} threads guard={}", guard.is_some());
+                    let started = std::time::Instant::now();
+                    for below in lanes_in(threads) {
+                        for count in [0u32, 1, 3, 9] {
+                            for groups in groups_of(threads) {
+                                match run_full(&shader, host, [below, count, 2, 0], groups) {
+                                    Ok(Some(ran)) => {
+                                        assert!(
+                                            ran.out[..threads as usize].iter().all(|&w| w == AFTER_THE_BARRIER),
+                                            "{label} {body:?} {threads} threads guard={} {below} lanes, count {count}, {groups} groups: not every thread came past the barrier: {:x?}",
+                                            guard.is_some(),
+                                            &ran.out[..threads as usize]
+                                        );
+                                        // (a wait that gave up leaves the program's tag; nothing here is lost)
+                                        let gave_up = ran.notes.iter().skip(1).filter(|&&n| n >= lower::PAIR_NOTE).count();
+                                        assert_eq!(
+                                            gave_up, 0,
+                                            "{label} {body:?} {threads} threads guard={} {below} lanes, count {count}, {groups} groups: a wait of the halves gave up",
+                                            guard.is_some()
+                                        );
+                                    }
+                                    Ok(None) => {
+                                        eprintln!("{label}: the pipeline was not made; not run");
+                                        return;
+                                    }
+                                    Err(e) => panic!(
+                                        "{label} {body:?} {threads} threads guard={} {below} lanes, count {count}, {groups} groups: {e}",
+                                        guard.is_some()
+                                    ),
                                 }
-                                Err(e) => panic!("{label} {body:?} guard={} {below} lanes, count {count}, {groups} groups: {e}", guard.is_some()),
                             }
                         }
                     }
+                    eprintln!("{label} {body:?} {threads} threads guard={}: finished in {:?}", guard.is_some(), started.elapsed());
                 }
-                eprintln!("{label} {body:?} guard={}: finished", guard.is_some());
             }
         }
     }
@@ -968,7 +1230,9 @@ mod on_the_card {
             eprintln!("no SM 6.6 software device; not run");
             return;
         };
-        the_skip_over_a_loop_with_a_later_barrier_finishes_on(&host, "warp");
+        // (groups of 64 only: a wait of the halves of a console wave, spun on, is for a device that
+        // runs the halves together)
+        the_skip_over_a_loop_with_a_later_barrier_finishes_on(&host, "warp", &[64]);
     }
 
     /// The same on the card.
@@ -980,14 +1244,14 @@ mod on_the_card {
             eprintln!("no SM 6.6 hardware device; not run");
             return;
         };
-        the_skip_over_a_loop_with_a_later_barrier_finishes_on(&host, "hardware");
+        the_skip_over_a_loop_with_a_later_barrier_finishes_on(&host, "hardware", &[64, 128, 256]);
     }
 
     /// Whether the hardware finishes a group whose halves do not pass the same barriers: the shapes
     /// whose lanes need different rounds (a loop with group barriers in it that one half leaves
     /// before the other) in each form they take, with every number of lanes in the branch, in one
-    /// group and in many. A dispatch that does not finish (device removed) fails the test and says
-    /// the shape, the form and the number of lanes.
+    /// group and in many, in groups of 64, 128 and 256 threads. A dispatch that does not finish
+    /// (device removed) fails the test and says the shape, the form and the number of lanes.
     #[test]
     #[ignore = "can lose the card: the hardware's answer to a barrier the other half never reaches"]
     fn the_shapes_whose_halves_pass_different_barriers_finish_on_the_card() {
@@ -996,25 +1260,95 @@ mod on_the_card {
             eprintln!("no SM 6.6 hardware device; not run");
             return;
         };
-        for shape in shapes() {
-            let native = lane_branch(shape.0, shape.1, 64, shape.2);
-            for mode in [Mode::Classes, Mode::Off] {
-                let (result, form, module) = lowered(&native, mode, None);
-                let (Ok(shader), Some(module)) = (result, module) else { continue };
-                let audit = module.audit_barriers();
-                for below in [64u32, 48, 33, 32, 31, 16, 1, 0] {
-                    for groups in [1u32, 4096] {
-                        match run(&shader, &host, below, groups) {
-                            Ok(Some(_)) => {}
-                            Ok(None) => return,
-                            Err(e) => panic!(
-                                "{shape:?} {form:?} {mode:?}, {below} lanes, {groups} groups: {e} (audit: {})",
-                                audit.describe()
-                            ),
+        let _watching = Watchdog::new("the shapes whose halves pass different barriers", 900);
+        for threads in [64u32, 128, 256] {
+            for shape in shapes() {
+                let native = lane_branch(shape.0, shape.1, threads, shape.2);
+                for mode in [Mode::Classes, Mode::Off] {
+                    let (result, form, module) = lowered(&native, mode, None);
+                    let (Ok(shader), Some(module)) = (result, module) else { continue };
+                    let audit = module.audit_barriers();
+                    for below in lanes_in(threads) {
+                        for groups in [1u32, if threads <= 64 { 4096 } else { 1024 }] {
+                            match run(&shader, &host, below, groups) {
+                                Ok(Some(_)) => {}
+                                Ok(None) => return,
+                                Err(e) => panic!(
+                                    "{shape:?} {form:?} {mode:?}, {threads} threads, {below} lanes, {groups} groups: {e} (audit: {})",
+                                    audit.describe()
+                                ),
+                            }
+                        }
+                    }
+                    eprintln!("{shape:?} {form:?} {mode:?} {threads} threads: finished on the card (audit: {})", audit.describe());
+                }
+            }
+        }
+    }
+
+    /// The assumption the audit rests on, asked of the card: a thread that a loop's limit cuts (it
+    /// leaves the program) before a group barrier that other threads of the group reach counts as
+    /// arrived, and a console wave cut at the limit leaves its other half no wait to be left in. The
+    /// loop is cut at 8 rounds; the console waves that have a lane in the branch go round it and are
+    /// cut whole, the others skip it and come to the barrier. In the audited form (the shape of the first
+    /// pilot: 128 and 256 threads, waits of the halves) the threads that came past the barrier are
+    /// exactly the others', the cut leaves its note of the loop (without `VICTORY_LOOP_NOTES`), no
+    /// wait gives up, and the dispatch finishes under the watchdog; in the form main has (`Off`) the
+    /// dispatch has to finish, whoever it cuts. A dispatch that does not finish: device removed, or the
+    /// watchdog's exit 101.
+    #[test]
+    #[ignore = "can lose the card: the hardware's answer to a thread that left before a barrier the others reach"]
+    fn a_thread_cut_at_its_loop_limit_before_a_group_barrier_counts_as_arrived_on_the_card() {
+        let _one = super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; not run");
+            return;
+        };
+        let _watching = Watchdog::new("a thread cut at its loop limit before a group barrier", 600);
+        for threads in [64u32, 128, 256] {
+            for mode in [Mode::Audited, Mode::Off] {
+                let native = lane_branch_with(Over::Skip, Body::Spin, threads, false, true);
+                lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = Some(super::super::LoopLimits::parse("cs=8")));
+                let (result, form, _) = gated(threads > 64, || lowered(&native, mode, None));
+                lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = None);
+                let Ok(shader) = result else {
+                    eprintln!("{threads} threads {mode:?}: the program was not lowered; not run");
+                    continue;
+                };
+                let wide = form == Form::KeptSkipsWide;
+                // (a group of 64 meets at a group barrier and is not the form of the first pilot: if it is
+                // not taken it is run as it is lowered, and only has to finish)
+                assert!(wide || mode == Mode::Off || threads == 64, "{threads} threads {mode:?}: the form was not taken ({form:?})");
+                for below in lanes_in(threads) {
+                    for groups in groups_of(threads) {
+                        let started = std::time::Instant::now();
+                        let ran = match run_full(&shader, &host, [below, 0, 0, 0], groups) {
+                            Ok(Some(ran)) => ran,
+                            Ok(None) => {
+                                eprintln!("the pipeline was not made; not run");
+                                return;
+                            }
+                            Err(e) => panic!("{threads} threads {mode:?} {form:?}, {below} lanes, {groups} groups: {e}"),
+                        };
+                        if wide {
+                            let cut_waves = below.div_ceil(64);
+                            let came = ran.out[..threads as usize].iter().filter(|&&w| w == AFTER_THE_BARRIER).count();
+                            assert_eq!(
+                                came,
+                                (threads - 64 * cut_waves) as usize,
+                                "{threads} threads {mode:?}, {below} lanes, {groups} groups: the threads that came past the barrier"
+                            );
+                            let loop_notes = ran.notes.iter().skip(1).filter(|&&n| (lower::LOOP_NOTE..lower::PAIR_NOTE).contains(&n)).count();
+                            assert_eq!(loop_notes > 0, below > 0, "{threads} threads {mode:?}, {below} lanes: {loop_notes} notes of a cut loop");
+                            let gave_up = ran.notes.iter().skip(1).filter(|&&n| n >= lower::PAIR_NOTE).count();
+                            assert_eq!(gave_up, 0, "{threads} threads {mode:?}, {below} lanes, {groups} groups: a wait of the halves gave up");
+                        }
+                        if below == threads && groups == 1 {
+                            eprintln!("{threads} threads {mode:?} {form:?}: all cut, finished in {:?}", started.elapsed());
                         }
                     }
                 }
-                eprintln!("{shape:?} {form:?} {mode:?}: finished on the card (audit: {})", audit.describe());
+                eprintln!("{threads} threads {mode:?} {form:?}: finished on the card");
             }
         }
     }

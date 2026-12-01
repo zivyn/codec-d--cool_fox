@@ -579,6 +579,11 @@ pub fn loop_notes() -> bool {
     if lower::TEST_LOOP_NOTES.get() {
         return true;
     }
+    // (the audited kept skips' form notes its cuts whatever the environment says: a pilot that does
+    // not ask for them still sees a loop it cuts)
+    if hang::cuts_noted() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_NOTES").is_some_and(|v| v == "1"))
 }

@@ -68,6 +68,9 @@ pub(crate) struct Report {
     /// The notes the threads left in the faults buffer (the root UAV 253), in order (a thread's
     /// note that is not a note is the sink's: the faults buffer's dword 0).
     pub notes: Vec<u64>,
+    /// The notes that were left at a place of their own (not the sink's, dword 0): the ones a
+    /// thread meant to leave (a loop cut at its limit, a wait that gave up), as the host reads them.
+    pub placed: Vec<u64>,
 }
 
 impl Report {
@@ -401,6 +404,9 @@ impl Sim<'_> {
                         n if n.starts_with("rawBufferStore") => {
                             if a[1] == 253 {
                                 self.report.notes.push(a[4]);
+                                if a[2] != 0 {
+                                    self.report.placed.push(a[4]);
+                                }
                             } else {
                                 self.report.stores.insert(a[2], a[4]);
                             }

@@ -88,6 +88,8 @@ pub(super) fn guard() -> Option<Guard> {
 thread_local! {
     /// A test's guard, for its thread only (`Some(None)`: off whatever the environment says).
     pub(super) static TEST_GUARD: Cell<Option<Option<Guard>>> = const { Cell::new(None) };
+    /// A test's bound of the waits of the audited form, for its thread only.
+    pub(super) static TEST_PAIR_SPINS: Cell<Option<u32>> = const { Cell::new(None) };
     /// The last module this thread finished, as the tests of the control flow simulate it.
     pub(super) static TEST_MODULE: RefCell<Option<super::bitcode::Module>> = const { RefCell::new(None) };
 }
@@ -118,13 +120,29 @@ pub fn nested_loop_limit(threads: u32) -> u32 {
     threads.max(NESTED_LOOP_LIMIT)
 }
 
+/// How many times a half of a console wave asks for the other half's count before it gives up, in
+/// the audited kept skips' form. A turn is an LDS atomic and a wave vote, 50 to 200 ns on the card:
+/// about 7 to 26 ms, far under the watchdog of the driver (2 s), so that a half whose partner left
+/// costs a bounded wait and not the 1.7 s of the plain form's `1 << 24`.
+pub const PAIR_SPINS_AUDITED: u32 = 1 << 17;
+
+/// What a half that gave up leaves in the other half's counter (a count no meeting reaches, taken as
+/// signed: far ahead): the partner is gone, and every later wait of this half sees it ahead and goes
+/// by at once, so that a lost half costs one bounded wait and not one for each of the waits that are
+/// left (78 in the biggest program of the form). A partner that was only late (more than the bound
+/// of spins) finds its own count far ahead of this half's, gives up once as well, and from then on
+/// the two halves no longer wait for each other: a race in place of a hang, said in the notes.
+pub const PAIR_GONE: u32 = 0x4000_0000;
+
 thread_local! {
+    /// Whether the audited kept skips' form is being made on this thread: its nested loops with a
+    /// group barrier are bounded ([`NESTED_LOOP_LIMIT`]), the waits of its host waves have the bound
+    /// [`PAIR_SPINS_AUDITED`] and leave the partner-gone count ([`PAIR_GONE`]), and every loop it
+    /// cuts at its limit leaves a note (as with `VICTORY_LOOP_NOTES=1`, whatever the environment says).
+    static AUDITED_FORM: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread lowers as if the guard were off: the audit looks at the program's own
     /// barriers, not at the counters the guard makes of them ([`audit_without_the_guard`]).
     static GUARD_OFF: Cell<bool> = const { Cell::new(false) };
-    /// Whether the modules this thread lowers bound their nested loops that hold a group barrier
-    /// ([`NESTED_LOOP_LIMIT`]): set while the audited kept skips' form is made.
-    static NESTED_BOUND: Cell<bool> = const { Cell::new(false) };
     /// Whether the modules this thread finishes are audited (the kept skips' form is being tried).
     static WANT: Cell<bool> = const { Cell::new(false) };
     /// The audit of the last module this thread finished with barriers in it.
@@ -171,15 +189,33 @@ pub(super) fn audit_without_the_guard(off: bool) {
     GUARD_OFF.set(off);
 }
 
-/// Bounds the nested loops with a group barrier of the programs this thread lowers from now on
-/// (or stops doing so).
-pub(super) fn bound_nested_loops(on: bool) {
-    NESTED_BOUND.set(on);
+/// Lowers the programs this thread lowers from now on as the audited kept skips' form is made
+/// (or stops doing so): [`AUDITED_FORM`].
+pub(super) fn audited_form(on: bool) {
+    AUDITED_FORM.set(on);
 }
 
-/// Whether [`bound_nested_loops`] is in force.
+/// Whether the nested loops with a group barrier are bounded ([`NESTED_LOOP_LIMIT`]).
 pub(super) fn nested_loops_bounded() -> bool {
-    NESTED_BOUND.get()
+    AUDITED_FORM.get()
+}
+
+/// Whether every loop cut at its limit leaves a note, whatever `VICTORY_LOOP_NOTES` says.
+pub(super) fn cuts_noted() -> bool {
+    AUDITED_FORM.get()
+}
+
+/// The bound of the waits of the two host waves of a console wave in the form being made (`None`:
+/// the plain form's own, [`super::lower`]'s `PAIR_SPINS`).
+pub(super) fn audited_pair_spins() -> Option<u32> {
+    if !AUDITED_FORM.get() {
+        return None;
+    }
+    #[cfg(test)]
+    if let Some(spins) = TEST_PAIR_SPINS.get() {
+        return Some(spins);
+    }
+    Some(PAIR_SPINS_AUDITED)
 }
 
 pub(super) fn stop_auditing() {

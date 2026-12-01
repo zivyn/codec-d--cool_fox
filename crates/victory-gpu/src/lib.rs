@@ -227,6 +227,9 @@ mod crit;
 #[cfg(windows)]
 mod drvcall;
 #[cfg(windows)]
+#[allow(dead_code)]
+mod cown;
+#[cfg(windows)]
 mod nullhost;
 #[cfg(windows)]
 mod pagetrap;

@@ -120,7 +120,8 @@ pub(crate) fn on() -> bool {
         let by_name = std::env::var("VICTORY_GPUPAGES")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("shadow"));
         let flag = std::env::var_os("VICTORY_GPUPAGES_SHADOW").is_some_and(|v| v == "1");
-        by_name || flag
+        // The audit of COWN2 rides on the shadow's traps.
+        by_name || flag || crate::cown::on()
     })
 }
 
@@ -368,6 +369,12 @@ struct Landed {
 /// (the guards of `crate::watch` set the protection of its whole block meanwhile) is left as it is and compared if it
 /// can be read.
 fn verify(slot: &Slot, page: usize, hard: bool) -> Landed {
+    verify_at(slot, page, hard, true)
+}
+
+/// [`verify`], and for the byte audit of `crate::cown` whether this is the title's first access (`fault`) or the end of a
+/// sample that nothing touched.
+fn verify_at(slot: &Slot, page: usize, hard: bool, fault: bool) -> Landed {
     let (ours, readable) = if hard {
         match protect(page, PAGE_READONLY) {
             Some(PAGE_NOACCESS) => (true, true),
@@ -390,6 +397,9 @@ fn verify(slot: &Slot, page: usize, hard: bool) -> Landed {
             ours,
             ..Landed::default()
         };
+    }
+    if ours {
+        crate::cown::on_verify(page, fault);
     }
     let (diff, first) = differing(slot, &sums_of(page));
     Landed { ours, diff, first }
@@ -454,6 +464,7 @@ fn arm_page(page: usize, meta: Meta) -> Armed {
         s.store(v, Ordering::Relaxed);
     }
     ARMED_NOW.fetch_add(1, Ordering::Relaxed);
+    crate::cown::on_arm(page);
     slot.key.store(page | ARMED, Ordering::Release);
     let done = if meta.guard {
         protect(page, PAGE_READWRITE | PAGE_GUARD) == Some(PAGE_READWRITE)
@@ -502,6 +513,7 @@ fn end_unarmed(slot: &Slot, page: usize) {
     {
         ARMED_NOW.fetch_sub(1, Ordering::Relaxed);
         slot.stamp.store(now_ms(), Ordering::Relaxed);
+        crate::cown::on_unarmed(page);
     }
 }
 
@@ -522,10 +534,11 @@ fn resolve_armed(slot: &Slot, page: usize, outcome: usize) -> bool {
     }
     ARMED_NOW.fetch_sub(1, Ordering::Relaxed);
     let m = Meta::unpack(slot.meta.load(Ordering::Relaxed));
-    let got = verify(slot, page, !m.guard);
+    let got = verify_at(slot, page, !m.guard, false);
     if got.ours {
         lift_rw(page);
     }
+    crate::cown::on_retire(page);
     slot.stamp.store(now_ms(), Ordering::Relaxed);
     slot.key.store(page | DONE, Ordering::Release);
     if !got.ours {
@@ -607,6 +620,7 @@ fn fault_with(at: usize, rip: usize, write: bool, guard: bool, lander: Lander<'_
                     continue;
                 }
                 ARMED_NOW.fetch_sub(1, Ordering::Relaxed);
+                crate::cown::on_pull_begin(page);
                 let word = slot.meta.load(Ordering::Relaxed);
                 let m = Meta::unpack(word);
                 // What the lazy landing does while the others wait: here it compares.
@@ -614,6 +628,7 @@ fn fault_with(at: usize, rip: usize, write: bool, guard: bool, lander: Lander<'_
                 if got.ours {
                     lift_rw(page);
                 }
+                crate::cown::on_pull_end(page);
                 let cost = began.elapsed();
                 slot.stamp.store(now_ms(), Ordering::Relaxed);
                 if got.ours {
@@ -1091,6 +1106,7 @@ pub(crate) fn log(frames: f64) {
         t(TAKEOVERS),
         t(STRAYS)
     );
+    crate::cown::log();
     if stale_all > 0 {
         tracing::warn!(
             "S1-SHADOW: {stale_all} would-be stale reads: a page the title touched was not as the landing wrote it, with nothing through the trap: the PAGES1 stop rule applies to the class (see the first ones logged above)"
@@ -1237,6 +1253,59 @@ mod tests {
             // SAFETY: inside the allocation of the test, which is readable and writable when this is called.
             unsafe { ((at + i) as *mut u8).write_volatile(value) };
         }
+    }
+
+    /// COWN2's byte audit: the copy of what the landing wrote is compared with the page byte for byte at the title's
+    /// first access (and at the end of a sample nothing touched); a page that something wrote behind the trap is
+    /// reported with the dword; and the shadow ledger follows the events with nothing it does not allow.
+    #[test]
+    fn the_byte_audit_compares_a_trapped_page_and_the_shadow_ledger_follows_the_events() {
+        use crate::cown::{self, Diff, State};
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        cown::force(true);
+        let at = memory(3);
+        let (a, b, c) = (at, at + PAGE, at + 2 * PAGE);
+        for (page, value) in [(a, 0x5a), (b, 0x11), (c, 0x33)] {
+            fill(page, value);
+            assert!(matches!(arm_page(page, meta(0, false)), Armed::Yes));
+            assert_eq!(cown::state_of(page), State::Owned);
+        }
+        // The first read of `a`: the page is as the landing wrote it.
+        assert_eq!(
+            std::thread::spawn(move || read_at(a + 9)).join().unwrap(),
+            0x5a
+        );
+        assert_eq!(cown::verdicts_of(a), vec![(true, Diff::default())]);
+        assert_eq!(cown::state_of(a), State::Clean);
+        // A writer the trap does not see (an alias view, here the protection taken off for a moment) changes a dword of
+        // `b`: the audit names it, and the title reads what is there.
+        assert_eq!(protect(b, PAGE_READWRITE), Some(PAGE_NOACCESS));
+        // SAFETY: inside the allocation of the test, readable and writable just now.
+        unsafe { ((b + 100) as *mut u8).write_volatile(0x99) };
+        assert_eq!(protect(b, PAGE_NOACCESS), Some(PAGE_READWRITE));
+        assert_eq!(
+            std::thread::spawn(move || read_at(b + 100)).join().unwrap(),
+            0x99
+        );
+        assert_eq!(
+            cown::verdicts_of(b),
+            vec![(
+                true,
+                Diff {
+                    dwords: 1,
+                    first: 100,
+                    last: 100
+                }
+            )]
+        );
+        assert_eq!(cown::state_of(b), State::Clean);
+        // `c`: nobody comes; the next landing over it ends the sample, compared the same way.
+        before_range(c, PAGE);
+        assert_eq!(cown::verdicts_of(c), vec![(false, Diff::default())]);
+        assert_eq!(cown::state_of(c), State::Clean);
+        cown::force(false);
+        release_memory(at);
     }
 
     /// A landed page is trapped hard; the title's first read goes through with the bytes the landing wrote, the

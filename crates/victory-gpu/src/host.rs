@@ -29,7 +29,7 @@ mod early;
 mod sigearly;
 mod fast;
 pub(crate) use early::{mode as fence_early_mode, named as fence_early_named};
-pub(crate) use sigearly::{line_text as sig_early_line, mark as sig_mark, signal as late_signal_on};
+pub(crate) use sigearly::{line_text as sig_early_line, mark as sig_mark, release as sig_release, signal as late_signal_on};
 mod prepare;
 mod sweep_slice;
 mod sweep_aside;

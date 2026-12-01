@@ -685,6 +685,7 @@ extern "system" fn release(this: This) -> u32 {
     #[cfg(windows)]
     if left == 0 {
         lock(&WAITING).retain(|&q| q != this as usize);
+        crate::host::sig_release(this as usize);
     }
     left
 }

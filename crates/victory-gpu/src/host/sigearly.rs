@@ -57,8 +57,32 @@ pub(crate) fn mode() -> u8 {
             return forced;
         }
     }
-    crate::ab::live_value!("VICTORY_SIG_EARLY", u8, of)
+    let asked = crate::ab::live_value!("VICTORY_SIG_EARLY", u8, of);
+    if asked != 0 && refused() {
+        return 0;
+    }
+    asked
 }
+
+/// Whether the line of flights is not the card's order: the title's compute queue runs on a card queue of its own
+/// (`VICTORY_ASYNC_COMPUTE=2`) or has a lane thread of its own (`VICTORY_COMPUTE_LANE`). The rule is not argued for those
+/// (review82 S3d): the switch reads as off there.
+fn refused() -> bool {
+    static REFUSED: OnceLock<bool> = OnceLock::new();
+    *REFUSED.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        let lane = matches!(var("VICTORY_COMPUTE_LANE").as_deref().map(str::trim), Some("1" | "2"));
+        let async_two = var("VICTORY_ASYNC_COMPUTE").is_some_and(|v| v.trim() == "2")
+            || crate::ab::value_b("VICTORY_ASYNC_COMPUTE").is_some_and(|v| v.trim() == "2");
+        if lane || async_two {
+            tracing::warn!("VICTORY_SIG_EARLY is not used with VICTORY_COMPUTE_LANE or VICTORY_ASYNC_COMPUTE=2: signals keep their place");
+        }
+        lane || async_two
+    })
+}
+
+/// A mark that says "not known" (a queue that passed a wait nothing met).
+const TAINT: u64 = u64::MAX;
 
 /// What the line keeps for the rule (inside [`Line`], under its lock).
 pub(super) struct State {
@@ -129,7 +153,7 @@ impl State {
         self.hand_fences.clear();
     }
 
-    /// The queue finished an entry with `tail` items entered in all.
+    /// The queue finished an entry with `tail` items entered in all (also ends a [`State::taint`]).
     pub(super) fn mark(&mut self, queue: usize, tail: u64) {
         match self.marks.iter_mut().find(|m| m.0 == queue) {
             Some(m) => m.1 = tail,
@@ -137,9 +161,27 @@ impl State {
         }
     }
 
-    /// Forgets the marks (the switch was off for a while: they would be old).
-    pub(super) fn forget(&mut self) {
-        self.marks.clear();
+    /// The queue's own signal went in the line with `tail` items entered: its mark follows, unless it is tainted.
+    pub(super) fn mark_signal(&mut self, queue: usize, tail: u64) {
+        match self.marks.iter_mut().find(|m| m.0 == queue) {
+            Some(m) if m.1 == TAINT => {}
+            Some(m) => m.1 = tail,
+            None => self.marks.push((queue, tail)),
+        }
+    }
+
+    /// The queue passed a wait that nothing met (forced at a present): what it stands behind is not known, and its signals
+    /// keep the end of the line until it finishes an entry that was not forced.
+    pub(super) fn taint(&mut self, queue: usize) {
+        match self.marks.iter_mut().find(|m| m.0 == queue) {
+            Some(m) => m.1 = TAINT,
+            None => self.marks.push((queue, TAINT)),
+        }
+    }
+
+    /// The queue is released: nothing of its marks is kept for another at the same address.
+    pub(super) fn release(&mut self, queue: usize) {
+        self.marks.retain(|m| m.0 != queue);
     }
 
     /// Where a signal of `queue` on `fence` goes, given the line `items`. `relay`: the landing thread lands the flights.
@@ -151,7 +193,7 @@ impl State {
         let Some(need) = self
             .marks
             .iter()
-            .find(|m| m.0 == queue)
+            .find(|m| m.0 == queue && m.1 != TAINT)
             .map(|m| m.1.min(tail))
         else {
             return Place::End(Why::NoMark);
@@ -177,7 +219,7 @@ impl State {
     pub(super) fn inserted(&mut self, queue: usize, at: usize) {
         let number = self.taken + at as u64;
         for m in &mut self.marks {
-            if m.1 > number {
+            if m.1 != TAINT && m.1 > number {
                 m.1 += 1;
             }
         }
@@ -260,36 +302,36 @@ fn answered(all: &mut Vec<(u64, u64)>, taken: u64, now: u64) -> (u64, u64) {
 }
 
 /// The queue `queue` finished an entry of the lane (a submission, joined parts, a wait, a present): what is in the line
-/// now is all it can depend on. Cheap when the switch is off.
-pub(crate) fn mark(queue: usize) {
-    static HAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if mode() == 0 {
-        if HAD.swap(false, Relaxed) {
-            line().sig.forget();
-        }
-        return;
-    }
-    if !HAD.load(Relaxed) {
-        HAD.store(true, Relaxed);
-    }
+/// now is all it can depend on. Kept whatever the switch says (a mark that is never older than the queue's last entry is
+/// what the rule stands on, and the switch may flip at any instant): one lock of the line an entry. `forced`: the entry was
+/// a wait nothing met, passed at a present: the queue's mark is not known until it finishes an entry that was not.
+pub(crate) fn mark(queue: usize, forced: bool) {
     let mut line = line();
-    let tail = line.sig.taken + line.line.len() as u64;
-    line.sig.mark(queue, tail);
+    if forced {
+        line.sig.taint(queue);
+    } else {
+        let tail = line.sig.taken + line.line.len() as u64;
+        line.sig.mark(queue, tail);
+    }
+}
+
+/// The queue was released: its mark goes.
+pub(crate) fn release(queue: usize) {
+    line().sig.release(queue);
 }
 
 /// A fence signal of queue `queue` ([`late`]): at the end of the line of flights, as [`late_signal`], or, with
-/// `VICTORY_SIG_EARLY=1`, in front of the flights of other queues that came after its queue's work, or at once. Whether it
-/// went in the line; if not the caller sets the fence now.
+/// `VICTORY_SIG_EARLY=1`, in front of the flights of other queues that came after its queue's work, or at once (set here,
+/// under the line's lock, so that no other signal of the fence is told between the check and the set). Whether it was
+/// taken care of; if not the caller sets the fence now.
 pub(crate) fn signal(queue: usize, fence: usize, value: u64) -> bool {
-    let mode = mode();
-    if mode == 0 {
-        return late_signal(fence, value);
-    }
     if !late() {
         return false;
     }
     let mut guard = line();
-    let went = put(&mut guard, queue, fence, value, mode, relay());
+    // (Read under the lock: a flip of the switch between a read and the lock cannot leave a mark older than it should be,
+    // the marks are kept in every mode.)
+    let went = put(&mut guard, queue, fence, value, mode(), relay());
     drop(guard);
     if went {
         LINE_MOVED.notify_one();
@@ -316,8 +358,16 @@ pub(super) fn put(
     if items.is_empty() && !*settling {
         // Nothing in the air: set now, as ever.
         let tail = sig.taken;
-        sig.mark(queue, tail);
+        sig.mark_signal(queue, tail);
         return false;
+    }
+    if mode == 0 {
+        // Off: the end of the line, as ever (and the queue's mark follows it).
+        items.push(Late::Signal(fence, value, early::stamp(fence, value)));
+        let tail = sig.taken + items.len() as u64;
+        sig.mark_signal(queue, tail);
+        LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
+        return true;
     }
     let place = sig.place(items, queue, fence, relay);
     let flights = |from: usize| {
@@ -354,7 +404,10 @@ pub(super) fn put(
             add(PASSED_FLIGHTS, flights(0));
             if mode == 1 {
                 ghost(until, crate::syncshim::micros());
-                return false;
+                // Set under the lock: the landing thread cannot tell another signal of this fence between the check
+                // and the store (`fence::set` stores, it does not take the larger).
+                crate::fence::set(fence as crate::object::This, value);
+                return true;
             }
         }
         Place::At(at) => {
@@ -373,7 +426,7 @@ pub(super) fn put(
     // (Where it always went: the end of the line.)
     items.push(Late::Signal(fence, value, early::stamp(fence, value)));
     let tail = sig.taken + items.len() as u64;
-    sig.mark(queue, tail);
+    sig.mark_signal(queue, tail);
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -528,10 +581,31 @@ mod tests {
         assert!(all.is_empty());
     }
 
-    /// The model: three queues send flights, wait for each other's signals, and signal; the card runs flights in order, the
-    /// landing thread lands the prefix the card ran (cut at the first signal as `=3` would), tells the signals in the line's
-    /// order. Whatever a signal depends on (the flights of its queue, and everything before the queue's last wait) has landed
-    /// before it is told; a fence's signals are told in the order of their values; flights land once, in the order sent.
+    /// What a signal of queue `q` and `value` needs when it is told: every flight it stands behind has landed, and every
+    /// signal of another queue that met a wait of the queue (the queue's signal implies it) has been told.
+    fn told_ok(
+        seed: u64,
+        what: &str,
+        needs: &std::collections::HashMap<(usize, u64), Vec<u64>>,
+        after: &std::collections::HashMap<(usize, u64), Vec<(usize, u64)>>,
+        landed: &[u64],
+        told: &[(usize, u64)],
+        key: (usize, u64),
+    ) {
+        for f in &needs[&key] {
+            assert!(landed.contains(f), "seed {seed}: {what}: signal {key:?} before flight {f} landed");
+        }
+        for dep in after.get(&key).into_iter().flatten() {
+            assert!(told.contains(dep), "seed {seed}: {what}: signal {key:?} before the signal {dep:?} that met its wait was told");
+        }
+    }
+
+    /// The model: three queues send flights (with bottom-of-pipe writes), wait for each other's signals, are forced past
+    /// waits nothing met, signal on a fence of their own and on one they share, and the switch is flipped; the card runs
+    /// flights in order, the landing thread lands the prefix the card ran (cut as `=1` or as `=3` does), tells the signals in
+    /// the line's order. Whatever a signal depends on (the flights of its queue, everything before the queue's last wait,
+    /// and the signals that met its waits) has landed or been told before it is told; the signals of a fence are told in the
+    /// order of their values; a queue passed a wait nothing met keeps the end of the line; flights land once, in order.
     #[test]
     fn no_signal_is_told_before_what_its_queue_stands_behind_has_landed() {
         struct Random(u64);
@@ -544,71 +618,125 @@ mod tests {
             }
         }
         let queues = [A, B, 0xc0];
-        let mut moved_seen = false;
-        let mut now_seen = false;
-        for seed in 1..=80u64 {
+        const SHARED: usize = 0x200;
+        let (mut moved_seen, mut now_seen, mut tainted_seen, mut off_seen) = (false, false, false, false);
+        for seed in 1..=120u64 {
             let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
             let mut state = State::new();
             let mut line: Vec<Late> = Vec::new();
             let (mut sent, mut completed) = (0u64, 0u64);
             let mut landed: Vec<u64> = Vec::new();
-            // The flights a signal (by its value, one fence per queue, so the value says the queue's own count) needs.
-            let mut needs: std::collections::HashMap<(usize, u64), Vec<u64>> =
-                std::collections::HashMap::new();
+            // Per signal, by (queue, own count; the shared fence has queue 3 and its own value): the flights it needs, and
+            // the signals that met the waits of its queue before it.
+            let mut needs: std::collections::HashMap<(usize, u64), Vec<u64>> = std::collections::HashMap::new();
+            let mut after: std::collections::HashMap<(usize, u64), Vec<(usize, u64)>> = std::collections::HashMap::new();
             let mut values = [0u64; 3];
+            let (mut shared_value, mut shared_pushed) = (0u64, 0usize);
             let mut told: Vec<(usize, u64)> = Vec::new();
             let mut own: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-            // What each queue depends on besides its own flights: the flights sent when it last waited.
+            // What each queue depends on besides its own flights: the flights sent when it last waited and the signals
+            // that met its waits.
             let mut floor = [0u64; 3];
+            let mut met: [Vec<(usize, u64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            let mut last_signal: [Option<(usize, u64)>; 3] = [None; 3];
+            let mut tainted = [false; 3];
+            let mut off = false;
             let mut hand: Vec<Late> = Vec::new();
-            for _ in 0..500 {
+            let adaptive_cut = seed % 2 == 0;
+            let cut = |ready: &[Late]| {
+                if adaptive_cut {
+                    early::adaptive(ready, 1, early::Knobs { min_us: 0, min_flights: 2, join: 1 })
+                } else {
+                    early::cut(ready, 1)
+                }
+            };
+            for _ in 0..600 {
                 let q = random.next(3);
-                match random.next(7) {
+                match random.next(11) {
                     0 | 1 => {
                         sent += 1;
                         line.push(flight(sent));
+                        if random.next(2) == 0 {
+                            line.push(Late::Write(0x10, crate::queue::Written::Value(sent), 4));
+                        }
                         own[q].push(sent);
                         let tail = state.taken + line.len() as u64;
                         state.mark(queues[q], tail);
+                        tainted[q] = false;
                     }
                     2 => {
-                        // The queue waits for another queue's signal that is in the line: it depends on all that is before.
+                        // The queue passes a wait that another queue's signal (if one was handed to us) meets: it depends
+                        // on all that is in the line now, and on that signal.
                         floor[q] = sent;
+                        let giver = (0..3).filter(|&g| g != q).find_map(|g| last_signal[g]);
+                        if let Some(giver) = giver {
+                            met[q].push(giver);
+                        }
                         let tail = state.taken + line.len() as u64;
                         state.mark(queues[q], tail);
+                        tainted[q] = false;
                     }
-                    3 | 4 => {
-                        values[q] += 1;
-                        let value = values[q];
+                    3 => {
+                        // Forced past a wait nothing met (a present): nothing is known of what the queue stands behind.
+                        state.taint(queues[q]);
+                        tainted[q] = true;
+                    }
+                    4 | 5 | 6 => {
+                        // A signal on the queue's own fence or on the one all the queues share.
+                        let shared = random.next(4) == 0;
+                        let (key, fence) = if shared {
+                            shared_value += 1;
+                            ((3, shared_value), SHARED)
+                        } else {
+                            values[q] += 1;
+                            ((q, values[q]), 0xf0 + q * 8)
+                        };
                         let mut need: Vec<u64> = own[q].clone();
                         need.extend((1..=floor[q]).filter(|f| !own[q].contains(f)));
-                        needs.insert((q, value), need);
-                        let fence = 0xf0 + q * 8;
-                        match state.place(&line, queues[q], fence, true) {
+                        needs.insert(key, need);
+                        after.insert(key, met[q].clone());
+                        let place = if off {
+                            off_seen = true;
+                            Place::End(Why::Nothing)
+                        } else {
+                            state.place(&line, queues[q], fence, true)
+                        };
+                        if tainted[q] && !off {
+                            tainted_seen = true;
+                            assert_eq!(place, Place::End(Why::NoMark), "seed {seed}: a queue passed a wait nothing met");
+                        }
+                        match place {
                             Place::Now => {
                                 now_seen = true;
-                                // Told here: everything it needs has landed.
-                                for f in &needs[&(q, value)] {
-                                    assert!(
-                                        landed.contains(f),
-                                        "seed {seed}: set at once before flight {f} landed"
-                                    );
+                                told_ok(seed, "set at once", &needs, &after, &landed, &told, key);
+                                // (The fence is told here: no other signal of it is in the line or in the landing.)
+                                if shared {
+                                    assert!(shared_pushed == told.iter().filter(|t| t.0 == 3).count());
+                                    shared_pushed += 1;
                                 }
-                                told.push((q, value));
+                                told.push(key);
                             }
                             Place::At(at) => {
                                 moved_seen = true;
-                                line.insert(at, signal_of(fence, value));
+                                line.insert(at, signal_of(fence, key.1));
                                 state.inserted(queues[q], at);
+                                if shared {
+                                    shared_pushed += 1;
+                                }
                             }
                             Place::End(_) => {
-                                line.push(signal_of(fence, value));
+                                line.push(signal_of(fence, key.1));
                                 let tail = state.taken + line.len() as u64;
-                                state.mark(queues[q], tail);
+                                state.mark_signal(queues[q], tail);
+                                if shared {
+                                    shared_pushed += 1;
+                                }
                             }
                         }
+                        last_signal[q] = Some(key);
                     }
-                    5 => completed = (completed + random.next(4) as u64).min(sent),
+                    7 => off = !off,
+                    8 => completed = (completed + random.next(4) as u64).min(sent),
                     _ => {
                         // The landing thread: lands (in hand), then tells.
                         if hand.is_empty() {
@@ -623,7 +751,7 @@ mod tests {
                             if n == 0 {
                                 continue;
                             }
-                            let n = early::cut(&line[..n], 1);
+                            let n = cut(&line[..n]);
                             hand = line.drain(..n).collect();
                             state.drained(&hand);
                         } else {
@@ -631,21 +759,13 @@ mod tests {
                             for item in std::mem::take(&mut hand) {
                                 match item {
                                     Late::Run(f) => {
-                                        assert!(
-                                            !landed.contains(&f.number),
-                                            "a flight landed twice"
-                                        );
+                                        assert!(!landed.contains(&f.number), "a flight landed twice");
                                         landed.push(f.number);
                                     }
                                     Late::Signal(f, value, _) => {
-                                        let q = (f - 0xf0) / 8;
-                                        for before in &needs[&(q, value)] {
-                                            assert!(
-                                                landed.contains(before),
-                                                "seed {seed}: signal {value} of queue {q} told before flight {before} landed"
-                                            );
-                                        }
-                                        told.push((q, value));
+                                        let key = if f == SHARED { (3, value) } else { ((f - 0xf0) / 8, value) };
+                                        told_ok(seed, "told", &needs, &after, &landed, &told, key);
+                                        told.push(key);
                                     }
                                     Late::Write(..) => {}
                                 }
@@ -663,11 +783,9 @@ mod tests {
                         match item {
                             Late::Run(f) => landed.push(f.number),
                             Late::Signal(f, value, _) => {
-                                let q = (f - 0xf0) / 8;
-                                for before in &needs[&(q, value)] {
-                                    assert!(landed.contains(before));
-                                }
-                                told.push((q, value));
+                                let key = if f == SHARED { (3, value) } else { ((f - 0xf0) / 8, value) };
+                                told_ok(seed, "told at the end", &needs, &after, &landed, &told, key);
+                                told.push(key);
                             }
                             Late::Write(..) => {}
                         }
@@ -684,35 +802,86 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                let n = early::cut(&line[..landable(&fences, completed)], 1);
+                let n = cut(&line[..landable(&fences, completed)]);
                 assert!(n > 0, "the line does not move");
                 hand = line.drain(..n).collect();
                 state.drained(&hand);
             }
             let mut every = landed.clone();
             every.sort_unstable();
-            assert_eq!(
-                every,
-                (1..=sent).collect::<Vec<_>>(),
-                "every flight lands once"
-            );
-            assert!(
-                landed.windows(2).all(|w| w[0] < w[1]),
-                "flights land in the order they were sent"
-            );
+            assert_eq!(every, (1..=sent).collect::<Vec<_>>(), "every flight lands once");
+            assert!(landed.windows(2).all(|w| w[0] < w[1]), "flights land in the order they were sent");
             for q in 0..3 {
                 let order: Vec<u64> = told.iter().filter(|t| t.0 == q).map(|t| t.1).collect();
-                assert!(
-                    order.windows(2).all(|w| w[0] < w[1]),
-                    "seed {seed}: queue {q}'s fence went down or told twice: {order:?}"
-                );
+                assert!(order.windows(2).all(|w| w[0] < w[1]), "seed {seed}: queue {q}'s fence went down or told twice: {order:?}");
                 assert_eq!(order.len() as u64, values[q], "every signal told once");
             }
+            // The fence the queues share: in the order of its values, once each (one signal at a time of it is in the
+            // line or in the landing, and a set at once finds none).
+            let order: Vec<u64> = told.iter().filter(|t| t.0 == 3).map(|t| t.1).collect();
+            assert!(order.windows(2).all(|w| w[0] < w[1]), "seed {seed}: the shared fence went down: {order:?}");
+            assert_eq!(order.len() as u64, shared_value, "every signal of the shared fence told once");
         }
-        assert!(
-            moved_seen && now_seen,
-            "the model went through both the early place and the set at once"
-        );
+        assert!(moved_seen && now_seen && tainted_seen && off_seen, "the model went through the early place, the set at once, a forced wait and the switch off");
+    }
+
+    /// The flip of the switch (review82 S1): the marks are kept in every mode, so a flight pushed while the switch was off
+    /// has its queue's mark behind it, and the signal of the next phase goes behind the flight, never in front of it.
+    #[test]
+    fn a_flight_pushed_with_the_switch_off_is_behind_the_mark_of_the_next_phase() {
+        let mut line = Line::new();
+        let fence = || {
+            let mut f = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f),
+                crate::object::S_OK
+            );
+            f as usize
+        };
+        let (a, b, fence_a) = (0xa2, 0xb2, fence());
+        // An earlier phase: A's work is in the line and marked.
+        line.line.push(flight(1));
+        let t = line.sig.taken + line.line.len() as u64;
+        line.sig.mark(a, t);
+        // The switch is off: B's flight and A's flight come in, each marked by its queue's entry (in every mode), and a
+        // signal of A goes to the end (mode 0).
+        line.line.push(flight(2));
+        let t = line.sig.taken + line.line.len() as u64;
+        line.sig.mark(b, t);
+        line.line.push(flight(3));
+        let t = line.sig.taken + line.line.len() as u64;
+        line.sig.mark(a, t);
+        assert!(put(&mut line, a, fence_a, 1, 0, true));
+        assert!(matches!(line.line[3], Late::Signal(f, 1, _) if f == fence_a));
+        // The switch is on: A's next signal is behind A's flight 3 and its own earlier signal.
+        let next = fence();
+        assert!(put(&mut line, a, next, 2, 1, true));
+        let at = line.line.iter().position(|l| matches!(l, Late::Signal(f, 2, _) if *f == next)).unwrap();
+        assert!(at > 2, "in front of A's own flight 3: {at}");
+    }
+
+    /// A queue that passed a wait nothing met keeps the end of the line (and its marks are not seeded by its own signals)
+    /// until it finishes an entry that was not forced; a released queue has no mark.
+    #[test]
+    fn a_forced_queue_keeps_the_end_of_the_line_and_a_released_queue_no_mark() {
+        let mut state = State::new();
+        let line = vec![flight(1), flight(2), flight(3)];
+        state.mark(A, 1);
+        assert_eq!(state.place(&line, A, F, true), Place::At(1));
+        state.taint(A);
+        assert_eq!(state.place(&line, A, F, true), Place::End(Why::NoMark));
+        // Its own signal does not seed a mark over the taint.
+        state.mark_signal(A, 4);
+        assert_eq!(state.place(&line, A, F, true), Place::End(Why::NoMark));
+        // Other queues' signals inserted meanwhile do not turn the taint into a number.
+        state.mark(B, 3);
+        state.inserted(B, 0);
+        assert_eq!(state.place(&line, A, F, true), Place::End(Why::NoMark));
+        // A normal entry ends it.
+        state.mark(A, 2);
+        assert_eq!(state.place(&line, A, F, true), Place::At(2));
+        state.release(A);
+        assert_eq!(state.place(&line, A, F, true), Place::End(Why::NoMark));
     }
 
     /// Through the real function on a line of its own: two queues, flights, a landing under way, the marks kept as the lane
@@ -761,9 +930,11 @@ mod tests {
         line.settling = true;
         line.sig.mark(a, 1);
         assert!(
-            !put(&mut line, a, fence_b, 9, 1, true),
-            "set at once while a landing is under way"
+            put(&mut line, a, fence_b, 9, 1, true),
+            "set at once while a landing is under way, under the lock"
         );
+        assert_eq!(crate::fence::completed(fence_b as crate::object::This), 9);
+        assert!(line.line.is_empty(), "nothing went in the line");
         line.sig.mark(b, 5);
         assert!(
             put(&mut line, b, fence_a, 9, 1, true),
@@ -773,8 +944,9 @@ mod tests {
         line.sig.landed();
         line.settling = false;
         assert!(
-            !put(&mut line, a, fence_b, 10, 1, true),
+            put(&mut line, a, fence_b, 10, 1, true),
             "a signal of another fence stands in the line: not in its way"
         );
+        assert_eq!(crate::fence::completed(fence_b as crate::object::This), 10);
     }
 }

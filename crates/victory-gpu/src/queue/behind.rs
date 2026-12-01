@@ -168,9 +168,10 @@ pub(super) trait Work: Send {
     fn is_signal(&self) -> bool {
         false
     }
-    /// The queue's entry that is not a signal is done (or was put back after its part): what is in the line of flights now
-    /// is all the queue can depend on (`VICTORY_SIG_EARLY`, [`crate::host::sig_mark`]).
-    fn finished(_queue: usize) {}
+    /// The queue's entry that is not a signal is done: what is in the line of flights now is all the queue can depend on
+    /// (`VICTORY_SIG_EARLY`, [`crate::host::sig_mark`]). `forced`: it was a wait nothing met, passed at a present: what the
+    /// queue stands behind is not known.
+    fn finished(_queue: usize, _forced: bool) {}
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
 }
@@ -1468,7 +1469,7 @@ impl<W: Work> Lane<W> {
         phase.next(crate::crit::p::JOB);
         entry.what.go(forced);
         if !signal {
-            W::finished(of_queue);
+            W::finished(of_queue, forced);
         }
         phase.next(crate::crit::p::STEP);
         crate::crit::lane_job_end(stamped);
@@ -1689,8 +1690,8 @@ impl Work for Job {
         matches!(self, Job::Signal(..))
     }
 
-    fn finished(queue: usize) {
-        crate::host::sig_mark(queue);
+    fn finished(queue: usize, forced: bool) {
+        crate::host::sig_mark(queue, forced);
     }
 
     fn seen(&self, queue: usize) {
@@ -1906,7 +1907,7 @@ impl Work for Job {
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 // (What the queue stands behind is in the line of flights now: its signals come behind it.)
-                crate::host::sig_mark(queue);
+                crate::host::sig_mark(queue, false);
                 for (fence, value) in signals {
                     super::timelines::signal(queue, fence, value);
                     if !crate::host::late_signal_on(queue, fence, value) {
@@ -2558,8 +2559,8 @@ mod tests {
         fn is_signal(&self) -> bool {
             matches!(self, T::Signal(..))
         }
-        fn finished(queue: usize) {
-            MARKED.with(|m| m.borrow_mut().push(queue));
+        fn finished(queue: usize, forced: bool) {
+            MARKED.with(|m| m.borrow_mut().push((queue, forced)));
         }
         fn stamp(&self) -> u64 {
             match self {
@@ -2714,7 +2715,7 @@ mod tests {
     thread_local! {
         static FORCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         /// The queues [`Work::finished`] was told of, in order.
-        static MARKED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        static MARKED: std::cell::RefCell<Vec<(usize, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// `VICTORY_SIG_EARLY`: the lane tells the host that a queue finished an entry after each one that is not a signal
@@ -2730,7 +2731,11 @@ mod tests {
         lane.push(2, [T::Run("b1", log.clone()), T::Wait(g, 1), T::Present("p", log.clone())]);
         look(&lane);
         assert_eq!(*log.lock().unwrap(), ["a1", "signal 1", "a2", "b1", "p"]);
-        assert_eq!(MARKED.with(|m| m.borrow().clone()), [1, 1, 2, 2, 2], "a1, a2, b1, the wait, the present: not the signal");
+        let queues: Vec<usize> = MARKED.with(|m| m.borrow().iter().map(|&(q, forced)| {
+            assert!(!forced);
+            q
+        }).collect());
+        assert_eq!(queues, [1, 1, 2, 2, 2], "a1, a2, b1, the wait, the present: not the signal");
     }
 
     fn fence() -> usize {

@@ -48,6 +48,7 @@ impl Shadow {
         if !epoch::on() {
             return;
         }
+        let began = std::time::Instant::now();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         if from >= to || self.place.is_some() {
@@ -80,6 +81,7 @@ impl Shadow {
                 self.epoch_lead(page, stamp, taken, 0, Some(word));
             }
         }
+        tally.add(C::SpanNs, began.elapsed().as_nanos() as u64);
         tally.flush();
     }
 

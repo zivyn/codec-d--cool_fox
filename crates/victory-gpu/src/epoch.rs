@@ -41,6 +41,14 @@
 //! the block again. A store before the first sample either left the block open (recorded as none: taken again) or was
 //! closed by an ask, whose `closed` the sample holds.
 //!
+//! # What the word does not say
+//!
+//! `closed == begun` means "quiet" only for a block whose guard is up (`PUBLISHED`): that bit, read after the word, is what
+//! makes the pair a seqlock. For a block with no guard (kernel write watch, private heaps, a view the guards leave alone: a
+//! block that rests after a write, a foreign one) nothing opens it and the word moves only when an asking notes the page
+//! written (`noted`, closed at once, because that asking is also what ends the write there): it says what the journal says,
+//! at the same moment, and no more. A refresh that wants to trust the word without asking (S2) must also require the bit.
+//!
 //! # What the shadow compares
 //!
 //! At each refresh of a copy (`Shadow::copy_stale`, whole 64 KiB pages only) the epoch's verdict is compared with the
@@ -176,8 +184,9 @@ impl<const N: usize> Table<N> {
         }
     }
 
-    /// Every block of `[at, at + len)` told written (or changed): [`Table::noted`], settled where `settled(block)` says (no
-    /// guard to wait for: a block with one stays open until an asking puts it back). How many were not open.
+    /// Every block of `[at, at + len)` told written (or changed): [`Table::noted`], settled where `settled(block)` says and the
+    /// block was not open when it was looked at (an open block stays open, to be ended by the asking that finds the write: it
+    /// may have been opened by the very opener that tells). How many were not open.
     pub(crate) fn told_range(
         &self,
         at: usize,
@@ -188,7 +197,10 @@ impl<const N: usize> Table<N> {
         // (A length the title gave and saturated (`fread`'s) is not a range: the first 4 GiB of it are told.)
         let last = last.min(first.saturating_add(TELL_MOST));
         (first..last)
-            .filter(|&block| self.noted(block, self.sample(block), settled(block)))
+            .filter(|&block| {
+                let before = self.sample(block);
+                self.noted(block, before, settled(block) && !before.open())
+            })
             .count()
     }
 }
@@ -293,9 +305,12 @@ pub(crate) fn noted(block: usize, before: Sample, settled: bool) {
 /// bytes were in before the word; counted as silent.
 pub(crate) fn told_range(at: usize, len: usize, late: bool) {
     if enabled() {
-        // (A block with its guard up and published is stable: told, it is as quiet as it was. Any other stays open, to be ended
-        // by the asking that finds the write.)
-        let silent = TABLE.told_range(at, len, crate::watch::block_published);
+        // (A block with its guard up and published is stable: told, it is as quiet as it was. A block with no guard has nothing
+        // that will end an announcement but a note of the kernel's bit, which a remap or an allocation of fresh pages never
+        // makes: closed at once. A guarded block that is open stays open, to be ended by the asking that finds the write.)
+        let silent = TABLE.told_range(at, len, |block| {
+            crate::watch::block_published(block) || !crate::watch::guards_any(block * BLOCK, BLOCK)
+        });
         table_count(T::Told);
         if late && silent > 0 {
             table_count_by(T::SilentView, silent as u64);
@@ -422,6 +437,9 @@ pub(crate) enum C {
     SpanLeadNewer,
     SpanUnknown,
     SpanBusy,
+    /// Nanoseconds spent looking at spans (`Shadow::epoch_span`), on whatever thread: the cost of the shadow that can be timed
+    /// apart.
+    SpanNs,
     /// `VICTORY_REFRESH_CHECK` found a block stale (three askings) and the epoch says unchanged and closed: the registry did
     /// not see the writer, or the copy was never meant to equal title memory there. The kill line of the plan when above 0
     /// with the check's own counters at 0.
@@ -602,7 +620,7 @@ pub(crate) fn line(frames: f64) {
     let c = |what: C| n[what as usize];
     let looked = c(C::Looked).max(1) as f64;
     tracing::info!(
-        "SPINE S1 epochs (VICTORY_EPOCHS=1, shadow), per frame, whole 64 KiB pages the walk looked at: {:.0} with a verdict ({:.0} first takes, {:.0} partial, {:.0} with no entry of the epoch's); AGREE: {:.0} unchanged and skipped, {:.0} changed and taken ({:.0} of them landed by us lately); EPOCH-SAYS-CHANGED-BUT-SKIPPED {:.0} (journal says nothing above the copy's stamp: a lead, must be 0) + {:.0} (the journal has a note by now: the next asking's); CURRENT-REFRESHED-BUT-EPOCH-UNCHANGED (wasted) {:.0} ({:.1} % of the pages looked at, {:.0} of them landed by us lately); open only (a store after the asking): {:.0} skipped, {:.0} taken; torn takes (a writer in the window) {:.0} of {:.0} pages taken; left-out spans and nothing_new skips: {:.0} spans, {:.0} pages: {:.0} unchanged, {:.0} open, {:.0} LEAD (must be 0) + {:.0} newer, {:.0} no entry, {:.0} busy; REFRESH_CHECK stale blocks the epoch had not seen: {} UNSEEN (the kill line: must be 0), {} seen; table: {:.0} begins, {:.0} guards back up, {:.0} journal notes, {:.0} announced writes, silent writes (evidence after the bytes): {:.0} of guarded view blocks, {:.0} of memory no guard covers",
+        "SPINE S1 epochs (VICTORY_EPOCHS=1, shadow), per frame, whole 64 KiB pages the walk looked at: {:.0} with a verdict ({:.0} first takes, {:.0} partial, {:.0} with no entry of the epoch's); AGREE: {:.0} unchanged and skipped, {:.0} changed and taken ({:.0} of them landed by us lately); EPOCH-SAYS-CHANGED-BUT-SKIPPED {:.0} (journal says nothing above the copy's stamp: a lead, must be 0) + {:.0} (the journal has a note by now: the next asking's); CURRENT-REFRESHED-BUT-EPOCH-UNCHANGED (wasted) {:.0} ({:.1} % of the pages looked at, {:.0} of them landed by us lately); open only (a store after the asking): {:.0} skipped, {:.0} taken; torn takes (a writer in the window) {:.0} of {:.0} pages taken; left-out spans and nothing_new skips: {:.0} spans, {:.0} pages: {:.0} unchanged, {:.0} open, {:.0} LEAD (must be 0) + {:.0} newer, {:.0} no entry, {:.0} busy, {:.2} ms of all threads looking at them; REFRESH_CHECK stale blocks the epoch had not seen: {} UNSEEN (the kill line: must be 0), {} seen; table: {:.0} begins, {:.0} guards back up, {:.0} journal notes, {:.0} announced writes, silent writes (evidence after the bytes): {:.0} of guarded view blocks, {:.0} of memory no guard covers",
         per(c(C::Looked)),
         per(c(C::First)),
         per(c(C::Partial)),
@@ -627,6 +645,7 @@ pub(crate) fn line(frames: f64) {
         per(c(C::SpanLeadNewer)),
         per(c(C::SpanUnknown)),
         per(c(C::SpanBusy)),
+        per(c(C::SpanNs)) / 1e6,
         c(C::Unseen),
         c(C::Seen),
         per(t[T::Begin as usize]),

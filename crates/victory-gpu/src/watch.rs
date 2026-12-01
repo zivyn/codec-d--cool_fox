@@ -4009,6 +4009,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
             changing_add(other / BLOCK, other / BLOCK + 1);
         }
     }
+    drop(g);
     crate::epoch::told_range(at, len, false);
 }
 
@@ -4662,6 +4663,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let mut changed = title_memory_changed(at, len);
     told::mark(told::Step::Open);
     open(&mut changed, at, at.saturating_add(len));
+    drop(changed);
     // (SPINE S1: after the guards were opened, which began the writers; the blocks no guard holds are told here.)
     crate::epoch::told_range(at, len, false);
 }
@@ -4691,6 +4693,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         unpublish(block);
         PROTECTED.clear(block);
     }
+    drop(g);
     // (SPINE S1: after the guards were taken off, which began the writers.)
     crate::epoch::told_range(at, len, false);
 }
@@ -4747,6 +4750,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
     open(&mut g, at, end * BLOCK);
+    drop(g);
     // (SPINE S1: after the guards were opened, which began the writers.)
     crate::epoch::told_range(first * BLOCK, (end - first) * BLOCK, false);
 }

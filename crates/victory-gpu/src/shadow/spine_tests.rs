@@ -126,6 +126,25 @@ fn the_walk_and_the_epoch_agree_through_the_real_refresh() {
             "block {b} after the retake"
         );
     }
+    // The spans the walk is not asked about: `nothing_new` says there is nothing to take and the epoch looks at the span.
+    let spans = [C::Spans, C::SpanPages, C::SpanSame, C::SpanLead];
+    let before = now(&spans);
+    let skipped = copy.nothing_new(g, len);
+    let got = since(&before, &spans);
+    assert_eq!(got[3], 0, "no span lead: {got:?}");
+    if skipped {
+        assert_eq!(got, [1, 4, 4, 0], "one span of four pages, nothing changed");
+    }
+    // A negative control: the table moves for a block with nothing noted in the journal (a writer the journal never heard of
+    // and the table did). The walk skips the page, the epoch says it changed: a lead, and only that one.
+    let before = now(&tracked);
+    crate::epoch::begin(first + 3);
+    crate::epoch::end(first + 3);
+    refresh(&copy, g, len);
+    let got = since(&before, &tracked);
+    assert_eq!(got[4], 1, "one lead: {got:?}");
+    assert_eq!(got[2], 3, "the others agree: {got:?}");
+    assert_eq!(got[3], 0, "nothing was taken: {got:?}");
     epoch::force(false);
 }
 

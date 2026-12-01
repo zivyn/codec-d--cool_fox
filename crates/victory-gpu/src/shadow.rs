@@ -4986,6 +4986,23 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// Since the last frame line: blocks of the refresh check looked at whole while their guard was up and found equal, and those that
+/// differed (each said as a stale copy: must be 0).
+static STRICT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the frame-rate line: the whole-block looks of `VICTORY_REFRESH_CHECK` (nothing said unless it is on).
+pub(crate) fn refresh_check_line(frames: f64) {
+    let (equal, stale) = (STRICT[0].swap(0, Ordering::Relaxed), STRICT[1].swap(0, Ordering::Relaxed));
+    if !refresh_check_on() && equal + stale == 0 {
+        return;
+    }
+    tracing::info!(
+        "the refresh check, whole blocks with their guard up (VICTORY_REFRESH_CHECK), per frame: {:.1} blocks compared in every byte and equal, {:.2} differed (a stale copy: must be 0)",
+        equal as f64 / frames,
+        stale as f64 / frames
+    );
+}
+
 /// Whether `VICTORY_REFRESH_CHECK=1` (see [`Shadow::refresh_check`]).
 fn refresh_check_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -7038,6 +7055,40 @@ impl Shadow {
         let mut title = [0u8; SAMPLE];
         let mut at = from;
         while at < to {
+            // A block whose guard is up, the journal at or below `now` for it and all its views, before and after the look: nothing
+            // of the title's has written it since the asking (a store opens the guard first), so the copy must equal title memory
+            // in every byte, and the first byte that differs is said at once (no streak of three, no sample of 256 bytes).
+            if Self::guard_up(at, now) {
+                let end = ((at / PAGE + 1) * PAGE).min(to);
+                match self.first_difference(at, end, now) {
+                    Some(differ) => {
+                        found += 1;
+                        STRICT[1].fetch_add(1, Ordering::Relaxed);
+                        let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                        if said <= 64 || said.is_power_of_two() {
+                            tracing::warn!(
+                                said,
+                                copy = self.id,
+                                copy_start = format_args!("{start:#x}"),
+                                copy_bytes = self.len,
+                                address = format_args!("{differ:#x}"),
+                                refreshed = format_args!("{from:#x}..{to:#x}"),
+                                asking = now,
+                                on_the_card = self.card.is_some(),
+                                window = self.window,
+                                detail = %self.stale_detail(at),
+                                "a host copy of title memory is stale after its refresh, at the first byte that differs, with the guard of its block up and no asking since: the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1, whole block)"
+                            );
+                        }
+                    }
+                    None => {
+                        STRICT[0].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                // The next 64 KiB block.
+                at = (at / PAGE + 1) * PAGE;
+                continue;
+            }
             let n = SAMPLE.min(to - at);
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
                 // SAFETY: `[from, to)` lies inside the buffer (`update`),
@@ -7071,6 +7122,42 @@ impl Shadow {
             at = (at / PAGE + 1) * PAGE;
         }
         found
+    }
+
+    /// Whether the guard of the 64 KiB block at `at` is up (an asking noted it and guarded it again, `watch::block_published`) and
+    /// the journal has no number above `now` for it or any other view of its page: no store of the title's
+    /// reached the block since the asking `now`, through any view. The counterpart of [`Shadow::written_after`] for a block that
+    /// can be said to be quiet; a block in memory the guards do not hold is never quiet by this.
+    fn guard_up(at: usize, now: u64) -> bool {
+        use crate::watch::{block_published, journal_written};
+        let page = at / PAGE;
+        // (A store through any view of the page opens the guard of all of them before it executes: the block's own bit says it.)
+        block_published(page) && journal_written(page) <= now && crate::inplace::pages_of(page * PAGE).iter().all(|&view| journal_written(view / PAGE) <= now)
+    }
+
+    /// The address of the first byte of `[at, end)` (inside one block) where the copy differs from title memory, if the block's
+    /// guard was up before the bytes were compared and is up after (so no store came between), else `None`; also `None` for bytes
+    /// that cannot be read. Counted for the frame line.
+    fn first_difference(&self, at: usize, end: usize, now: u64) -> Option<usize> {
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let n = end - at;
+        // SAFETY: `[at, end)` lies inside the buffer (`update`), so these bytes are inside the copy's mapping.
+        let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - self.start as usize).cast_const(), n) };
+        let differ = TITLE.with(|title| {
+            let mut title = title.borrow_mut();
+            title.resize(n, 0);
+            if !crate::host::read_into(at as *const u8, &mut title[..n]) {
+                return None;
+            }
+            (copy != &title[..n]).then(|| at + copy.iter().zip(title.iter()).position(|(a, b)| a != b).unwrap_or(0))
+        });
+        match differ {
+            // (Read after the bytes: a store that the bytes show has opened the guard.)
+            Some(_) if !Self::guard_up(at, now) => None,
+            other => other,
+        }
     }
 
     /// Whether the title wrote the 64 KiB block at `at` (or a page that shows the same memory) after the asking `now` that a

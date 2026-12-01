@@ -76,28 +76,26 @@ fn the_oracle_tells_an_undeclared_write_to_a_gpu_only_buffer_in_place() {
     // The flight landed: a piece is copied.
     zcwrite::sample(&[(shadow.clone(), vec![range])]);
     let [sampled, ..] = testing::oracle();
-    assert_eq!(
-        sampled,
-        sampled0 + 1,
-        "one piece of the landed range is copied"
-    );
+    // (A piece of the declared range and one of the whole buffer, where nobody declared anything: n pieces.)
+    let n = sampled - sampled0;
+    assert!(n >= 1, "pieces of the landed range are copied");
 
     // Nothing changed: compared, quiet.
     zcwrite::sample(&[]);
     let [_, compared, expected, undeclared, ..] = testing::oracle();
     assert_eq!(
         (compared, expected, undeclared),
-        (compared0 + 1, expected0, undeclared0)
+        (compared0 + n, expected0, undeclared0)
     );
 
     // The shaders wrote and nobody declared it (the whole buffer: the piece is somewhere in it).
     fill(base, 2 * K64, 0x22);
     zcwrite::sample(&[]);
     let [_, compared, expected, undeclared, moved, _] = testing::oracle();
-    assert_eq!(compared, compared0 + 2);
+    assert_eq!(compared, compared0 + 2 * n);
     assert_eq!(
         undeclared,
-        undeclared0 + 1,
+        undeclared0 + n,
         "bytes of a GPU-only buffer changed with no flight landed on them"
     );
     assert_eq!((expected, moved), (expected0, moved0));
@@ -107,17 +105,17 @@ fn the_oracle_tells_an_undeclared_write_to_a_gpu_only_buffer_in_place() {
     zcwrite::expected(&[range]);
     zcwrite::sample(&[]);
     let [_, _, expected, undeclared, ..] = testing::oracle();
-    assert_eq!((expected, undeclared), (expected0 + 1, undeclared0 + 1));
+    assert_eq!((expected, undeclared), (expected0 + n, undeclared0 + n));
     zcwrite::sample(&[]);
     assert_eq!(
         testing::oracle()[3],
-        undeclared0 + 1,
+        undeclared0 + n,
         "the copy took the bytes: quiet again"
     );
 
     // A flight in the air declares the buffer: the piece is not looked at until it lands, whatever the bytes do.
     let flight = 9_200_001;
-    zcwrite::in_flight(flight, vec![range], Vec::new());
+    zcwrite::in_flight(flight, vec![range], Vec::new(), Vec::new());
     fill(base, 2 * K64, 0x44);
     let before = testing::oracle();
     zcwrite::sample(&[]);
@@ -132,7 +130,7 @@ fn the_oracle_tells_an_undeclared_write_to_a_gpu_only_buffer_in_place() {
     let after = testing::oracle();
     assert_eq!(
         (after[2], after[3]),
-        (before[2] + 1, before[3]),
+        (before[2] + n, before[3]),
         "landed: expected, not undeclared"
     );
 
@@ -153,11 +151,14 @@ fn a_change_in_a_buffer_the_cpu_writes_is_counted_apart() {
         return;
     };
     let [_, _, _, undeclared0, moved0, _] = testing::oracle();
+    let sampled0 = testing::oracle()[0];
     zcwrite::sample(&[(shadow.clone(), vec![(base, base + K64)])]);
+    let n = testing::oracle()[0] - sampled0;
+    assert!(n >= 1);
     fill(base, K64, 0x66);
     zcwrite::sample(&[]);
     let [_, _, _, undeclared, moved, _] = testing::oracle();
-    assert_eq!((undeclared, moved), (undeclared0, moved0 + 1));
+    assert_eq!((undeclared, moved), (undeclared0, moved0 + n));
     testing::forget_pieces();
     release(shadow, base);
 }

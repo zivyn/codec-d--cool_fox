@@ -105,7 +105,12 @@ impl Host {
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         // What it writes in place is in the air, and the same pages at the other addresses the title shows them at.
-        let aliases = crate::zcwrite::flight_declared(sent.number, &sent.back);
+        let reads = if crate::zcwrite::on() {
+            in_place_reads(&order.iter().map(|&i| lists[i].host()).collect::<Vec<_>>())
+        } else {
+            Vec::new()
+        };
+        let aliases = crate::zcwrite::flight_declared(sent.number, &sent.back, reads);
         sent.texture_back_ranges.extend(aliases);
         let most = {
             let mut line = line();
@@ -175,7 +180,8 @@ impl Host {
         };
         let number = sent.number;
         let _phase = crate::crit::phase(crate::crit::p::NOTE);
-        let aliases = crate::zcwrite::flight_declared(number, &sent.back);
+        let reads = if crate::zcwrite::on() { in_place_reads(&[list]) } else { Vec::new() };
+        let aliases = crate::zcwrite::flight_declared(number, &sent.back, reads);
         sent.texture_back_ranges.extend(aliases);
         {
             let mut line = line();
@@ -936,7 +942,8 @@ impl Host {
             // (What `VICTORY_PRECISE_VIEWS` left undeclared is only looked at: nothing lands, a change found is said.)
             picked.looked.extend(precise::dropped_of(runs));
         }
-        if !picked.written.is_empty() {
+        // (Of copies that keep snapshots: what is declared of memory in place has none.)
+        if picked.written.iter().any(|(shadow, ..)| !shadow.in_place()) {
             crate::shadow::snapshots_wait();
         }
         for (shadow, at, len) in &picked.written {

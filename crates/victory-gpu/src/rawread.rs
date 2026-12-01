@@ -102,6 +102,8 @@ fn guarded(site: Site, dst: *mut u8, src: *const u8, len: usize, title_dst: bool
     }
     if !title_dst {
         crate::zcwrite::reading(site, src as usize, src as usize + len);
+    } else {
+        crate::zcwrite::landing_write(site, dst as usize, dst as usize + len);
     }
     if !on() {
         // SAFETY: the raw read of before; the caller's check is all that stands behind it.

@@ -176,6 +176,13 @@ pub(crate) fn views_level() -> bool {
     *ON.get_or_init(|| level() > 0 && zero_level() > 0 && std::env::var_os("VICTORY_INPLACE_VIEWS").is_some_and(|v| v == "1"))
 }
 
+/// What the PC holds now, for the record around the first window over a section: the process's working set, and the
+/// system's account of the card's memory and of the PC's memory shared with the card (budget, use; MB).
+fn residency(host: &crate::host::Host) -> String {
+    let memory = host.video_memory_os().map(|m| m.map(|b| b >> 20));
+    format!("working set {} MB, video memory (card budget, use, shared budget, shared use) {memory:?} MB", working_set_mb())
+}
+
 /// A window `[start, start + len)` of view memory in place ([`views_level`]): `None` leaves the caller to make a copy.
 pub(crate) fn place_window_view(start: u64, len: u64) -> Option<Placed> {
     if !views_level() {
@@ -189,8 +196,22 @@ pub(crate) fn place_window_view(start: u64, len: u64) -> Option<Placed> {
         return None;
     };
     let host = crate::host::host()?;
+    // The first window of the run: what the PC holds before, and ten seconds after (a heap over the whole section that
+    // the video memory manager makes resident would show in the working set and the shared segment's use).
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    let mut before = None;
+    FIRST.call_once(|| before = Some(residency(host)));
     match place_view(&host.device, start, len, section, offset) {
         Ok(placed) => {
+            if let Some(before) = before {
+                tracing::info!("in place windows over a section: before the first one: {before}");
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    if let Some(host) = crate::host::host() {
+                        tracing::info!("in place windows over a section: ten seconds after the first one: {}", residency(host));
+                    }
+                });
+            }
             account(true, len);
             Some(placed)
         }
@@ -788,6 +809,29 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
                 continue;
             };
             if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
+                out.push((page, shown.iter().filter(|&at| at != page).collect()));
+            }
+        }
+    }
+    out
+}
+
+/// [`shown_elsewhere`] for the pages shown in MORE than `MANY_VIEWS` places (which it leaves out): each with the other
+/// addresses. For the flights' declarations and notes, which must not skip them.
+pub(crate) fn shown_many(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
+    let v = views();
+    let mut out = Vec::new();
+    if start >= end || v.pages_twice == 0 {
+        return out;
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                continue;
+            };
+            if shown.len() > crate::watch::MANY_VIEWS {
                 out.push((page, shown.iter().filter(|&at| at != page).collect()));
             }
         }

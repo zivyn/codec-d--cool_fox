@@ -225,16 +225,35 @@ fn a_step_of_ours_that_reads_what_a_flight_writes_in_place_waits_for_it() {
     let waits = |steps: Vec<Step>| matches!(blocked_scan(&written, &written, &[steps], false), Err(WHY_READ));
     // A copy's range: the step is not judged.
     assert!(!waits(host(base + 0x800, base + 0x900)), "not in place: as before");
-    crate::zcwrite::in_flight(9_100_001, vec![(base, base + 0x1000)], Vec::new());
+    crate::zcwrite::in_flight(9_100_001, vec![(base, base + 0x1000)], Vec::new(), Vec::new());
     assert!(waits(host(base + 0x800, base + 0x900)), "reads what a flight writes in place");
     assert!(waits(host(base + 0xf00, base + 0x1100)), "reads some of it");
     assert!(!waits(host(base + 0x1000, base + 0x1100)), "the end is not in the range");
     assert!(!waits(host(0, 0)), "reads nothing");
     // Another flight declares the same range, the first lands: the range is still in the air.
-    crate::zcwrite::in_flight(9_100_002, vec![(base + 0x400, base + 0x1000)], Vec::new());
+    crate::zcwrite::in_flight(9_100_002, vec![(base + 0x400, base + 0x1000)], Vec::new(), Vec::new());
     crate::zcwrite::take_landed(&[9_100_001]);
     assert!(waits(host(base + 0x800, base + 0x900)));
     assert!(!waits(host(base, base + 0x100)), "only the first flight declared it");
     crate::zcwrite::take_landed(&[9_100_002]);
     assert!(!waits(host(base + 0x800, base + 0x900)), "landed: it goes on");
+}
+
+/// Memory in place that a flight's shaders READ (what its lists bind): our CPU write into it at the next submission (a
+/// title buffer copy's destination, the console's GPU copy done on the CPU) waits for the flight; a read of it does not,
+/// and once the flight has landed nothing waits.
+#[test]
+fn a_copy_into_memory_a_flight_reads_in_place_waits_for_it() {
+    let _on = crate::zcwrite::testing::on(1, false);
+    let base = 0x7c00_0000_0000usize;
+    // (A flight that declares nothing written and reads one range: `written` is empty.)
+    crate::zcwrite::in_flight(9_300_001, Vec::new(), Vec::new(), vec![(base, base + 0x1000)]);
+    let none: Vec<(usize, usize)> = Vec::new();
+    let result = |steps: Vec<Step>| blocked_scan(&none, &none, &[steps], false);
+    assert!(matches!(result(vec![Step::Copy(base + 0x100, 0x1000, 0x80)]), Err(WHY_READ)), "the destination is read in place");
+    assert!(matches!(result(vec![Step::Copy(base + 0xfc0, 0x1000, 0x80)]), Err(WHY_READ)), "partly");
+    assert!(result(vec![Step::Copy(base + 0x1000, 0x1000, 0x80)]).is_ok(), "past the range");
+    assert!(result(vec![Step::Copy(0x2000, base + 0x100, 0x80)]).is_ok(), "a read under a read is the console's too");
+    crate::zcwrite::take_landed(&[9_300_001]);
+    assert!(result(vec![Step::Copy(base + 0x100, 0x1000, 0x80)]).is_ok(), "landed: it goes on");
 }

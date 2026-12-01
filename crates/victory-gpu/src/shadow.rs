@@ -5160,6 +5160,11 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether it is a window of title memory outside buffers.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     /// Whether the buffer is in a heap the title's CPU cannot write ([`Shadow::mark_gpu_only`]).
     pub(crate) fn gpu_only(&self) -> bool {
         self.gpu_only.load(Ordering::Acquire)

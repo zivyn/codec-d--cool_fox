@@ -3323,7 +3323,7 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 fn late_blocked_counted(runs: &[&HostList], count: bool) -> Option<usize> {
     let (written, copies) = {
         let line = line();
-        if line.written.is_empty() {
+        if line.written.is_empty() && !crate::zcwrite::any_air() {
             return None;
         }
         (line.written.clone(), card_steps::copies(&line))
@@ -3664,13 +3664,13 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// [`blocked_by`], with what a fill of upload memory reads judged against `fills` and everything else against
 /// `written` (the same ranges, or fewer for the fills: [`join_refusal`]).
 fn blocked_by_for(written: &[(usize, usize)], fills: &[(usize, usize)], runs: &[&HostList], count: bool) -> Option<usize> {
-    if written.is_empty() {
+    // (Flights that only READ memory in place stop our CPU writes into it: `crate::zcwrite::write_waits`.)
+    if written.is_empty() && !crate::zcwrite::any_air() {
         return None;
     }
-    // (With the summaries of the lists' steps [`onepass`] the steps are not walked; a list with a copy at its place is.)
-    // (With in-place writes in the air the steps are read, not their summaries: the refreshes of other copies and the
-    // title memory a step of ours reads are in the steps; `crate::zcwrite`.)
-    let scanned = if summarized() && !(crate::zcwrite::on() && crate::zcwrite::any_air()) { blocked_summarized(written, fills, runs, count) } else { None };
+    // (With the summaries of the lists' steps [`onepass`] the steps are not walked; a list with a copy at its place is.
+    // With in-place writes at level 2 in the air the steps are read: the refreshes of other copies are in the steps.)
+    let scanned = if summarized() && !(crate::zcwrite::level() > 1 && crate::zcwrite::any_air()) { blocked_summarized(written, fills, runs, count) } else { None };
     let placed = match scanned.unwrap_or_else(|| blocked_scan(written, fills, runs, count)) {
         Ok(placed) => placed,
         Err(why) => return Some(why),
@@ -3708,6 +3708,14 @@ fn read_stops(written: &[(usize, usize)], fills: &[(usize, usize)], read: Reads,
                     } else {
                         blame("a buffer copy's destination", written, dst, len);
                     }
+                }
+                return Some(WHY_READ);
+            }
+            // The destination is memory in place that a flight's shaders may be reading: the copy is the console's
+            // GPU copy, which runs after that flight; ours is a CPU write at submission (`crate::zcwrite`).
+            if crate::zcwrite::write_waits(dst, dst + len) {
+                if count {
+                    crate::zcwrite::count_host_wait();
                 }
                 return Some(WHY_READ);
             }
@@ -3763,6 +3771,13 @@ fn blocked_scan<L: onepass::StepList>(written: &[(usize, usize)], fills: &[(usiz
                     }
                     &Step::Plane((at, len), _) => read_stops(written, fills, Reads::Plane(at, len), count),
                     Step::Run(_) => Some(WHY_RUN),
+                    // (A copy at its place whose CPU part writes its destination under a flight that reads it in place.)
+                    Step::Placed(p) if crate::zcwrite::write_waits(p.dst, p.dst + p.len) => {
+                        if count {
+                            crate::zcwrite::count_host_wait();
+                        }
+                        Some(WHY_READ)
+                    }
                     Step::Placed(p) => match p.waits(written) {
                         place::Waits::No => None,
                         place::Waits::ForReaders => {
@@ -3780,8 +3795,13 @@ fn blocked_scan<L: onepass::StepList>(written: &[(usize, usize)], fills: &[(usiz
                     },
                     // (In-place memory, `crate::zcwrite`: a step of ours that reads title memory waits for the flights that
                     // write it in place, and with `VICTORY_INPLACE_WRITES=2` so does a refresh of another copy of it.)
-                    &Step::Host(_, (from, to), _) if from < to && crate::zcwrite::host_read_waits(from, to) => Some(WHY_READ),
-                    Step::Refresh(shadow, at, len) if crate::zcwrite::on() && !shadow.in_place() && crate::zcwrite::refresh_under(*at, *at + *len) => {
+                    &Step::Host(_, (from, to), _) if from < to && crate::zcwrite::host_read_waits(from, to) => {
+                        if count {
+                            crate::zcwrite::count_host_wait();
+                        }
+                        Some(WHY_READ)
+                    }
+                    Step::Refresh(shadow, at, len) if crate::zcwrite::level() > 1 && !shadow.in_place() && crate::zcwrite::refresh_under(*at, *at + *len) => {
                         Some(WHY_READ)
                     }
                     Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => None,
@@ -3823,7 +3843,14 @@ fn blocked_summarized<L: onepass::StepList>(
                 }
                 Op::Plane { at, len } => read_stops(written, fills, Reads::Plane(at, len), count),
                 Op::Run => Some(WHY_RUN),
-                Op::Host { .. } | Op::Placed { .. } => None,
+                // (A step of ours that reads title memory a flight writes in place: from the summary, no walk.)
+                Op::Host { from, to } => (from < to && crate::zcwrite::host_read_waits(from, to)).then(|| {
+                    if count {
+                        crate::zcwrite::count_host_wait();
+                    }
+                    WHY_READ
+                }),
+                Op::Placed { .. } => None,
             };
             if let Some(why) = stop {
                 return Some(Err(why));
@@ -4135,6 +4162,24 @@ pub(crate) fn clane_written(runs: &[&HostList]) -> Option<Vec<(usize, usize)>> {
     let mut merged = Vec::new();
     join_ranges(&mut merged, out);
     Some(merged)
+}
+
+/// What the shaders of `runs` may read of memory in place: the ranges their lists bind of in-place copies (the refreshes
+/// of them are steps like any, which do nothing), and what they declare written. For `crate::zcwrite`: a CPU write of
+/// ours into one of them while the flight is in the air is a write under a reader.
+pub(crate) fn in_place_reads(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            match step {
+                Step::Refresh(shadow, at, len) | Step::GpuWrite(shadow, at, len) if shadow.in_place() => {
+                    out.push((*at, *at + *len));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// The title memory the steps of `runs` read (the ranges of copies they refresh, what their buffer copies, fills, textures

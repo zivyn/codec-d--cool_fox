@@ -231,7 +231,13 @@ impl Host {
         }
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let declared = if crate::picked::lands() {
+            // (Only copies in the card's memory: what is declared of memory in place is not a copy of its.)
+            let carded: Vec<crate::picked::Range> = picked.written.iter().filter(|r| r.0.carded()).cloned().collect();
+            crate::picked::with(declared, &carded)
+        } else {
+            declared
+        };
         // (Of a copy with a declared range here, that says it.)
         let mut looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();

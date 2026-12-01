@@ -71,6 +71,11 @@ pub(crate) fn level() -> u8 {
         if crate::inplace::level() == 0 && crate::inplace::zero_level() == 0 {
             0
         } else {
+            if level == 1 {
+                tracing::warn!(
+                    "VICTORY_INPLACE_WRITES=1 does not make a refresh of another copy of the same pages wait for the flights that write them: such a copy is one submission late. =2 is the safe mode"
+                );
+            }
             level
         }
     })
@@ -94,7 +99,7 @@ pub(crate) fn check() -> bool {
 /// microseconds), waits that were for in-place ranges (title steps that read: host, other), order violations,
 /// pieces sampled, pieces compared, pieces changed with a declared landing between, changed with none (GPU-only buffer:
 /// undeclared write), changed with none (CPU-written buffer), refreshes of other copies that touched a range in the air.
-static COUNT: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static COUNT: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 const C_DECLARED: usize = 0;
 const C_FLIGHTS: usize = 2;
 const C_LANDED: usize = 3;
@@ -107,6 +112,9 @@ const C_EXPECTED: usize = 11;
 const C_UNDECLARED: usize = 12;
 const C_MOVED: usize = 13;
 const C_REFRESH_UNDER: usize = 14;
+const C_WRITES_UNDER_READ: usize = 15;
+const C_WINDOW_MOVED: usize = 16;
+const C_MANY_VIEWS: usize = 17;
 
 /// A shader write was declared into an in-place buffer of `len` bytes.
 pub(crate) fn declared(len: u64) {
@@ -129,13 +137,15 @@ fn join_into(into: &mut Vec<(usize, usize)>, ranges: Vec<(usize, usize)>) {
 }
 
 /// What one flight in the air declares: its in-place ranges, and the same pages at the other addresses the title shows
-/// them at (`aliases`: a step that reads title memory there waits too; nothing is told written there beyond what
-/// [`note_written`] expands itself).
+/// them at (`aliases`: a step that reads title memory there waits too; they are told written at landing as they were when
+/// the flight was made), and what its shaders may READ of in-place memory (`reads`: the ranges its lists bind, and the
+/// same at the other addresses): a CPU write of ours there while it is in the air is a write under a reader.
 #[derive(Default, Debug)]
 struct Declares {
     number: u64,
     ranges: Vec<(usize, usize)>,
     aliases: Vec<(usize, usize)>,
+    reads: Vec<(usize, usize)>,
 }
 
 /// The in-place ranges the flights in the air declare, by the flight's number (the submission's): sorted and joined
@@ -146,20 +156,24 @@ pub(crate) struct Air {
     flights: Vec<Declares>,
 }
 
+/// A flight landed: its number, its in-place ranges and the other addresses of their pages when it was made.
+pub(crate) type Landed = (u64, Vec<(usize, usize)>, Vec<(usize, usize)>);
+
 impl Air {
     /// Flight `number` is in the air and declares `ranges` of in-place memory.
     pub(crate) fn declare(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
-        self.declare_with(number, ranges, Vec::new());
+        self.declare_with(number, ranges, Vec::new(), Vec::new());
     }
 
-    /// [`Air::declare`], and the same pages at `aliases`.
+    /// [`Air::declare`], the same pages at `aliases`, and what the flight reads.
     pub(crate) fn declare_with(
         &mut self,
         number: u64,
         ranges: Vec<(usize, usize)>,
         aliases: Vec<(usize, usize)>,
+        reads: Vec<(usize, usize)>,
     ) {
-        if !ranges.iter().any(|r| r.0 < r.1) {
+        if !ranges.iter().any(|r| r.0 < r.1) && !reads.iter().any(|r| r.0 < r.1) {
             return;
         }
         let at = match self.flights.iter().position(|f| f.number == number) {
@@ -174,16 +188,18 @@ impl Air {
         };
         join_into(&mut self.flights[at].ranges, ranges);
         join_into(&mut self.flights[at].aliases, aliases);
+        join_into(&mut self.flights[at].reads, reads);
     }
 
-    /// The flights `numbers` have landed: their ranges, by flight.
-    pub(crate) fn land(&mut self, numbers: &[u64]) -> Vec<(u64, Vec<(usize, usize)>)> {
+    /// The flights `numbers` have landed: their ranges and the other addresses of them as they were when the flight was
+    /// made, by flight.
+    pub(crate) fn land(&mut self, numbers: &[u64]) -> Vec<Landed> {
         let mut done = Vec::new();
         let mut i = 0;
         while i < self.flights.len() {
             if numbers.contains(&self.flights[i].number) {
                 let f = self.flights.remove(i);
-                done.push((f.number, f.ranges));
+                done.push((f.number, f.ranges, f.aliases));
             } else {
                 i += 1;
             }
@@ -207,19 +223,39 @@ impl Air {
             .max()
     }
 
+    /// The newest flight in the air whose shaders may read some of `[from, to)`.
+    pub(crate) fn touching_reads(&self, from: usize, to: usize) -> Option<u64> {
+        if from >= to {
+            return None;
+        }
+        let hit = |ranges: &[(usize, usize)]| {
+            let at = ranges.partition_point(|r| r.1 <= from);
+            ranges.get(at).is_some_and(|r| r.0 < to)
+        };
+        self.flights
+            .iter()
+            .filter(|f| hit(&f.reads))
+            .map(|f| f.number)
+            .max()
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.flights.len()
     }
 }
 
-static AIR: Mutex<Air> = Mutex::new(Air {
+static AIR: std::sync::RwLock<Air> = std::sync::RwLock::new(Air {
     flights: Vec::new(),
 });
 /// Flights in [`AIR`], for the look that costs a load.
 static IN_AIR: AtomicUsize = AtomicUsize::new(0);
 
-fn air() -> std::sync::MutexGuard<'static, Air> {
-    AIR.lock().unwrap_or_else(|e| e.into_inner())
+fn air() -> std::sync::RwLockWriteGuard<'static, Air> {
+    AIR.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn air_read() -> std::sync::RwLockReadGuard<'static, Air> {
+    AIR.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether a flight in the air declares in-place memory (a load).
@@ -232,7 +268,26 @@ pub(crate) fn touching(from: usize, to: usize) -> Option<u64> {
     if !any_air() {
         return None;
     }
-    air().touching(from, to)
+    air_read().touching(from, to)
+}
+
+/// The newest flight in the air whose shaders may read some of `[from, to)` of in-place memory.
+pub(crate) fn touching_reads(from: usize, to: usize) -> Option<u64> {
+    if !any_air() {
+        return None;
+    }
+    air_read().touching_reads(from, to)
+}
+
+/// A CPU write of ours into title memory `[from, to)` at submission (a title buffer copy's destination, a copy at its
+/// place done on the CPU) lies in what a flight in the air may read in place: the console's GPU would run it after
+/// that flight, so it waits for it (a copy is one flight's snapshot; in place there is no snapshot).
+pub(crate) fn write_waits(from: usize, to: usize) -> bool {
+    if !on() || touching_reads(from, to).is_none() {
+        return false;
+    }
+    COUNT[C_WRITES_UNDER_READ].fetch_add(1, Relaxed);
+    true
 }
 
 /// The in-place ranges among what a submission declares (`back`: per copy, its ranges), if the protocol is on.
@@ -276,40 +331,60 @@ pub(crate) fn alias_ranges(back: &[(Arc<Shadow>, Vec<(usize, usize)>)]) -> Vec<(
                 &crate::inplace::shown_elsewhere(from, to),
                 &mut out,
             );
+            // (The pages the title shows in very many places are not skipped: declared and noted at each.)
+            let many = crate::inplace::shown_many(from, to);
+            COUNT[C_MANY_VIEWS].fetch_add(many.len() as u64, Relaxed);
+            alias_of(from, to, &many, &mut out);
         }
     }
     out
 }
 
-/// Submission `number` is a flight now, declaring `back`: the in-place ranges (and their other addresses) are in the air
-/// until it lands. The other addresses, for the caller to put in the flight's written ranges.
+/// Submission `number` is a flight now, declaring `back` and reading `reads` of in-place memory: the in-place ranges (and
+/// their other addresses) are in the air until it lands. The other addresses of what it declares, for the caller to put
+/// in the flight's written ranges.
 pub(crate) fn flight_declared(
     number: u64,
     back: &[(Arc<Shadow>, Vec<(usize, usize)>)],
+    mut reads: Vec<(usize, usize)>,
 ) -> Vec<(usize, usize)> {
     let ranges = ranges_of(back);
-    if ranges.is_empty() {
+    if ranges.is_empty() && reads.is_empty() {
         return Vec::new();
     }
     let aliases = alias_ranges(back);
-    in_flight(number, ranges, aliases.clone());
+    // (What it reads is read at the other addresses of those pages too.)
+    for (from, to) in reads.clone() {
+        alias_of(
+            from,
+            to,
+            &crate::inplace::shown_elsewhere(from, to),
+            &mut reads,
+        );
+    }
+    in_flight(number, ranges, aliases.clone(), reads);
     aliases
 }
 
 /// Submission `number` is a flight now: the in-place ranges it declares (and the same pages at `aliases`) are in the air
-/// until it is landed.
-pub(crate) fn in_flight(number: u64, ranges: Vec<(usize, usize)>, aliases: Vec<(usize, usize)>) {
-    if ranges.is_empty() {
+/// until it is landed, and what it reads in place.
+pub(crate) fn in_flight(
+    number: u64,
+    ranges: Vec<(usize, usize)>,
+    aliases: Vec<(usize, usize)>,
+    reads: Vec<(usize, usize)>,
+) {
+    if ranges.is_empty() && reads.is_empty() {
         return;
     }
     let mut air = air();
-    air.declare_with(number, ranges, aliases);
+    air.declare_with(number, ranges, aliases, reads);
     IN_AIR.store(air.len(), Relaxed);
     COUNT[C_FLIGHTS].fetch_add(1, Relaxed);
 }
 
 /// The flights `numbers` leave the air: their ranges.
-pub(crate) fn take_landed(numbers: &[u64]) -> Vec<(u64, Vec<(usize, usize)>)> {
+pub(crate) fn take_landed(numbers: &[u64]) -> Vec<Landed> {
     let mut air = air();
     let done = air.land(numbers);
     IN_AIR.store(air.len(), Relaxed);
@@ -328,7 +403,11 @@ pub(crate) fn land(numbers: &[u64]) {
     }
     COUNT[C_LANDED].fetch_add(done.len() as u64, Relaxed);
     let started = std::time::Instant::now();
-    let mut all: Vec<(usize, usize)> = done.iter().flat_map(|(_, r)| r.iter().copied()).collect();
+    // (The other addresses as they were when the flight was made: the title may have remapped since.)
+    let mut all: Vec<(usize, usize)> = done
+        .iter()
+        .flat_map(|(_, r, a)| r.iter().chain(a.iter()).copied())
+        .collect();
     all.sort_unstable();
     let mut joined: Vec<(usize, usize)> = Vec::with_capacity(all.len());
     for (from, to) in all {
@@ -340,7 +419,14 @@ pub(crate) fn land(numbers: &[u64]) {
     note_written(&joined);
     COUNT[C_NOTES + 2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     if check() {
-        expected(&joined);
+        let mut own: Vec<(usize, usize)> = Vec::new();
+        join_into(
+            &mut own,
+            done.iter()
+                .flat_map(|(_, r, _)| r.iter().copied())
+                .collect(),
+        );
+        expected(&own);
     }
 }
 
@@ -391,21 +477,23 @@ pub(crate) fn landed_sync(back: &[(Arc<Shadow>, Vec<(usize, usize)>)]) {
 /// With [`level`] 2: whether a refresh of `[from, to)` of a copy that is not in place lies in a range a flight in the
 /// air writes (the bytes the refresh reads are the card's to write); counted at 1.
 pub(crate) fn refresh_under(from: usize, to: usize) -> bool {
-    if !any_air() || touching(from, to).is_none() {
+    // (Only at level 2: at 1 the answer would change nothing and the look costs a lock for each refresh of a frame.)
+    if level() < 2 || !any_air() || touching(from, to).is_none() {
         return false;
     }
     COUNT[C_REFRESH_UNDER].fetch_add(1, Relaxed);
-    level() > 1
+    true
 }
 
 /// A step of ours that reads title memory `[from, to)` (a `Step::Host`) would read under a flight that declares it: it
 /// waits for the flight, as a title buffer copy does.
 pub(crate) fn host_read_waits(from: usize, to: usize) -> bool {
-    if !on() || touching(from, to).is_none() {
-        return false;
-    }
+    on() && touching(from, to).is_some()
+}
+
+/// A wait for in-place flights that a step of ours caused (counted where the wait is made, not where it is asked).
+pub(crate) fn count_host_wait() {
     COUNT[C_HOST_WAITS].fetch_add(1, Relaxed);
-    true
 }
 
 thread_local! {
@@ -433,6 +521,28 @@ impl Drop for Landing {
     }
 }
 
+/// The oracle: a write of ours into title memory `[from, to)` by `site` while landing flights (a read-back's texels, a
+/// value) into memory a LATER flight in the air reads or writes in place: a write under a reader or a second writer,
+/// which a landing cannot wait out (the later flight's own declaration would have to see it). Counted with the order
+/// violations, told for the first eight.
+pub(crate) fn landing_write(site: crate::rawread::Site, from: usize, to: usize) {
+    if !check() || !any_air() || !LANDING.with(|l| l.get()) {
+        return;
+    }
+    let Some(number) = touching(from, to).or_else(|| touching_reads(from, to)) else {
+        return;
+    };
+    if COUNT[C_VIOLATIONS].fetch_add(1, Relaxed) < 8 {
+        tracing::warn!(
+            site = ?site,
+            from = format_args!("{from:#x}"),
+            bytes = to - from,
+            flight = number,
+            "zero-copy stale: a landing wrote title memory that a later flight in the air reads or writes in place"
+        );
+    }
+}
+
 /// The oracle: a read of title memory `[from, to)` by `site`, made by a thread that is landing flights (the read-backs
 /// and counts it copies into title memory, and reads again). A flight in the air that declares the range is a read the
 /// landing cannot wait for (it is a landing: waiting for a later flight from it would wait for itself): counted, told for
@@ -456,8 +566,12 @@ pub(crate) fn reading(site: crate::rawread::Site, from: usize, to: usize) {
 }
 
 /// The unordered views of in-place buffers the heap shows (the pass over the heap's buffer views): by the copy's number,
-/// the copy, the range. Declared whole by every submission that runs a shader that picks its views.
-static SHOWN: Mutex<Vec<(u64, Weak<Shadow>, usize, usize)>> = Mutex::new(Vec::new());
+/// the copy, the views (disjoint, in order). Declared by every submission that runs a shader that picks its views.
+type Views = (u64, Weak<Shadow>, Vec<(usize, usize)>);
+static SHOWN: Mutex<Vec<Views>> = Mutex::new(Vec::new());
+
+/// Views of one copy kept apart; more than this and they are one hull (declared whole).
+const MOST_VIEWS: usize = 64;
 
 /// The pass over the heap's buffer views found unordered views of copies (`views`: copy, from, to); `all` if those are all
 /// there are. Of in-place copies only.
@@ -470,21 +584,25 @@ pub(crate) fn shown(views: &[(Arc<Shadow>, u64, u64)], all: bool) {
         shown.clear();
     }
     for (copy, from, to) in views.iter().filter(|v| v.0.in_place() && v.1 < v.2) {
-        match shown.iter_mut().find(|s| s.0 == copy.id()) {
-            Some(s) => (s.2, s.3) = (s.2.min(*from as usize), s.3.max(*to as usize)),
-            None => shown.push((
-                copy.id(),
-                Arc::downgrade(copy),
-                *from as usize,
-                *to as usize,
-            )),
+        let at = match shown.iter().position(|s| s.0 == copy.id()) {
+            Some(at) => at,
+            None => {
+                shown.push((copy.id(), Arc::downgrade(copy), Vec::new()));
+                shown.len() - 1
+            }
+        };
+        let ranges = &mut shown[at].2;
+        join_into(ranges, vec![(*from as usize, *to as usize)]);
+        if ranges.len() > MOST_VIEWS {
+            let hull = (ranges[0].0, ranges[ranges.len() - 1].1);
+            *ranges = vec![hull];
         }
     }
     shown.retain(|s| s.1.strong_count() > 0);
 }
 
 /// What a list that runs a shader that picks its views declares of in-place buffers: every unordered view the heap
-/// shows of them, whole (copy, address, bytes).
+/// shows of them (copy, address, bytes), each view and not the hull of them.
 pub(crate) fn picked_ranges() -> Vec<(Arc<Shadow>, usize, usize)> {
     if !on() {
         return Vec::new();
@@ -492,11 +610,13 @@ pub(crate) fn picked_ranges() -> Vec<(Arc<Shadow>, usize, usize)> {
     let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     shown
         .iter()
-        .filter_map(|s| Some((s.1.upgrade()?, s.2, s.3 - s.2)))
+        .filter_map(|s| Some((s.1.upgrade()?, &s.2)))
+        .flat_map(|(copy, ranges)| ranges.iter().map(move |&(a, b)| (copy.clone(), a, b - a)))
         .collect()
 }
 
-/// A shadow copy of a piece of an in-place buffer, made when a flight that declared it landed.
+/// A shadow copy of a piece of an in-place buffer, made when a flight that declared it landed (or of one nobody declared:
+/// the oracle also looks where no flight said it writes).
 struct Piece {
     shadow: Weak<Shadow>,
     at: usize,
@@ -504,11 +624,12 @@ struct Piece {
     /// A flight that declared the piece has landed since the copy was made: the bytes may have changed.
     expected: bool,
     gpu_only: bool,
+    window: bool,
 }
 
 static PIECES: Mutex<Vec<Piece>> = Mutex::new(Vec::new());
 
-/// Pieces sampled at most (`VICTORY_ZEROCOPY_CHECK_PIECES`, 256) and their size (4 KiB).
+/// Pieces sampled at most (`VICTORY_ZEROCOPY_CHECK_PIECES`, 256) and their size (4 KiB); when full the oldest go.
 fn most_pieces() -> usize {
     static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
@@ -572,6 +693,10 @@ pub(crate) fn sample(done: &[(Arc<Shadow>, Vec<(usize, usize)>)]) {
                     "zero-copy stale: bytes of a GPU-only buffer in place changed with no declared flight landed on them (an undeclared shader write)"
                 );
             }
+        } else if piece.window {
+            // A window: the title's CPU writes it by definition, so this is a rate and not a verdict (REFRESH_CHECK
+            // and the order check are the others' evidence).
+            COUNT[C_WINDOW_MOVED].fetch_add(1, Relaxed);
         } else {
             // The title's own write or an undeclared one: not told apart.
             COUNT[C_MOVED].fetch_add(1, Relaxed);
@@ -581,34 +706,51 @@ pub(crate) fn sample(done: &[(Arc<Shadow>, Vec<(usize, usize)>)]) {
         piece.expected = false;
         true
     });
-    let room = most_pieces().saturating_sub(pieces.len());
-    let mut made = 0;
-    static TURN: AtomicU64 = AtomicU64::new(0);
+    // Where to take new pieces: the ranges the landed flights declared, and (where no flight said anything) the views
+    // the heap shows unordered of in-place buffers and the whole span of every in-place copy that landed: an undeclared
+    // write is somewhere nobody declared.
+    let mut candidates: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
     for (shadow, ranges) in done.iter().filter(|(s, _)| s.in_place()) {
-        for &(from, to) in ranges {
-            if made >= room {
-                break;
+        candidates.extend(ranges.iter().map(|&(a, b)| (shadow.clone(), a, b)));
+        let (start, len) = shadow.span();
+        candidates.push((shadow.clone(), start as usize, (start + len) as usize));
+    }
+    {
+        let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, copy, ranges) in shown.iter() {
+            if let Some(copy) = copy.upgrade() {
+                candidates.extend(ranges.iter().map(|&(a, b)| (copy.clone(), a, b)));
             }
-            // One piece of the range, a different one each time.
+        }
+    }
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    if !candidates.is_empty() {
+        // A few new pieces a landing, from a different candidate each time; when full, the oldest are let go.
+        for _ in 0..8usize.min(candidates.len()) {
+            let turn = TURN.fetch_add(1, Relaxed) as usize;
+            let (shadow, from, to) = &candidates[turn % candidates.len()];
             let first = from.div_ceil(PIECE) * PIECE;
-            if first + PIECE > to {
+            if first + PIECE > *to {
                 continue;
             }
             let count = (to - first) / PIECE;
-            let at = first + (TURN.fetch_add(1, Relaxed) as usize % count) * PIECE;
+            let at = first + (turn / candidates.len() * 7919 + turn) % count * PIECE;
             if touching(at, at + PIECE).is_some() || pieces.iter().any(|p| p.at == at) {
                 continue;
             }
             let mut bytes = vec![0u8; PIECE];
             if read_piece(at, &mut bytes) {
+                if pieces.len() >= most_pieces().max(1) {
+                    pieces.remove(0);
+                }
                 pieces.push(Piece {
                     shadow: Arc::downgrade(shadow),
                     at,
                     bytes,
                     expected: false,
                     gpu_only: shadow.gpu_only(),
+                    window: shadow.is_window(),
                 });
-                made += 1;
                 COUNT[C_SAMPLED].fetch_add(1, Relaxed);
             }
         }
@@ -666,9 +808,10 @@ pub(crate) fn say() {
     let c: Vec<u64> = COUNT.iter().map(|c| c.load(Relaxed)).collect();
     tracing::info!(
         "in-place writes (VICTORY_INPLACE_WRITES={}): {} shader writes declared into in-place buffers, {} MB; {} flights declared them, {} landed, \
-         {} landing notes of {} MB took {} ms; steps of ours that waited for them {}, refreshes of other copies under a flight {} (waiting at 2); \
+         {} landing notes of {} MB took {} ms; {} pages shown in more than 64 places declared at each; steps of ours that waited for them {}, refreshes of other copies under a flight {} (waiting at 2); \
          oracle {}: {} order violations (must be 0); {} pieces sampled, {} compared, {} changed after a declared landing, \
-         {} changed with none in a GPU-only buffer (must be 0), {} changed with none in another buffer (the title's CPU writes included)",
+         {} changed with none in a GPU-only buffer (must be 0), {} changed with none in another buffer, {} in a window (the title's CPU writes included: rates, not verdicts); \
+         CPU writes of ours held for a flight that reads in place {}",
         level(),
         c[C_DECLARED],
         c[C_DECLARED + 1] >> 20,
@@ -677,6 +820,7 @@ pub(crate) fn say() {
         c[C_NOTES],
         c[C_NOTES + 1] >> 20,
         c[C_NOTES + 2] / 1000,
+        c[C_MANY_VIEWS],
         c[C_HOST_WAITS],
         c[C_REFRESH_UNDER],
         if check() { "on" } else { "off" },
@@ -685,7 +829,9 @@ pub(crate) fn say() {
         c[C_COMPARED],
         c[C_EXPECTED],
         c[C_UNDECLARED],
-        c[C_MOVED]
+        c[C_MOVED],
+        c[C_WINDOW_MOVED],
+        c[C_WRITES_UNDER_READ]
     );
 }
 
@@ -825,7 +971,7 @@ mod tests {
         let ranges = vec![(a + K64 / 2, a + 2 * K64 + 16)];
         let mut aliases = Vec::new();
         alias_of(a + K64 / 2, a + 2 * K64 + 16, &shown, &mut aliases);
-        air.declare_with(6, ranges, aliases);
+        air.declare_with(6, ranges, aliases, Vec::new());
         assert_eq!(air.land(&[7]).len(), 0);
         assert_eq!(
             air.touching(b + 8, b + 9),
@@ -840,6 +986,30 @@ mod tests {
             "what is told written is the flight's own ranges"
         );
         assert_eq!(air.touching(b + 8, b + 9), None);
+    }
+
+    #[test]
+    fn a_flight_that_only_reads_in_place_holds_writes_and_not_reads() {
+        let mut air = Air::default();
+        air.declare_with(21, Vec::new(), Vec::new(), vec![(100, 200), (150, 300)]);
+        assert_eq!(air.len(), 1, "a flight with only reads is in the air");
+        assert_eq!(
+            air.touching_reads(250, 260),
+            Some(21),
+            "a write there would be under a reader"
+        );
+        assert_eq!(air.touching_reads(300, 310), None);
+        assert_eq!(
+            air.touching(250, 260),
+            None,
+            "nothing declared written: a read of it goes on"
+        );
+        air.declare_with(22, vec![(500, 600)], Vec::new(), vec![(580, 700)]);
+        assert_eq!(air.touching_reads(650, 651), Some(22));
+        assert_eq!(air.touching(650, 651), None);
+        let done = air.land(&[21, 22]);
+        assert_eq!(done.len(), 2);
+        assert_eq!(air.touching_reads(250, 260), None, "landed");
     }
 
     #[test]
@@ -858,8 +1028,14 @@ mod tests {
             9_000_001,
             vec![(base, base + 0x4000), (base + 0x10000, base + 0x10010)],
             Vec::new(),
+            Vec::new(),
         );
-        in_flight(9_000_002, vec![(base + 0x3000, base + 0x5000)], Vec::new());
+        in_flight(
+            9_000_002,
+            vec![(base + 0x3000, base + 0x5000)],
+            Vec::new(),
+            Vec::new(),
+        );
         assert!(any_air());
         assert_eq!(
             touching(base + 0x3800, base + 0x3801),

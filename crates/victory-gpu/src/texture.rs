@@ -2541,7 +2541,10 @@ fn make_staging(
             Some(&mut total),
         );
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
+    // (`VICTORY_STAGING_PACK2`: the staging of a texture a draw samples through a table stays; the one made by the pass over
+    // textures picked by index, for one upload, goes with its upload or its texture.)
+    let long = !(once() && !on_demand && PICKING.get().is_some());
+    let (piece, buffer, base, data) = match crate::pool::staging(host, total, long) {
         Ok((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         Err(crate::pool::Unstaged::Capped) => {
             // `VICTORY_STAGING_MAX_BLOCKS`: the blocks are as many as allowed and none has room; no buffer of its own

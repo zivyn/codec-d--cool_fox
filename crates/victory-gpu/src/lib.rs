@@ -23,6 +23,8 @@ mod background;
 #[cfg(windows)]
 mod bake_chunks;
 #[cfg(windows)]
+mod bake_par;
+#[cfg(windows)]
 mod lux;
 #[cfg(windows)]
 mod exposure;

@@ -411,6 +411,9 @@ struct Parts {
     staged: [u64; 2],
     /// `VICTORY_BAKE_CHUNK`: what the chunks did.
     chunked: Option<crate::bake_chunks::Summary>,
+    /// `VICTORY_BAKE_PAR`: microseconds the probe threads spent in the probes (summed), microseconds the pass waited for
+    /// them, and the probes asked on more than one thread.
+    par: [u64; 3],
 }
 
 impl Parts {
@@ -466,9 +469,15 @@ impl Parts {
             chunk_lists = chunked.map_or(0, |c| c.lists_made),
             published_early = chunked.map_or(0, |c| c.published_early),
             published_late = chunked.map_or(0, |c| c.published_late),
-            "a slow decoration bake: where its time went (VICTORY_BAKE_ASYNC={}, VICTORY_BAKE_CHUNK={})",
+            chunks_not_waited = chunked.map_or(0, |c| c.unwaited),
+            par_probe_busy_ms = ms(self.par[0]),
+            par_probe_wall_ms = ms(self.par[1]),
+            par_probes = self.par[2],
+            "a slow decoration bake: where its time went (VICTORY_BAKE_ASYNC={}, VICTORY_BAKE_CHUNK={}, VICTORY_BAKE_NOWAIT={}, VICTORY_BAKE_PAR={})",
             u8::from(bake_async()),
-            crate::bake_chunks::chunk_bytes().map_or(0, |b| b >> 20)
+            crate::bake_chunks::chunk_bytes().map_or(0, |b| b >> 20),
+            u8::from(crate::bake_chunks::no_wait()),
+            crate::bake_par::threads()
         );
     }
 }
@@ -3580,9 +3589,11 @@ impl State {
                     }
                     BAKE_SERVED.store(0, Ordering::Relaxed);
                     PASS_BUDGET.set(Some((left, 2 << 30, true)));
+                    let _ = crate::bake_par::take_stats();
                     let passing = std::time::Instant::now();
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
                     parts.pass = passing.elapsed().as_micros() as u64;
+                    parts.par = crate::bake_par::take_stats();
                     PASS_BUDGET.set(None);
                 }
                 crate::texture::BAKING.set(false);
@@ -3969,7 +3980,14 @@ impl State {
         // that changed half way must not leave a slot unpublished.
         let bake_ahead = sync.is_some() && bake_async();
         let _in_a_bakes_pass = bake_ahead.then(crate::texture::ahead::bake_pass);
-        for (index, write) in due {
+        // `VICTORY_BAKE_PAR`: a bake's pass asks the kernel about the memory of the next slots on several threads at once
+        // (`crate::bake_par`); the loop below reads its slot's answer in its turn, if the view it looks up now is the one the
+        // question was asked of.
+        let par = if sync.is_some() { crate::bake_par::threads() } else { 0 };
+        // (The slot the answers begin at, and each slot's address, length and the bytes mapped there.)
+        let mut probed_at = 0usize;
+        let mut probed: Vec<Option<(usize, usize, u64)>> = Vec::new();
+        for (pos, (index, write)) in due.iter().copied().enumerate() {
             // `VICTORY_RECHECK_MS`: the byte budget of uploads stops the uploads, not the looks (a look reads 48 KiB and
             // uploads nothing; a look that finds a change leaves its slot for a pass with bytes to spare). The time of
             // the pass stops both.
@@ -4124,6 +4142,25 @@ impl State {
             if over {
                 continue;
             }
+            if par > 1 && pos >= probed_at + probed.len() {
+                let end = (pos + crate::bake_par::WINDOW).min(due.len());
+                let asked: Vec<Option<(usize, usize)>> = due[pos..end]
+                    .iter()
+                    .map(|&(slot, _)| match heap.handle(slot).and_then(crate::descriptor::view) {
+                        Some(View::Placed(false, resource, desc)) => {
+                            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                            let first = crate::resource::first_mip(&desc);
+                            let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                            Some((address as usize, len as usize))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                probed = crate::bake_par::map(&asked, par, |slot| {
+                    slot.map(|(at, len)| (at, len, crate::texture::mapped_bytes(at as *const u8, len)))
+                });
+                probed_at = pos;
+            }
             let mut partly = None;
             let mut there = None;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
@@ -4133,7 +4170,10 @@ impl State {
                     crate::texprio::note_first(index, first);
                 }
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
-                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                let mapped = match probed.get(pos.wrapping_sub(probed_at)) {
+                    Some(&Some((at, bytes, mapped))) if at == address as usize && bytes == len as usize => mapped,
+                    _ => crate::texture::mapped_bytes(address as *const u8, len as usize),
+                };
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.

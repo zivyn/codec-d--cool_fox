@@ -80,8 +80,8 @@ fn the_cap_keeps_a_longer_loop_at_the_stage_limit() {
 
 #[test]
 fn a_loop_whose_bound_is_data_keeps_the_stage_limit() {
-    // s_cmp_ge_u32 s6, s8 (s8 comes from the load of the program's first words)
-    let code = program(0xBF09_0806);
+    // s_cmp_ge_u32 s6, s1 (s1 is a root constant: the draw's own data)
+    let code = program(0xBF09_0106);
     let on = shader(&code, "", (true, 65536));
     let off = shader(&code, "", (false, 65536));
     assert!(!on.1 && !off.1, "nothing to raise");

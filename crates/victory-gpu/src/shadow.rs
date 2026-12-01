@@ -712,9 +712,32 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
     let hundredths = copy_line(size, card_room_kept_on(), big_first());
+    // (`VICTORY_ENTRY_SETTLE=1`: a copy the card's cap turns down whatever the system says is turned down without the two
+    // queries it would make first, 2,900 of the first pass's 3,700 copies: ENTRY3.)
+    if crate::entry_settle::on() {
+        let limits = small::limits();
+        if crate::entry_settle::cap_turns_down(limits.most, size, big_copy(), CARD_BYTES[0].load(Ordering::Relaxed), most) {
+            CARD_LEFT[0].fetch_add(size, Ordering::Relaxed);
+            let n = CARD_CAPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::entry_settle::cap_skipped();
+            if n <= 16 || n.is_multiple_of(64) {
+                tracing::info!(
+                    "no card copy for a title buffer of {} KiB: the copies made hold {} MB of at most {} MB; {} buffers turned down by the limit so far, frame {}",
+                    size >> 10,
+                    CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+                    most >> 20,
+                    n,
+                    crate::frame::current()
+                );
+            }
+            return None;
+        }
+    }
     // (And, while the layer's budget is lowered, `crate::room`: nothing new that takes the card past it. The buffer is
     // served from its copy in the PC's memory, which the card reads over the bus.)
+    let asked = std::time::Instant::now();
     let memory = host.video_memory();
+    crate::entry_settle::card_asked(asked.elapsed().as_micros() as u64);
     if let Some([budget, used, ..]) = memory
         && (used + size > budget / 100 * hundredths
             || crate::room::denies(memory, size, crate::room::Kind::CardCopy))
@@ -797,7 +820,9 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
+    let made = std::time::Instant::now();
     let buffer = host.uav_buffer(size);
+    crate::entry_settle::card_made(made.elapsed().as_micros() as u64);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         if is_small {
@@ -3512,6 +3537,15 @@ mod merge_tests {
 /// Host copies alive (also those only a list, a descriptor pass or a
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The copies of title buffers made so far, all threads: how many, the microseconds of making the PC's side
+/// (`shared_buffer`) and of the card's side (`card_for`): what a pass's `ms` is made of (HEAPPASS1).
+static COPY_MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`COPY_MADE`]: calls, PC-side microseconds, card-side microseconds.
+pub(crate) fn copy_made() -> [u64; 3] {
+    [0, 1, 2].map(|i| COPY_MADE[i].load(Ordering::Relaxed))
+}
 
 impl Drop for Shadow {
     fn drop(&mut self) {
@@ -9091,11 +9125,17 @@ fn keep_quiet(shadow: &Shadow, gpu_only: bool) {
 /// rounded up to 64 KiB in the PC's memory), in the PC's memory and, when
 /// [`card_for`] gives one, in the card's.
 fn make_copy(start: u64, len: u64, size: u64, gpu_only: bool) -> Option<Arc<Shadow>> {
+    let timed = std::time::Instant::now();
     let (buffer, data) = host()?.shared_buffer(size)?;
+    let pc_us = timed.elapsed().as_micros() as u64;
     crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", start));
     // A big one, with `cards`: shaders get a buffer in the card's own
     // memory, and the one just made is the CPU's side.
-    let (buffer, card) = match card_for(size) {
+    let on_card = card_for(size);
+    COPY_MADE[0].fetch_add(1, Ordering::Relaxed);
+    COPY_MADE[1].fetch_add(pc_us, Ordering::Relaxed);
+    COPY_MADE[2].fetch_add(timed.elapsed().as_micros() as u64 - pc_us, Ordering::Relaxed);
+    let (buffer, card) = match on_card {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", start));
             // (A count a second: ~700 lines a process otherwise, FIRSTBIND1; `VICTORY_LOG_EACH=1` for a line each.)

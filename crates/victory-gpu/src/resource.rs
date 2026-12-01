@@ -1928,7 +1928,9 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
-    headroom(memory) > 0
+    let room = headroom(memory) > 0;
+    crate::entry_settle::room_asked(!room);
+    room
 }
 
 /// The bytes the card's memory could take before the textures lose their tail floor (the headroom of [`room`] less the
@@ -3093,9 +3095,18 @@ fn dead_round(now: u64, idle: &dyn Fn(usize, u64) -> bool) {
 #[cfg(windows)]
 pub(crate) fn compact_pool() {
     use std::sync::atomic::Ordering::Relaxed;
+    // (`VICTORY_ENTRY_SETTLE=1`: not while the first heap pass and its tail are on, unless the card is tight: ENTRY3.)
+    if crate::entry_settle::compaction_wait(|| {
+        crate::host::host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, used, ..]| crate::room::card_is_tight(budget, used))
+    }) {
+        return;
+    }
     let Some(victims) = crate::pool::compact_step(crate::host::now_ms()) else {
         return;
     };
+    let began = std::time::Instant::now();
     // (`VICTORY_VRAM_RELIEF`: three times the bytes a second while the card is pressed.)
     let mut left = crate::relief::boosted(crate::pool::compact_bytes());
     let (mut moved, mut bytes) = (0u64, 0u64);
@@ -3123,6 +3134,7 @@ pub(crate) fn compact_pool() {
         crate::pool::COMPACTED[4].fetch_add(bytes, Relaxed);
         crate::host::trail(|| format!("pool compaction: {moved} host copies of textures ({} KiB) made again out of blocks being emptied", bytes >> 10));
     }
+    crate::entry_settle::compaction_ran(began.elapsed().as_micros() as u64);
 }
 
 /// The first level the next host copy of a texture is asked for after

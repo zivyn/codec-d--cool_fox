@@ -1479,7 +1479,9 @@ impl Host {
     /// pooled list whose buffer is too small is given a bigger one).
     fn own_list_for(&self, compute: bool, need: u64) -> Option<Own> {
         let fit = between_fit();
-        let bytes = if fit { between_bytes(need) } else { BETWEEN };
+        // (`VICTORY_ENTRY_SETTLE=1`: a buffer made while the first heap pass and its tail are on has a floor, so that the lists are
+        // not regrown one submission after the other under the driver's lock the pass queues on: ENTRY3.)
+        let bytes = if fit { crate::entry_settle::between_bytes(between_bytes(need), BETWEEN) } else { BETWEEN };
         // (Of the type the queue it goes to runs: `VICTORY_ASYNC_COMPUTE=2`.)
         let pooled = {
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1495,14 +1497,18 @@ impl Host {
             own.list.reset();
             if own.cap < bytes {
                 // Too small for this one: a bigger buffer, the old one let go.
+                let made = std::time::Instant::now();
                 let between = self.uav_buffer(bytes)?;
+                crate::entry_settle::between_made(made.elapsed().as_micros() as u64);
                 name(&between, || "copies of title memory on the card".into());
                 own.between = between;
                 own.cap = bytes;
             }
             return Some(own);
         }
+        let made = std::time::Instant::now();
         let between = self.uav_buffer(bytes)?;
+        crate::entry_settle::between_made(made.elapsed().as_micros() as u64);
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list_of(compute).ok()?;
         Some(Own { list, between, cap: bytes })

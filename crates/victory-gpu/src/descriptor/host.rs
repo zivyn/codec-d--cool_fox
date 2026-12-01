@@ -4555,6 +4555,18 @@ impl HostHeap {
         self.unmake(index);
     }
 
+    /// The bytes of the whole buffer the record at `handle` is a view of (what its host copy is made for), without making
+    /// anything; `None` if it is no buffer view of ours.
+    pub(crate) fn record_buffer_bytes(handle: u64) -> Option<u64> {
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if tag != VIEW_TAG {
+            return None;
+        }
+        let view = view_at(i, generation)?;
+        buffer_extent(&view).map(|(_, width)| width).or_else(|| buffer_range(&view).map(|(_, len)| len))
+    }
+
     /// The key of the record at `handle` as [`HostHeap::mirror`] makes it (its view's generation and index); 0 if the
     /// slot holds no view of ours. A view is immutable, so a slot whose key is the one it was walked at shows the same
     /// view (the early walk of the heap's buffer views, `VICTORY_HEAP_EARLY`).

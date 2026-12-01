@@ -173,6 +173,8 @@ pub(super) struct Walk {
     pub(super) now_ms: u32,
     /// Slots left for later by the settle time, in all.
     waited: u64,
+    /// Records the walk saw that it had not seen before, in all: how fast the title is writing its heap.
+    pub(super) fresh: u64,
 }
 
 impl Walk {
@@ -194,6 +196,7 @@ impl Walk {
             settle_ms: 0,
             now_ms: 0,
             waited: 0,
+            fresh: 0,
         }
     }
 
@@ -236,6 +239,9 @@ impl Walk {
                 }
                 continue;
             }
+            if self.settle_ms == 0 {
+                self.fresh += 1;
+            }
             if self.settle_ms > 0 && !self.settled(index, key) {
                 self.waited += 1;
                 passed += 1;
@@ -245,11 +251,14 @@ impl Walk {
                 continue;
             }
             let made = look(index);
+            // (Copy 0 says the look left the slot to the pass on purpose: it is kept as walked and is not tried again.)
+            let left = matches!(made, Some((0, _, _)));
+            let made = if left { None } else { made };
             // (The record may have been rewritten while the slot was made: then it is made from one of the two and the key
             // is not kept, so that the next cycle looks again.)
             let after = key_of(index);
             self.record(index, if after == key { key } else { 0 }, made);
-            if made.is_none() {
+            if made.is_none() && !left {
                 self.retry.push(index);
             }
             looks += 1;
@@ -271,6 +280,7 @@ impl Walk {
         }
         let hash = (key ^ key >> 32) as u32 | 1;
         if self.cand[i] != hash {
+            self.fresh += 1;
             self.cand[i] = hash;
             self.since[i] = self.now_ms;
             return false;
@@ -415,6 +425,10 @@ static MAX_STEP_US: AtomicU64 = AtomicU64::new(0);
 static PAUSES: AtomicU64 = AtomicU64::new(0);
 static BUSY_US: AtomicU64 = AtomicU64::new(0);
 static RESIDENT_US: AtomicU64 = AtomicU64::new(0);
+static MAX_LOOK_US: AtomicU64 = AtomicU64::new(0);
+static LONG_LOOKS: AtomicU64 = AtomicU64::new(0);
+/// The records the walk has seen new, in all (`Walk::fresh`).
+static FRESH: AtomicU64 = AtomicU64::new(0);
 /// The live bytes of host copies when the walk began.
 static LIVE_AT_START: AtomicU64 = AtomicU64::new(0);
 
@@ -478,10 +492,55 @@ fn pressed(cfg: &Config) -> Option<&'static str> {
 /// What the pass makes for slot `index`, as `heap_buffer_pass` does.
 fn look(heap: &crate::descriptor::Heap, host: &HostHeap, index: u32) -> Option<(u64, u64, u64)> {
     let handle = heap.handle(index)?;
+    // A buffer under the size the walk is for is the pass's: its copy goes to the card's memory first come, first served
+    // under the cap, and the walk (which sees the heap in the order the title wrote it, the small tables and job lists first)
+    // would have given the cap to buffers the pass gives it to last (copy 0 says: left to the pass).
+    let least = min_bytes();
+    if least > 0 && HostHeap::record_buffer_bytes(handle).is_some_and(|bytes| bytes < least) {
+        return Some((0, 0, 0));
+    }
     let view = host.mirror(index, handle, true)?;
     let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
     Some((shadow.id(), address, address + len))
 }
+
+/// The smallest buffer whose copy the walk makes (`VICTORY_HEAP_EARLY_MIN_KB`, 1,024 KiB; 0: every buffer).
+fn min_bytes() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        number(
+            std::env::var("VICTORY_HEAP_EARLY_MIN_KB").ok().as_deref(),
+            1024,
+            0,
+            1 << 20,
+        ) << 10
+    })
+}
+
+/// New records a second, in the heap, from which the title is loading something (`VICTORY_HEAP_EARLY_BURST`, 2,000;
+/// 0: never): the walk ends, the first pass is near and the loading's own threads need the card driver's lock.
+fn burst() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        number(
+            std::env::var("VICTORY_HEAP_EARLY_BURST").ok().as_deref(),
+            2000,
+            0,
+            1 << 24,
+        )
+    })
+}
+
+/// A number in `lo..=hi` from `text`, else `default`.
+fn number(text: Option<&str>, default: u64, lo: u64, hi: u64) -> u64 {
+    text.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| (lo..=hi).contains(v))
+        .unwrap_or(default)
+}
+
+/// How many looks took this long (microseconds) or longer, and the first few, said: the walk's looks are not interrupted, so
+/// one that stalls on a lock or a creation is told with what it did.
+const LONG_LOOK_US: u64 = 20_000;
 
 /// This thread's priority: below normal between looks, normal inside one (a look holds a slot's lock across a creation, and
 /// a below-normal holder that is preempted would keep the title's threads that share the lock waiting).
@@ -519,6 +578,9 @@ fn say(why: &str) {
         copies_pc_ms = crate::shadow::copy_made()[1] / 1000,
         copies_card_ms = crate::shadow::copy_made()[2] / 1000,
         max_step_us = MAX_STEP_US.load(Relaxed),
+        max_look_us = MAX_LOOK_US.load(Relaxed),
+        long_looks = LONG_LOOKS.load(Relaxed),
+        fresh = FRESH.load(Relaxed),
         pauses = PAUSES.load(Relaxed),
         card_copies = crate::shadow::early_card()[0],
         card_mb = crate::shadow::early_card()[1] >> 20,
@@ -553,12 +615,30 @@ fn chunk(at: usize, cfg: &Config, began: Instant) -> Option<(Ended, u64)> {
             &mut || host.buffer_slots(),
             &|index| heap.handle(index).map_or(0, HostHeap::record_key),
             &|index| host.copied_tabled(index, frame),
-            &mut |index| look(heap, host, index),
+            &mut |index| {
+                let (began, made_before, resident_before) = (Instant::now(), crate::shadow::made_here(), crate::host::resident_totals());
+                let made = look(heap, host, index);
+                let us = began.elapsed().as_micros() as u64;
+                MAX_LOOK_US.fetch_max(us, Relaxed);
+                if us >= LONG_LOOK_US && LONG_LOOKS.fetch_add(1, Relaxed) < 12 {
+                    let resident = crate::host::resident_totals();
+                    tracing::info!(
+                        slot = index,
+                        us,
+                        made_mb = crate::shadow::made_here().saturating_sub(made_before) >> 20,
+                        resident_calls = resident[0] - resident_before[0].min(resident[0]),
+                        resident_ms = (resident[1] - resident_before[1].min(resident[1])) / 1000,
+                        "heap early: one look took long (made_mb 0 and no resident calls: it waited for a lock or a processor)"
+                    );
+                }
+                made
+            },
             &mut || began.elapsed() >= cfg.step || STOP.load(Relaxed),
         );
         priority(false);
         MADE_BYTES.fetch_add(crate::shadow::made_here().saturating_sub(before), Relaxed);
         LOOKED.store(walk.looked, Relaxed);
+        FRESH.store(walk.fresh, Relaxed);
         Some((ended, walk.looked - looked))
     })
     .flatten()
@@ -569,6 +649,7 @@ fn run(cfg: Config) {
     priority(false);
     LIVE_AT_START.store(crate::shadow::live_bytes(), Relaxed);
     let (mut said, started) = (Instant::now(), Instant::now());
+    let mut rate = (Instant::now(), 0u64);
     let mut over = None;
     let (mut slow, mut seen_calls, mut seen_micros) = (0u32, 0u64, 0u64);
     loop {
@@ -590,6 +671,20 @@ fn run(cfg: Config) {
         if said.elapsed() >= Duration::from_secs(10) {
             said = Instant::now();
             say("progress");
+        }
+        // The title is writing records fast (it is loading the cutscene): the walk's work is over, the first pass is next and
+        // its own looks would meet the loading's threads at the driver's lock and the card's memory.
+        if rate.0.elapsed() >= Duration::from_secs(1) {
+            let fresh = FRESH.load(Relaxed);
+            let per_second = fresh.saturating_sub(rate.1);
+            rate = (Instant::now(), fresh);
+            if burst() > 0 && per_second >= burst() {
+                STOP.store(true, Release);
+                say(&format!(
+                    "stopped for good: {per_second} new records in a second (VICTORY_HEAP_EARLY_BURST): the title is loading, the first pass makes the rest"
+                ));
+                return;
+            }
         }
         // The cap is on the copies ALIVE (those let go and made again are not counted twice), and the card's on what the
         // walk placed there.
@@ -1190,5 +1285,73 @@ mod tests {
         cycle(&mut walk, 400);
         assert_eq!(looks.get(), 1);
         assert_eq!(walk.waited, 4);
+    }
+
+    /// A look that says copy 0 leaves the slot to the pass: it is kept as walked (not looked at again, not retried).
+    #[test]
+    fn a_slot_left_to_the_pass_is_not_looked_at_again() {
+        let mut walk = Walk::new(1, true);
+        let looks = std::cell::Cell::new(0);
+        let cycle = |walk: &mut Walk| {
+            walk.step(
+                10,
+                &mut || vec![0],
+                &|_| 7,
+                &|_| false,
+                &mut |_| {
+                    looks.set(looks.get() + 1);
+                    Some((0, 0, 0))
+                },
+                &mut || false,
+            )
+        };
+        for _ in 0..(RETRY_EVERY * 2) {
+            cycle(&mut walk);
+        }
+        assert_eq!(looks.get(), 1);
+        assert!(walk.seen()[0].is_none() && walk.retry.is_empty());
+    }
+
+    /// The records the walk saw new are counted once each, with the settle time and without.
+    #[test]
+    fn new_records_are_counted_once() {
+        for settle in [0u32, 50] {
+            let mut walk = Walk::new(1, false);
+            walk.settle_ms = settle;
+            let key = std::cell::Cell::new(5u64);
+            let cycle = |walk: &mut Walk, now: u32| {
+                walk.now_ms = now;
+                walk.step(
+                    10,
+                    &mut || vec![0],
+                    &|_| key.get(),
+                    &|_| false,
+                    &mut |_| Some((1, 0, 1)),
+                    &mut || false,
+                )
+            };
+            for now in [0, 10, 60, 100, 200] {
+                cycle(&mut walk, now);
+            }
+            assert_eq!(walk.fresh, 1, "settle {settle}");
+            key.set(6);
+            for now in [300, 400] {
+                cycle(&mut walk, now);
+            }
+            assert_eq!(walk.fresh, 2, "settle {settle}");
+        }
+    }
+
+    #[test]
+    fn numbers_come_from_the_text_in_range() {
+        assert_eq!(
+            (
+                number(None, 5, 1, 9),
+                number(Some("7"), 5, 1, 9),
+                number(Some("0"), 5, 1, 9),
+                number(Some("x"), 5, 1, 9)
+            ),
+            (5, 7, 5, 5)
+        );
     }
 }

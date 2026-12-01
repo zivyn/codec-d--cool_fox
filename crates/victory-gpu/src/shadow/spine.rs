@@ -16,7 +16,16 @@ impl Shadow {
         taken: u64,
         write: u64,
         word: Option<Sample>,
+        took_open: bool,
     ) {
+        #[cfg(test)]
+        epoch::note_lead(format!(
+            "block {page:#x} stamp {stamp} taken {taken} write {write} journal {} guard_up {} asked {} (begun, closed) now {:?} the copy took it while open: {took_open}",
+            crate::watch::journal_written(page),
+            crate::watch::block_published(page),
+            crate::watch::asked_so_far(),
+            word.map(|w| (w.begun(), w.closed())),
+        ));
         static SAID: AtomicU64 = AtomicU64::new(0);
         let said = SAID.fetch_add(1, Relaxed) + 1;
         if said > 16 && !said.is_power_of_two() {
@@ -32,6 +41,7 @@ impl Shadow {
             stamp,
             taken,
             write,
+            took_open,
             journal = crate::watch::journal_written(page),
             guard_up = crate::watch::block_published(page),
             asked = crate::watch::asked_so_far(),
@@ -78,7 +88,14 @@ impl Shadow {
                 epoch::classify_span(verdict, || crate::watch::journal_written(page) > taken);
             tally.span_page(class);
             if class == C::SpanLead {
-                self.epoch_lead(page, stamp, taken, 0, Some(word));
+                self.epoch_lead(
+                    page,
+                    stamp,
+                    taken,
+                    0,
+                    Some(word),
+                    seen.took_open(page - base),
+                );
             }
         }
         tally.add(C::SpanNs, began.elapsed().as_nanos() as u64);

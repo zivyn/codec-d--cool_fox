@@ -7284,7 +7284,11 @@ impl Shadow {
                     let class = crate::epoch::classify(v, false, false, || crate::watch::journal_written(page) > taken);
                     tally.page(class);
                     if class == crate::epoch::C::Lead {
-                        self.epoch_lead(page, *at, taken, write, epoch_now);
+                        let none = epochs.as_ref().is_some_and(|seen| seen.took_open(page - base));
+                        if none {
+                            tally.add(crate::epoch::C::LeadNone, 1);
+                        }
+                        self.epoch_lead(page, *at, taken, write, epoch_now, none);
                     }
                 }
                 if mode > 0 && write != 0 {

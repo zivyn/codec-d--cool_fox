@@ -479,8 +479,11 @@ fn writers_on_threads_through_the_real_paths_leave_no_lead_and_no_lost_write() {
         "the copy equals title memory after a quiescent refresh"
     );
     assert_eq!(
-        got[4], 0,
-        "the epoch said a block changed, the walk skipped it and the journal had nothing: {got:?}"
+        got[4],
+        0,
+        "the epoch said a block changed, the walk skipped it and the journal had nothing: {got:?}, {} of them of pages taken while open; {:#?}",
+        epoch::counted(C::LeadNone),
+        epoch::leads_seen()
     );
     assert!(
         got[1] > 0 && got[3] > 0,

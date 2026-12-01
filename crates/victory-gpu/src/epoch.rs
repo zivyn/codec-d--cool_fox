@@ -194,8 +194,11 @@ impl<const N: usize> Table<N> {
         settled: impl Fn(usize) -> bool,
     ) -> usize {
         let (first, last) = (at / BLOCK, at.saturating_add(len.max(1)).div_ceil(BLOCK));
-        // (A length the title gave and saturated (`fread`'s) is not a range: the first 4 GiB of it are told.)
-        let last = last.min(first.saturating_add(TELL_MOST));
+        // (A length the title gave and saturated (`fread`'s) is not a range: the first 4 GiB of it are told, and a block whose
+        // end is past the address space is none.)
+        let last = last
+            .min(first.saturating_add(TELL_MOST))
+            .min(usize::MAX / BLOCK - 1);
         (first..last)
             .filter(|&block| {
                 let before = self.sample(block);
@@ -387,6 +390,11 @@ impl Seen {
         }
     }
 
+    /// The copy took the page while its block was open.
+    pub(crate) fn took_open(&self, index: usize) -> bool {
+        self.entries.get(index).is_some_and(|e| e.1 == NONE)
+    }
+
     #[cfg(test)]
     pub(crate) fn entry(&self, index: usize) -> Option<(u64, u64)> {
         self.entries.get(index).copied()
@@ -435,6 +443,8 @@ pub(crate) enum C {
     SpanOpen,
     SpanLead,
     SpanLeadNewer,
+    /// Of the leads, those of a page the copy took while its block was open.
+    LeadNone,
     SpanUnknown,
     SpanBusy,
     /// Nanoseconds spent looking at spans (`Shadow::epoch_span`), on whatever thread: the cost of the shadow that can be timed
@@ -479,6 +489,28 @@ fn count_at(i: usize, n: u64) {
 }
 
 /// What this thread counted (tests).
+#[cfg(test)]
+thread_local! {
+    /// The leads this thread saw, in words (the first few).
+    static LEADS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A lead's numbers, kept for the test that asserts there is none.
+#[cfg(test)]
+pub(crate) fn note_lead(text: String) {
+    LEADS.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.len() < 6 {
+            l.push(text);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn leads_seen() -> Vec<String> {
+    LEADS.with(|l| l.borrow().clone())
+}
+
 #[cfg(test)]
 pub(crate) fn counted(what: C) -> u64 {
     COUNTS.with(|c| c.get()[what as usize])

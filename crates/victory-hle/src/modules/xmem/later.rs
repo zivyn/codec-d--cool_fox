@@ -501,6 +501,10 @@ mod tests {
         let _turn = STALLING.lock().unwrap_or_else(|e| e.into_inner());
         let (heap, pages) = views(2);
         let at = heap + PAGE;
+        // (FLAKE8: the calls of other tests that wait for every view handed over unmap the ones the worker has not begun on their
+        // own thread, and then the worker never stands in this one: it timed out in 1 of 40 runs on 16 threads. The fence keeps
+        // them off these two pages, as in the test of the read in place.)
+        *FENCE.lock().unwrap() = Some((heap, heap + 2 * PAGE));
         let (entered, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release) = std::sync::mpsc::channel();
         *STALL.lock().unwrap() = Some(Stall {
@@ -515,9 +519,7 @@ mod tests {
             at as *mut c_void
         );
         force(0);
-        entered_rx
-            .recv_timeout(std::time::Duration::from_secs(20))
-            .expect("the worker took the view");
+        let took = entered_rx.recv_timeout(NO_PROGRESS);
         let returned = std::sync::atomic::AtomicBool::new(false);
         let (waiting, entry) = std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -534,6 +536,9 @@ mod tests {
             release_tx.send(()).unwrap();
             seen
         });
+        *FENCE.lock().unwrap() = None;
+        *STALL.lock().unwrap() = None;
+        took.expect("the worker took the view");
         assert!(
             waiting,
             "the wait ended with the worker inside the host call"

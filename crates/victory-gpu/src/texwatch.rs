@@ -793,15 +793,20 @@ mod views {
         let memory = vec![0u8; 80 * BLOCK];
         let at = memory.as_ptr() as u64;
         let frame = 9_000_001;
+        // (The pass's time cap is a clock: a slow machine must not make it the reason a fourth one waits.)
+        let no_time_spent = || lock().up_ns = 0;
         // Over 64 blocks: not armed at an upload, whatever the pass has done.
         assert_eq!(arm_upload(0xfee0_0600, at, (70 * BLOCK) as u64, frame), Arm::Not);
         // 60 or 61 blocks each: four fit in the 256 of the pass (whether or not the memory is watchable), the fifth waits.
         for k in 0..4 {
+            no_time_spent();
             let kind = arm_upload(0xfee0_0610 + k, at, (60 * BLOCK) as u64, frame);
             assert!(matches!(kind, Arm::Armed | Arm::Not), "{k}: {kind:?}");
         }
+        no_time_spent();
         assert_eq!(arm_upload(0xfee0_0620, at, (60 * BLOCK) as u64, frame), Arm::Later);
         // The next pass has a new allowance.
+        no_time_spent();
         let again = arm_upload(0xfee0_0620, at, (60 * BLOCK) as u64, frame + 1);
         assert!(matches!(again, Arm::Armed | Arm::Not), "{again:?}");
         for k in 0..4 {

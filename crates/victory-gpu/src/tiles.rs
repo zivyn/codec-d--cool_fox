@@ -492,6 +492,7 @@ pub(crate) fn heap_classes() -> Vec<(crate::relief::Class, u32)> {
 }
 
 /// The pool's heaps by how free they are ([`crate::vram::occupancy`]).
+pub(crate) fn occupancy() -> [u32; 4] {
     let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     crate::vram::occupancy(pool.iter().flatten().map(|h| (h.free_tiles(), HEAP_TILES)))
 }

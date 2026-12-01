@@ -3848,7 +3848,11 @@ impl State {
         host.texture_slots_waiting(frame);
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         // `VICTORY_RECHECK_MS`: the looks due by their time and not by their frames come first (a budget of them).
-        let clock = if (crate::mosaic4::clock_on() || crate::mosaic4::defer_on()) && !baking { crate::mosaic4::clock() } else { 0 };
+        let clock = if (crate::mosaic4::clock_on() || crate::mosaic4::defer_on() || crate::mosaic4::stable_on()) && !baking {
+            crate::mosaic4::clock()
+        } else {
+            0
+        };
         let (mut due, census, timed) = host.texture_slots_due_at(frame, clock, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len() - timed;
@@ -4042,6 +4046,15 @@ impl State {
                 if over {
                     continue;
                 }
+                // `VICTORY_UPLOAD_STABLE`: not at the first change seen (the title may be filling the memory still, and a copy
+                // made now is a mosaic of its own): another look a short interval on, and the upload when two read the same.
+                if !required
+                    && !baking
+                    && crate::mosaic4::stable_on()
+                    && !host.texture_slot_stable(index, write, now, crate::mosaic4::clock()).go()
+                {
+                    continue;
+                }
                 // MOSAIC4: a texture uploaded while its memory was blank (zeros) that is filled now: counted, with how long
                 // the card showed the blank one.
                 if blank != 0 {
@@ -4143,6 +4156,20 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                }
+                // `VICTORY_UPLOAD_STABLE`: an upload again that a notice (not a look) asked for waits the same way: the
+                // memory is read now, and again a short interval on.
+                if partly.is_none()
+                    && !required
+                    && !baking
+                    && !found_by_look
+                    && crate::mosaic4::stable_on()
+                    && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle))
+                    && !host
+                        .texture_slot_stable(index, write, crate::texture::fingerprint(address, len), crate::mosaic4::clock())
+                        .go()
+                {
+                    continue;
                 }
                 // `VICTORY_BLANK_DEFER`: a first upload of a source that reads blank (the title has not filled it) waits
                 // and is looked at again by the clock; after `DEFER_MS` it is uploaded as it is (black textures exist).

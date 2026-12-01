@@ -74,6 +74,29 @@ pub(crate) fn defer_on() -> bool {
     crate::ab::live_flag!("VICTORY_BLANK_DEFER")
 }
 
+/// `VICTORY_UPLOAD_STABLE=1`: a texture that was uploaded is uploaded again only when its memory reads the same at two
+/// looks a short interval apart ([`STABLE_GAP_MS`]), not at the first change seen (a copy made while the title is still
+/// filling the memory is a mosaic of its own), or after [`STABLE_MS`] of change. Live in the A/B.
+pub(crate) fn stable_on() -> bool {
+    #[cfg(test)]
+    match TEST_FORCE[4].load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    crate::ab::live_flag!("VICTORY_UPLOAD_STABLE")
+}
+
+/// The interval between the two looks of [`stable_on`], the least between them, and how long a memory may keep changing
+/// before it is uploaded as it is.
+pub(crate) const STABLE_GAP_MS: u64 = 100;
+pub(crate) const STABLE_LEAST_MS: u64 = 50;
+pub(crate) const STABLE_MS: u64 = 2_000;
+
+/// Re-uploads held for stability: first sights of a change (waited); looks that found the memory still changing; confirmed
+/// by two equal looks (uploaded); uploaded for the limit.
+pub(crate) static STABLE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// How long a blank source waits for the title to fill it before it is uploaded as it is (black textures exist), and the
 /// gap between the looks meanwhile.
 pub(crate) const DEFER_MS: u64 = 2_000;
@@ -92,10 +115,10 @@ pub(crate) fn alias_on() -> bool {
 }
 
 /// A test sets a switch for the process (the variables are read once): 0 as the environment says, 1 on, 2 off (3: the
-/// mode 2 of the first). In the order of [`mode`], [`alias_on`], [`watch_upload_on`], [`defer_on`].
+/// mode 2 of the first). In the order of [`mode`], [`alias_on`], [`watch_upload_on`], [`defer_on`], [`stable_on`].
 #[cfg(test)]
-pub(crate) static TEST_FORCE: [std::sync::atomic::AtomicU8; 4] =
-    [const { std::sync::atomic::AtomicU8::new(0) }; 4];
+pub(crate) static TEST_FORCE: [std::sync::atomic::AtomicU8; 5] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; 5];
 
 /// Milliseconds since each upload for the looks, by default: 0.25, 0.75, 2, 4, 8, 14, 22, 32 and 60 s. The first five are
 /// where the frame schedule has looks too (4, 16, 56, 176, 576 frames: at 80 ms a frame 0.3, 1.3, 4.5, 14, 46 s); the rest
@@ -442,6 +465,8 @@ pub(crate) fn used() -> bool {
         || SUSPECT.iter().any(|c| c.load(Relaxed) != 0)
         || watch_upload_on()
         || defer_on()
+        || stable_on()
+        || STABLE.iter().any(|c| c.load(Relaxed) != 0)
         || LOOKS
             .iter()
             .chain(ALIAS.iter())
@@ -464,6 +489,7 @@ pub(crate) fn line() -> String {
         off_as_is,
     ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|i| SUSPECT[i].load(Relaxed));
     let (faults, watch_ns) = crate::texwatch::cost();
+    let [st_wait, st_moving, st_steady, st_limit] = [0, 1, 2, 3].map(|i| STABLE[i].load(Relaxed));
     let [ranges, expanded, slots, us, capped, dropped] =
         [0, 1, 2, 3, 4, 5].map(|i| ALIAS[i].load(Relaxed));
     let [blank, filled, blank_ms] = [0, 1, 2].map(|i| ZERO[i].load(Relaxed));
@@ -481,7 +507,9 @@ pub(crate) fn line() -> String {
          {noisy} noisy), found filled {filled} by a look and {by_watch} by the write watch (mean lasted {:.1} s and {:.1} s); \
          the budget of the clock's looks: {reserved} granted, {timed} used, {deferred} left; the write watch armed at the upload: \
          {armed} armed, {arm_later} left to their looks for the cap of the pass, {arm_not} not watchable, {faults} faults of \
-         the title's threads on watched blocks, {:.1} ms asking and arming; blank sources put off: {put_off} slots, \
+         the title's threads on watched blocks, {:.1} ms asking and arming; re-uploads held for stability (VICTORY_UPLOAD_STABLE={}): {st_wait} first sights of a change, {st_moving} looks that found it \
+         still changing, {st_steady} uploaded after two equal looks, {st_limit} uploaded for the limit of {STABLE_MS} ms; \
+         blank sources put off: {put_off} slots, \
          {off_looks} looks at them, {off_filled} filled before the end of the wait, {off_as_is} uploaded as they were",
         u8::from(clock_on()),
         budget(),
@@ -493,6 +521,7 @@ pub(crate) fn line() -> String {
         blank_ms as f64 / 1e3 / filled.max(1) as f64,
         watch_ms as f64 / 1e3 / by_watch.max(1) as f64,
         watch_ns as f64 / 1e6,
+        u8::from(stable_on()),
     )
 }
 

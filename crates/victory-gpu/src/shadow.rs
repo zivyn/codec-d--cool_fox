@@ -2157,7 +2157,7 @@ fn kept_default() -> usize {
 
 /// The most kept threads `VICTORY_KEPT_THREADS` and a burst may ask for: the processors less two (the lane and the title's
 /// own thread), 2 to 16.
-fn kept_most() -> usize {
+fn wide_most() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).clamp(2, 16)
 }
 
@@ -2171,7 +2171,7 @@ fn kept_threads() -> usize {
     }
     match crate::ab::live_value!("VICTORY_KEPT_THREADS", usize, of_text) {
         0 => kept_default(),
-        n => n.clamp(1, kept_most()),
+        n => n.clamp(1, wide_most()),
     }
 }
 
@@ -2190,9 +2190,9 @@ fn wide_threads() -> usize {
 /// opening cutscene's entry, `VICTORY_KEPT_BURST`), so that the 95 small calls of an ordinary frame do not wake them.
 pub(crate) struct Burst;
 
-/// Begins a burst of `threads` kept threads (at most [`kept_most`]).
+/// Begins a burst of `threads` kept threads (at most [`wide_most`]).
 pub(crate) fn burst(threads: usize) -> Burst {
-    let threads = threads.clamp(1, kept_most());
+    let threads = threads.clamp(1, wide_most());
     BURST_THREADS.fetch_max(threads, Ordering::Relaxed);
     BURSTS.fetch_add(1, Ordering::AcqRel);
     // (Made now, and woken: a thread that is not made yet takes nothing.)

@@ -8731,9 +8731,9 @@ mod guard_ahead_tests {
     /// read from memory.
     fn refresh(view: &View, held: &mut [Held], (first, last): (usize, usize)) -> bool {
         let (start, end) = view.bytes((first, last));
-        let answered = asked(start, end);
-        let ahead = answered.is_some();
-        let (now, written) = answered.or_else(|| writes(start, end, true)).expect("guarded");
+        let ahead = asked(start, end).is_some();
+        // (`writes` answers from the asking that stands, as the lane's refresh does, else asks the guards itself.)
+        let (now, written) = writes(start, end, true).expect("guarded");
         for page in first..last {
             let at = view.base / PAGE + page;
             let write = written.iter().find(|w| w.0 == at).map_or(0, |w| w.1);

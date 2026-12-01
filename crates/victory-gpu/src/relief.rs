@@ -444,7 +444,7 @@ pub(crate) fn tally_by_class(heaps: &[(Class, u32)], total: u32) -> [[u32; 3]; 2
     out
 }
 
-/// The heaps in their order as one word each: `K` or `B` (the class) and the free MB (`tile_mb` per tile in KiB).
+/// The heaps in their order as one word each: `K` or `B` (the class) and the free MB (`tile_kib` is the size of a tile in KiB).
 pub(crate) fn heap_map(heaps: &[(Class, u32)], tile_kib: u32) -> String {
     heaps
         .iter()

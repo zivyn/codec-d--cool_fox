@@ -268,6 +268,8 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
         "FidelityFX: the title made its upscaler"
     );
     contexts(|c| c.insert(handle, created));
+    // (`VICTORY_DLSS_WARM`: DLSS and frame generation make what they make at their first use now, with the sizes the title will use.)
+    streamline::upscaler_created(created.flags, created.max_render, created.max_output);
     code
 }
 

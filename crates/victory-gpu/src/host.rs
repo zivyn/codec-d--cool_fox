@@ -7440,6 +7440,7 @@ impl Host {
             // With frame generation, through Streamline's factory proxy and
             // on its queue proxy: the swap chain is its proxy.
             let proxied = crate::streamline::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                let _step = crate::streamline::swap_chain_step();
                 proxy
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())

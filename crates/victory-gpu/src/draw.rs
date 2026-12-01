@@ -432,6 +432,7 @@ impl Parts {
             "a slow decoration bake: where its time went (VICTORY_BAKE_ASYNC={})",
             u8::from(bake_async())
         );
+        crate::texture::bake7::line(frame);
     }
 }
 

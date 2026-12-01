@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod bake7;
 pub(crate) mod levels;
 pub(crate) mod ranges;
 
@@ -64,6 +65,10 @@ pub(crate) struct Staging {
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
     once: std::sync::atomic::AtomicBool,
+    /// Made while the pass recorded the upload of a texture picked by index (`PICKING`), whatever [`once`] says of it:
+    /// the pass lets go of it when the upload is recorded, so that the one refresh the list's submission makes is the
+    /// only look (`bake7`).
+    picked: bool,
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     memory: *const u8,
@@ -142,6 +147,16 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// BAKE7 (`VICTORY_BAKE_DIGEST_REUSE=1`): the staging buffer was filled once with no digest taken of the bytes
+    /// ([`bake7::skip_first_digest`]); `hash` is still `None`.
+    lazy: bool,
+}
+
+impl Last {
+    /// Nothing was read into the staging buffer yet.
+    fn never_read(&self) -> bool {
+        self.hash.is_none() && !self.lazy
+    }
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1545,7 +1560,7 @@ impl Staging {
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
-        if alone && !exact && last.hash.is_some() {
+        if alone && !exact && !last.never_read() {
             return 0;
         }
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
@@ -1626,6 +1641,31 @@ impl Staging {
                 return self.refresh_unlocked(last, size);
             };
             mapped
+        } else if exact && bake7::try_first() {
+            // BAKE7: the lock if it can be had at once; if not, a read that takes no lock and stands only if the runtime
+            // began no change of mapping meanwhile; if that is refused too, the wait, as before.
+            match crate::watch::title_memory_reading_now_of(self.memory as usize, size) {
+                Some(mapped) => {
+                    bake7::tried_lock();
+                    mapped
+                }
+                None => {
+                    if let Some(read) = self.refresh_try(last, size, blind) {
+                        return read;
+                    }
+                    let began = std::time::Instant::now();
+                    let mapped = waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size));
+                    let us = began.elapsed().as_micros() as u64;
+                    bake7::refused_waited(us);
+                    bake7::waited(us);
+                    mapped
+                }
+            }
+        } else if exact {
+            let began = std::time::Instant::now();
+            let mapped = waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size));
+            bake7::waited(began.elapsed().as_micros() as u64);
+            mapped
         } else {
             waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size))
         };
@@ -1701,12 +1741,30 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        // BAKE7: the first look at a texture a bake picked by index, whose staging buffer goes with its upload, takes no
+        // digest: the detiling below is the only read.
+        if bake7::skip_first_digest(bake7::digest_reuse(), exact, self.picked, last.never_read()) {
+            last.lazy = true;
+            bake7::lazy(read_bytes);
+            found_blind(last);
+            self.detile_with(tiled, plan.as_ref());
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexChanged, read_bytes as u64);
+            return read_bytes;
+        }
+        let hashing = std::time::Instant::now();
         let hash = match &plan {
             Some(plan) => ranges::timed(1, || ranges::digest_ranges(tiled, &plan.ranges, plan.held)),
             None => ranges::timed(1, || digest(tiled)),
         };
+        if exact {
+            bake7::hashed(read_bytes, hashing.elapsed().as_micros() as u64);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, read_bytes as u64);
+        if std::mem::take(&mut last.lazy) {
+            bake7::lazy_again();
+        }
         if last.hash == Some(hash) {
             return read_bytes;
         }
@@ -1754,12 +1812,72 @@ impl Staging {
         if read {
             UNLOCKED[0].fetch_add(1, Relaxed);
             read_bytes
-        } else if last.hash.is_none() && fill_unlocked() {
+        } else if last.never_read() && fill_unlocked() {
             self.fill(last, size)
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
             0
+        }
+    }
+
+    /// BAKE7 (`VICTORY_BAKE_TRY_FIRST=1`): a bake's refresh whose try for the readers' lock was refused (the runtime changes
+    /// a mapping, or waits to) reads the texture through the kernel instead of waiting, which takes no lock. The bytes
+    /// are used only if every page was there and the runtime began no change of mapping while they were read
+    /// ([`crate::watch::calm_of`]): then they are what a read under the lock would have found, as of the moment of the
+    /// read. Whatever else happened is a refusal: `None`, with nothing hashed, detiled or noted, and the caller waits for
+    /// the lock and reads again. (Writes of the title to the pages are not what the lock keeps out, and are met as they
+    /// are under it: the write watch was asked before, `last.asked`, and the next look finds a write after.)
+    /// A texture read by plan (levels on demand, judged under the lock) is left to the wait. Returns the bytes read.
+    fn refresh_try(&self, last: &mut Last, size: usize, blind: bool) -> Option<usize> {
+        let refuse = |why| {
+            bake7::refused(why);
+            None
+        };
+        if self.by_plan() {
+            return refuse(bake7::Refused::Page);
+        }
+        let Some(calm) = crate::watch::calm_of(self.memory as usize, size) else {
+            return refuse(bake7::Refused::Begin);
+        };
+        let done = with_read(size, |read| {
+            if let Err(why) = bake7::read_if_calm(&calm, || crate::host::read_into(self.memory, read)) {
+                bake7::refused(why);
+                return false;
+            }
+            // From here on the bytes are in our own buffer, of one mapping, and all there.
+            let found_blind = |last: &mut Last| {
+                if blind && hot_textures() {
+                    last.hot_until = crate::frame::current() + HOT_FRAMES;
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::TexHot, 1);
+                }
+            };
+            if bake7::skip_first_digest(bake7::digest_reuse(), true, self.picked, last.never_read()) {
+                last.lazy = true;
+                bake7::lazy(size);
+                found_blind(last);
+                self.detile(read);
+                return true;
+            }
+            let hashing = std::time::Instant::now();
+            let hash = ranges::timed(1, || digest(read));
+            bake7::hashed(size, hashing.elapsed().as_micros() as u64);
+            if std::mem::take(&mut last.lazy) {
+                bake7::lazy_again();
+            }
+            if last.hash != Some(hash) {
+                last.hash = Some(hash);
+                found_blind(last);
+                self.detile(read);
+            }
+            true
+        });
+        if done {
+            bake7::tried_read(size);
+            Some(size)
+        } else {
+            None
         }
     }
 
@@ -2648,6 +2766,7 @@ fn make_staging(
         serial: copy.serial,
         holds: copy.holds.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
+        picked: PICKING.get().is_some(),
         bytes: total,
         memory,
         last: Mutex::default(),
@@ -3230,5 +3349,27 @@ mod fingerprint_tests {
         let small = vec![1u8; 40 << 10];
         let (_, parts) = fingerprint_parts(small.as_ptr() as u64, small.len() as u64);
         assert!(parts[0] != 0 && parts[1] == 0 && parts[2] == 0);
+    }
+}
+
+#[cfg(test)]
+mod bake7_tests {
+    use super::*;
+
+    /// A staging buffer filled with no digest taken is not one that was never read: the shortcut of a texture read once, and
+    /// the first filling of a texture that was not all there, go by this.
+    #[test]
+    fn a_buffer_filled_with_no_digest_was_read() {
+        let mut last = Last::default();
+        assert!(last.never_read());
+        last.lazy = true;
+        assert!(!last.never_read(), "filled, and the next look is not a first one");
+        assert!(last.hash.is_none(), "and no digest is held");
+        // The look that follows takes the digest, and the buffer is as any other.
+        last.lazy = false;
+        last.hash = Some(digest(&[1, 2, 3]));
+        assert!(!last.never_read());
+        // `forget` starts over.
+        assert!(Last::default().never_read());
     }
 }

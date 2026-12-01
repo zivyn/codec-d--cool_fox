@@ -195,6 +195,11 @@ pub(super) fn bytes_of(layout: &Layout, mask: u32, size: usize) -> u64 {
 }
 
 impl Staging {
+    /// Whether [`Staging::ranged_plan`] answers (without making the plan).
+    pub(super) fn by_plan(&self) -> bool {
+        on() && self.on_demand && self.rec_on.load(Relaxed)
+    }
+
     /// What this staging buffer's refresh reads, if it goes by ranges: only for a texture with levels on
     /// demand whose upload was recorded with the levels it copies ([`Staging::rec_on`]), and with the switch
     /// on. The levels held are those of the recording's judgement that are mapped now, within what it copies.

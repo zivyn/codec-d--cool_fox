@@ -4176,6 +4176,8 @@ impl Drop for Remapping {
             changing_clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // (BAKE7: over for the readers that do not take the lock, before the lock goes: [`calm_of`].)
+        OPEN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         // (Only now: whoever is let in finds the change over.)
         drop(self.held.take());
     }
@@ -4189,6 +4191,38 @@ thread_local! {
     /// This thread holds [`Remapping`]; and put blocks in
     /// [`Guards::changing`].
     static CHANGING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// Changes of what title memory shows under way now ([`title_memory_remapping`] held, and its mapping not finished), and
+/// how many were begun since the start. Counted for the readers that do not take the readers' lock ([`calm_of`]); every
+/// change, striped or not, counts, so what they say is conservative.
+static OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A moment at which the runtime changed no mapping of title memory ([`calm_of`]).
+pub(crate) struct Calm {
+    starts: u64,
+}
+
+/// BAKE7: the moment of a read of the bytes `[at, at + len)` through the kernel (which takes no lock and does not fault),
+/// when no change of mapping is under way and no unmapping of the runtime's worker lies in those bytes; `None` if one is.
+/// [`Calm::lasted`] says, after the read, whether the runtime began no change of mapping in between, so that the bytes read
+/// are of one mapping: the change counts itself open (and then as begun) with the lock held and before it touches any
+/// page, and closed before it lets the lock go. A change begun after the check on `starts` is seen by `lasted` (the
+/// counter moved, or the change is still open), one begun before is open at the check or finished before it.
+pub(crate) fn calm_of(at: usize, len: usize) -> Option<Calm> {
+    let starts = STARTS.load(std::sync::atomic::Ordering::SeqCst);
+    if OPEN.load(std::sync::atomic::Ordering::SeqCst) != 0 || unmaps_pending(Some((at, len))) {
+        return None;
+    }
+    Some(Calm { starts })
+}
+
+impl Calm {
+    /// No change of mapping began since this moment and none is under way.
+    pub(crate) fn lasted(&self) -> bool {
+        STARTS.load(std::sync::atomic::Ordering::SeqCst) == self.starts && OPEN.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
 }
 
 /// For [`again_after_change`]: to be asked before what may fail.
@@ -4375,6 +4409,9 @@ fn remapping(ranges: Option<&[(usize, usize)]>) -> Remapping {
     let waited = asked.elapsed();
     mapping_stats::waited(waited);
     crate::lockstat::note(crate::lockstat::id::MAPPING_WRITE, (waited.as_micros() > 20).then_some(waited));
+    // (BAKE7: open first, then counted as begun: see [`calm_of`].)
+    OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
     Remapping { held: Some(held), since: std::time::Instant::now() }

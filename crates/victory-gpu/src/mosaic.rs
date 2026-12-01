@@ -322,6 +322,20 @@ fn follow(level: u8, at: u64, now: u64) -> bool {
     true
 }
 
+/// How long the memory at `at` has been followed as noise, in ms at `now`, if it is (BAKEREDO: a source noisy for long is
+/// static, not one the title has yet to fill).
+pub(crate) fn noisy_for(at: u64, now: u64) -> Option<u64> {
+    if FOLLOWED.load(Relaxed) == 0 {
+        return None;
+    }
+    SUSPECTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(&at)
+        .map(|known| now.saturating_sub(known.since))
+}
+
 /// Noisy sources being followed now.
 pub(crate) fn following() -> usize {
     SUSPECTS

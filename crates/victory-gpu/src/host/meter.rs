@@ -538,6 +538,9 @@ impl Lines {
                 if crate::mosaic4::used() {
                     tracing::info!(target: "victory_gpu::host", "{}", crate::mosaic4::line());
                 }
+                if crate::bakeclean::used() {
+                    tracing::info!(target: "victory_gpu::host", "{}", crate::bakeclean::line());
+                }
             }
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] =

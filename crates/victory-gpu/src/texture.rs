@@ -123,6 +123,11 @@ pub(crate) struct Staging {
     levels_on: std::sync::atomic::AtomicBool,
     untouched: std::sync::atomic::AtomicU32,
     level_digests: Mutex<Vec<(u32, Digest)>>,
+    /// BAKEREDO (`crate::bakeclean`): the last detiling of the memory scored as noise (MOSAIC1's test), not as a picture.
+    noisy: std::sync::atomic::AtomicBool,
+    /// With it: the fingerprint of the memory taken right after that detiling (0: none), and the score (`f32` bits).
+    noisy_print: std::sync::atomic::AtomicU64,
+    noisy_score: std::sync::atomic::AtomicU32,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -931,6 +936,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     if baking {
         staging.exact.store(true, Relaxed);
+        crate::bakeclean::note(resource, first, &staging);
     }
     let picking = PICKING.get();
     if picking.is_none() {
@@ -1443,6 +1449,21 @@ impl Staging {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Last::default();
     }
 
+    /// Whether the last detiling of its memory read as noise ([`crate::mosaic`]).
+    pub(crate) fn noisy(&self) -> bool {
+        self.noisy.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The score of the last detiling, and the fingerprint of the memory taken right after it when it read as noise (with
+    /// `VICTORY_BAKE_CLEAN_INPUTS`; 0: none). BAKEREDO's baseline: a fill after it is a change.
+    pub(crate) fn noisy_score(&self) -> f32 {
+        f32::from_bits(self.noisy_score.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(crate) fn noisy_print(&self) -> u64 {
+        self.noisy_print.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         (self.memory as usize, self.read)
@@ -1874,7 +1895,7 @@ impl Staging {
         }
         ranges::STATS[3].fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
         ranges::TIME[2].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        if crate::mosaic::level() != 0 {
+        if crate::mosaic::level() != 0 || crate::bakeclean::watching() {
             self.score_source(tiled, plan, held);
         }
     }
@@ -1902,6 +1923,14 @@ impl Staging {
         let at = self.memory as u64;
         let now = crate::host::now_ms();
         let score = crate::mosaic::noise(family, tiled, spans);
+        let suspect = score.is_some_and(crate::mosaic::Noise::suspect);
+        self.noisy.store(suspect, std::sync::atomic::Ordering::Relaxed);
+        if crate::bakeclean::clean_on() {
+            // Taken at the detile, not after the bake's submission: a fill in between is a change the wait sees.
+            let print = if suspect { fingerprint(at, self.read as u64) } else { 0 };
+            self.noisy_print.store(print, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.noisy_score.store(score.map_or(0, |s| s.score.to_bits()), std::sync::atomic::Ordering::Relaxed);
         match crate::mosaic::judge(at, now, score) {
             Verdict::Quiet => {}
             Verdict::Noisy(n) => {
@@ -1928,6 +1957,7 @@ impl Staging {
                 }
             }
             Verdict::Cleaned { lasted_ms, was, looks } => {
+                crate::bakeclean::cleaned_later(at, now);
                 tracing::info!(
                     address = format_args!("{at:#x}"),
                     bytes = self.read,
@@ -2615,6 +2645,9 @@ fn make_staging(
         levels_on: std::sync::atomic::AtomicBool::new(false),
         untouched: std::sync::atomic::AtomicU32::new(0),
         level_digests: Mutex::default(),
+        noisy: std::sync::atomic::AtomicBool::new(false),
+        noisy_print: std::sync::atomic::AtomicU64::new(0),
+        noisy_score: std::sync::atomic::AtomicU32::new(0),
     });
     Some(s)
 }

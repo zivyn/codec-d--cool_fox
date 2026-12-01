@@ -258,7 +258,7 @@ pub(crate) struct IndexView {
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
-const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+pub(crate) const SHADER_RESOURCE: u32 = 0x40 | 0x80;
 
 thread_local! {
     /// While a draw is prepared (`State::bind`, then its targets' states):
@@ -3565,6 +3565,10 @@ impl State {
                 };
                 let flushing = std::time::Instant::now();
                 crate::texture::BAKING.set(exact);
+                // BAKEREDO: the uploads of this bake's pass are noted, to look at their sources once they are scored.
+                if exact {
+                    crate::bakeclean::begin();
+                }
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 parts.flush = flushing.elapsed().as_micros() as u64;
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
@@ -3605,6 +3609,9 @@ impl State {
                 } else if !sync.publish.is_empty() {
                     crate::host::settle_for_fence();
                 }
+                // BAKEREDO: inputs that scored as noise are waited for (VICTORY_BAKE_CLEAN_INPUTS=1) before the draw is
+                // recorded; or counted and remembered (VICTORY_BAKE_REDO=1).
+                crate::bakeclean::after_submit(gpu, bake_list);
                 parts.execute = executing.elapsed().as_micros() as u64;
                 for (index, handle, key) in sync.publish {
                     let _ = host.publish_uploaded_slot(index, handle, key);

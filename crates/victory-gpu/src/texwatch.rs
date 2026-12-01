@@ -50,6 +50,9 @@ const UPLOAD_MAX_BLOCKS: usize = 64;
 const DENSE_ARMS_PER_PASS: u32 = 16;
 const DENSE_BLOCKS_PER_PASS: usize = 64;
 const DENSE_NS_PER_PASS: u64 = 100_000;
+/// Slots armed for `VICTORY_SEEN_DENSE` at most, all at once: the oldest is released for a new one (the arms of a chain are
+/// released at its end too, [`disarm`]).
+const DENSE_ARMED_MOST: usize = 256;
 /// Slots on private memory asked about in one pass.
 const KERNEL_PER_PASS: usize = 64;
 /// Slots armed at most.
@@ -126,6 +129,8 @@ struct State {
     up_ns: u64,
     /// Of the arms of `VICTORY_SEEN_DENSE` in that frame: the slots, the blocks, and the ns.
     dense: (u32, usize, u64),
+    /// The slots armed for `VICTORY_SEEN_DENSE`, the oldest first.
+    dense_armed: Vec<u32>,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -192,6 +197,9 @@ fn remove_locked(st: &mut State, index: u32) {
             }
         }
     }
+    if let Some(at) = st.dense_armed.iter().position(|&slot| slot == index) {
+        st.dense_armed.remove(at);
+    }
     if old.kernel
         && let Some(at) = st.kernel.iter().position(|&slot| slot == index)
     {
@@ -215,8 +223,10 @@ pub(crate) fn arm_upload(index: u32, at: u64, len: u64, frame: u64) -> Arm {
     arm_at(index, at, len, frame, 1, Upload::Suspicious)
 }
 
-/// [`arm_upload`] for a texture `VICTORY_SEEN_DENSE` follows: within the caps of its own ([`DENSE_ARMS_PER_PASS`],
-/// [`DENSE_BLOCKS_PER_PASS`], [`DENSE_NS_PER_PASS`]), which the blank and noisy sources' do not count.
+/// [`arm_upload`] for a texture `VICTORY_SEEN_DENSE` follows (made at its first clean look, not at its upload: a texture still
+/// being streamed in would fault on every store): within the caps of its own ([`DENSE_ARMS_PER_PASS`],
+/// [`DENSE_BLOCKS_PER_PASS`], [`DENSE_NS_PER_PASS`], [`DENSE_ARMED_MOST`] in all), which the blank and noisy sources' do not
+/// count; what the caps charged is given back when the memory turns out not to be watchable.
 pub(crate) fn arm_dense(index: u32, at: u64, len: u64, frame: u64) -> Arm {
     arm_at(index, at, len, frame, 1, Upload::Dense)
 }
@@ -244,6 +254,7 @@ fn arm_at(index: u32, at: u64, len: u64, frame: u64, level: u8, kind: Upload) ->
         return Arm::Not;
     }
     let began = std::time::Instant::now();
+    let mut charged = 0usize;
     let hot = crate::draw::changed::was_late(index);
     let guard = level == 1 || hot;
     {
@@ -275,6 +286,7 @@ fn arm_at(index: u32, at: u64, len: u64, frame: u64, level: u8, kind: Upload) ->
                     return Arm::Later;
                 }
                 st.dense = (arms + 1, used + blocks, ns);
+                charged = blocks;
             } else {
                 if st.up_blocks + blocks > UPLOAD_BLOCKS_PER_PASS || st.up_ns > UPLOAD_NS_PER_PASS {
                     tally(count::LATER, 1);
@@ -291,6 +303,15 @@ fn arm_at(index: u32, at: u64, len: u64, frame: u64, level: u8, kind: Upload) ->
         EVER.store(true, Relaxed);
         // (An older entry of the slot, at other memory or unguarded, goes.)
         remove_locked(&mut st, index);
+        if kind == Upload::Dense {
+            // A new one past the total: the oldest is released.
+            if st.dense_armed.len() >= DENSE_ARMED_MOST {
+                let oldest = st.dense_armed.remove(0);
+                remove_locked(&mut st, oldest);
+                crate::mosaic4::SEEN[5].fetch_add(1, Relaxed);
+            }
+            st.dense_armed.push(index);
+        }
         // The blocks are watched before the asking: a write after it touches them.
         let blocks = blocks_of(at, len);
         crate::watch::texblocks::watch(blocks.start, blocks.end);
@@ -350,6 +371,12 @@ fn arm_at(index: u32, at: u64, len: u64, frame: u64, level: u8, kind: Upload) ->
         }
         None => {
             remove_locked(st, index);
+            if kind == Upload::Dense {
+                // Not watchable: the caps are given back.
+                st.arms = st.arms.saturating_sub(1);
+                st.dense.0 = st.dense.0.saturating_sub(1);
+                st.dense.1 = st.dense.1.saturating_sub(charged);
+            }
             tally(count::NOT, 1);
             Arm::Not
         }
@@ -364,6 +391,19 @@ pub(crate) fn disarm(index: u32) {
     remove_locked(&mut lock(), index);
 }
 
+/// A slot `VICTORY_SEEN_DENSE` followed is not any more (its chain ended, or it left the dense set): released, unless
+/// `VICTORY_TEX_WATCH` arms it for its own reasons.
+pub(crate) fn release_dense(index: u32) {
+    if !ever() || level() != 0 {
+        return;
+    }
+    let mut st = lock();
+    if st.dense_armed.contains(&index) {
+        remove_locked(&mut st, index);
+        crate::mosaic4::SEEN[5].fetch_add(1, Relaxed);
+    }
+}
+
 /// What the journal says of a slot's pages, as [`resolve`] needs it: asked about `[start, end)` (guarding, or not), the
 /// asking's number and the pages it lists with the asking that last found each written. A test says it with a
 /// journal of its own.
@@ -373,12 +413,19 @@ type Ask<'a> = dyn FnMut(usize, usize, bool) -> Option<(u64, Vec<(usize, u64)>)>
 /// at once. Takes the blocks touched since the last pass (and the next few slots on private memory) and asks the journal
 /// about the slots that lie there.
 pub(crate) fn poll(frame: u64) -> Vec<u32> {
-    if level() == 0 && !crate::mosaic4::watch_upload_on() && !crate::mosaic4::seen_dense_on() {
+    if !polled() {
         return Vec::new();
     }
     resolve(frame, &mut |start, end, guard| {
         crate::watch::writes(start, end, guard)
     })
+}
+
+/// Whether the pass asks the watch for notices: `VICTORY_TEX_WATCH`, or a slot may be armed at an upload
+/// (`VICTORY_TEX_WATCH_UPLOAD`) or by the dense follow (`VICTORY_SEEN_DENSE`). One answer for [`poll`] and for the queue that
+/// takes its notices (`HostHeap::texture_slots_watched`): a guarded block with nobody to hear its faults is cost for nothing.
+pub(crate) fn polled() -> bool {
+    level() != 0 || crate::mosaic4::watch_upload_on() || crate::mosaic4::seen_dense_on()
 }
 
 fn resolve(frame: u64, ask: &mut Ask<'_>) -> Vec<u32> {
@@ -714,6 +761,66 @@ mod tests {
         for slot in slots {
             remove_locked(&mut lock(), slot);
         }
+    }
+
+    /// MOSAIC9: the dense arms are bounded in all, not only in rate: past the total the oldest is released for the new one (or,
+    /// when the memory is not watchable, what the caps charged is given back); a chain's end releases its arm, and only a dense
+    /// one; the notices are polled when only the dense switch is on.
+    #[test]
+    fn dense_arms_are_bounded_in_all_and_released_and_polled_with_only_their_switch() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _two = crate::mosaic4::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::Ordering::SeqCst;
+        // Polled: the dense switch alone is enough, nothing on is not.
+        crate::mosaic4::TEST_FORCE[2].store(2, SeqCst);
+        crate::mosaic4::TEST_FORCE[5].store(1, SeqCst);
+        assert!(polled());
+        crate::mosaic4::TEST_FORCE[5].store(2, SeqCst);
+        assert!(!polled(), "nothing asks for notices");
+        crate::mosaic4::TEST_FORCE[5].store(0, SeqCst);
+        crate::mosaic4::TEST_FORCE[2].store(0, SeqCst);
+        // The total.
+        let memory = vec![0u8; 4 * BLOCK];
+        let at = memory.as_ptr() as u64;
+        let frame = 9_000_041;
+        let ids: Vec<u32> = (0..DENSE_ARMED_MOST as u32).map(|k| 0xfee2_0000 + k).collect();
+        {
+            let mut st = lock();
+            (st.frame, st.arms, st.up_blocks, st.up_ns, st.dense) = (frame, 0, 0, 0, (0, 0, 0));
+            st.dense_armed = ids.clone();
+        }
+        let fresh = 0xfee3_0000;
+        let released = crate::mosaic4::SEEN[5].load(SeqCst);
+        match arm_dense(fresh, at, BLOCK as u64, frame) {
+            Arm::Armed => {
+                let st = lock();
+                assert_eq!(st.dense_armed.len(), DENSE_ARMED_MOST, "the total holds");
+                assert!(!st.dense_armed.contains(&ids[0]) && st.dense_armed.contains(&fresh), "the oldest went");
+                assert!(crate::mosaic4::SEEN[5].load(SeqCst) > released);
+            }
+            Arm::Not => {
+                let st = lock();
+                assert_eq!((st.arms, st.dense), (0, (0, 0, 0)), "not watchable: the caps are given back");
+            }
+            other => panic!("{other:?}"),
+        }
+        remove_locked(&mut lock(), fresh);
+        lock().dense_armed.clear();
+        // A chain's end releases a dense arm, and only that.
+        let (dense_slot, other_slot) = (0xfee3_0001, 0xfee3_0002);
+        let mut fake = Fake { written: BTreeMap::new(), next: 10 };
+        arm_by_hand(dense_slot, BASE + 0x500 * BLOCK, BLOCK, false, &mut fake);
+        arm_by_hand(other_slot, BASE + 0x510 * BLOCK, BLOCK, false, &mut fake);
+        EVER.store(true, Relaxed);
+        lock().dense_armed.push(dense_slot);
+        release_dense(other_slot);
+        assert!(lock().slots.contains_key(&other_slot), "one the dense follow did not arm stays");
+        release_dense(dense_slot);
+        {
+            let st = lock();
+            assert!(!st.slots.contains_key(&dense_slot) && st.dense_armed.is_empty());
+        }
+        remove_locked(&mut lock(), other_slot);
     }
 
     #[test]

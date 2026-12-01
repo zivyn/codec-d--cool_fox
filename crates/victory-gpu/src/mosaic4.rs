@@ -130,10 +130,11 @@ pub(crate) fn full_on() -> bool {
 }
 
 /// The caps of one pass for [`seen_dense_on`]: slots given the dense table (`VICTORY_SEEN_DENSE_SLOTS`, 32: the 20 looks of
-/// each are budgeted with the blank ones'), and the bytes the whole-memory compares of the pass read
-/// (`VICTORY_SEEN_DENSE_MB`, 8 MiB: about a millisecond). The arms on the write watch have their own share in `texwatch`.
-pub(crate) fn dense_caps() -> (usize, u64) {
-    static CAPS: std::sync::OnceLock<(usize, u64)> = std::sync::OnceLock::new();
+/// each are budgeted with the blank ones'), the bytes the whole-memory compares of the looks of the pass read
+/// (`VICTORY_SEEN_DENSE_MB`, 8 MiB: about a millisecond), and, apart from those, the bytes of the baselines digested before
+/// the uploads of the pass (`VICTORY_SEEN_DENSE_UP_MB`, 16 MiB). The arms on the write watch have their own share in `texwatch`.
+pub(crate) fn dense_caps() -> (usize, u64, u64) {
+    static CAPS: std::sync::OnceLock<(usize, u64, u64)> = std::sync::OnceLock::new();
     *CAPS.get_or_init(|| {
         let get = |name: &str, default: u64| {
             std::env::var(name)
@@ -145,6 +146,7 @@ pub(crate) fn dense_caps() -> (usize, u64) {
         (
             get("VICTORY_SEEN_DENSE_SLOTS", 32) as usize,
             get("VICTORY_SEEN_DENSE_MB", 8) << 20,
+            get("VICTORY_SEEN_DENSE_UP_MB", 16) << 20,
         )
     })
 }
@@ -155,6 +157,7 @@ pub(crate) struct PassCaps {
     frame: u64,
     slots: usize,
     bytes: u64,
+    up_bytes: u64,
 }
 
 impl PassCaps {
@@ -177,8 +180,8 @@ impl PassCaps {
         true
     }
 
-    /// `bytes` more read by the compares of the pass of `frame`, if they fit in `most` (the first of a pass always does:
-    /// a texture bigger than the cap would never be compared otherwise).
+    /// `bytes` more read by the compares of the looks of the pass of `frame`, if they fit in `most` (the first of a pass
+    /// always does: a texture bigger than the cap would never be compared otherwise).
     pub(crate) fn take_bytes(&mut self, frame: u64, bytes: u64, most: u64) -> bool {
         self.at(frame);
         if self.bytes != 0 && self.bytes + bytes > most {
@@ -187,12 +190,24 @@ impl PassCaps {
         self.bytes += bytes;
         true
     }
+
+    /// The same for the baselines digested before the uploads of the pass: a budget apart from the looks' (a loading burst of
+    /// uploads must not leave the looks without theirs, nor the other way round).
+    pub(crate) fn take_upload_bytes(&mut self, frame: u64, bytes: u64, most: u64) -> bool {
+        self.at(frame);
+        if self.up_bytes != 0 && self.up_bytes + bytes > most {
+            return false;
+        }
+        self.up_bytes += bytes;
+        true
+    }
 }
 
 pub(crate) static PASS: Mutex<PassCaps> = Mutex::new(PassCaps {
     frame: 0,
     slots: 0,
     bytes: 0,
+    up_bytes: 0,
 });
 
 /// Whether a source of `len` bytes is one [`seen_dense_on`] follows or marks for the whole-memory compare: the switch is on,
@@ -212,6 +227,39 @@ pub(crate) fn promote(frame: u64) -> bool {
     ok
 }
 
+/// What an upload of a source does to the dense follow of its slot: `(promoted, marked)`. `promoted`: the slot has the dense
+/// table although its source was not suspicious; `marked`: the slot keeps the digest of its whole memory for the looks to
+/// compare (a big blank or noisy source is marked, not promoted). `baseline_ok`: the digest was taken (or is not asked
+/// for). `slot` asks for a slot of the cap of the pass: not asked for a slot that is marked already (a chain is never dropped
+/// by the cap at its re-upload), and not at all when there is no baseline (a chain that cannot compare is not worth a slot).
+pub(crate) fn follow(
+    big: bool,
+    suspicious: bool,
+    marked: bool,
+    baseline_ok: bool,
+    slot: impl FnOnce() -> bool,
+) -> (bool, bool) {
+    if !big || !baseline_ok {
+        return (false, false);
+    }
+    if suspicious {
+        return (false, true);
+    }
+    if marked {
+        SEEN[18].fetch_add(1, Relaxed);
+        return (true, true);
+    }
+    let ok = slot();
+    (ok, ok)
+}
+
+/// The print the stability hold of a re-upload is given at a look: the fingerprint of the three windows, or, when only the
+/// whole-memory compare saw the change, the digest of the whole memory (the windows' print is the same at every sight of a
+/// fill they cannot see, so a hold given it would take the memory for one that stopped moving).
+pub(crate) fn hold_print(windows: u64, whole: Option<u64>) -> u64 {
+    whole.unwrap_or(windows)
+}
+
 /// Whether the dense look of the pass of `frame` may read `len` bytes for a whole-memory compare ([`SEEN`] counts it).
 pub(crate) fn full_take(len: u64, frame: u64) -> bool {
     if !full_on() || len == 0 || len > DENSE_FULL_MAX_BYTES {
@@ -227,20 +275,45 @@ pub(crate) fn full_take(len: u64, frame: u64) -> bool {
     ok
 }
 
-/// MOSAIC9's counters (`VICTORY_SEEN_DENSE`; the last two count whatever the switch says, to compare arms): 0 slots given
-/// the dense table at an upload, 1 not given it for the cap of the pass; 2 arms on the write watch (at the upload or by a
-/// retry at a look), 3 left for the caps of the pass (retried at a look), 4 not watchable, 5 of the arms made by a retry; 6,
-/// 7, 8, 9 changes found by the 1st, 2nd, 3rd and later look of a marked slot (a followed one, or a big blank or noisy
-/// one); 10 whole-memory compares made, 11 of which found a change the three windows had not, 12 not made for the byte cap
-/// of the pass; 13 ns the compares and the baselines at the uploads took; 14 late findings (look 3 or later) of 512 KiB or
-/// more, 15 of them of marked slots.
-pub(crate) static SEEN: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// Whether the pass of `frame` may digest `len` bytes as the baseline of an upload (the budget of the uploads, [`SEEN`]
+/// counts it).
+pub(crate) fn baseline_take(len: u64, frame: u64) -> bool {
+    if len == 0 || len > DENSE_FULL_MAX_BYTES {
+        return false;
+    }
+    let ok = PASS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_upload_bytes(frame, len, dense_caps().2);
+    SEEN[if ok { 16 } else { 17 }].fetch_add(1, Relaxed);
+    ok
+}
 
-/// A late finding of a texture of `len` bytes (`followed`: the slot is marked for the dense follow).
-pub(crate) fn note_late_big(len: u64, followed: bool) {
-    if len >= 512 << 10 {
-        SEEN[14].fetch_add(1, Relaxed);
-        SEEN[15].fetch_add(u64::from(followed), Relaxed);
+/// MOSAIC9's counters (`VICTORY_SEEN_DENSE`; 14 and 15 count whatever the switch says, to compare arms): 0 slots given the
+/// dense table at an upload, 1 not given it for the cap of the pass; 2 arms on the write watch (made at the first clean look
+/// of a followed slot), 3 left for the caps of the pass (retried at the next look), 4 not watchable, 5 arms released (the
+/// chain ended, the slot left the dense set, or the total cap); 6, 7, 8, 9 changes found by the 1st, 2nd, 3rd and later look
+/// of a marked slot (a followed one, or a big blank or noisy one); 10 whole-memory compares made, 11 changes the compare
+/// found that the three windows had not (the upload that followed it); 12 compares not made for the byte cap of the looks of
+/// the pass; 13 ns the compares and the baselines took; 14 findings by a look of a texture of 512 KiB or more at least
+/// [`LATE_FRAMES`] frames after its upload, 15 the same found by the write watch's notice; 16 baselines digested before an
+/// upload, 17 refused by the budget of the uploads' baselines; 18 re-uploads of a marked slot that kept its chain without
+/// asking the slot cap.
+pub(crate) static SEEN: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+
+/// Frames after its upload from which a finding is LATE for [`note_late_big`]: the third look of the frame schedule (4 + 12 +
+/// 40), the same age in both arms.
+pub(crate) const LATE_FRAMES: u64 = 56;
+
+/// Whether a finding of a texture of `len` bytes `age` frames after its upload is a late finding of a big texture.
+pub(crate) fn is_late_big(len: u64, age: u64) -> bool {
+    len >= 512 << 10 && age >= LATE_FRAMES
+}
+
+/// A finding of a texture of `len` bytes, `age` frames after its upload, by a look (`watch`: false) or by the watch's notice.
+pub(crate) fn note_late_big(len: u64, age: u64, watch: bool) {
+    if is_late_big(len, age) {
+        SEEN[14 + usize::from(watch)].fetch_add(1, Relaxed);
     }
 }
 
@@ -669,19 +742,25 @@ pub(crate) fn line() -> String {
     let [seen, aliased] = [0, 1].map(|i| LATE_SEEN[i].load(Relaxed));
     let d = SEEN.each_ref().map(|c| c.load(Relaxed));
     let dense = format!(
-        "; dense follow of the others (VICTORY_SEEN_DENSE={}, >= {} KiB): {} slots given the dense table ({} not, cap of {} a pass), \
-        write watch {} armed ({} by a retry at a look; {} left for the caps of the pass, {} not watchable), changes found by \
-        look 1 / 2 / 3 / later {} / {} / {} / {}, whole-memory compares {} ({} found what the windows missed, {} not made for \
-        the {} MiB a pass, {:.1} ms with the baselines), late findings of >= 512 KiB {} ({} of marked slots)",
+        "; dense follow of the others (VICTORY_SEEN_DENSE={}, >= {} KiB): {} slots given the dense table ({} not, cap of {} a \
+         pass; {} re-uploads kept their chain past the cap), baselines before the uploads {} ({} refused by the {} MiB a pass), \
+         write watch {} armed at the first clean look ({} left for the caps, {} not watchable, {} released), changes found by \
+         look 1 / 2 / 3 / later {} / {} / {} / {}, whole-memory compares {} ({} uploads for what the windows missed, {} not made \
+         for the {} MiB a pass, {:.1} ms with the baselines), findings of >= 512 KiB at least {LATE_FRAMES} frames after the \
+         upload: {} by a look, {} by the watch",
         u8::from(seen_dense_on()),
         dense_min_bytes() >> 10,
         d[0],
         d[1],
         dense_caps().0,
+        d[18],
+        d[16],
+        d[17],
+        dense_caps().2 >> 20,
         d[2],
-        d[5],
         d[3],
         d[4],
+        d[5],
         d[6],
         d[7],
         d[8],
@@ -937,7 +1016,20 @@ mod tests {
         assert!(caps.take_bytes(21, 6 << 20, 8 << 20));
         assert!(caps.take_bytes(21, 2 << 20, 8 << 20), "exactly the cap");
         assert!(!caps.take_bytes(21, 1, 8 << 20));
-        assert_eq!(dense_caps(), (32, 8 << 20), "the defaults");
+        // The baselines of the uploads have a budget apart from the looks' compares.
+        let mut caps = PassCaps::default();
+        assert!(caps.take_bytes(30, 8 << 20, 8 << 20));
+        assert!(
+            !caps.take_bytes(30, 1, 8 << 20),
+            "the looks' budget is spent"
+        );
+        assert!(
+            caps.take_upload_bytes(30, 3 << 20, 16 << 20),
+            "the uploads' is not"
+        );
+        assert!(caps.take_upload_bytes(30, 13 << 20, 16 << 20));
+        assert!(!caps.take_upload_bytes(30, 1, 16 << 20));
+        assert!(caps.take_upload_bytes(31, 1, 16 << 20), "a new pass");
     }
 
     /// MOSAIC9: the switch, the clock and the size say which sources are followed, and the cap of slots a pass says how many.
@@ -1027,6 +1119,64 @@ mod tests {
                 "filled at {fill} ms, found at {at} ms"
             );
         }
+    }
+
+    /// MOSAIC9 (REVIEW80 S1-1 tail): what an upload does to the dense follow of its slot. A slot that is marked keeps its
+    /// chain through a re-upload without asking the cap (a cap that says no must not drop it); one that is not asks; one with no
+    /// baseline is not followed and does not ask; a big blank source is marked and does not ask; a small one is nothing.
+    #[test]
+    fn a_marked_slot_keeps_its_chain_past_the_cap_and_one_without_a_baseline_is_not_followed() {
+        let no = || -> bool { panic!("the cap is not asked") };
+        let refuses = || false;
+        let grants = || true;
+        assert_eq!(
+            follow(false, false, false, true, no),
+            (false, false),
+            "small"
+        );
+        assert_eq!(
+            follow(true, false, true, false, no),
+            (false, false),
+            "no baseline: not followed, whatever it was"
+        );
+        assert_eq!(
+            follow(true, true, false, true, no),
+            (false, true),
+            "big blank: marked, no slot"
+        );
+        let kept = SEEN[18].load(Relaxed);
+        assert_eq!(
+            follow(true, false, true, true, no),
+            (true, true),
+            "marked: kept without the cap"
+        );
+        assert!(SEEN[18].load(Relaxed) > kept);
+        assert_eq!(
+            follow(true, false, false, true, refuses),
+            (false, false),
+            "new, the cap says no"
+        );
+        assert_eq!(
+            follow(true, false, false, true, grants),
+            (true, true),
+            "new, the cap says yes"
+        );
+    }
+
+    /// MOSAIC9 (REVIEW80 S1-2): a finding is a late one of a big texture by the AGE of the upload, the same in both arms.
+    #[test]
+    fn a_late_big_finding_is_counted_by_the_age_of_the_upload_in_both_arms() {
+        assert!(!is_late_big(700_416, LATE_FRAMES - 1));
+        assert!(is_late_big(700_416, LATE_FRAMES));
+        assert!(!is_late_big((512 << 10) - 1, 10_000), "small");
+        let (look, watch) = (SEEN[14].load(Relaxed), SEEN[15].load(Relaxed));
+        note_late_big(1 << 20, 100, false);
+        note_late_big(1 << 20, 100, true);
+        note_late_big(1 << 20, 3, true);
+        assert_eq!(
+            (SEEN[14].load(Relaxed), SEEN[15].load(Relaxed)),
+            (look + 1, watch + 1)
+        );
     }
 
     #[test]

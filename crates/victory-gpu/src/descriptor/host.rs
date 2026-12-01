@@ -1256,7 +1256,10 @@ impl TextureQueue {
                 let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
                 class.push((w.written, index, w.write));
             } else if clock != 0 && w.due_ms != 0 && w.due_ms <= clock {
-                timed.push((w.checked.3, w.due_ms, index, w.write));
+                // A slot that only `VICTORY_SEEN_DENSE` follows goes after the blank and noisy sources' chains (their late looks, 4 to
+                // 60 s, are what a burst of young dense chains would delay).
+                let class = if w.blank == 0 && w.dense.0 != 0 { 32 } else { 0 };
+                timed.push((w.checked.3.saturating_add(class), w.due_ms, index, w.write));
             }
         }
         // By the number of the write, counted over the run.
@@ -1461,11 +1464,9 @@ impl TextureQueue {
         }
     }
 
-    /// Slot `index`'s whole-memory digest (see [`Waiting::dense`]) is `full` from now on (a look that found none).
-    fn set_full(&mut self, index: u32, write: u64, full: u64) {
-        if let Some(w) = self.same(index, write).filter(|w| w.dense.0 != 0) {
-            w.dense.1 = full;
-        }
+    /// Whether slot `index` carries the dense mark (see [`Waiting::dense`]).
+    fn is_dense(&self, index: u32) -> bool {
+        self.slots.get(&index).is_some_and(|w| w.dense.0 != 0)
     }
 
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
@@ -1480,7 +1481,8 @@ impl TextureQueue {
         self.bits.put(index);
         // The timers of the holds (`VICTORY_BLANK_DEFER`, `VICTORY_UPLOAD_STABLE`) and the mark of a suspicious source go on
         // across a notice: a slot that gets a notice every frame is not given a new window each time (its 2 s are absolute).
-        let (blank, dense, stable, streaming, deferred) = old.map_or((0, (0, 0), (0, 0, 0), (0, 0), 0), |w| (w.blank, w.dense, w.stable, w.streaming, w.deferred));
+        // (The digest of the old upload is not the card's if the upload that follows is a part: the mark stays, the digest goes.)
+        let (blank, dense, stable, streaming, deferred) = old.map_or((0, (0, 0), (0, 0, 0), (0, 0), 0), |w| (w.blank, (w.dense.0, 0), w.stable, w.streaming, w.deferred));
         self.slots.insert(index, Waiting { due, due_ms: 0, blank, dense, stable, streaming, deferred, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
@@ -2633,9 +2635,9 @@ impl HostHeap {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).set_blank(index, write, since, dense);
     }
 
-    /// See [`TextureQueue::set_full`].
-    pub(crate) fn texture_slot_full(&self, index: u32, write: u64, full: u64) {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).set_full(index, write, full);
+    /// See [`TextureQueue::is_dense`].
+    pub(crate) fn texture_slot_dense(&self, index: u32) -> bool {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).is_dense(index)
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -2740,7 +2742,7 @@ impl HostHeap {
     /// host copy holds and skips what is the same. Slots tables read are left to their draws. Returns how many it made
     /// due.
     pub(crate) fn texture_slots_watched(&self, frame: u64) -> usize {
-        if self.sampler || (crate::texwatch::level() == 0 && !crate::mosaic4::watch_upload_on()) {
+        if self.sampler || !crate::texwatch::polled() {
             return 0;
         }
         let mut slots = crate::texwatch::poll(frame);
@@ -2755,6 +2757,10 @@ impl HostHeap {
             if let Some(since) = textures.slots.get(&slot).map(|w| w.blank).filter(|&b| b != 0) {
                 crate::mosaic4::SUSPECT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 crate::mosaic4::SUSPECT[2].fetch_add(clock.saturating_sub(since), std::sync::atomic::Ordering::Relaxed);
+            }
+            // A big texture the watch told of long after its upload (`VICTORY_SEEN_DENSE`'s measure, the same in both arms).
+            if let Some(w) = textures.slots.get(&slot).filter(|w| w.checked.2 != 0) {
+                crate::mosaic4::note_late_big(w.checked.1, frame.saturating_sub(w.checked.4), true);
             }
             textures.changed(slot, frame, frame);
         }
@@ -7087,25 +7093,24 @@ mod tests {
     }
 
     /// MOSAIC9 (`VICTORY_SEEN_DENSE`): the dense mark of an uploaded slot is given with the blank mark and goes on across a
-    /// notice, the whole-memory digest is kept only by a marked slot, and a slot written anew starts unmarked.
+    /// notice (the digest of the old upload does not), and a slot written anew starts unmarked.
     #[test]
-    fn the_dense_mark_of_a_slot_goes_on_across_a_notice_and_a_digest_is_kept_only_by_a_marked_slot() {
+    fn the_dense_mark_of_a_slot_goes_on_across_a_notice_and_a_slot_written_anew_starts_unmarked() {
         let mut q = TextureQueue::default();
         q.written(3, 1, 0, false);
         let write = q.due(1, 10)[0].1;
         q.recheck(3, write, 40, (0x1000, 0xa_0000), 99, 1, 1);
         assert_eq!(q.checked(3).unwrap().6, (0, 0));
-        q.set_full(3, write, 5);
-        assert_eq!(q.checked(3).unwrap().6, (0, 0), "an unmarked slot keeps no digest");
+        assert!(!q.is_dense(3));
+        q.set_blank(3, write + 1, 0, (77, 5));
+        assert_eq!(q.checked(3).unwrap().6, (0, 0), "a stale write number changes nothing");
         q.set_blank(3, write, 0, (77, 5));
         assert_eq!(q.checked(3).unwrap().6, (77, 5));
-        q.set_full(3, write, 6);
-        assert_eq!(q.checked(3).unwrap().6, (77, 6));
-        q.set_full(3, write + 1, 9);
-        assert_eq!(q.checked(3).unwrap().6, (77, 6), "a stale write number changes nothing");
-        // A notice makes it due again and keeps the mark, as it keeps the blank one.
+        assert!(q.is_dense(3));
+        // A notice makes it due again and keeps the mark, as it keeps the blank one; the digest of the old upload goes.
         q.changed(3, 20, 20);
-        assert_eq!(q.slots.get(&3).unwrap().dense, (77, 6));
+        assert_eq!(q.slots.get(&3).unwrap().dense, (77, 0));
+        assert!(q.is_dense(3));
         // Written anew (a new view): unmarked.
         q.written(3, 30, 30, false);
         assert_eq!(q.slots.get(&3).unwrap().dense, (0, 0));
@@ -7732,6 +7737,69 @@ mod tests {
         assert!((3_300..=3_400).contains(&now), "{now}");
         // A stale write number or an unknown slot: no hold.
         assert_eq!(q.stable(1, write + 99, 5, 4_000, 100, 50, 2_000), Stable::Unknown);
+    }
+
+    /// MOSAIC9 (REVIEW80 S1-1): a fill the three windows cannot see, found by the whole-memory compare, goes through the stability
+    /// hold with the digest of the whole memory: still moving, it is held (`Moving`) and uploaded at the limit (then streams);
+    /// given the windows' print, which is the same at every sight, the same fill would be `Steady` after two sights.
+    #[test]
+    fn a_fill_outside_the_windows_is_held_by_the_digest_of_the_whole_memory_not_the_windows() {
+        const LEN: usize = 1 << 20;
+        let mut memory: Vec<u8> = (0..LEN).map(|k| ((k as u32).wrapping_mul(2654435761) >> 24) as u8 | 1).collect();
+        let at = memory.as_ptr() as u64;
+        let windows = crate::texture::fingerprint_parts(at, LEN as u64).0;
+        let mut q = TextureQueue::default();
+        q.written(1, 0, 0, false);
+        let write = q.due(0, 1)[0].1;
+        let mut by_windows = Vec::new();
+        let mut by_whole = Vec::new();
+        let mut moving = TextureQueue::default();
+        moving.written(1, 0, 0, false);
+        let moving_write = moving.due(0, 1)[0].1;
+        for step in 0..30u64 {
+            let now = 1_000 + 100 * step;
+            // The title keeps writing in a region between the windows (200 KiB from 200 KiB), every 100 ms.
+            for b in memory[200 << 10..400 << 10].iter_mut() {
+                *b = b.wrapping_add(step as u8 | 1);
+            }
+            assert_eq!(crate::texture::fingerprint_parts(at, LEN as u64).0, windows, "the windows never see it");
+            let whole = crate::texture::full_print(at, LEN as u64);
+            let hold_windows = crate::mosaic4::hold_print(windows, None);
+            let hold_whole = crate::mosaic4::hold_print(windows, whole);
+            assert_eq!(hold_windows, windows);
+            by_windows.push(q.stable(1, write, hold_windows, now, 100, 50, 2_000));
+            by_whole.push(moving.stable(1, moving_write, hold_whole, now, 100, 50, 2_000));
+        }
+        assert!(by_windows.contains(&Stable::Steady), "the windows' print says the memory stopped: {by_windows:?}");
+        assert!(!by_whole.contains(&Stable::Steady), "the whole digest never does while it moves: {by_whole:?}");
+        assert_eq!(by_whole[0], Stable::First);
+        assert_eq!(by_whole[1], Stable::Moving);
+        let limit = by_whole.iter().position(|k| *k == Stable::Limit).expect("the limit is reached");
+        assert!((20..=22).contains(&limit), "after the 2 s window: step {limit}");
+        assert!(by_whole[limit + 1..].iter().all(|k| matches!(k, Stable::Streaming | Stable::Throttled)), "{by_whole:?}");
+    }
+
+    /// MOSAIC9 (REVIEW80 S2-4): of the looks due by the clock and over the budget, the chains of the blank and noisy sources go
+    /// before those a texture only the dense follow watches (young first within each class).
+    #[test]
+    fn a_dense_only_chain_does_not_delay_the_looks_of_a_blank_one() {
+        let mut q = TextureQueue::default();
+        q.written(1, 0, 0, false);
+        q.written(2, 0, 0, false);
+        let due = q.due(0, 10);
+        let w = |i: u32| due.iter().find(|d| d.0 == i).unwrap().1;
+        // 1: blank source, 6 looks done, due at 1100. 2: dense-only, no look yet (younger), due at 1000 (more overdue).
+        q.recheck_by(1, w(1), (u64::MAX, 1_100), (0x1000, 0xa_0000), 5, 6, 0);
+        q.recheck_by(2, w(2), (u64::MAX, 1_000), (0x2000, 0xa_0000), 5, 0, 0);
+        q.set_blank(1, w(1), 500, (0, 0));
+        q.set_blank(2, w(2), 0, (500, 9));
+        let (taken, left) = q.timed(1, 2_000, 1);
+        assert_eq!((taken.iter().map(|d| d.0).collect::<Vec<_>>(), left), (vec![1], 1), "the blank one first");
+        let (taken, left) = q.timed(1, 2_000, 2);
+        assert_eq!((taken.iter().map(|d| d.0).collect::<Vec<_>>(), left), (vec![1, 2], 0));
+        // Without the mark the younger chain goes first, as before.
+        q.set_blank(2, w(2), 0, (0, 0));
+        assert_eq!(q.timed(1, 2_000, 1).0[0].0, 2);
     }
 
     /// A notice (`changed`) between two sights does not give the hold a new window: the 2 s are absolute from the first sight, and a slot

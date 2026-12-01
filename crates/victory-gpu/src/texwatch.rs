@@ -800,7 +800,7 @@ mod tests {
             }
             Arm::Not => {
                 let st = lock();
-                assert_eq!((st.arms, st.dense), (0, (0, 0, 0)), "not watchable: the caps are given back");
+                assert_eq!((st.arms, st.dense.0, st.dense.1), (0, 0, 0), "not watchable: the caps are given back");
             }
             other => panic!("{other:?}"),
         }

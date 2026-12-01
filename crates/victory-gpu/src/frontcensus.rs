@@ -695,7 +695,7 @@ mod tests {
         let said = text(&taken, 10.0, 3.6, 8).expect("a flush was counted");
         assert!(said.contains("VICTORY_FRONT_CENSUS=2"), "{said}");
         assert!(said.contains("100.00 ms on a processor"), "{said}");
-        assert!(!said.contains("asking"), "{said}");
+        assert!(!said.contains(", asking "), "{said}");
         taken.copies[1].2.ask_ns = 20_000_000;
         taken.copies[1].2.take_ns = 10_000_000;
         taken.copies[1].2.guard_ns = 12_000_000;

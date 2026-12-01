@@ -607,6 +607,17 @@ pub(crate) fn resident_async_on() -> bool {
     resq::on()
 }
 
+/// The state of `VICTORY_ONE_PASS` itself (on unless `=0` since integ55), for the line that says what is on by default.
+pub(crate) fn one_pass_on() -> bool {
+    onepass::on()
+}
+
+/// What `VICTORY_PRESENT_THREAD` is as read (3 unless set since integ55: bit 1 the call on its own thread, bit 2 the present's
+/// copy list without a round of the heaps' records; `=0` off), for the line that says what is on by default.
+pub(crate) fn present_thread_bits() -> u64 {
+    present_aside::thread_value()
+}
+
 /// Whether textures are made resident without a thread waiting for the system (`VICTORY_TEX_RESIDENT_ASYNC=1`, which
 /// needs `VICTORY_RESIDENT_ASYNC=1`: the engine and the queues it tells are the buffers'). May change while the title
 /// runs (`VICTORY_AB`): a texture asked for by one way is waited for by that way.

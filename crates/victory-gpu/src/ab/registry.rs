@@ -138,7 +138,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_LAND_URGENT", Kind::Flag),
     ("VICTORY_LANE_ALLOC", Kind::Flag),
     ("VICTORY_LANE_CORE", Kind::Flag),
-    ("VICTORY_LANE_HIGH", Kind::Flag),
+    ("VICTORY_LANE_HIGH", Kind::OnByDefault),
     ("VICTORY_LANE_LEAN", Kind::Flag),
     ("VICTORY_LAZY_LIST", Kind::Flag),
     ("VICTORY_LEAN_CARD", Kind::OnByDefault),
@@ -160,7 +160,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_METER_ASIDE", Kind::OnByDefault),
     ("VICTORY_MIRROR_FAST", Kind::Flag),
     ("VICTORY_ONE_CALL", Kind::Flag),
-    ("VICTORY_ONE_PASS", Kind::Flag),
+    ("VICTORY_ONE_PASS", Kind::OnByDefault),
     ("VICTORY_OPEN_ONE_VIEW", Kind::Flag),
     ("VICTORY_OPUS_PITCH", Kind::Flag),
     ("VICTORY_OVERLAY_HOST", Kind::Flag),
@@ -244,7 +244,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_SWEEP_FORCE_MS", Kind::Count),
     ("VICTORY_SWEEP_SLICE", Kind::Flag),
     ("VICTORY_SYNC_FOLD", Kind::Flag),
-    ("VICTORY_TABLE_READY", Kind::Flag),
+    ("VICTORY_TABLE_READY", Kind::OnByDefault),
     ("VICTORY_TAKE_PARTS", Kind::Flag),
     ("VICTORY_TEXTURE_PACE_MS", Kind::Count),
     ("VICTORY_TEX_RECHECK_LATE", Kind::Count),
@@ -461,7 +461,9 @@ mod tests {
             kind_of("VICTORY_PAGE_REFRESH"),
             Some(Kind::Modes(&["0", "1", "2"]))
         );
-        assert_eq!(kind_of("VICTORY_ONE_PASS"), Some(Kind::Flag));
+        assert_eq!(kind_of("VICTORY_QUIET_COMPARE"), Some(Kind::Flag));
+        // On unless `=0` since integ55 (SCR-A/B): named in an A/B it is `=0` for the off arm.
+        assert_eq!(kind_of("VICTORY_ONE_PASS"), Some(Kind::OnByDefault));
         assert_eq!(kind_of("VICTORY_NONE_SUCH"), None);
         assert_eq!(
             nearest("VICTORY_PAGE_REFRESHH"),

@@ -888,7 +888,7 @@ mod tests {
     }
 
     /// The list a pilot's run named: nine switches, one with a value, the A/B a bundle.
-    const PILOT: &str = "10,VICTORY_UNDER_TRY,VICTORY_WAIT_ORDER,VICTORY_ONE_PASS,VICTORY_STAGE_A,VICTORY_STAGE_A_STEPS,\
+    const PILOT: &str = "10,VICTORY_UNDER_TRY,VICTORY_WAIT_ORDER,VICTORY_QUIET_COMPARE,VICTORY_STAGE_A,VICTORY_STAGE_A_STEPS,\
                          VICTORY_PAGE_REFRESH=2,VICTORY_STAGE_A_RELAX=7,VICTORY_STAGE_A_DEEP,VICTORY_STAGE_A_PLAN";
 
     fn names(a: &Asked) -> Vec<&str> {
@@ -902,8 +902,8 @@ mod tests {
 
     #[test]
     fn switches_and_seconds_are_read_and_frames_summed_up() {
-        let a = parse("10, VICTORY_ONE_PASS,VICTORY_HOLDER_INDEX", false).ok().unwrap();
-        assert_eq!((a.seconds, names(&a)), (10.0, vec!["VICTORY_ONE_PASS", "VICTORY_HOLDER_INDEX"]));
+        let a = parse("10, VICTORY_QUIET_COMPARE,VICTORY_HOLDER_INDEX", false).ok().unwrap();
+        assert_eq!((a.seconds, names(&a)), (10.0, vec!["VICTORY_QUIET_COMPARE", "VICTORY_HOLDER_INDEX"]));
         assert!(a.notes.is_empty() && a.dropped.is_empty());
         assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0));
         assert_eq!(summary(&mut []), (0.0, 0.0, 0.0));
@@ -944,22 +944,22 @@ mod tests {
 
     #[test]
     fn an_unknown_switch_is_dropped_by_name_and_the_rest_runs() {
-        let a = parse("10,VICTORY_ONE_PASS,VICTORY_ONE_PAS,VICTORY_HOLDER_INDEX", false).ok().unwrap();
-        assert_eq!(names(&a), vec!["VICTORY_ONE_PASS", "VICTORY_HOLDER_INDEX"]);
-        assert_eq!(a.dropped, vec!["VICTORY_ONE_PAS".to_string()]);
+        let a = parse("10,VICTORY_QUIET_COMPARE,VICTORY_QUIET_COMPAR,VICTORY_HOLDER_INDEX", false).ok().unwrap();
+        assert_eq!(names(&a), vec!["VICTORY_QUIET_COMPARE", "VICTORY_HOLDER_INDEX"]);
+        assert_eq!(a.dropped, vec!["VICTORY_QUIET_COMPAR".to_string()]);
         assert_eq!(a.notes.len(), 1);
-        assert!(a.notes[0].starts_with("VICTORY_ONE_PAS:") && a.notes[0].contains("dropped"), "{}", a.notes[0]);
-        assert!(a.notes[0].contains("did you mean VICTORY_ONE_PASS?"), "{}", a.notes[0]);
+        assert!(a.notes[0].starts_with("VICTORY_QUIET_COMPAR:") && a.notes[0].contains("dropped"), "{}", a.notes[0]);
+        assert!(a.notes[0].contains("did you mean VICTORY_QUIET_COMPARE?"), "{}", a.notes[0]);
         // The name without its prefix is found too.
-        let a = parse("10,VICTORY_ONE_PASS,PAGE_REFRESH=2", false).ok().unwrap();
+        let a = parse("10,VICTORY_QUIET_COMPARE,PAGE_REFRESH=2", false).ok().unwrap();
         assert!(a.notes[0].contains("did you mean VICTORY_PAGE_REFRESH?"), "{}", a.notes[0]);
     }
 
     #[test]
     fn a_switch_that_is_not_live_is_dropped_and_says_so() {
         // Read once, in the loader: never through the A/B (docs/ab-switches.md).
-        let a = parse("10,VICTORY_PATCH_WAITS,VICTORY_ONE_PASS", false).ok().unwrap();
-        assert_eq!(names(&a), vec!["VICTORY_ONE_PASS"]);
+        let a = parse("10,VICTORY_PATCH_WAITS,VICTORY_QUIET_COMPARE", false).ok().unwrap();
+        assert_eq!(names(&a), vec!["VICTORY_QUIET_COMPARE"]);
         assert!(a.notes[0].starts_with("VICTORY_PATCH_WAITS:") && a.notes[0].contains("not a switch the A/B can flip"), "{}", a.notes[0]);
         assert!(a.notes[0].contains("live switches"), "{}", a.notes[0]);
     }
@@ -967,12 +967,12 @@ mod tests {
     #[test]
     fn a_value_the_switch_would_not_read_is_dropped_and_one_it_ignores_is_kept_with_a_note() {
         let a = parse(
-            "10,VICTORY_PAGE_REFRESH=3,VICTORY_REFRESH_NARROW=wide,VICTORY_MAKE_ASIDE,VICTORY_LEAN_CARD=0,VICTORY_HOLDER_INDEX=,VICTORY_ONE_PASS=0",
+            "10,VICTORY_PAGE_REFRESH=3,VICTORY_REFRESH_NARROW=wide,VICTORY_MAKE_ASIDE,VICTORY_LEAN_CARD=0,VICTORY_HOLDER_INDEX=,VICTORY_QUIET_COMPARE=0",
             false,
         )
         .ok()
         .unwrap();
-        assert_eq!(names(&a), vec!["VICTORY_LEAN_CARD", "VICTORY_ONE_PASS"]);
+        assert_eq!(names(&a), vec!["VICTORY_LEAN_CARD", "VICTORY_QUIET_COMPARE"]);
         assert_eq!(a.dropped.len(), 4);
         let note = |name: &str| {
             a.notes.iter().find(|n| n.starts_with(name)).unwrap_or_else(|| panic!("no note for {name}: {:?}", a.notes))
@@ -982,14 +982,14 @@ mod tests {
         assert!(note("VICTORY_MAKE_ASIDE").contains("both arms are on") && note("VICTORY_MAKE_ASIDE").contains("VICTORY_MAKE_ASIDE=0"));
         assert!(note("VICTORY_HOLDER_INDEX=").contains("empty value"));
         // A plain on/off switch given a value: kept, and said.
-        assert!(note("VICTORY_ONE_PASS=0").contains("ignores its value") && note("VICTORY_ONE_PASS=0").ends_with("kept"));
+        assert!(note("VICTORY_QUIET_COMPARE=0").contains("ignores its value") && note("VICTORY_QUIET_COMPARE=0").ends_with("kept"));
     }
 
     #[test]
     fn a_name_given_twice_or_an_empty_entry_is_said() {
-        let a = parse("10,VICTORY_ONE_PASS,VICTORY_ONE_PASS=1,,=3", false).ok().unwrap();
-        assert_eq!(names(&a), vec!["VICTORY_ONE_PASS"]);
-        assert_eq!(a.dropped, vec!["VICTORY_ONE_PASS=1".to_string(), "=3".to_string()]);
+        let a = parse("10,VICTORY_QUIET_COMPARE,VICTORY_QUIET_COMPARE=1,,=3", false).ok().unwrap();
+        assert_eq!(names(&a), vec!["VICTORY_QUIET_COMPARE"]);
+        assert_eq!(a.dropped, vec!["VICTORY_QUIET_COMPARE=1".to_string(), "=3".to_string()]);
         assert!(a.notes.iter().any(|n| n.contains("named twice")));
         assert!(a.notes.iter().any(|n| n.contains("stray comma")));
         assert!(a.notes.iter().any(|n| n.contains("no switch name")));
@@ -1002,10 +1002,10 @@ mod tests {
             Ok(_) => panic!("{text:?} should be refused"),
         };
         assert!(reason("").contains("length of a phase"));
-        assert!(reason("x,VICTORY_ONE_PASS").contains("got \"x\""));
-        assert!(reason("0,VICTORY_ONE_PASS").contains("above 1"));
-        assert!(reason("1,VICTORY_ONE_PASS").contains("above 1"));
-        assert!(reason("inf,VICTORY_ONE_PASS").contains("above 1"));
+        assert!(reason("x,VICTORY_QUIET_COMPARE").contains("got \"x\""));
+        assert!(reason("0,VICTORY_QUIET_COMPARE").contains("above 1"));
+        assert!(reason("1,VICTORY_QUIET_COMPARE").contains("above 1"));
+        assert!(reason("inf,VICTORY_QUIET_COMPARE").contains("above 1"));
         assert!(reason("10").contains("no switch is left"));
         assert!(reason("10,").contains("no switch is left"));
         // Every entry dropped leaves nothing, and the notes of the refusal name each.
@@ -1035,12 +1035,12 @@ mod tests {
             assert!(text.contains(&format!("A/B ({when})")) && text.contains("NOT RUNNING") && text.contains("at most 8"), "{text}");
         }
         // A bad entry: WARN names it, and the final list leaves it out.
-        let some = Setup::read(&env(&[("VICTORY_AB", "10,VICTORY_ONE_PASS,VICTORY_PAGE_REFRESH=3")]), true);
+        let some = Setup::read(&env(&[("VICTORY_AB", "10,VICTORY_QUIET_COMPARE,VICTORY_PAGE_REFRESH=3")]), true);
         let lines = some.lines("the world is found");
         assert!(lines.iter().all(|(warn, _)| *warn));
         let text = all(&some, "the world is found");
         assert!(text.contains("VICTORY_AB entry VICTORY_PAGE_REFRESH=3: not one of 0, 1, 2"), "{text}");
-        assert!(text.contains("will flip 1 switch(es): [bit0 VICTORY_ONE_PASS]; DROPPED 1 of the entries: [VICTORY_PAGE_REFRESH=3]"), "{text}");
+        assert!(text.contains("will flip 1 switch(es): [bit0 VICTORY_QUIET_COMPARE]; DROPPED 1 of the entries: [VICTORY_PAGE_REFRESH=3]"), "{text}");
         // A build without the A/B says it does not run.
         let release = Setup::read(&env(&[("VICTORY_AB", PILOT)]), false);
         assert!(matches!(release.plan, Plan::NoDiagnostics));
@@ -1093,7 +1093,7 @@ mod tests {
     #[test]
     fn the_line_that_begins_the_run_has_the_list_and_the_plan() {
         let vars = [
-            ("VICTORY_AB", "10,VICTORY_PAGE_REFRESH=2,VICTORY_ONE_PASS,VICTORY_NOPE"),
+            ("VICTORY_AB", "10,VICTORY_PAGE_REFRESH=2,VICTORY_QUIET_COMPARE,VICTORY_NOPE"),
             ("VICTORY_AB_START", "70"),
             ("VICTORY_AB_SKIP", "2"),
         ];
@@ -1102,7 +1102,7 @@ mod tests {
         let line = begins(asked, &setup.config, &setup.raw);
         assert!(line.starts_with("A/B begins: 10 s phases (the first 2 s of each left out)"), "{line}");
         assert!(line.contains("70 s after the world is found"), "{line}");
-        assert!(line.contains("[bit0 VICTORY_PAGE_REFRESH=2, bit1 VICTORY_ONE_PASS]"), "{line}");
+        assert!(line.contains("[bit0 VICTORY_PAGE_REFRESH=2, bit1 VICTORY_QUIET_COMPARE]"), "{line}");
         assert!(line.contains("every combination") && line.contains("p mod 4") && line.contains("4 phases a cycle"), "{line}");
         assert!(line.contains("DROPPED [VICTORY_NOPE]") && line.contains("no pictures"), "{line}");
         let vars = [("VICTORY_AB", PILOT), ("VICTORY_AB_BUNDLE", "1"), ("VICTORY_AB_SHOTS", "2")];

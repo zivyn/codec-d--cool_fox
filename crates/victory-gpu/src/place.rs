@@ -2117,21 +2117,36 @@ mod tests {
         });
     }
 
+    /// The glue of `note_cpu` with the process's table. Whether this thread gets a slot depends on how many threads the other
+    /// tests of the process have had in it (128 slots, never given back), so the test asks the thread which of the two it got
+    /// (its own `SLOT`) and checks that one, exactly (FLAKE8: it used to check what `take_hist(tid)` said without knowing,
+    /// and a thread with no slot may be told the samples of an earlier thread that had the same id).
     #[test]
     fn the_process_table_takes_a_thread_or_is_full() {
         std::thread::spawn(|| {
             note_cpu();
             // SAFETY: a plain query.
             let tid = unsafe { GetCurrentThreadId() };
-            // (Whether there is a slot left depends on how many threads the other tests have had in it.)
-            match take_hist(tid) {
-                Some((counts, last)) => {
-                    // (At least this thread's sample: the process hands a thread id out again, and the table keeps the
-                    // samples of an earlier thread that had the same one.)
-                    assert!(counts.iter().sum::<u32>() >= 1);
+            match SLOT.with(|s| s.get()) {
+                // Left out: the table was full, as the thread was told. (What `take_hist` would say for its id is the samples
+                // of whichever earlier thread had that id: not looked at.)
+                255 => assert!(
+                    TABLE.next.load(Relaxed) >= SLOTS.min(254),
+                    "told the table is full while it has slots"
+                ),
+                slot => {
+                    // In the table: its own slot, found by its id, with its one sample (a later thread cannot have the id
+                    // while this one lives, so the newest slot of that id is this one).
+                    let slot = usize::from(slot) - 1;
+                    let found = hist_of(tid).expect("the thread is in the table");
+                    assert!(
+                        std::ptr::eq(found, &TABLE.hists[slot]),
+                        "found in another thread's slot"
+                    );
+                    let (counts, last) = take_hist(tid).expect("the thread is in the table");
+                    assert_eq!(counts.iter().sum::<u32>(), 1);
                     assert!(last.is_some());
                 }
-                None => assert!(TABLE.next.load(Relaxed) >= SLOTS.min(254)),
             }
         })
         .join()

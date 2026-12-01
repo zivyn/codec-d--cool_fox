@@ -3290,7 +3290,7 @@ mod tests {
     /// 64-bit title memory, at the alignment asked, and watched.
     #[test]
     fn a_watched_reservation_is_inside_the_title_bounds_and_reports_writes() {
-        use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_FREE};
+        use windows_sys::Win32::System::Memory::GetWriteWatch;
 
         let size = 3 * MIB + 5;
         for align in [HEADER, 64 << 10, 2 * MIB] {
@@ -3318,9 +3318,11 @@ mod tests {
             let granularity = granularity as usize;
             let written = base as usize + MIB + 3;
             assert!(found[..count].contains(&(written / granularity * granularity)), "align {align:#x}");
+            // (FLAKE8: the answer of the release says it was released. Asking the host for the state of the address afterwards
+            // is a race with the other threads of the process, which reserve address space too and may be given this one at
+            // once: it failed in 9 of 40 runs of the module's tests on 16 threads.)
             // SAFETY: our reservation.
-            unsafe { VirtualFree(base, 0, MEM_RELEASE) };
-            assert_eq!(query(base).host.State, MEM_FREE, "align {align:#x}");
+            assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0, "align {align:#x}");
         }
     }
 
@@ -5381,17 +5383,29 @@ pub mod low_guards {
 
         static TEST: Mutex<()> = Mutex::new(());
 
+        /// A hole of `bytes` that is guarded now: reserved, released and reserved again as the guard. (FLAKE8: the other threads
+        /// of the process reserve address space too, and one may be given the hole between the release and the guard, which
+        /// failed these tests on 16 threads; the next hole is tried then.)
+        fn a_guarded_hole(bytes: usize) -> usize {
+            for _ in 0..200 {
+                // SAFETY: a fresh reservation, released at once.
+                let hole =
+                    unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE, PAGE_NOACCESS) };
+                assert!(!hole.is_null());
+                // SAFETY: ours.
+                assert_ne!(unsafe { VirtualFree(hole, 0, MEM_RELEASE) }, 0);
+                if guard(hole as usize, bytes) {
+                    return hole as usize;
+                }
+            }
+            panic!("no hole of {bytes} bytes could be guarded in 200 tries");
+        }
+
         #[test]
         fn a_refused_retry_leaves_the_guards_in_place() {
-            let _one = TEST.lock().unwrap();
-            // SAFETY: a fresh reservation, released at once.
-            let hole =
-                unsafe { VirtualAlloc(std::ptr::null(), 4 * GRANULE, MEM_RESERVE, PAGE_NOACCESS) };
-            assert!(!hole.is_null());
-            let first = hole as usize;
-            // SAFETY: ours.
-            assert_ne!(unsafe { VirtualFree(hole, 0, MEM_RELEASE) }, 0);
-            assert!(guard(first, 4 * GRANULE));
+            let _one = TEST.lock().unwrap_or_else(|e| e.into_inner());
+            let first = a_guarded_hole(4 * GRANULE);
+            let hole = first as *mut std::ffi::c_void;
             guards().push((first, 4 * GRANULE));
             let mut attempts = 0;
             let result = retry(4 * GRANULE, || {
@@ -5409,16 +5423,9 @@ pub mod low_guards {
         /// A released guard is guarded again around what took part of it.
         #[test]
         fn a_released_guard_is_guarded_again_around_what_took_it() {
-            let _one = TEST.lock().unwrap();
-            // A known hole of four granules: reserved, then freed.
-            // SAFETY: a fresh reservation, released at once.
-            let hole =
-                unsafe { VirtualAlloc(std::ptr::null(), 4 * GRANULE, MEM_RESERVE, PAGE_NOACCESS) }
-                    as usize;
-            assert_ne!(hole, 0);
-            // SAFETY: ours.
-            unsafe { VirtualFree(hole as *mut _, 0, MEM_RELEASE) };
-            assert!(guard(hole, 4 * GRANULE));
+            let _one = TEST.lock().unwrap_or_else(|e| e.into_inner());
+            // A known hole of four granules, guarded.
+            let hole = a_guarded_hole(4 * GRANULE);
             guards().push((hole, 4 * GRANULE));
             let taken = retry(GRANULE, || {
                 // SAFETY: a reservation of the first granule at a known address.

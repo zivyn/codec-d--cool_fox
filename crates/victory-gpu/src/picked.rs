@@ -253,6 +253,11 @@ pub(crate) fn shown(views: Vec<(Arc<Shadow>, u64, u64)>, all: bool) {
     }
 }
 
+/// Whether one of `runs` runs a shader that picks its views from the heap (the lists [`declare`] looks at).
+pub(crate) fn runs_pick(runs: &[&HostList]) -> bool {
+    runs.iter().any(|list| list.used(KEY))
+}
+
 /// A range of a copy: title address and bytes.
 pub(crate) type Range = (Arc<Shadow>, usize, usize);
 

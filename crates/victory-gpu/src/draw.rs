@@ -1728,11 +1728,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let heap = Shared(heap);
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
-    let look = |index: u32| {
-        // A draw's table's: the draw brings what it reads up to date.
-        if host.copied_tabled(index, frame) {
-            return None;
-        }
+    let look_at = |index: u32| {
         let view = host.mirror(index, heap.handle(index)?, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
@@ -1743,6 +1739,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         let written = (crate::picked::on() || crate::zcwrite::on()) && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
+    };
+    let look = |index: u32| {
+        // A draw's table's: the draw brings what it reads up to date.
+        if host.copied_tabled(index, frame) {
+            return (None, true);
+        }
+        (look_at(index), false)
     };
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
@@ -1765,7 +1768,20 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         let _ = found[n].set(looked);
     });
-    for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
+    // What each slot looked at shows, for the in-place protocol (a slot that is written again or goes takes its view with it).
+    let mut slot_views: Vec<(u32, crate::zcwrite::Slot)> = Vec::new();
+    let zc = crate::zcwrite::on();
+    for (index, (shows, tabled)) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
+        if zc {
+            slot_views.push((
+                index,
+                match &shows {
+                    _ if tabled => crate::zcwrite::Slot::Tabled,
+                    Some(((copy, from, to), true)) => crate::zcwrite::Slot::Unordered(copy.clone(), *from, *to),
+                    _ => crate::zcwrite::Slot::Other,
+                },
+            ));
+        }
         let range = shows.map(|(range, written)| {
             if written {
                 unordered.push(range.clone());
@@ -1774,8 +1790,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         });
         ranges.set(index, range);
     }
-    if crate::zcwrite::on() {
-        crate::zcwrite::shown(&unordered, all);
+    if zc {
+        crate::zcwrite::shown(std::ptr::from_ref(host) as usize, slot_views, all);
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);

@@ -3001,6 +3001,9 @@ struct Sent {
     /// Its declared writes, registered in the line until it is a flight
     /// there ([`pending_flights`]).
     pending: Option<PendingFlight>,
+    /// What the in-place protocol keeps of it ([`crate::zcwrite::Origin`]): where its declared ranges came from, what its
+    /// lists read in place, what its landing writes into title memory.
+    zc: crate::zcwrite::Origin,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -3802,6 +3805,9 @@ fn blocked_scan<L: onepass::StepList>(written: &[(usize, usize)], fills: &[(usiz
                         Some(WHY_READ)
                     }
                     Step::Refresh(shadow, at, len) if crate::zcwrite::level() > 1 && !shadow.in_place() && crate::zcwrite::refresh_under(*at, *at + *len) => {
+                        if count {
+                            crate::zcwrite::caused();
+                        }
                         Some(WHY_READ)
                     }
                     Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => None,
@@ -4099,6 +4105,11 @@ fn join_refusal_with<'a>(
         return Some(NoJoin::CopyOrRun);
     }
     let ahead: Vec<&HostList> = ahead.collect();
+    if crate::zcwrite::on()
+        && let Some(refusal) = in_place_refusal(&ahead, next)
+    {
+        return Some(refusal);
+    }
     // What shaders may write (whole views), and what the lists write for sure when they are done (values, texture
     // read-backs): only the first can be wide by what it declares and not by what it does.
     let declared: Vec<(usize, usize)> = if lean {
@@ -4141,6 +4152,55 @@ fn join_refusal_with<'a>(
         _ => Some(NoJoin::Written),
     }
 }
+/// In-place memory and the lists of ONE submission (ZC3, S3-1 and the same-submission half of S2-7): what a list in front of
+/// `next` writes in place (its shaders' declared ranges, and the whole views of a picking shader) and what its landing
+/// writes into title memory (read-backs, values). A step of `next` that runs on the CPU at preparing, before any list of the
+/// submission has run, reads title memory a list in front has not written yet: a `Step::Host` over what those shaders write
+/// in place. And a list of `next` that reads or writes in place the bytes a list in front lands afterwards would read them
+/// before they are there. Neither is joined with the lists in front: the part that follows is sent after them.
+fn in_place_refusal(ahead: &[&HostList], next: &[&HostList]) -> Option<NoJoin> {
+    let mut lands = landing_targets(ahead);
+    let mut written = in_place_written(ahead);
+    if crate::picked::runs_pick(ahead) {
+        written.extend(crate::zcwrite::picked_ranges().into_iter().map(|(_, at, len)| (at, at + len)));
+    }
+    if lands.is_empty() && written.is_empty() {
+        return None;
+    }
+    let refused = crate::zcwrite::refuses_join(&written, &mut lands, &|| in_place_reads(next), &|| host_reads(next));
+    refused.then_some(NoJoin::Written)
+}
+
+/// The ranges title memory the `Step::Host` steps of `runs` read.
+fn host_reads(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let &Step::Host(_, (from, to), _) = step
+                && from < to
+            {
+                out.push((from, to));
+            }
+        }
+    }
+    out
+}
+
+/// What the shaders of `runs` declare written in place (the `GpuWrite` steps of in-place copies).
+fn in_place_written(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::GpuWrite(shadow, at, len) = step
+                && shadow.in_place()
+            {
+                out.push((*at, *at + *len));
+            }
+        }
+    }
+    out
+}
+
 /// The title memory `runs` write, for the compute lane's gate (`VICTORY_COMPUTE_LANE`): what their shaders may write as
 /// declared, what their lists write for sure when they are done (values, read-backs), and the destinations of the title
 /// buffer copies their steps do; `None` if a step of ours may write anywhere.
@@ -4162,6 +4222,22 @@ pub(crate) fn clane_written(runs: &[&HostList]) -> Option<Vec<(usize, usize)>> {
     let mut merged = Vec::new();
     join_ranges(&mut merged, out);
     Some(merged)
+}
+
+/// The title memory the landing of `runs` writes (what a read-back puts there, the texels of a texture read-back, with
+/// `VICTORY_INPLACE_LAND_VALUES=1` also the bottom-of-pipe values): the ranges, for [`crate::zcwrite::lands_declare`].
+pub(crate) fn landing_targets(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let values = crate::zcwrite::land_values();
+    let mut out = Vec::new();
+    for list in runs {
+        let deferred = list.deferred();
+        out.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        if values {
+            out.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+        }
+        out.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+    }
+    out
 }
 
 /// What the shaders of `runs` may read of memory in place: the ranges their lists bind of in-place copies (the refreshes

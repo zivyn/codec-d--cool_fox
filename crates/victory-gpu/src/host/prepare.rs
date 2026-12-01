@@ -105,12 +105,7 @@ impl Host {
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         // What it writes in place is in the air, and the same pages at the other addresses the title shows them at.
-        let reads = if crate::zcwrite::on() {
-            in_place_reads(&order.iter().map(|&i| lists[i].host()).collect::<Vec<_>>())
-        } else {
-            Vec::new()
-        };
-        let aliases = crate::zcwrite::flight_declared(sent.number, &sent.back, reads);
+        let aliases = crate::zcwrite::flight_declared(sent.number, &sent.back, std::mem::take(&mut sent.zc));
         sent.texture_back_ranges.extend(aliases);
         let most = {
             let mut line = line();
@@ -180,8 +175,7 @@ impl Host {
         };
         let number = sent.number;
         let _phase = crate::crit::phase(crate::crit::p::NOTE);
-        let reads = if crate::zcwrite::on() { in_place_reads(&[list]) } else { Vec::new() };
-        let aliases = crate::zcwrite::flight_declared(number, &sent.back, reads);
+        let aliases = crate::zcwrite::flight_declared(number, &sent.back, std::mem::take(&mut sent.zc));
         sent.texture_back_ranges.extend(aliases);
         {
             let mut line = line();
@@ -499,6 +493,7 @@ impl Host {
         let mut aside: Option<askaside::Offered> = None;
         let mut aside_ranges: Vec<(usize, usize)> = Vec::new();
         let mut flights_waited = false;
+        let mut zc_origin: Option<crate::zcwrite::Origin> = None;
         // The steps of the lists looked through once, for what to ask, what flights may write, what is refreshed in front
         // and the steps themselves (`VICTORY_ONE_PASS=1`, with `VICTORY_LEAN_STEPS`): read once for the submission.
         let mut pass: Option<scratch::Lean<onepass::Pass>> = (onepass::on() && lean_steps()).then(|| scratch::Lean::of(&onepass::PASS, true));
@@ -562,6 +557,7 @@ impl Host {
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         phase.next(crate::crit::p::FLIGHTS);
+        crate::zcwrite::forget_caused();
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
@@ -571,6 +567,9 @@ impl Host {
             // What the flights land may be descriptors: a round after it.
             early = 0;
             flights_waited = true;
+            // (If an in-place rule stopped it, the wait is the protocol's cost: `crate::zcwrite`.)
+            let by_rule = crate::zcwrite::take_caused();
+            let waiting = std::time::Instant::now();
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
@@ -580,6 +579,39 @@ impl Host {
             } else {
                 self.settle(&mut submitted, why);
             }
+            if by_rule {
+                crate::zcwrite::rule_waited(waiting.elapsed());
+            }
+        }
+        // In-place memory (ZC3): what this submission's lists read or write there, and what the landings of the flights in
+        // the air still put into title memory. A landing is a CPU write that comes after its flight has run (read-backs,
+        // values), so a later flight that reads the bytes in place would read them before they are there (stale, or torn
+        // while the landing writes): it is not sent before they land, as the console's queue would run it after the copy.
+        // The landing targets of this submission are declared with its flight.
+        if late && crate::zcwrite::on() {
+            let mut origin = crate::zcwrite::declaring(|| crate::zcwrite::Origin {
+                reads: in_place_reads(runs),
+                lands: landing_targets(runs),
+                ..Default::default()
+            });
+            if crate::zcwrite::any_lands() {
+                let mut mine = origin.reads.clone();
+                if crate::picked::runs_pick(runs) {
+                    mine.extend(crate::zcwrite::picked_ranges().into_iter().map(|(_, at, len)| (at, at + len)));
+                }
+                if crate::zcwrite::lands_hold(&mine) {
+                    early = 0;
+                    flights_waited = true;
+                    let waiting = std::time::Instant::now();
+                    if relay_exact() {
+                        relay_wait(WHY_READ, |_| !crate::zcwrite::lands_hold(&mine));
+                    } else {
+                        self.settle(&mut submitted, WHY_READ);
+                    }
+                    crate::zcwrite::lands_waited(waiting.elapsed());
+                }
+            }
+            zc_origin = Some(origin);
         }
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
@@ -1228,6 +1260,12 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             split.part(5);
+            let zc = zc_origin.take().map(|mut o| {
+                // (Where the declared in-place ranges came from: the shaders' own, and the over-declared views.)
+                o.precise = crate::zcwrite::ranges_of(&declared);
+                o.picked = picked.written.iter().filter(|(shadow, ..)| shadow.in_place()).map(|(_, at, len)| (*at, *at + *len)).collect();
+                o
+            });
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
@@ -1246,6 +1284,7 @@ impl Host {
                 texture_back_ranges,
                 writes,
                 pending,
+                zc: zc.unwrap_or_default(),
             };
             working(was_working);
             return Some((submitted, sent));

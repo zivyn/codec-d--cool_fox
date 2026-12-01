@@ -257,3 +257,52 @@ fn a_copy_into_memory_a_flight_reads_in_place_waits_for_it() {
     crate::zcwrite::take_landed(&[9_300_001]);
     assert!(result(vec![Step::Copy(base + 0x100, 0x1000, 0x80)]).is_ok(), "landed: it goes on");
 }
+
+/// ZC3, S3-8 (2): with flights in the air that write and read memory in place, the walk over the steps and the summaries of the
+/// lists (`VICTORY_ONE_PASS`) stop the same first step: copies at their place of the flight's range, steps of ours that read
+/// what it writes, writes under what it reads, and what neither touches goes on. (At level 2 the walk also looks at the
+/// refreshes of other copies, which the summaries do not hold: `blocked_by_for` reads the steps then.)
+#[test]
+fn the_walk_and_the_summaries_stop_the_same_step_with_a_flight_in_place_in_the_air() {
+    use super::relax::Kind;
+    use super::{blocked_summarized, Step};
+    let _on = crate::zcwrite::testing::on(1, false);
+    let base = 0x7e00_0000_0000usize;
+    crate::zcwrite::in_flight(9_700_001, vec![(base, base + 0x1000)], Vec::new(), vec![(base + 0x4000, base + 0x5000)]);
+    crate::zcwrite::in_flight(9_700_002, vec![(base + 0x2000, base + 0x2100)], Vec::new(), Vec::new());
+    let host = |from: usize, to: usize| Step::Host(Box::new(|| {}), (from, to), Kind::SlotFlip);
+    // Copies (destination, source, bytes) and steps of ours (from, to) around the ranges, in lists of one and of several.
+    let lists: Vec<Vec<Vec<Step>>> = vec![
+        vec![vec![host(base + 0x10, base + 0x20)]],
+        vec![vec![host(base + 0x1000, base + 0x1100)]],
+        vec![vec![host(base + 0x20ff, base + 0x2200)]],
+        vec![vec![host(0, 0)]],
+        vec![vec![Step::Copy(base + 0x4010, 0x9000, 0x40)]],
+        vec![vec![Step::Copy(base + 0x5000, 0x9000, 0x40)]],
+        vec![vec![Step::Copy(0x9000, base + 0x4010, 0x40)]],
+        vec![vec![Step::Copy(0x9000, base + 0x800, 0x40)]],
+        vec![vec![Step::Copy(0x9000, 0xa000, 0x40)], vec![host(base + 0x7ff, base + 0x800)]],
+        vec![vec![Step::Copy(0x9000, 0xa000, 0x40)], vec![host(base + 0x3000, base + 0x3010)]],
+        vec![vec![host(base + 0x3000, base + 0x3010)], vec![Step::Copy(base + 0x4fff, 0xa000, 0x40)]],
+    ];
+    let none: Vec<(usize, usize)> = Vec::new();
+    let (mut stopped, mut free) = (0, 0);
+    for (n, list) in lists.iter().enumerate() {
+        let walked = blocked_scan(&none, &none, list, false);
+        assert_eq!(Some(walked.clone()), blocked_summarized(&none, &none, list, false), "list {n}");
+        match walked {
+            Err(why) => {
+                assert_eq!(why, WHY_READ, "list {n}");
+                stopped += 1;
+            }
+            Ok(_) => free += 1,
+        }
+    }
+    assert!(stopped >= 5 && free >= 4, "{stopped} stopped, {free} free: the lists above mean to have both");
+    // The flights land: the same lists all go on, by either reading.
+    crate::zcwrite::take_landed(&[9_700_001, 9_700_002]);
+    for (n, list) in lists.iter().enumerate() {
+        assert!(blocked_scan(&none, &none, list, false).is_ok(), "list {n}, landed");
+        assert!(matches!(blocked_summarized(&none, &none, list, false), Some(Ok(_))), "list {n}, landed");
+    }
+}

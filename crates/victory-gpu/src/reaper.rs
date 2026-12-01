@@ -47,14 +47,23 @@ const LONGEST: usize = 3;
 const MAX_DEPTH: usize = 4;
 const FULL: usize = 5;
 
-/// Tests: 1 on, 2 off, 0 as the variable says.
+/// Tests: 1 on, 2 off, 0 as the variable says. Per THREAD (FLAKE8): the other tests of the crate (the pool's, the landing's)
+/// give to the reaper too, and with a process-wide switch they put values in the queue the reaper tests were counting, and
+/// took the queue's lock (`give` only tries it) in the instant a test gave: the value was then dropped on the test's thread.
 #[cfg(test)]
-static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! {
+    static FORCED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: whether the reaper's thread waits for work with nothing in its hands (set under the queue's lock, as it takes an item
+/// or goes to sleep): then every drop it made is counted and it does not hold the lock.
+#[cfg(test)]
+static PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether `VICTORY_DROP_REAPER=1` (off; live in the A/B).
 pub(crate) fn on() -> bool {
     #[cfg(test)]
-    match FORCED.load(Relaxed) {
+    match FORCED.with(|f| f.get()) {
         1 => return true,
         2 => return false,
         _ => {}
@@ -86,8 +95,12 @@ fn started() -> bool {
                     let mut queue = lock();
                     loop {
                         if let Some(item) = queue.pop_front() {
+                            #[cfg(test)]
+                            PARKED.store(false, Relaxed);
                             break item;
                         }
+                        #[cfg(test)]
+                        PARKED.store(true, Relaxed);
                         queue = WAKE.wait(queue).unwrap_or_else(|e| e.into_inner());
                     }
                 };
@@ -203,9 +216,14 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::mpsc;
+    use std::time::Duration;
 
     /// The tests share the queue, the thread and the counters.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// How long a test waits for the reaper's thread before it says it is stuck. A progress limit, not a speed one (FLAKE8): a
+    /// loaded runner may take its time, a thread that never answers is still caught.
+    const STALL: Duration = Duration::from_secs(120);
 
     /// A value that says on which thread it was dropped.
     struct Says(mpsc::Sender<String>);
@@ -218,114 +236,159 @@ mod tests {
         }
     }
 
+    /// A value whose drop waits at a gate (so the thread is held inside a drop, and not in the queue's lock).
+    struct Holds(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for Holds {
+        fn drop(&mut self) {
+            let mut open = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = self.0.1.wait(open).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    fn open(gate: &Arc<(Mutex<bool>, Condvar)>) {
+        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        gate.1.notify_all();
+    }
+
     fn counts() -> Vec<u64> {
         COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect()
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < STALL, "stuck waiting for {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits until the reaper's thread has nothing in its hands: the queue is empty and the thread sleeps, so every drop it made is
+    /// counted and it does not touch the queue's lock. A test that gives while the thread is still on its way back to sleep would
+    /// have its `try_lock` refused (it then drops the value on its own thread, by design): the flake this is here for.
+    fn idle() {
+        wait_until("the reaper to be idle", || {
+            lock().is_empty() && PARKED.load(Relaxed)
+        });
+    }
+
+    /// Waits until the thread has taken what was given and is inside its drop.
+    fn taken() {
+        wait_until("the reaper to take a value", || lock().is_empty());
+    }
+
+    fn force(on: u8) {
+        FORCED.with(|f| f.set(on));
+    }
+
+    fn here() -> String {
+        std::thread::current().name().unwrap_or("?").to_string()
     }
 
     #[test]
     fn off_it_drops_where_it_is_given() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        FORCED.store(2, Relaxed);
+        force(2);
+        idle_if_started();
         counts();
         let (tx, rx) = mpsc::channel();
         give(Says(tx));
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            std::thread::current().name().unwrap_or("?")
-        );
+        assert_eq!(rx.try_recv().unwrap(), here());
         assert!(counts().iter().all(|&n| n == 0), "nothing is counted off");
+    }
+
+    /// For a test that does not start the thread: waits for it only if an earlier test did.
+    fn idle_if_started() {
+        if THREAD.get() == Some(&true) {
+            idle();
+        }
     }
 
     #[test]
     fn on_it_drops_on_its_own_thread_and_counts() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        FORCED.store(1, Relaxed);
+        force(1);
         start();
+        idle();
         counts();
+        // One at a time, the thread asleep at each give: nothing else touches the queue, so every value goes to the thread, and
+        // the count is exact (a drop is counted after it is made: `idle` waits for that).
         let (tx, rx) = mpsc::channel();
         for _ in 0..4 {
             give(Says(tx.clone()));
+            assert_eq!(rx.recv_timeout(STALL).unwrap(), "victory-reaper");
+            idle();
         }
+        let c = counts();
+        assert_eq!(c[QUEUED], 4, "{c:?}");
+        assert_eq!(c[DROPPED], 4, "{c:?}");
+        assert_eq!(c[MAX_DEPTH], 1, "{c:?}");
+        assert_eq!(c[FULL], 0, "{c:?}");
+        // Four waiting at once (the thread held inside a first drop, so it does not touch the queue's lock while they are
+        // given): all four are dropped on the thread, and the most waiting at once was four.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        give(Holds(gate.clone()));
+        taken();
         for _ in 0..4 {
-            assert_eq!(
-                rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
-                "victory-reaper"
-            );
+            give(Says(tx.clone()));
         }
-        // (The count of a drop is made after it: wait for the last.)
-        let mut c = counts();
-        for _ in 0..200 {
-            if c[DROPPED] >= 4 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            let more = counts();
-            c.iter_mut().zip(more).for_each(|(a, b)| *a += b);
+        assert_eq!(lock().len(), 4);
+        assert!(rx.try_recv().is_err(), "they wait for the thread");
+        open(&gate);
+        for _ in 0..4 {
+            assert_eq!(rx.recv_timeout(STALL).unwrap(), "victory-reaper");
         }
-        assert_eq!(c[QUEUED], 4);
-        assert_eq!(c[DROPPED], 4);
-        assert!(c[MAX_DEPTH] >= 1 && c[MAX_DEPTH] <= 4, "{c:?}");
-        assert_eq!(c[FULL], 0);
-        FORCED.store(0, Relaxed);
+        idle();
+        let c = counts();
+        assert_eq!(c[QUEUED], 5, "{c:?}");
+        assert_eq!(c[DROPPED], 5, "{c:?}");
+        assert_eq!(c[MAX_DEPTH], 4, "{c:?}");
+        assert_eq!(c[FULL], 0, "{c:?}");
     }
 
     #[test]
     fn a_full_queue_drops_on_the_giver_and_nothing_is_lost() {
-        struct Holds(Arc<(Mutex<bool>, Condvar)>);
-        impl Drop for Holds {
-            fn drop(&mut self) {
-                let mut open = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
-                while !*open {
-                    open = self.0.1.wait(open).unwrap_or_else(|e| e.into_inner());
-                }
-            }
-        }
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        FORCED.store(1, Relaxed);
+        force(1);
         start();
+        idle();
         counts();
         // The thread is held in the first drop, so what comes after waits in the queue, and what does not fit is dropped here.
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         give(Holds(gate.clone()));
         // (Wait until the thread has taken it: the queue is then empty and the thread is inside the drop.)
-        for _ in 0..2000 {
-            if lock().is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        taken();
         let (tx, rx) = mpsc::channel();
         for _ in 0..DEPTH + 3 {
             give(Says(tx.clone()));
         }
         // 3 did not fit: they were dropped here, at once.
-        let mut here = 0;
+        let mut at_home = 0;
         while let Ok(name) = rx.try_recv() {
-            assert_eq!(name, std::thread::current().name().unwrap_or("?"));
-            here += 1;
+            assert_eq!(name, here());
+            at_home += 1;
         }
-        assert_eq!(here, 3);
+        assert_eq!(at_home, 3);
         assert_eq!(lock().len(), DEPTH);
         // Open the gate: the rest goes, on the thread.
-        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        gate.1.notify_all();
+        open(&gate);
         for _ in 0..DEPTH {
-            assert_eq!(
-                rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
-                "victory-reaper"
-            );
+            assert_eq!(rx.recv_timeout(STALL).unwrap(), "victory-reaper");
         }
+        idle();
         let c = counts();
         assert_eq!(c[FULL], 3);
         assert_eq!(c[MAX_DEPTH], DEPTH as u64);
-        FORCED.store(0, Relaxed);
     }
 
     #[test]
     fn a_deferred_value_goes_to_the_reaper_when_the_scope_ends_by_any_way() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        FORCED.store(1, Relaxed);
+        force(1);
         start();
+        idle();
         counts();
         let (tx, rx) = mpsc::channel();
         let scope = |tx: mpsc::Sender<String>, leave_early: bool| {
@@ -335,47 +398,34 @@ mod tests {
             }
             2
         };
+        // (One after the other, the thread asleep at each: a give that finds the thread on its way to the queue's lock is
+        // dropped at home, by design.)
         assert_eq!(scope(tx.clone(), true), 1);
+        assert_eq!(rx.recv_timeout(STALL).unwrap(), "victory-reaper");
+        idle();
         assert_eq!(scope(tx, false), 2);
-        for _ in 0..2 {
-            assert_eq!(
-                rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
-                "victory-reaper"
-            );
-        }
-        counts();
-        FORCED.store(0, Relaxed);
+        assert_eq!(rx.recv_timeout(STALL).unwrap(), "victory-reaper");
+        idle();
+        let c = counts();
+        assert_eq!((c[QUEUED], c[DROPPED], c[FULL]), (2, 2, 0), "{c:?}");
     }
 
     #[test]
     fn the_bytes_bound_the_queue_too_and_a_queue_taken_is_not_waited_for() {
-        struct Holds(Arc<(Mutex<bool>, Condvar)>);
-        impl Drop for Holds {
-            fn drop(&mut self) {
-                let mut open = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
-                while !*open {
-                    open = self.0.1.wait(open).unwrap_or_else(|e| e.into_inner());
-                }
-            }
-        }
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        FORCED.store(1, Relaxed);
+        force(1);
         start();
+        idle();
         counts();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         give(Holds(gate.clone()));
-        for _ in 0..2000 {
-            if lock().is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        taken();
         let (tx, rx) = mpsc::channel();
-        let here = std::thread::current().name().unwrap_or("?").to_string();
+        let at_home = here();
         // 200 MB is queued; 100 MB more would pass 256 MB: dropped here.
         give_sized(Says(tx.clone()), 200 << 20);
         give_sized(Says(tx.clone()), 100 << 20);
-        assert_eq!(rx.try_recv().unwrap(), here);
+        assert_eq!(rx.try_recv().unwrap(), at_home);
         assert!(rx.try_recv().is_err(), "the first one waits");
         // A small one still fits.
         give_sized(Says(tx.clone()), 1 << 20);
@@ -385,25 +435,15 @@ mod tests {
             let _taken = lock();
             give(Says(tx.clone()));
         }
-        assert_eq!(rx.try_recv().unwrap(), here);
-        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        gate.1.notify_all();
+        assert_eq!(rx.try_recv().unwrap(), at_home);
+        open(&gate);
         for _ in 0..2 {
-            assert_eq!(
-                rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
-                "victory-reaper"
-            );
+            assert_eq!(rx.recv_timeout(STALL).unwrap(), "victory-reaper");
         }
-        // (Wait for the thread to have taken the bytes out.)
-        for _ in 0..2000 {
-            if BYTES.load(Relaxed) == 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // (The thread takes the bytes out when it takes the value, and counts the drop after it: idle is both.)
+        idle();
         assert_eq!(BYTES.load(Relaxed), 0);
         let c = counts();
         assert_eq!(c[FULL], 2);
-        FORCED.store(0, Relaxed);
     }
 }

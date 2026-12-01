@@ -910,21 +910,67 @@ fn ask_into(ranges: &[(usize, usize)], more: bool, since: u64) {
 }
 
 /// The blocks of `[first, last)` that the guards would report written now: neither clean (with nothing put beside) nor known absent,
-/// by their bits alone (no lock), at most `limit` of them. What the refresh check records before an asking (`Shadow::open_blocks`).
+/// by their bits alone (no lock), at most `limit` of them, in order. What the refresh check records before an asking
+/// (`Shadow::open_blocks`). Only blocks the asking goes through `guard()` for (REVIEW76 S1.2): a private block (WATCH2,
+/// `VICTORY_HEAP_PRIVATE`) has no bit in any set and is asked of the kernel, which notes a page only when it was written; memory that
+/// is no view (a kernel-watched heap in a mixed range) is the same; neither is "open", and the asking owes them no note.
 pub(crate) fn blocks_open(first: usize, last: usize, limit: usize) -> Vec<usize> {
     let mut out = Vec::new();
     if !light() || first >= last {
         return out;
     }
-    for word in first / 64..last.div_ceil(64) {
+    // (The region the last block looked at lies in: `[from, to)` and whether it is a view.)
+    let mut region = (0usize, 0usize, false);
+    'words: for word in first / 64..last.div_ceil(64) {
         let known = SETS.clean.word(word) & !BESIDE.word(word) | SETS.absent.word(word);
-        out.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
-        if out.len() >= limit {
-            out.truncate(limit);
-            break;
+        for bit in BitsOf(!known & !private::PRIVATE.word(word) & in_word(word * 64, first, last)) {
+            let block = word * 64 + bit;
+            if !mapped_view(block * BLOCK, &mut region) {
+                continue;
+            }
+            out.push(block);
+            if out.len() >= limit {
+                break 'words;
+            }
         }
     }
     out
+}
+
+/// Whether the memory at `at` is a view (mapped memory), by what Windows says of its region, kept in `region` for the next call.
+fn mapped_view(at: usize, region: &mut (usize, usize, bool)) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if (region.0..region.1).contains(&at) {
+        return region.2;
+    }
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 {
+        *region = (at, at + 1, false);
+        return false;
+    }
+    let base = info.BaseAddress as usize;
+    *region = (base, base.saturating_add(info.RegionSize), info.Type == MEM_MAPPED);
+    region.2
+}
+
+/// A test makes block `block` private memory (or not) in the bits, with no memory of the sort behind it.
+#[cfg(test)]
+pub(crate) fn private_for_test(block: usize, on: bool) {
+    if on {
+        private::PRIVATE.insert(block);
+    } else {
+        private::PRIVATE.remove(block);
+    }
+}
+
+/// A test says shaders' writes landed in `[at, at + len)` in the frame that is current.
+#[cfg(test)]
+pub(crate) fn landed_for_test(at: usize, len: usize) {
+    let frame = crate::frame::current();
+    (at / 4096..=(at + len.max(1) - 1) / 4096).for_each(|page| LANDED.note(page, frame));
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the

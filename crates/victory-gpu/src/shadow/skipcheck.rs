@@ -272,6 +272,8 @@ impl Shadow {
             }
         };
         bump(lever, SPANS);
+        // (No bytes: the copy must hold every note of the journal up to the decision's asking for each whole block the lever left out.)
+        self.behind_in_skipped(from, to, bound, lever.name());
         static SAID: AtomicU64 = AtomicU64::new(0);
         let mut title = [0u8; SAMPLE];
         let mut at = from;

@@ -235,6 +235,17 @@ pub(super) fn resolve(taken: u64, now: u64) {
     if all.is_empty() {
         return;
     }
+    let (n, us) = answered(&mut all, taken, now);
+    drop(all);
+    if n > 0 {
+        add(SAVED_N, n);
+        add(SAVED_US, us);
+    }
+}
+
+/// The ghosts of `all` that the landing of items up to number `taken` answers (taken out): how many, and the µs from each
+/// early set to `now`.
+fn answered(all: &mut Vec<(u64, u64)>, taken: u64, now: u64) -> (u64, u64) {
     let (mut n, mut us) = (0u64, 0u64);
     all.retain(|&(until, at)| {
         if until <= taken {
@@ -245,11 +256,7 @@ pub(super) fn resolve(taken: u64, now: u64) {
             true
         }
     });
-    drop(all);
-    if n > 0 {
-        add(SAVED_N, n);
-        add(SAVED_US, us);
-    }
+    (n, us)
 }
 
 /// The queue `queue` finished an entry of the lane (a submission, joined parts, a wait, a present): what is in the line
@@ -514,15 +521,11 @@ mod tests {
     /// its set to that end.
     #[test]
     fn the_time_saved_is_counted_when_the_items_before_it_are_landed() {
-        let before = [STATS[SAVED_N].load(Relaxed), STATS[SAVED_US].load(Relaxed)];
-        told(10, 1_000);
-        told(30, 2_000);
-        resolve(12, 5_000);
-        assert_eq!(STATS[SAVED_N].load(Relaxed) - before[0], 1);
-        assert_eq!(STATS[SAVED_US].load(Relaxed) - before[1], 4_000);
-        resolve(40, 9_000);
-        assert_eq!(STATS[SAVED_N].load(Relaxed) - before[0], 2);
-        assert_eq!(STATS[SAVED_US].load(Relaxed) - before[1], 4_000 + 7_000);
+        let mut all = vec![(10, 1_000), (30, 2_000)];
+        assert_eq!(answered(&mut all, 12, 5_000), (1, 4_000));
+        assert_eq!(all, [(30, 2_000)]);
+        assert_eq!(answered(&mut all, 40, 9_000), (1, 7_000));
+        assert!(all.is_empty());
     }
 
     /// The model: three queues send flights, wait for each other's signals, and signal; the card runs flights in order, the

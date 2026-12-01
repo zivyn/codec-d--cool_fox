@@ -5404,20 +5404,39 @@ pub mod low_guards {
         #[test]
         fn a_refused_retry_leaves_the_guards_in_place() {
             let _one = TEST.lock().unwrap_or_else(|e| e.into_inner());
-            let first = a_guarded_hole(4 * GRANULE);
-            let hole = first as *mut std::ffi::c_void;
-            guards().push((first, 4 * GRANULE));
-            let mut attempts = 0;
-            let result = retry(4 * GRANULE, || {
-                attempts += 1;
-                std::ptr::null_mut()
-            });
-            assert!(result.is_null());
-            assert_eq!(attempts, 1);
-            assert!(guards().contains(&(first, 4 * GRANULE)));
-            guards().retain(|&(base, _)| base != first);
-            // SAFETY: the guard the retry put back, ours.
-            assert_ne!(unsafe { VirtualFree(hole, 0, MEM_RELEASE) }, 0);
+            // (The retry releases the guard and guards what is free of the hole afterwards: a thread of the process that reserves
+            // address space in between takes part of it, and the guard is then smaller. That is the retry's right answer and not
+            // what this test is about, so the hole is tried again; FLAKE8, it failed once in 80 runs on 16 threads.)
+            for _ in 0..50 {
+                let first = a_guarded_hole(4 * GRANULE);
+                guards().push((first, 4 * GRANULE));
+                let mut attempts = 0;
+                let result = retry(4 * GRANULE, || {
+                    attempts += 1;
+                    std::ptr::null_mut()
+                });
+                assert!(result.is_null());
+                assert_eq!(attempts, 1);
+                let kept = guards().contains(&(first, 4 * GRANULE));
+                // The guards the retry put back in the hole are let go, kept whole or not.
+                let inside: Vec<(usize, usize)> = {
+                    let mut all = guards();
+                    let (inside, rest): (Vec<(usize, usize)>, Vec<(usize, usize)>) = all
+                        .iter()
+                        .copied()
+                        .partition(|&(base, _)| base >= first && base < first + 4 * GRANULE);
+                    *all = rest;
+                    inside
+                };
+                for (base, _) in inside {
+                    // SAFETY: a guard the retry put back, ours.
+                    assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+                }
+                if kept {
+                    return;
+                }
+            }
+            panic!("the guard was not put back whole in 50 tries");
         }
 
         /// A released guard is guarded again around what took part of it.

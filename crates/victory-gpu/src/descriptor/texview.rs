@@ -47,10 +47,9 @@ const SHARDS: usize = 64;
 /// Entries the cache holds when `VICTORY_TEXVIEW_CACHE_ENTRIES` does not say (a multiple of [`SHARDS`]).
 const DEFAULT_ENTRIES: usize = 16_384;
 
-/// Whether texture views are cached (`VICTORY_TEXVIEW_CACHE=1`).
+/// Whether texture views are cached (`VICTORY_TEXVIEW_CACHE=1`; live in an A/B, so the dayroom can be timed in one process).
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXVIEW_CACHE").is_some_and(|v| v == "1"))
+    crate::ab::live_flag!("VICTORY_TEXVIEW_CACHE")
 }
 
 /// The entries the cache holds (`VICTORY_TEXVIEW_CACHE_ENTRIES`, 1,024 to 262,144, rounded down to a multiple of 64).

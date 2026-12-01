@@ -202,6 +202,7 @@ pub(crate) fn frame_end(deltas: &[u64], idle_from: usize) {
         EVENTS.swap(0, Relaxed),
     );
     let number = FRAMES.fetch_add(1, Relaxed) + 1;
+    let stands = stand_text();
     let (us, bytes, slots) = crate::texpace::totals();
     let before = [
         TEXTURE[0].swap(us, Relaxed),
@@ -303,6 +304,9 @@ pub(crate) fn frame_end(deltas: &[u64], idle_from: usize) {
     if !happened.is_empty() {
         text += &format!("; events: {}", happened.join(", "));
     }
+    if let Some(stands) = stands {
+        text += &format!("; stands at the gate this frame: {stands}");
+    }
     let (left, age_frames, age_ms) = crate::texpace::left_now();
     text += &format!(
         "; texture pass meanwhile: {:.0} ms, {:.1} MB, {} slots uploaded; left due {left} slots, the oldest {age_frames} frames / {age_ms} ms",
@@ -316,6 +320,180 @@ pub(crate) fn frame_end(deltas: &[u64], idle_from: usize) {
         );
     }
     tracing::info!("{text}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The stands at the gate (TGATE1 section 3): what the lane stands at when its first entry is held, for how long, and what
+// ended each stand.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// What the first entry of the line is, when the lane stands at the gate (`Work::kind`'s text).
+pub(crate) const STAND_KINDS: [&str; 5] = [
+    "a wait for a fence",
+    "a wait for a memory value",
+    "a signal behind the line",
+    "a submission held",
+    "another entry",
+];
+/// The queues of a stand: the graphics lane, the compute lane's.
+const STAND_QUEUES: [&str; 2] = ["graphics", "compute"];
+const CELLS: usize = STAND_KINDS.len() * 2;
+/// The upper edges of the bins of a stand's length, in microseconds (the last bin takes the rest).
+const BIN_EDGES_US: [u64; 8] = [100, 250, 500, 1_000, 2_000, 5_000, 20_000, 100_000];
+const BINS: usize = BIN_EDGES_US.len() + 1;
+
+/// The class of the first entry of the line, by what `Work::kind` says of it.
+pub(crate) fn stand_class(kind: &str) -> usize {
+    if kind.contains("fence") {
+        0
+    } else if kind.contains("memory value") {
+        1
+    } else if kind.contains("signal") {
+        2
+    } else if kind.contains("submission") {
+        3
+    } else {
+        4
+    }
+}
+
+/// The bin of a stand of `us` microseconds.
+pub(crate) fn stand_bin(us: u64) -> usize {
+    BIN_EDGES_US
+        .iter()
+        .position(|&edge| us <= edge)
+        .unwrap_or(BINS - 1)
+}
+
+/// A stand in progress: the entry it stands at (its number in the line), what it is, how long so far, and what stood behind it
+/// at the last look: entries, lists not translated yet, submissions.
+struct Stand {
+    key: u64,
+    cell: usize,
+    ns: u64,
+    behind: u64,
+    untranslated: u64,
+    submissions: u64,
+}
+
+static CURRENT: Mutex<Option<Stand>> = Mutex::new(None);
+/// Per cell, since the last line: stands, nanoseconds, stands ended by a wake, stands ended by the poll (the entry was
+/// released at a 1 ms look or went another way), entries behind (sum), stands with a list not translated yet behind,
+/// submissions behind (sum); and the length bins.
+static STANDS: [[AtomicU64; 7]; CELLS] = [const { [const { AtomicU64::new(0) }; 7] }; CELLS];
+static STAND_BINS: [[AtomicU64; BINS]; CELLS] =
+    [const { [const { AtomicU64::new(0) }; BINS] }; CELLS];
+/// Since the last lane frame, by class of entry: stands that ended, nanoseconds.
+static STAND_FRAME: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+
+fn close(stand: Stand, woken: bool) {
+    let c = &STANDS[stand.cell];
+    c[0].fetch_add(1, Relaxed);
+    c[1].fetch_add(stand.ns, Relaxed);
+    c[if woken { 2 } else { 3 }].fetch_add(1, Relaxed);
+    c[4].fetch_add(stand.behind, Relaxed);
+    c[5].fetch_add(u64::from(stand.untranslated > 0), Relaxed);
+    c[6].fetch_add(stand.submissions, Relaxed);
+    STAND_BINS[stand.cell][stand_bin(stand.ns / 1000)].fetch_add(1, Relaxed);
+    let class = stand.cell / 2;
+    STAND_FRAME[class][0].fetch_add(1, Relaxed);
+    STAND_FRAME[class][1].fetch_add(stand.ns, Relaxed);
+}
+
+/// The lane stood `ns` more at the gate (`Lane::serve_as`, one wait of at most 1 ms): at entry number `key`, of `kind`
+/// (`Work::kind`), on the compute queue or not; `timed_out` says whether the wait ended by the poll (else something woke the
+/// lane); what stands behind the entry (entries, lists not translated yet, submissions). Consecutive waits at the same entry
+/// are one stand; it ends when the lane is woken or stands at another entry.
+pub(crate) fn stand(
+    key: u64,
+    kind: &str,
+    compute: bool,
+    ns: u64,
+    timed_out: bool,
+    behind: [u64; 3],
+) {
+    if !on() {
+        return;
+    }
+    let cell = stand_class(kind) * 2 + usize::from(compute);
+    let mut cur = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    if cur.as_ref().is_some_and(|c| c.key != key) {
+        if let Some(done) = cur.take() {
+            close(done, false);
+        }
+    }
+    let at = cur.get_or_insert(Stand {
+        key,
+        cell,
+        ns: 0,
+        behind: 0,
+        untranslated: 0,
+        submissions: 0,
+    });
+    at.ns += ns;
+    at.behind = behind[0];
+    at.untranslated = at.untranslated.max(behind[1]);
+    at.submissions = behind[2];
+    if !timed_out {
+        if let Some(done) = cur.take() {
+            close(done, true);
+        }
+    }
+}
+
+/// The line of the frame-rate meter: the stands of the window, per kind of entry and queue.
+pub(crate) fn stand_line(frames: f64) {
+    if !on() {
+        return;
+    }
+    let edges = ["0.1", "0.25", "0.5", "1", "2", "5", "20", "100", "more"];
+    for cell in 0..CELLS {
+        let c: Vec<u64> = STANDS[cell].iter().map(|n| n.swap(0, Relaxed)).collect();
+        let bins: Vec<u64> = STAND_BINS[cell]
+            .iter()
+            .map(|n| n.swap(0, Relaxed))
+            .collect();
+        if c[0] == 0 {
+            continue;
+        }
+        let n = c[0] as f64;
+        let hist: Vec<String> = bins
+            .iter()
+            .zip(edges)
+            .filter(|&(&b, _)| b > 0)
+            .map(|(b, e)| format!("<={e} ms {b}"))
+            .collect();
+        tracing::info!(
+            "lane stood at the gate per frame, at {} on the {} queue (VICTORY_LANE_STALL): {:.2} stands, {:.2} ms (mean {:.2} ms), ended by a wake {:.2} and by the 1 ms poll {:.2} (a poll loses up to 1 ms of what the entry waited for); \
+             behind the held entry per stand: {:.1} entries, {:.1} of them submissions, {:.0} % of the stands had a list not translated yet behind; stand lengths in the window: {}",
+            STAND_KINDS[cell / 2],
+            STAND_QUEUES[cell % 2],
+            n / frames,
+            c[1] as f64 / 1e6 / frames,
+            c[1] as f64 / 1e6 / n,
+            c[2] as f64 / frames,
+            c[3] as f64 / frames,
+            c[4] as f64 / n,
+            c[6] as f64 / n,
+            100.0 * c[5] as f64 / n,
+            hist.join(", "),
+        );
+    }
+}
+
+/// The stands that ended since the last lane frame, for the lane-stall line: a text, or none.
+fn stand_text() -> Option<String> {
+    let mut parts = Vec::new();
+    for (class, name) in STAND_KINDS.iter().enumerate() {
+        let (n, ns) = (
+            STAND_FRAME[class][0].swap(0, Relaxed),
+            STAND_FRAME[class][1].swap(0, Relaxed),
+        );
+        if n > 0 {
+            parts.push(format!("{name} {:.0} ms in {n} stands", ms(ns)));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 #[cfg(test)]
@@ -356,6 +534,79 @@ mod tests {
         assert_eq!(packed >> 9 & 127, 12);
         // A longer one wins the maximum whatever its info.
         assert!(pack(1235, 0) > pack(1234, 0xffff));
+    }
+
+    #[test]
+    fn a_stand_is_classed_by_its_entry_and_binned_by_its_length() {
+        assert_eq!(
+            stand_class("the first of the line is a wait for a fence"),
+            0
+        );
+        assert_eq!(
+            stand_class("the first of the line is a wait for a memory value"),
+            1
+        );
+        assert_eq!(stand_class("the first of the line is a signal"), 2);
+        assert_eq!(stand_class("the first of the line is a submission"), 3);
+        assert_eq!(stand_class("the first of the line is a present"), 4);
+        assert_eq!(stand_bin(0), 0);
+        assert_eq!(stand_bin(100), 0);
+        assert_eq!(stand_bin(101), 1);
+        assert_eq!(stand_bin(1_000), 3);
+        assert_eq!(stand_bin(1_001), 4);
+        assert_eq!(stand_bin(100_000), 7);
+        assert_eq!(stand_bin(100_001), BINS - 1);
+    }
+
+    #[test]
+    fn polls_at_one_entry_are_one_stand_that_ends_by_a_wake_or_by_another_entry() {
+        // (The counters are shared with the other tests' lanes: only differences are read.)
+        let cell = stand_class("a wait for a memory value") * 2;
+        let at = |i: usize| STANDS[cell][i].load(Relaxed);
+        let before = [at(0), at(2), at(3)];
+        stand(
+            9_000_001,
+            "a wait for a memory value",
+            false,
+            1_000_000,
+            true,
+            [3, 1, 2],
+        );
+        stand(
+            9_000_001,
+            "a wait for a memory value",
+            false,
+            1_000_000,
+            true,
+            [3, 1, 2],
+        );
+        stand(
+            9_000_001,
+            "a wait for a memory value",
+            false,
+            400_000,
+            false,
+            [3, 0, 2],
+        );
+        stand(
+            9_000_002,
+            "a wait for a memory value",
+            false,
+            1_000_000,
+            true,
+            [0, 0, 0],
+        );
+        stand(
+            9_000_003,
+            "a wait for a memory value",
+            false,
+            1_000_000,
+            true,
+            [0, 0, 0],
+        );
+        // The first stand (2.4 ms) ended by a wake, the second when the lane stood at the third (a test lane of another test may
+        // close one early: only that stands were counted is asserted).
+        assert!(at(0) > before[0] && at(2) + at(3) > before[1] + before[2]);
     }
 
     #[test]

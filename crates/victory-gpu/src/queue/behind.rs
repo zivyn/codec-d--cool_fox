@@ -701,6 +701,20 @@ impl<W: Work> Lane<W> {
                                 first.what.hurry();
                             }
                         }
+                        // (CUT10, TGATE1's census: what the lane stands at and what stands behind it, for the line of stands.)
+                        #[cfg(any(test, feature = "diagnostics"))]
+                        let census = if !compute && stands == crate::host::waits::Wait::IdleGate {
+                            first.map(|e| {
+                                let others = || state.items.iter().filter(|b| ours(*b) && b.number != e.number);
+                                let untranslated = others()
+                                    .filter(|b| b.what.idle_wait() == crate::host::waits::Wait::IdleTranslate)
+                                    .count() as u64;
+                                let submissions = others().filter(|b| b.what.runs()).count() as u64;
+                                (e.number, e.what.kind(), W::compute_queue(e.queue), [others().count() as u64, untranslated, submissions])
+                            })
+                        } else {
+                            None
+                        };
                         let began = Instant::now();
                         #[cfg(feature = "diagnostics")]
                         let _idle = crate::parks::idle();
@@ -711,6 +725,12 @@ impl<W: Work> Lane<W> {
                             let idle_ns = began.elapsed().as_nanos() as u64;
                             crate::host::waits::idle(stands, idle_ns);
                             super::ahead::idle(idle_ns);
+                            #[cfg(any(test, feature = "diagnostics"))]
+                            {
+                                if let Some((key, kind, on_compute, behind)) = census {
+                                    crate::lanestall::stand(key, kind, on_compute, idle_ns, out.timed_out(), behind);
+                                }
+                            }
                         }
                         if out.timed_out() {
                             break;

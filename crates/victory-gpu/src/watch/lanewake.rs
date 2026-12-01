@@ -711,6 +711,15 @@ mod tests {
         STORE_PAGE.store(0, SeqCst);
         HOLD_OFF_UNTIL_NS.store(0, SeqCst);
         COUNT.iter().for_each(|c| c.store(0, SeqCst));
+        // (Regions reuse addresses: the counts of a page that stored in vain belong to the test that made them.)
+        for b in BANS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            *b = Ban {
+                page: 0,
+                count: 0,
+                since_ms: 0,
+                until_ms: 0,
+            };
+        }
     }
 
     /// Waits for the flag the handler sets, as the lane's wait does (without the condition variable): the time it took.

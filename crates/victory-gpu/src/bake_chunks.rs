@@ -320,9 +320,9 @@ struct Outcome {
 ///
 /// With a submission that was sent and not waited for (`VICTORY_BAKE_NOWAIT`) each job is answered at once as `ordered`
 /// (its slots may be published: the copies are on the queue ahead of anything sent later), and then the thread waits
-/// for the card, resets the lists and gives each back in a second answer (`returned`); a pass that is over by then
+/// for the card on the reaper's thread, resets the lists and gives each back in a second answer (`returned`); a pass that is over by then
 /// leaves the list to [`Driver::stash`].
-fn serve<L: Send + 'static>(rx: Receiver<Job<L>>, driver: Arc<dyn Driver<L>>) {
+fn serve<L: Send + 'static>(rx: Receiver<Job<L>>, driver: Arc<dyn Driver<L>>, reaper: Sender<Reap<L>>) {
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
         while let Ok(more) = rx.try_recv() {
@@ -382,37 +382,63 @@ fn serve<L: Send + 'static>(rx: Receiver<Job<L>>, driver: Arc<dyn Driver<L>>) {
         if held.is_empty() {
             continue;
         }
-        // The card must have run the lists before they are reset: the staging they hold is free only then.
-        let reached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driver.wait(ordered))).unwrap_or(false);
-        for (reply, seq, list, keep) in held {
-            let answer = |list: Option<L>, failed: bool| Done {
-                list,
-                seq,
-                queued_us: 0,
-                submit_us,
-                split: None,
-                batch: 1,
-                failed,
-                ordered: false,
-                returned: true,
-            };
-            if !reached {
-                // The card's progress is not known (the device is gone): the list is left as it is, not reset and not
-                // given back, so nothing the card may still read is freed.
-                tracing::error!("the card could not be waited for after a decoration bake's chunk (VICTORY_BAKE_NOWAIT)");
-                std::mem::forget(list);
-                std::mem::forget(keep);
-                let _ = reply.send(answer(None, true));
-                continue;
-            }
-            let reset = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driver.reset(&list, true)));
-            drop(keep);
-            let back = if reset.is_ok() { answer(Some(list), false) } else { answer(None, true) };
-            if let Err(gone) = reply.send(back)
-                && let Some(list) = gone.0.list
-            {
-                driver.stash(list);
-            }
+        // The card is waited for and the lists reset on the reaper's thread, so this one goes on to the next batch
+        // while the card runs this one (the preparation of chunk k+1 overlaps the card's copy of k).
+        let handed = Reap { ordered, submit_us, held };
+        if let Err(gone) = reaper.send(handed) {
+            reap_one(&*driver, gone.0);
+        }
+    }
+}
+
+/// What the thread that submits hands to the one that waits for the card: the number to wait for and the chunks (where to
+/// answer, the chunk, its list, its textures).
+struct Reap<L> {
+    ordered: u64,
+    submit_us: u64,
+    held: Vec<(Sender<Done<L>>, u64, L, Vec<Arc<HostTexture>>)>,
+}
+
+/// The thread that waits for the card after a submission that was sent and not waited for, resets the lists and gives each
+/// back in a second answer, in the order the chunks were sent.
+fn reap<L: Send + 'static>(rx: Receiver<Reap<L>>, driver: Arc<dyn Driver<L>>) {
+    while let Ok(one) = rx.recv() {
+        reap_one(&*driver, one);
+    }
+}
+
+fn reap_one<L: Send + 'static>(driver: &dyn Driver<L>, one: Reap<L>) {
+    let Reap { ordered, submit_us, held } = one;
+    // The card must have run the lists before they are reset: the staging they hold is free only then.
+    let reached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driver.wait(ordered))).unwrap_or(false);
+    for (reply, seq, list, keep) in held {
+        let answer = |list: Option<L>, failed: bool| Done {
+            list,
+            seq,
+            queued_us: 0,
+            submit_us,
+            split: None,
+            batch: 1,
+            failed,
+            ordered: false,
+            returned: true,
+        };
+        if !reached {
+            // The card's progress is not known (the device is gone): the list is left as it is, not reset and not
+            // given back, so nothing the card may still read is freed.
+            tracing::error!("the card could not be waited for after a decoration bake's chunk (VICTORY_BAKE_NOWAIT)");
+            std::mem::forget(list);
+            std::mem::forget(keep);
+            let _ = reply.send(answer(None, true));
+            continue;
+        }
+        let reset = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driver.reset(&list, true)));
+        drop(keep);
+        let back = if reset.is_ok() { answer(Some(list), false) } else { answer(None, true) };
+        if let Err(gone) = reply.send(back)
+            && let Some(list) = gone.0.list
+        {
+            driver.stash(list);
         }
     }
 }
@@ -420,9 +446,15 @@ fn serve<L: Send + 'static>(rx: Receiver<Job<L>>, driver: Arc<dyn Driver<L>>) {
 /// A thread that serves `driver`, and the way to send it jobs.
 fn spawn<L: Send + 'static>(driver: Arc<dyn Driver<L>>, name: &str) -> Sender<Job<L>> {
     let (tx, rx) = channel();
+    let (reaper, reaps) = channel();
+    let waiting = driver.clone();
+    std::thread::Builder::new()
+        .name(format!("{name}-reap"))
+        .spawn(move || reap(reaps, waiting))
+        .expect("a thread that waits for the bake's chunks");
     std::thread::Builder::new()
         .name(name.into())
-        .spawn(move || serve(rx, driver))
+        .spawn(move || serve(rx, driver, reaper))
         .expect("a thread for the bake's chunks");
     tx
 }

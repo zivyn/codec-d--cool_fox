@@ -4266,8 +4266,6 @@ impl State {
                     again_in = 1;
                 }
                 found_by_look = true;
-                // (A texture the idle helper made that the title filled after it: wasted.)
-                idle_ahead::looked(index, true);
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 // Which look found it, how far behind the picture may have been, which windows differ: counted for every
                 // finding (`changed`); the log is for the late ones (the title rewrote the texture in place long after
@@ -4411,6 +4409,15 @@ impl State {
                 {
                     continue;
                 }
+                // `VICTORY_TEX_AHEAD_IDLE`: a step makes a texture only from memory seen twice, `SIGHT_GAP_MS` apart, with the
+                // same fingerprint and not blank (a source the title has not filled is left, and its age starts over).
+                if idle_ahead::active() && !idle_ahead::sight_ok(host, index, write, address, len) {
+                    continue;
+                }
+            }
+            // (A step makes placed textures only: the memory of a texture object cannot be looked at.)
+            if idle_ahead::active() && there.is_none() {
+                continue;
             }
             // A texture object the host renders to or writes holds the
             // host's own contents: nothing to bring up to date, and this
@@ -4477,8 +4484,13 @@ impl State {
                 && s.chunks.as_ref().is_some_and(|c| c.full())
             {
                 let ready = s.chunks.as_mut().map(|c| c.rotate(&mut s.publish, &mut s.keep)).unwrap_or_default();
-                for (index, handle, key) in ready {
-                    let _ = host.publish_uploaded_slot(index, handle, key);
+                if idle_ahead::active() {
+                    // (A step of the idle helper shows them after its submission has finished: `idle_ahead::step`.)
+                    idle_ahead::hold(ready);
+                } else {
+                    for (index, handle, key) in ready {
+                        let _ = host.publish_uploaded_slot(index, handle, key);
+                    }
                 }
             }
             // The list this slot's upload is recorded into: the chunk in hand, or the one the pass was given.
@@ -4807,15 +4819,11 @@ impl State {
                     changed::baseline(index, parts);
                     let suspicious = note_suspect(host, index, write, (at, len), frame, blank);
                     host.texture_slot_recheck_by(index, write, first_due(again_in, frame, suspicious), (at, len), print, 0, frame);
-                    if idle_ahead::active() {
-                        idle_ahead::note_made(index, bytes, blank);
-                    }
+                    idle_ahead::uploaded(index, bytes, blank);
                 }
                 None => {
                     host.texture_slot_done(index, write, again);
-                    if idle_ahead::active() {
-                        idle_ahead::note_made(index, bytes, false);
-                    }
+                    idle_ahead::uploaded(index, bytes, false);
                 }
             }
         }

@@ -1096,6 +1096,7 @@ fn textures_candidate(w: &Waiting, now: u64) -> crate::draw::idle_ahead::Candida
         age_ms: if w.since_ms == 0 { 0 } else { now.saturating_sub(w.since_ms) },
         uploaded: w.checked.2 != 0 || w.mapped > 0,
         blank: w.blank != 0,
+        resting: w.seen.1 != 0 && now.saturating_sub(w.seen.1) < crate::draw::idle_ahead::SIGHT_GAP_MS,
     }
 }
 
@@ -1124,6 +1125,9 @@ struct Waiting {
     /// The moment (`crate::host::coarse_ms`, plus one; 0: not kept, the switch is off) its view was written or the memory
     /// under it was last mapped, unmapped or written: how long the title has left it alone (`VICTORY_TEX_AHEAD_IDLE`).
     since_ms: u64,
+    /// The idle helper's last sight of the memory under the slot (`VICTORY_TEX_AHEAD_IDLE`): its fingerprint and the moment
+    /// (`crate::host::coarse_ms`, plus one); (0, 0): none. A notice of memory changed forgets it.
+    seen: (u64, u64),
     /// Which write of the queue put it here: the pass hands it back with
     /// what it did, so a slot written again meanwhile stays as written.
     write: u64,
@@ -1211,7 +1215,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         self.bits.put(index);
-        let old = self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, stable: (0, 0, 0), streaming: (0, 0), deferred: 0, written: frame, since_ms: crate::draw::idle_ahead::stamp(), write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        let old = self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, stable: (0, 0, 0), streaming: (0, 0), deferred: 0, written: frame, since_ms: crate::draw::idle_ahead::stamp(), seen: (0, 0), write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
         self.forget_deferred(old);
     }
 
@@ -1492,7 +1496,7 @@ impl TextureQueue {
         // The timers of the holds (`VICTORY_BLANK_DEFER`, `VICTORY_UPLOAD_STABLE`) and the mark of a suspicious source go on
         // across a notice: a slot that gets a notice every frame is not given a new window each time (its 2 s are absolute).
         let (blank, stable, streaming, deferred) = old.map_or((0, (0, 0, 0), (0, 0), 0), |w| (w.blank, w.stable, w.streaming, w.deferred));
-        self.slots.insert(index, Waiting { due, due_ms: 0, blank, stable, streaming, deferred, written: frame, since_ms: crate::draw::idle_ahead::stamp(), write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.slots.insert(index, Waiting { due, due_ms: 0, blank, stable, streaming, deferred, written: frame, since_ms: crate::draw::idle_ahead::stamp(), seen: (0, 0), write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1512,13 +1516,30 @@ impl TextureQueue {
         before - due.len()
     }
 
-    /// [`HostHeap::texture_slots_ready_count`].
-    fn count_ready(&self, frame: u64, now: u64, min_age: u64, cap: usize) -> usize {
+    /// [`HostHeap::texture_slots_ready_list`].
+    fn ready_list(&self, frame: u64, now: u64, min_age: u64, cap: usize) -> Vec<u32> {
         self.slots
-            .values()
-            .filter(|w| w.due <= frame && crate::draw::idle_ahead::ready(textures_candidate(w, now), min_age))
+            .iter()
+            .filter(|(_, w)| w.due <= frame && crate::draw::idle_ahead::ready(textures_candidate(w, now), min_age))
+            .map(|(&index, _)| index)
             .take(cap)
-            .count()
+            .collect()
+    }
+
+    /// The idle helper's sight of slot `index`'s memory at `now`: a source that reads blank, or one that differs from the
+    /// last sight, starts the slot's age over (the title is still at it); the first sight, or one equal to the last less than
+    /// [`crate::draw::idle_ahead::SIGHT_GAP_MS`] after it, waits; one equal to the last that long after is stable: true.
+    /// (`crate::draw::idle_ahead::sight` is the rule.)
+    fn sight(&mut self, index: u32, write: u64, print: u64, blank: bool, now: u64) -> bool {
+        let Some(w) = self.same(index, write) else {
+            return false;
+        };
+        let (verdict, seen, touch) = crate::draw::idle_ahead::sight(w.seen, print, blank, now);
+        w.seen = seen;
+        if touch {
+            w.since_ms = now;
+        }
+        verdict
     }
 
     /// For the frame line: slots in the queue; of them due at `frame`;
@@ -2568,9 +2589,27 @@ impl HostHeap {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).retain_ready(due, now, min_age)
     }
 
-    /// How many slots due at `frame` are ready ([`HostHeap::texture_slots_ready`]), counted up to `cap`.
-    pub(crate) fn texture_slots_ready_count(&self, frame: u64, now: u64, min_age: u64, cap: usize) -> usize {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).count_ready(frame, now, min_age, cap)
+    /// The slots due at `frame` that are ready ([`HostHeap::texture_slots_ready`]), at most `cap` of them.
+    pub(crate) fn texture_slots_ready_list(&self, frame: u64, now: u64, min_age: u64, cap: usize) -> Vec<u32> {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).ready_list(frame, now, min_age, cap)
+    }
+
+    /// The idle helper looked at the memory of slot `index` (`write`): `print` is its fingerprint, `blank` that it read as
+    /// zeros. True: the same fingerprint was seen `gap` ms ago or more, upload it. See [`TextureQueue::sight`].
+    pub(crate) fn texture_slot_sight(&self, index: u32, write: u64, print: u64, blank: bool, now: u64) -> bool {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).sight(index, write, print, blank, now)
+    }
+
+    /// Slot `index` is made from the record at `handle` (what it is now, `key`) once the submissions begun so far (`after`)
+    /// have finished, and is null or what it was until then: the idle helper's way to show a texture it made while the lane
+    /// runs (the lists on the card read a slot by index while it is made: `show_after`).
+    pub(crate) fn texture_slot_flip_after(&self, index: u32, handle: u64, key: u64, after: u64) {
+        if index >= self.count || key == 0 {
+            return;
+        }
+        let heap = std::ptr::from_ref(self) as usize;
+        let flip = Flip { after, heap, index, handle, key, late: Some(crate::frame::current()) };
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -7106,9 +7145,9 @@ mod tests {
         slots.sort_unstable();
         assert_eq!(slots, [1, 2]);
         assert_eq!(out, 4);
-        assert_eq!(q.count_ready(u64::MAX, now, 1_500, 100), 2);
-        assert_eq!(q.count_ready(u64::MAX, now, 1_500, 1), 1, "counted up to the cap");
-        assert_eq!(q.count_ready(0, now, 1_500, 100), 2, "slots written due at frame 0 are due at frame 0");
+        assert_eq!(q.ready_list(u64::MAX, now, 1_500, 100), [1, 2]);
+        assert_eq!(q.ready_list(u64::MAX, now, 1_500, 1), [1], "listed up to the cap");
+        assert_eq!(q.ready_list(0, now, 1_500, 100), [1, 2], "slots written due at frame 0 are due at frame 0");
         // The title writes slot 1 again: its age starts over, and the old write handed to a pass is not the slot.
         let old_write = q.slots[&1].write;
         q.written(1, 2, 0, false);
@@ -7121,6 +7160,38 @@ mod tests {
         let mut again = vec![(1u32, q.slots[&1].write)];
         assert_eq!(q.retain_ready(&mut again, now + 1_400, 1_500), 0);
         assert_eq!(again.len(), 1, "1.5 s after its write the slot is ready again");
+    }
+
+    /// `VICTORY_TEX_AHEAD_IDLE`, the sight rule on the queue: a slot looked at rests for the gap, is made only after two equal
+    /// sights, and a moved print or a blank source starts its age over; a notice of memory changed forgets the sight.
+    #[test]
+    fn the_idle_helper_makes_a_slot_only_after_two_equal_sights_and_a_blank_source_restarts_its_age() {
+        let mut q = TextureQueue::default();
+        q.written(1, 1, 0, false);
+        let write = q.slots[&1].write;
+        let now = 100_000u64;
+        q.slots.get_mut(&1).unwrap().since_ms = now - 10_000;
+        let ready = |q: &TextureQueue, at: u64| q.ready_list(u64::MAX, at, 1_500, 10) == [1];
+        assert!(ready(&q, now));
+        // First sight: noted, not made; the slot rests for the gap.
+        assert!(!q.sight(1, write, 77, false, now));
+        assert!(!ready(&q, now + 50), "resting");
+        assert!(ready(&q, now + 100), "ready for the second sight");
+        assert!(!q.sight(1, write, 77, false, now + 60), "equal, too soon");
+        assert!(q.sight(1, write, 77, false, now + 100), "equal, the gap apart: stable");
+        // The print moved: the age starts over.
+        assert!(!q.sight(1, write, 78, false, now + 400));
+        assert!(!ready(&q, now + 500));
+        assert!(ready(&q, now + 400 + 1_500 + 100));
+        // A blank source: the age starts over and nothing is remembered.
+        assert!(!q.sight(1, write, 0, true, now + 3_000));
+        assert!(!ready(&q, now + 3_000 + 1_000));
+        assert_eq!(q.slots[&1].seen, (0, 0));
+        // A notice of memory changed: forgets what was seen; a stale write handed to the sight is not the slot.
+        q.sight(1, write, 5, false, now + 6_000);
+        q.changed(1, 9, 0);
+        assert_eq!(q.slots[&1].seen, (0, 0));
+        assert!(!q.sight(1, write, 5, false, now + 9_000), "the old write is not the slot");
     }
 
     /// The queue of textures picked by index serves the slots looked at

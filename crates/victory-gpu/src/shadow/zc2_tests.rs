@@ -117,7 +117,7 @@ fn the_oracle_tells_an_undeclared_write_to_a_gpu_only_buffer_in_place() {
 
     // A flight in the air declares the buffer: the piece is not looked at until it lands, whatever the bytes do.
     let flight = 9_200_001;
-    zcwrite::in_flight(flight, vec![range]);
+    zcwrite::in_flight(flight, vec![range], Vec::new());
     fill(base, 2 * K64, 0x44);
     let before = testing::oracle();
     zcwrite::sample(&[]);

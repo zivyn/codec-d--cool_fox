@@ -104,6 +104,9 @@ impl Host {
         let mut phase = crate::crit::phase(crate::crit::p::NOTE);
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        // What it writes in place is in the air, and the same pages at the other addresses the title shows them at.
+        let aliases = crate::zcwrite::flight_declared(sent.number, &sent.back);
+        sent.texture_back_ranges.extend(aliases);
         let most = {
             let mut line = line();
             let pending = sent.pending.take();
@@ -117,7 +120,6 @@ impl Host {
             );
             *flying += order.len();
             *target = *submitted;
-            crate::zcwrite::in_flight(sent.number, crate::zcwrite::ranges_of(&sent.back));
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -173,6 +175,8 @@ impl Host {
         };
         let number = sent.number;
         let _phase = crate::crit::phase(crate::crit::p::NOTE);
+        let aliases = crate::zcwrite::flight_declared(number, &sent.back);
+        sent.texture_back_ranges.extend(aliases);
         {
             let mut line = line();
             let pending = sent.pending.take();
@@ -186,7 +190,6 @@ impl Host {
             );
             *flying += 1;
             *target = *submitted;
-            crate::zcwrite::in_flight(number, crate::zcwrite::ranges_of(&sent.back));
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,

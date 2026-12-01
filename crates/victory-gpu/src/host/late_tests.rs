@@ -225,13 +225,13 @@ fn a_step_of_ours_that_reads_what_a_flight_writes_in_place_waits_for_it() {
     let waits = |steps: Vec<Step>| matches!(blocked_scan(&written, &written, &[steps], false), Err(WHY_READ));
     // A copy's range: the step is not judged.
     assert!(!waits(host(base + 0x800, base + 0x900)), "not in place: as before");
-    crate::zcwrite::in_flight(9_100_001, vec![(base, base + 0x1000)]);
+    crate::zcwrite::in_flight(9_100_001, vec![(base, base + 0x1000)], Vec::new());
     assert!(waits(host(base + 0x800, base + 0x900)), "reads what a flight writes in place");
     assert!(waits(host(base + 0xf00, base + 0x1100)), "reads some of it");
     assert!(!waits(host(base + 0x1000, base + 0x1100)), "the end is not in the range");
     assert!(!waits(host(0, 0)), "reads nothing");
     // Another flight declares the same range, the first lands: the range is still in the air.
-    crate::zcwrite::in_flight(9_100_002, vec![(base + 0x400, base + 0x1000)]);
+    crate::zcwrite::in_flight(9_100_002, vec![(base + 0x400, base + 0x1000)], Vec::new());
     crate::zcwrite::take_landed(&[9_100_001]);
     assert!(waits(host(base + 0x800, base + 0x900)));
     assert!(!waits(host(base, base + 0x100)), "only the first flight declared it");

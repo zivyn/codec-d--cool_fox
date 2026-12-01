@@ -114,44 +114,66 @@ pub(crate) fn declared(len: u64) {
     COUNT[C_DECLARED + 1].fetch_add(len, Relaxed);
 }
 
+/// `ranges` joined into `into` (both sorted, joined; empty ranges dropped).
+fn join_into(into: &mut Vec<(usize, usize)>, ranges: Vec<(usize, usize)>) {
+    into.extend(ranges.into_iter().filter(|r| r.0 < r.1));
+    into.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(into.len());
+    for &(from, to) in into.iter() {
+        match joined.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => joined.push((from, to)),
+        }
+    }
+    *into = joined;
+}
+
+/// What one flight in the air declares: its in-place ranges, and the same pages at the other addresses the title shows
+/// them at (`aliases`: a step that reads title memory there waits too; nothing is told written there beyond what
+/// [`note_written`] expands itself).
+#[derive(Default, Debug)]
+struct Declares {
+    number: u64,
+    ranges: Vec<(usize, usize)>,
+    aliases: Vec<(usize, usize)>,
+}
+
 /// The in-place ranges the flights in the air declare, by the flight's number (the submission's): sorted and joined
 /// within a flight. The registry is the flights' own bookkeeping seen from the in-place memory; the line's `written`
 /// has the same ranges (with the copies' ones) and is what the rules that existed wait on.
 #[derive(Default, Debug)]
 pub(crate) struct Air {
-    flights: Vec<(u64, Vec<(usize, usize)>)>,
+    flights: Vec<Declares>,
 }
 
 impl Air {
     /// Flight `number` is in the air and declares `ranges` of in-place memory.
-    pub(crate) fn declare(&mut self, number: u64, mut ranges: Vec<(usize, usize)>) {
-        ranges.retain(|r| r.0 < r.1);
-        if ranges.is_empty() {
+    pub(crate) fn declare(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
+        self.declare_with(number, ranges, Vec::new());
+    }
+
+    /// [`Air::declare`], and the same pages at `aliases`.
+    pub(crate) fn declare_with(
+        &mut self,
+        number: u64,
+        ranges: Vec<(usize, usize)>,
+        aliases: Vec<(usize, usize)>,
+    ) {
+        if !ranges.iter().any(|r| r.0 < r.1) {
             return;
         }
-        ranges.sort_unstable();
-        let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-        for (from, to) in ranges {
-            match joined.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => joined.push((from, to)),
+        let at = match self.flights.iter().position(|f| f.number == number) {
+            Some(at) => at,
+            None => {
+                self.flights.push(Declares {
+                    number,
+                    ..Default::default()
+                });
+                self.flights.len() - 1
             }
-        }
-        match self.flights.iter_mut().find(|f| f.0 == number) {
-            Some(f) => {
-                f.1.extend(joined);
-                f.1.sort_unstable();
-                let mut again: Vec<(usize, usize)> = Vec::with_capacity(f.1.len());
-                for &(from, to) in &f.1 {
-                    match again.last_mut() {
-                        Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                        _ => again.push((from, to)),
-                    }
-                }
-                f.1 = again;
-            }
-            None => self.flights.push((number, joined)),
-        }
+        };
+        join_into(&mut self.flights[at].ranges, ranges);
+        join_into(&mut self.flights[at].aliases, aliases);
     }
 
     /// The flights `numbers` have landed: their ranges, by flight.
@@ -159,8 +181,9 @@ impl Air {
         let mut done = Vec::new();
         let mut i = 0;
         while i < self.flights.len() {
-            if numbers.contains(&self.flights[i].0) {
-                done.push(self.flights.remove(i));
+            if numbers.contains(&self.flights[i].number) {
+                let f = self.flights.remove(i);
+                done.push((f.number, f.ranges));
             } else {
                 i += 1;
             }
@@ -168,18 +191,19 @@ impl Air {
         done
     }
 
-    /// The newest flight in the air that declares some of `[from, to)`.
+    /// The newest flight in the air that declares some of `[from, to)`, there or at the other addresses of its pages.
     pub(crate) fn touching(&self, from: usize, to: usize) -> Option<u64> {
         if from >= to {
             return None;
         }
+        let hit = |ranges: &[(usize, usize)]| {
+            let at = ranges.partition_point(|r| r.1 <= from);
+            ranges.get(at).is_some_and(|r| r.0 < to)
+        };
         self.flights
             .iter()
-            .filter(|(_, ranges)| {
-                let at = ranges.partition_point(|r| r.1 <= from);
-                ranges.get(at).is_some_and(|r| r.0 < to)
-            })
-            .map(|f| f.0)
+            .filter(|f| hit(&f.ranges) || hit(&f.aliases))
+            .map(|f| f.number)
             .max()
     }
 
@@ -222,13 +246,64 @@ pub(crate) fn ranges_of(back: &[(Arc<Shadow>, Vec<(usize, usize)>)]) -> Vec<(usi
         .collect()
 }
 
-/// Submission `number` is a flight now: the in-place ranges it declares are in the air until it is landed.
-pub(crate) fn in_flight(number: u64, ranges: Vec<(usize, usize)>) {
+/// For each 64 KiB page of `[from, to)` that the title shows at other addresses too (`page`, those addresses), the part of
+/// the range that lies in the page, at each of the other addresses: pushed onto `out`.
+fn alias_of(from: usize, to: usize, shown: &[(usize, Vec<usize>)], out: &mut Vec<(usize, usize)>) {
+    const K64: usize = 64 << 10;
+    for (page, others) in shown {
+        let (a, b) = (from.max(*page), to.min(page + K64));
+        if a >= b {
+            continue;
+        }
+        for other in others {
+            out.push((a - page + other, b - page + other));
+        }
+    }
+}
+
+/// The in-place ranges among what a submission declares, at the other addresses the title shows the same pages at: a
+/// step that reads title memory there reads what the flight writes (the line's `written` is by address).
+pub(crate) fn alias_ranges(back: &[(Arc<Shadow>, Vec<(usize, usize)>)]) -> Vec<(usize, usize)> {
+    if !on() || !crate::inplace::any_aliases() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (_, ranges) in back.iter().filter(|(shadow, _)| shadow.in_place()) {
+        for &(from, to) in ranges {
+            alias_of(
+                from,
+                to,
+                &crate::inplace::shown_elsewhere(from, to),
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+/// Submission `number` is a flight now, declaring `back`: the in-place ranges (and their other addresses) are in the air
+/// until it lands. The other addresses, for the caller to put in the flight's written ranges.
+pub(crate) fn flight_declared(
+    number: u64,
+    back: &[(Arc<Shadow>, Vec<(usize, usize)>)],
+) -> Vec<(usize, usize)> {
+    let ranges = ranges_of(back);
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let aliases = alias_ranges(back);
+    in_flight(number, ranges, aliases.clone());
+    aliases
+}
+
+/// Submission `number` is a flight now: the in-place ranges it declares (and the same pages at `aliases`) are in the air
+/// until it is landed.
+pub(crate) fn in_flight(number: u64, ranges: Vec<(usize, usize)>, aliases: Vec<(usize, usize)>) {
     if ranges.is_empty() {
         return;
     }
     let mut air = air();
-    air.declare(number, ranges);
+    air.declare_with(number, ranges, aliases);
     IN_AIR.store(air.len(), Relaxed);
     COUNT[C_FLIGHTS].fetch_add(1, Relaxed);
 }
@@ -673,7 +748,7 @@ mod tests {
             vec![(0x1000, 0x2000), (0x1800, 0x3000), (0x9000, 0x9100)],
         );
         assert_eq!(
-            air.flights[0].1,
+            air.flights[0].ranges,
             [(0x1000, 0x3000), (0x9000, 0x9100)],
             "joined within a flight"
         );
@@ -723,6 +798,51 @@ mod tests {
     }
 
     #[test]
+    fn a_range_is_also_in_the_air_at_the_other_addresses_of_its_pages() {
+        const K64: usize = 64 << 10;
+        let (a, b) = (0x4000_0000usize, 0x9000_0000usize);
+        // Pages 1 and 2 of the range are shown again at `b` and at `b + 5 pages` (the third at nowhere else).
+        let shown = vec![
+            (a + K64, vec![b, b + 5 * K64]),
+            (a + 2 * K64, vec![b + K64]),
+        ];
+        let mut out = Vec::new();
+        alias_of(a + K64 / 2, a + 2 * K64 + 16, &shown, &mut out);
+        assert_eq!(
+            out,
+            [
+                (b, b + K64),
+                (b + 5 * K64, b + 6 * K64),
+                (b + K64, b + K64 + 16)
+            ],
+            "cut to the range, shifted"
+        );
+        out.clear();
+        alias_of(a, a + K64, &shown, &mut out);
+        assert!(out.is_empty(), "the page before the shown ones");
+        // What the flight declares and where else the pages are: all of it is in the air.
+        let mut air = Air::default();
+        let ranges = vec![(a + K64 / 2, a + 2 * K64 + 16)];
+        let mut aliases = Vec::new();
+        alias_of(a + K64 / 2, a + 2 * K64 + 16, &shown, &mut aliases);
+        air.declare_with(6, ranges, aliases);
+        assert_eq!(air.land(&[7]).len(), 0);
+        assert_eq!(
+            air.touching(b + 8, b + 9),
+            Some(6),
+            "a read at the other address waits"
+        );
+        assert_eq!(air.touching(b + 2 * K64, b + 3 * K64), None);
+        let done = air.land(&[6]);
+        assert_eq!(
+            done[0].1,
+            [(a + K64 / 2, a + 2 * K64 + 16)],
+            "what is told written is the flight's own ranges"
+        );
+        assert_eq!(air.touching(b + 8, b + 9), None);
+    }
+
+    #[test]
     fn a_flight_with_nothing_in_place_is_not_registered() {
         let mut air = Air::default();
         air.declare(1, Vec::new());
@@ -737,8 +857,9 @@ mod tests {
         in_flight(
             9_000_001,
             vec![(base, base + 0x4000), (base + 0x10000, base + 0x10010)],
+            Vec::new(),
         );
-        in_flight(9_000_002, vec![(base + 0x3000, base + 0x5000)]);
+        in_flight(9_000_002, vec![(base + 0x3000, base + 0x5000)], Vec::new());
         assert!(any_air());
         assert_eq!(
             touching(base + 0x3800, base + 0x3801),
@@ -771,7 +892,7 @@ mod tests {
         air.declare(3, vec![(0, 10)]);
         air.declare(3, vec![(5, 20), (40, 50)]);
         assert_eq!(air.len(), 1);
-        assert_eq!(air.flights[0].1, [(0, 20), (40, 50)]);
+        assert_eq!(air.flights[0].ranges, [(0, 20), (40, 50)]);
         assert_eq!(air.land(&[4]).len(), 0, "another number lands nothing");
         assert_eq!(air.land(&[3]).len(), 1);
     }

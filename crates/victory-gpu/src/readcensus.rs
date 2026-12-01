@@ -1040,11 +1040,114 @@ pub(crate) fn log(frames: f64) {
         t(GONE),
         t(FULL)
     );
+    let extra: Vec<Extra> = (0..CLASSES).map(extra_of).collect();
     if extended() {
-        let extra: Vec<Extra> = (0..CLASSES).map(extra_of).collect();
         tracing::info!(
             "read census gate table (VICTORY_READ_CENSUS=2, the table of PAGES1 section 1.2; never read 90% or more, ours touched 10% or less, written first 20% or less, not armable 20% or less, reads within 1 frame 20% or less open a class for S1 and S2; ours touched up to 50% needs S3): {}",
             gate_table(&rows, &extra, &put_now)
+        );
+    }
+    window_line(rows, extra, &put_now);
+}
+
+/// Seconds of one window of the census ([`window_line`]).
+const WINDOW_SECONDS: f64 = 60.0;
+
+/// The counters at the start of the window the next [`window_line`] closes.
+struct Mark {
+    at: std::time::Instant,
+    rows: Vec<Row>,
+    extra: Vec<Extra>,
+}
+
+static MARK: Mutex<Option<Mark>> = Mutex::new(None);
+
+/// What a class came to between two readings of its counters (a counter never goes down: a reset reads as nothing).
+fn row_since(now: &Row, then: &Row) -> Row {
+    let mut row = Row {
+        merged: now.merged.saturating_sub(then.merged),
+        ..Row::default()
+    };
+    for (o, b) in row.bytes.iter_mut().enumerate() {
+        *b = now.bytes[o].saturating_sub(then.bytes[o]);
+    }
+    for (a, b) in row.age.iter_mut().enumerate() {
+        *b = now.age[a].saturating_sub(then.age[a]);
+    }
+    row
+}
+
+/// As [`row_since`], for the extra columns of the gate table.
+fn extra_since(now: &Extra, then: &Extra) -> Extra {
+    let mut extra = Extra {
+        ours_any: now.ours_any.saturating_sub(then.ours_any),
+        ours_never: now.ours_never.saturating_sub(then.ours_never),
+        tried: now.tried.saturating_sub(then.tried),
+        unarmable: now.unarmable.saturating_sub(then.unarmable),
+        roles: [0; ROLES],
+    };
+    for (r, n) in extra.roles.iter_mut().enumerate() {
+        *n = now.roles[r].saturating_sub(then.roles[r]);
+    }
+    extra
+}
+
+/// The verdict of [`log`] over the given rows, without the classes' text.
+fn verdict_of(rows: &[Row]) -> String {
+    match gate(rows) {
+        Some((read, touched, covered)) => format!(
+            "of what landings put into title memory in the window the title never read {:.0}% (never touched {:.0}%), by the classes sampled, which put {:.0}% of the bytes; option C goes at 90% and stops under 60%",
+            read * 100.0,
+            touched * 100.0,
+            covered * 100.0
+        ),
+        None => "no sample ended in the window".to_owned(),
+    }
+}
+
+/// Once a minute: the census of the last minute alone. The shares of [`log`] are over everything since the start
+/// (the cell, the load, the dayroom), so the line that the gate reads from t = 350 s is mixed with the first
+/// minutes; this one is not, and the reader (`optc-read.py`) takes the windows after the steady state begins.
+/// With `VICTORY_READ_CENSUS=2` the gate table of the window follows.
+fn window_line(rows: Vec<Row>, extra: Vec<Extra>, put_now: &[f64]) {
+    let now = std::time::Instant::now();
+    let mut mark = MARK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(then) = mark.as_ref() else {
+        *mark = Some(Mark {
+            at: now,
+            rows,
+            extra,
+        });
+        return;
+    };
+    let seconds = now.duration_since(then.at).as_secs_f64();
+    if seconds < WINDOW_SECONDS {
+        return;
+    }
+    let win_rows: Vec<Row> = rows
+        .iter()
+        .zip(&then.rows)
+        .map(|(a, b)| row_since(a, b))
+        .collect();
+    let win_extra: Vec<Extra> = extra
+        .iter()
+        .zip(&then.extra)
+        .map(|(a, b)| extra_since(a, b))
+        .collect();
+    *mark = Some(Mark {
+        at: now,
+        rows,
+        extra,
+    });
+    drop(mark);
+    tracing::info!(
+        "read census window (VICTORY_READ_CENSUS, the last {seconds:.0} s alone, not since the start): {}",
+        verdict_of(&win_rows)
+    );
+    if extended() {
+        tracing::info!(
+            "read census gate table window (the last {seconds:.0} s alone; the same columns as the gate table; MB a frame are of the last 5 s): {}",
+            gate_table(&win_rows, &win_extra, put_now)
         );
     }
 }
@@ -1798,6 +1901,46 @@ mod tests {
         assert!(
             text.contains("classes open for S1/S2 [card gpu-only] carry 60%"),
             "{text}"
+        );
+    }
+
+    /// A window is what the counters gained since the last mark: the early samples (the cell, the load) leave it, and
+    /// a counter that went down reads as nothing.
+    #[test]
+    fn a_window_holds_only_what_the_counters_gained_since_its_mark() {
+        let mut then = Row {
+            merged: 1000,
+            ..Row::default()
+        };
+        then.bytes[READ] = 900;
+        then.bytes[OVER] = 100;
+        then.age[0] = 900;
+        let mut now = then;
+        now.merged = 1600;
+        now.bytes[OVER] += 600;
+        // The cumulative share is mixed with the first samples (60% read); the window's is not (all 600 never read).
+        assert!((shares(&now).unwrap().never_read - 0.4).abs() < 1e-9);
+        let win = row_since(&now, &then);
+        assert_eq!(win.merged, 600);
+        assert_eq!(win.bytes[READ], 0);
+        assert_eq!(win.bytes[OVER], 600);
+        assert!((shares(&win).unwrap().never_read - 1.0).abs() < 1e-9);
+        assert_eq!(row_since(&then, &now).merged, 0);
+        assert_eq!(row_since(&then, &now).bytes[OVER], 0);
+        let mut more = Extra::default();
+        more.roles[2] = 5;
+        more.tried = 40;
+        let mut less = Extra::default();
+        less.roles[2] = 2;
+        less.tried = 50;
+        let got = extra_since(&more, &less);
+        assert_eq!((got.roles[2], got.tried), (3, 0));
+        let mut rows = vec![Row::default(); CLASSES];
+        rows[0] = win;
+        let text = verdict_of(&rows);
+        assert!(text.contains("never read 100%"), "{text}");
+        assert!(
+            verdict_of(&vec![Row::default(); CLASSES]).contains("no sample ended in the window")
         );
     }
 }

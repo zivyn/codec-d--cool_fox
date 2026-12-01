@@ -7421,6 +7421,7 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let _counted = crate::propcount::taking(self, from, to);
+        crate::crit::sends::taken((to - from) as u64);
         let Some(card) = self.card.as_ref().filter(|_| self.keeps_stores()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);

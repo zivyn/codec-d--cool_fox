@@ -34,6 +34,7 @@ mod math;
 pub(crate) mod own;
 mod path;
 mod ring;
+pub(crate) mod sends;
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -79,6 +80,9 @@ fn env_value() -> Option<String> {
     std::env::var("VICTORY_CRIT")
         .ok()
         .filter(|v| !v.is_empty() && v != "0")
+        // (The records of the sends, `VICTORY_SEND_STAMPS`, read the lane's phases and waits: they put the trace on, the lines
+        // only, if it was not asked for.)
+        .or_else(|| sends::env_on().then(|| "1".to_owned()))
 }
 
 /// Whether the trace is on (`VICTORY_CRIT`; read once).
@@ -551,6 +555,10 @@ pub(crate) fn lane_present(frame: u64, ends: bool) {
     if ends {
         SLOTS.put(frame, L_PRES_END, now);
         SLOTS.put(frame, P_CYC, process_cycles());
+        // (What the lane did since its last send, to the end of its Present job.)
+        if sends::on() {
+            sends::boundary(sends::TAIL, frame, 0, 0, 0, now, thread_cycles());
+        }
         LANE_N.store(frame + 1, Release);
     } else {
         SLOTS.put(frame, L_PRES_START, now);
@@ -562,12 +570,14 @@ pub(crate) fn lane_present(frame: u64, ends: bool) {
 struct Inside {
     phase: usize,
     children: u64,
+    /// The processor cycles of the phases that ended inside it (only with `VICTORY_SEND_STAMPS`).
+    cycles: u64,
 }
 
 const NONE: usize = usize::MAX;
 
 thread_local! {
-    static INSIDE: std::cell::Cell<Inside> = const { std::cell::Cell::new(Inside { phase: NONE, children: 0 }) };
+    static INSIDE: std::cell::Cell<Inside> = const { std::cell::Cell::new(Inside { phase: NONE, children: 0, cycles: 0 }) };
 }
 
 /// The phase the calling thread (the lane) is in, an index of `math::PHASE_NAMES`, or none: outside the phases, or the trace
@@ -594,6 +604,8 @@ pub(crate) struct Phase {
     id: usize,
     frame: u64,
     began: u64,
+    /// The thread's cycles when it began (0: not read, the sends are not stamped).
+    cycles: u64,
     outer: Inside,
 }
 
@@ -612,9 +624,11 @@ impl Phase {
             id: 0,
             frame: 0,
             began: 0,
+            cycles: 0,
             outer: Inside {
                 phase: NONE,
                 children: 0,
+                cycles: 0,
             },
         }
     }
@@ -623,11 +637,14 @@ impl Phase {
         let outer = INSIDE.replace(Inside {
             phase: id,
             children: 0,
+            cycles: 0,
         });
+        let cycles = if sends::on() { thread_cycles() } else { 0 };
         Phase {
             id,
             frame: lane_frame(),
             began: ticks(),
+            cycles,
             outer,
         }
     }
@@ -647,15 +664,21 @@ impl Phase {
             return;
         }
         let total = ticks().saturating_sub(self.began);
+        let cycles = if self.cycles != 0 {
+            thread_cycles().saturating_sub(self.cycles)
+        } else {
+            0
+        };
         let inside = INSIDE.replace(Inside {
             phase: self.outer.phase,
             children: self.outer.children + total,
+            cycles: self.outer.cycles + cycles,
         });
-        SLOTS.add(
-            self.frame,
-            LP_SELF + self.id,
-            total.saturating_sub(inside.children),
-        );
+        let own = total.saturating_sub(inside.children);
+        SLOTS.add(self.frame, LP_SELF + self.id, own);
+        if self.cycles != 0 {
+            sends::phase_own(self.id, own, cycles.saturating_sub(inside.cycles));
+        }
         self.began = 0;
     }
 }
@@ -676,6 +699,7 @@ fn in_phase_wait(frame: u64, kind: usize, took: u64) {
     let inside = INSIDE.get().phase;
     if inside != NONE && kind != crate::host::waits::Wait::Present as usize {
         SLOTS.add(frame, LP_WAIT + inside, took);
+        sends::phase_wait(inside, took);
     }
 }
 
@@ -701,6 +725,7 @@ pub(crate) fn lane_wait(kind: usize, who: usize, ns: u64) {
         SLOTS.add(frame, LW_KIND + kind, took);
     }
     in_phase_wait(frame, kind, took);
+    sends::kind_wait(kind, took);
     if ns >= LONG_WAIT_NS {
         EV.push(
             math::EV_LANE_WAIT,
@@ -773,9 +798,44 @@ pub(crate) fn sends_done(completed: u64, now: u64) {
     }
 }
 
+/// The path the files go beside (`VICTORY_CRIT=<path>`), if there is one.
+fn trace_path() -> Option<String> {
+    env_value().filter(|text| text.len() > 1)
+}
+
+/// A send of the lane's went to the card (`submission` is the number it was given, `lists` how many lists it holds, `flags`
+/// what it was, `sends::F_*`): the record of the sends ([`sends`], `VICTORY_SEND_STAMPS`) closes here. Only the lane stamps.
+pub(crate) fn send_done(submission: u64, lists: usize, flags: u8) {
+    if !sends::on() || !crate::host::waits::lane() {
+        return;
+    }
+    sends::boundary(sends::SEND, lane_frame(), submission, lists, flags, ticks(), thread_cycles());
+}
+
+/// What the records of the sends are written and said with.
+static SEND_LINES: Mutex<Option<sends::Collector>> = Mutex::new(None);
+/// When the last line of the sends was said (ticks).
+static SENDS_AT: AtomicU64 = AtomicU64::new(0);
+
+fn send_lines() -> Vec<String> {
+    let (c, now) = (clock(), ticks());
+    let at = SENDS_AT.swap(now, Relaxed);
+    let seconds = if at == 0 { 0.0 } else { now.saturating_sub(at) as f64 / c.freq as f64 };
+    let elapsed_us = now.saturating_sub(c.base) as f64 * 1_000_000.0 / c.freq as f64;
+    let cycles_per_us = if elapsed_us > 100_000.0 { tsc().wrapping_sub(c.tsc0) as f64 / elapsed_us } else { 0.0 };
+    let mut guard = lock(&SEND_LINES);
+    let collector = guard.get_or_insert_with(|| {
+        let out = trace_path().and_then(|path| {
+            let file = std::fs::File::create(format!("{path}.sends.csv")).ok()?;
+            Some(Box::new(std::io::BufWriter::new(file)) as Box<dyn Write + Send>)
+        });
+        sends::Collector::new(out, (c.freq, c.epoch_ms))
+    });
+    collector.lines(c.base, c.freq, cycles_per_us, seconds)
+}
+
 fn make_trace() -> Trace {
-    let text = env_value().unwrap_or_default();
-    let path = (text.len() > 1).then_some(text);
+    let path = trace_path();
     let open = |what: &str| -> Option<Box<dyn Write + Send>> {
         let file = std::fs::File::create(format!("{}.{what}.csv", path.as_ref()?)).ok()?;
         Some(Box::new(std::io::BufWriter::new(file)))
@@ -804,6 +864,12 @@ pub(crate) fn line() {
     drop(guard);
     for text in lines {
         tracing::info!("{}", text);
+    }
+    // (SPINE0: the sends of the window, by phase.)
+    if sends::on() {
+        for text in send_lines() {
+            tracing::info!("{}", text);
+        }
     }
     // (TITLE6: where the title threads' time goes in our code, over the frames since the last line.)
     let frames_now = TITLE_N.load(Acquire);
@@ -980,6 +1046,9 @@ mod tests {
             }
         };
         SLOTS.open(1);
+        // (The records of the sends for this thread too: what each phase took, and its cycles, are in the record of frame 4242.)
+        sends::force(true);
+        sends::boundary(sends::SEND, 4242, 0, 0, 0, ticks(), thread_cycles());
         let (began, ms) = (ticks(), |t: u64| t as f64 * 1000.0 / freq() as f64);
         let mut outer = Phase::begin(p::STEPS);
         spin(4.0);
@@ -1013,6 +1082,16 @@ mod tests {
         let sum = steps + flush + snap + job;
         assert!(sum <= all + 0.01, "{sum} of {all}");
         assert!(sum >= all - 10.0, "{sum} of {all}");
+        sends::boundary(sends::SEND, 4242, 8, 1, 0, ticks(), thread_cycles());
+        sends::force(false);
+        let record = sends::in_ring(4242).expect("the send's record");
+        for id in [p::STEPS, p::FLUSH, p::SNAP, p::JOB] {
+            assert_eq!(u64::from(record.ph[id]), v[LP_SELF + id], "phase {id}");
+        }
+        assert_eq!((record.phw[p::FLUSH], record.phw[p::STEPS]), (7, 5));
+        // (Spun for 4 + 1 ms in the outer phase and 3 in the inner: the cycles follow the time, not the nested phases' own.)
+        assert!(record.phc[p::STEPS] > 0 && record.phc[p::FLUSH] > 0, "{:?}", &record.phc[..16]);
+        assert!(record.phc[p::STEPS] < record.cycles, "{} of {}", record.phc[p::STEPS], record.cycles);
         // The waits went to the phase the lane was in.
         assert_eq!(v[LP_WAIT + p::FLUSH], 7);
         assert_eq!(v[LP_WAIT + p::STEPS], 5);
@@ -1047,6 +1126,9 @@ mod tests {
         title_present_ret(5, 10);
         line_aside();
         lane_wait(8, 0, 1_000_000);
+        send_done(1, 1, 0);
+        sends::taken(5);
+        sends::park(1, 5);
         card_sent(1);
         assert_eq!(title_frame(), 1);
         line();

@@ -473,6 +473,7 @@ pub(super) fn take<'a>(
     let site = crate::host::waits::at(crate::host::waits::Site::Send);
     STATS[0].fetch_add(bytes + ring_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(runs + ring_runs, Ordering::Relaxed);
+    crate::crit::sends::sent_up(bytes + ring_bytes, runs + ring_runs);
     direct::STATS[2].fetch_add(ring_runs, Ordering::Relaxed);
     direct::STATS[3].fetch_add(ring_bytes, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);

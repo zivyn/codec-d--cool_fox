@@ -28,6 +28,16 @@ pub(super) fn sweep_due() -> bool {
     !sweep_aside::on() && now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_force_ms()
 }
 
+/// What a send was, for the records of the sends (`VICTORY_SEND_STAMPS`, `crit::sends`): sent ahead, prepared by stage A, on the
+/// compute queue, the present's own copy (it asks for no round of the heaps' records).
+fn send_flags(late: bool, staged: bool, on_compute: bool, heaps: bool) -> u8 {
+    use crate::crit::sends::{F_COMPUTE, F_LATE, F_PRESENT, F_STAGED};
+    (if late { F_LATE } else { 0 })
+        | (if staged { F_STAGED } else { 0 })
+        | (if on_compute { F_COMPUTE } else { 0 })
+        | (if heaps { 0 } else { F_PRESENT })
+}
+
 impl Host {
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
@@ -1165,6 +1175,7 @@ impl Host {
                 }));
                 stage.next("submit: noting what is in the air");
                 phase.next(crate::crit::p::NOTE);
+                crate::crit::send_done(*submitted, runs.len(), send_flags(late, staged_number.is_some(), on_compute, heaps));
             } else {
                 // Behind every send given to the thread before (a flip of the switch, or a submission over lanes).
                 sendq::barrier();
@@ -1206,6 +1217,7 @@ impl Host {
                 }
                 stage.next("submit: noting what is in the air");
                 phase.next(crate::crit::p::NOTE);
+                crate::crit::send_done(*submitted, runs.len(), send_flags(late, staged_number.is_some(), on_compute, heaps));
                 if let Err(e) = signalled {
                     fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
                 }
@@ -1316,6 +1328,7 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        crate::crit::send_done(*submitted, runs.len(), send_flags(late, staged_number.is_some(), on_compute, heaps));
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();

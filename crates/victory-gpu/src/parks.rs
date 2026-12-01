@@ -50,21 +50,8 @@ const PHASES: usize = crate::crit::PHASE_COUNT + 1;
 const SPIN_MOST_US: u64 = 2_000;
 
 /// The functions whose waits are timed, by the name the hooks give them; the last takes the rest.
-const KIND_NAMES: [&str; 13] = [
-    "WaitOnAddress",
-    "AcquireSRWLockExclusive",
-    "AcquireSRWLockShared",
-    "EnterCriticalSection",
-    "SleepConditionVariableSRW",
-    "SleepConditionVariableCS",
-    "WaitForSingleObject",
-    "WaitForSingleObjectEx",
-    "WaitForMultipleObjects",
-    "Sleep",
-    "SleepEx",
-    "_Mtx_lock",
-    "another",
-];
+/// (The send records of `crit::sends` count by the same kinds: one list.)
+const KIND_NAMES: [&str; 13] = crate::crit::sends::PARK_NAMES;
 const KINDS: usize = KIND_NAMES.len();
 
 /// The index of the wait function `name`.
@@ -109,7 +96,8 @@ fn config() -> &'static Config {
         Config {
             census,
             stack_ns: stack_us.saturating_mul(1_000),
-            wanted: census || spin,
+            // (The records of the sends, `VICTORY_SEND_STAMPS`, say the parks of each send.)
+            wanted: census || spin || crate::crit::sends::on(),
         }
     })
 }
@@ -417,10 +405,17 @@ static CENSUS: Census = Census::new();
 /// [`Config::stack_ns`] on. Nothing if the census was not asked for.
 pub(crate) fn note(name: &str, ns: u64) {
     let config = config();
-    if !config.census {
+    let stamps = crate::crit::sends::on();
+    if !config.census && !stamps {
         return;
     }
     let kind = kind_of(name);
+    if stamps {
+        crate::crit::sends::park(kind, ns);
+    }
+    if !config.census {
+        return;
+    }
     let phase = crate::crit::current_phase().unwrap_or(PHASES - 1);
     CENSUS.record(kind, phase, ns);
     if ns >= config.stack_ns {

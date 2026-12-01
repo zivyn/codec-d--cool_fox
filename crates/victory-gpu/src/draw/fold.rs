@@ -389,17 +389,22 @@ impl Run {
 /// scratch buffer.
 fn signature(root: &ID3D12RootSignature, kind: u32, args: &[(u32, u32, u32)]) -> Option<ID3D12CommandSignature> {
     type Key = (usize, u32, Vec<(u32, u32, u32)>);
-    static MADE: std::sync::Mutex<Vec<(Key, ID3D12RootSignature, ID3D12CommandSignature)>> = std::sync::Mutex::new(Vec::new());
+    // (A refusal is kept too, as `None`: the device is not asked again for it every run of every frame.)
+    static MADE: std::sync::Mutex<Vec<(Key, ID3D12RootSignature, Option<ID3D12CommandSignature>)>> = std::sync::Mutex::new(Vec::new());
     let key: Key = (root.as_raw() as usize, kind, args.to_vec());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, _, s)) = made.iter().find(|(k, ..)| *k == key) {
-        return Some(s.clone());
+        return s.clone();
     }
-    let signature = make_signature_args(&crate::host::host()?.device, root, kind, args)?;
+    let signature = make_signature_args(&crate::host::host()?.device, root, kind, args);
     // (Kept with the root signature it was made with.)
     made.push((key, root.clone(), signature.clone()));
-    Some(signature)
+    signature
 }
+
+/// Set when the device refused a command signature that sets a root CBV: runs are no longer made to fold CBVs for the rest
+/// of the process (`State::fold_step`), and the one that was refused is run call by call (`State::fold_unfolded`).
+static CBV_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// [`signature`] on `device`, with no root CBV.
 #[cfg(test)]
@@ -470,6 +475,9 @@ pub(crate) fn make_signature_args(
         Ok(made) => Some(made),
         Err(e) => {
             once!(error = %e, kind, "host command signature of folded executions refused");
+            if args.iter().any(|a| a.2 == 0) {
+                CBV_REFUSED.store(true, Relaxed);
+            }
             None
         }
     }
@@ -618,7 +626,7 @@ impl State {
         }
         // (Read once, here: the run keeps what it began with.)
         let views = views_on();
-        let cbv = !p.compute && cbv_on();
+        let cbv = !p.compute && cbv_on() && !CBV_REFUSED.load(Relaxed);
         let mut run = Run::new(
             left - 1,
             (kind, stride),
@@ -652,14 +660,24 @@ impl State {
             return true;
         }
         COUNTS[4].fetch_add(1, Relaxed);
-        let Mode::On(old) = std::mem::take(&mut self.fold) else { return false };
+        let Mode::On(mut old) = std::mem::take(&mut self.fold) else { return false };
         let mut next = old.successor(old.left);
+        // The call is the head of the next run: `bind` ran as for a call after the head, so its user data and root CBVs
+        // are in the old run's notes and not on the host list. The next run takes them (`fold_judge` makes them its
+        // head's), and the list is given them after the run that ended, as for a call that ends a run by its shape.
+        next.cur_layout = std::mem::take(&mut old.cur_layout);
+        next.cur = std::mem::take(&mut old.cur);
+        next.cbv_cur = std::mem::take(&mut old.cbv_cur);
+        let compute = old.compute;
         self.fold_make(list, *old);
+        let cbvs = next.cbv_cur.clone();
+        let (layout, values) = (next.cur_layout.clone(), next.cur.clone());
         next.scratch = Some(scratch.clone());
         next.table = table;
         next.first = at;
         next.cur_at = at;
         self.fold = Mode::On(Box::new(next));
+        self.fold_told(&list.list, compute, &layout, &values, &cbvs);
         true
     }
 
@@ -815,20 +833,27 @@ impl State {
         let (layout, values, compute) = (std::mem::take(&mut run.layout), std::mem::take(&mut run.values), run.compute);
         // (The root CBVs of the head, which `bind` did not set either.)
         let cbvs: Vec<(u32, u64)> = run.cbv_params.iter().copied().zip(run.cbv_values.iter().copied()).collect();
-        self.fold_set(l, &layout, &values, compute);
-        for (param, gpu) in cbvs {
-            // SAFETY: an open list; the root parameter is a root CBV of the run's root signature, the address one `bind`
-            // got from `root_view` for the call.
-            unsafe { l.SetGraphicsRootConstantBufferView(param, gpu) };
-        }
-        let mut at = 0usize;
-        for &(param, dwords) in &layout {
-            self.root_told(compute, param, &values[at..at + dwords as usize]);
-            at += dwords as usize;
-        }
+        self.fold_told(l, compute, &layout, &values, &cbvs);
         if let Mode::On(run) = &mut self.fold {
             run.layout = layout;
             run.values = values;
+        }
+    }
+
+    /// Sets the user data `layout` of `values` and the root CBVs `cbvs` (root parameter, address) on the host list, and
+    /// tells the filter: what the list holds is what the filter's record says (a CBV too, as `root_changed` records it).
+    fn fold_told(&mut self, l: &ID3D12GraphicsCommandList, compute: bool, layout: &[(u32, u32)], values: &[u32], cbvs: &[(u32, u64)]) {
+        self.fold_set(l, layout, values, compute);
+        for &(param, gpu) in cbvs {
+            // SAFETY: an open list; the root parameter is a root CBV of the run's root signature, the address one `bind`
+            // got from `root_view` for the call.
+            unsafe { l.SetGraphicsRootConstantBufferView(param, gpu) };
+            self.root_told_view(compute, param, gpu);
+        }
+        let mut at = 0usize;
+        for &(param, dwords) in layout {
+            self.root_told(compute, param, &values[at..at + dwords as usize]);
+            at += dwords as usize;
         }
     }
 
@@ -849,6 +874,33 @@ impl State {
         }
     }
 
+    /// A run whose command signature the device refused ([`CBV_REFUSED`] if it sets a root CBV), executed call by call: the
+    /// user data and the root CBVs of each call are set on the host list, and its record is the one `prefix` dwords into
+    /// its command, with the bare signature of the title's execution.
+    fn fold_unfolded(&mut self, list: &HostList, run: &Run, scratch: &ID3D12Resource, prefix: u32) {
+        let Some(bare) = host_signature(run.kind, run.stride) else { return };
+        let (total, held) = (run.total(), run.cbv_params.len());
+        let mesh = run.kind == 10;
+        if mesh {
+            self.mesh_scissor(list, true);
+        }
+        for (k, &at) in run.ats.iter().enumerate() {
+            self.fold_set(&list.list, &run.layout, &run.values[k * total..(k + 1) * total], run.compute);
+            for (i, &param) in run.cbv_params.iter().enumerate() {
+                // SAFETY: an open list; the root parameter is a root CBV of the run's root signature, the address one
+                // `bind` got from `root_view` for the call.
+                unsafe { list.list.SetGraphicsRootConstantBufferView(param, run.cbv_values[k * held + i]) };
+            }
+            // SAFETY: an open list with the pipeline and root signature of the run; the record is in the scratch buffer.
+            unsafe { list.list.ExecuteIndirect(&bare, 1, scratch, at + 4 * u64::from(prefix), None::<&ID3D12Resource>, 0) };
+            list.drew();
+        }
+        if mesh {
+            self.mesh_scissor(list, false);
+        }
+        self.forget_roots();
+    }
+
     /// Makes the run: its commands' root arguments are put in the table
     /// the batch's pass reads, and one `ExecuteIndirect` runs them all.
     fn fold_make(&mut self, list: &HostList, run: Run) {
@@ -866,7 +918,9 @@ impl State {
         } else {
             signature(&run.root, run.kind, &args)
         };
-        let Some(sig) = sig else { return };
+        if single && sig.is_none() {
+            return;
+        }
         if !single {
             let total = run.total();
             let held = run.cbv_params.len();
@@ -889,6 +943,12 @@ impl State {
                 COUNTS[14].fetch_add(cbvs.len() as u64 * u64::from(n), Relaxed);
             }
         }
+        let Some(sig) = sig else {
+            // The device refused the signature: the calls are executed one by one, each with its own arguments
+            // (their draws are never dropped), from the records the commands hold after their arguments.
+            self.fold_unfolded(list, &run, &scratch, width(&ranges) + 2 * cbvs.len() as u32);
+            return;
+        };
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("indirect kind {} max {n} folded at {:#x}", run.kind, run.first));
         let mesh = run.kind == 10;

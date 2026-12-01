@@ -955,6 +955,21 @@ impl State {
         }
     }
 
+    /// The host list was given the root CBV at `gpu` for root parameter `param` without [`State::root_changed`] having
+    /// been asked (the CBV of the call that ended a run): the filter's record is what the list holds.
+    fn root_told_view(&mut self, compute: bool, param: u32, gpu: u64) {
+        if self.filter_mode() == 0 {
+            return;
+        }
+        let shadow = &mut self.root_shadow[usize::from(compute)];
+        if shadow.is_empty() {
+            shadow.resize(64, (0, 0));
+        }
+        if let Some(have) = shadow.get_mut(param as usize) {
+            *have = (2, gpu);
+        }
+    }
+
     /// The host list has other root arguments than it was told: its root signature was set, or its heaps.
     fn forget_roots(&mut self) {
         for shadow in &mut self.root_shadow {

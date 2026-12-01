@@ -16,7 +16,7 @@
 //! budget shelf as many as the direct one.
 
 use super::{Host, host};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -49,16 +49,29 @@ impl<T> Shelf<T> {
         }
     }
 
-    /// The last one put, if any; counted as a hit or a miss.
-    fn take(&self) -> Option<T> {
-        let got = self.items.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    /// The last one put, if any, counted as a hit or a miss, and how many are left: one lock.
+    fn take(&self) -> (Option<T>, usize) {
+        let (got, left) = {
+            let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            (items.pop(), items.len())
+        };
         let count = if got.is_some() {
             &self.hits
         } else {
             &self.misses
         };
         count.fetch_add(1, Relaxed);
-        got
+        (got, left)
+    }
+
+    /// Whether `left` objects are under half the target: the helper is asked to come now.
+    fn low(&self, left: usize) -> bool {
+        left < self.target.load(Relaxed) / 2
+    }
+
+    /// Stops keeping objects of this kind (the helper could not make one).
+    fn disable(&self) {
+        self.target.store(0, Relaxed);
     }
 
     fn put(&self, item: T) {
@@ -76,11 +89,6 @@ impl<T> Shelf<T> {
     /// Whether it holds fewer than its target.
     fn wants(&self) -> bool {
         self.len() < self.target.load(Relaxed)
-    }
-
-    /// Whether it holds fewer than half its target: the helper is asked to come now.
-    fn low(&self) -> bool {
-        self.len() < self.target.load(Relaxed) / 2
     }
 
     /// (hits, misses) since the last call.
@@ -146,9 +154,9 @@ pub(super) fn list(compute: bool) -> Option<Pair> {
     }
     start();
     let shelf = if compute { &COMPUTE } else { &DIRECT };
-    let got = shelf.take();
-    if got.is_none() || shelf.low() {
-        WAKE.1.notify_one();
+    let (got, left) = shelf.take();
+    if shelf.low(left) {
+        wake();
     }
     got
 }
@@ -159,45 +167,32 @@ pub(super) fn budget() -> Option<ID3D12Resource> {
         return None;
     }
     start();
-    let got = BUDGETS.take();
-    if got.is_none() || BUDGETS.low() {
-        WAKE.1.notify_one();
+    let (got, left) = BUDGETS.take();
+    if BUDGETS.low(left) {
+        wake();
     }
     got
 }
 
-/// The helper: one object at a time, the shelf with the most missing first, until none is short; then it rests.
+/// Whether the helper waits on [`WAKE`] now: a taker notifies only then (a notify is a call into the kernel; the helper
+/// that is making an object finds the shelf short when it looks again, and one that is about to sleep wakes by [`REST`]).
+static SLEEPING: AtomicBool = AtomicBool::new(false);
+
+fn wake() {
+    if SLEEPING.load(Relaxed) {
+        WAKE.1.notify_one();
+    }
+}
+
+/// The helper: one object at a time, the shelf with the most missing first, until none is short; then it rests. An
+/// object of one kind that cannot be made (the VRAM guard refuses a budget buffer, say) stops that kind only.
 fn run() {
     let Some(host) = host() else { return };
     let began = std::time::Instant::now();
     let mut said = began;
     let mut made = 0u64;
     loop {
-        let did = if DIRECT.wants() {
-            make_pair(host, false, &DIRECT)
-        } else if COMPUTE.wants() {
-            make_pair(host, true, &COMPUTE)
-        } else if BUDGETS.wants() && budgets_wanted() {
-            match host.uav_buffer(256) {
-                Some(buffer) => {
-                    BUDGETS.put(buffer);
-                    true
-                }
-                None => false,
-            }
-        } else {
-            let guard = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = WAKE.1.wait_timeout(guard, REST);
-            continue;
-        };
-        if !did {
-            tracing::warn!(
-                "a driver object could not be made ahead: the helper stops, lists make their own"
-            );
-            return;
-        }
-        made += 1;
-        std::thread::sleep(GAP);
+        // (Before the work and the rest alike: a run whose shelves stay full says its hits too.)
         if said.elapsed() >= Duration::from_secs(10) {
             said = std::time::Instant::now();
             let ((dh, dm), (ch, cm), (bh, bm)) =
@@ -211,13 +206,49 @@ fn run() {
                 budget_hits = bh,
                 budget_misses = bm,
                 at_s = began.elapsed().as_secs(),
-                "driver objects made ahead (VICTORY_DRIVER_AHEAD), the takes of the last 10 s or more"
+                "driver objects made ahead (VICTORY_DRIVER_AHEAD), the takes since the last of these lines"
             );
+        }
+        if [&DIRECT.target, &COMPUTE.target]
+            .iter()
+            .all(|t| t.load(Relaxed) == 0)
+            && (BUDGETS.target.load(Relaxed) == 0 || !budgets_wanted())
+        {
+            return;
+        }
+        let made_one = if DIRECT.wants() {
+            make_pair(host, false, &DIRECT)
+        } else if COMPUTE.wants() {
+            make_pair(host, true, &COMPUTE)
+        } else if BUDGETS.wants() && budgets_wanted() {
+            match host.uav_buffer(256) {
+                Some(buffer) => {
+                    BUDGETS.put(buffer);
+                    true
+                }
+                None => {
+                    tracing::warn!(
+                        "a budget buffer could not be made ahead: those are made by the lists from now on"
+                    );
+                    BUDGETS.disable();
+                    false
+                }
+            }
+        } else {
+            let guard = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+            SLEEPING.store(true, Relaxed);
+            let _ = WAKE.1.wait_timeout(guard, REST);
+            SLEEPING.store(false, Relaxed);
+            continue;
+        };
+        if made_one {
+            made += 1;
+            std::thread::sleep(GAP);
         }
     }
 }
 
-/// Makes a pair for `shelf`; whether it could.
+/// Makes a pair for `shelf`; whether it could (when it could not, the shelf is given up: lists make their own).
 fn make_pair(host: &Host, compute: bool, shelf: &Shelf<Pair>) -> bool {
     match pair(host, compute) {
         Ok(pair) => {
@@ -225,7 +256,8 @@ fn make_pair(host: &Host, compute: bool, shelf: &Shelf<Pair>) -> bool {
             true
         }
         Err(e) => {
-            tracing::warn!(error = %e, "a command list could not be made ahead");
+            tracing::warn!(error = %e, compute, "a command list could not be made ahead: those are made by the callers from now on");
+            shelf.disable();
             false
         }
     }
@@ -245,19 +277,27 @@ mod tests {
     fn a_shelf_gives_each_object_once_and_counts() {
         let shelf: Shelf<u32> = Shelf::new();
         shelf.target.store(4, Relaxed);
-        assert!(shelf.wants() && shelf.low());
-        assert_eq!(shelf.take(), None);
+        assert!(shelf.wants() && shelf.low(0));
+        assert_eq!(shelf.take(), (None, 0));
         for i in 0..4 {
             shelf.put(i);
         }
-        assert!(!shelf.wants() && !shelf.low());
-        assert_eq!(shelf.take(), Some(3));
-        assert_eq!(shelf.take(), Some(2));
-        assert!(shelf.wants() && !shelf.low());
-        assert_eq!(shelf.take(), Some(1));
-        assert!(shelf.wants() && shelf.low());
+        assert!(!shelf.wants());
+        assert_eq!(shelf.take(), (Some(3), 3));
+        let (got, left) = shelf.take();
+        assert_eq!((got, left), (Some(2), 2));
+        assert!(
+            shelf.wants() && !shelf.low(left),
+            "two of four: not under half"
+        );
+        let (got, left) = shelf.take();
+        assert_eq!((got, left), (Some(1), 1));
+        assert!(shelf.low(left));
         assert_eq!(shelf.counts(), (3, 1));
         assert_eq!(shelf.counts(), (0, 0));
+        // A kind that cannot be made is given up: nothing is wanted, and it is not low either.
+        shelf.disable();
+        assert!(!shelf.wants() && !shelf.low(0));
     }
 
     /// A helper filling a shelf while threads take from it: nothing is given twice or lost, and the ones that find it empty
@@ -284,7 +324,7 @@ mod tests {
                 scope.spawn(|| {
                     let mut mine = Vec::new();
                     while mine.len() < (TOTAL / 4) as usize {
-                        match SHELF.take() {
+                        match SHELF.take().0 {
                             Some(x) => mine.push(x),
                             None => std::thread::yield_now(),
                         }

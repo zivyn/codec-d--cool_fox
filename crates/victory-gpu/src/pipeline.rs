@@ -206,8 +206,9 @@ impl Shader {
                         "shader translated"
                     ),
                     Ok(t) => {
-                        // (A count a second, as the first binds: FIRSTBIND1.)
-                        static TRANSLATED: crate::eventlog::Tally = crate::eventlog::Tally::new();
+                        // (A count a second, said by `eventlog::flush`, as the first binds: FIRSTBIND1.)
+                        static TRANSLATED: crate::eventlog::Tally =
+                            crate::eventlog::Tally::new("shaders translated since the last of these lines");
                         tracing::debug!(
                             stage = self.stage,
                             hash = %self.hash,
@@ -215,9 +216,7 @@ impl Shader {
                             samplers = t.host.samplers.len(),
                             "shader translated"
                         );
-                        if let Some((n, total)) = TRANSLATED.count() {
-                            tracing::info!(n, total, "shaders translated since the last of these lines (VICTORY_LOG_EACH=1: a line each)");
-                        }
+                        TRANSLATED.count();
                     }
                     Err(e) => tracing::warn!(
                         stage = self.stage,
@@ -810,17 +809,16 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     // One line a shader was ~3,000 a process and ~1,000 a second in the burst at a cutscene's entry, through the stderr lock
-    // all the list translators take (FIRSTBIND1): said as a count a second unless `VICTORY_LOG_EACH=1`.
-    static BINDS: crate::eventlog::Tally = crate::eventlog::Tally::new();
+    // all the list translators take (FIRSTBIND1): counted and said once a second (`eventlog::flush`) unless `VICTORY_LOG_EACH=1`.
+    static BINDS: crate::eventlog::Tally =
+        crate::eventlog::Tally::new("shaders bound for the first time since the last of these lines");
     for shader in &p.shaders {
         if crate::eventlog::each() {
             tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
             continue;
         }
         tracing::debug!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
-        if let Some((n, total)) = BINDS.count() {
-            tracing::info!(n, total, frame, "shaders bound for the first time since the last of these lines (VICTORY_LOG_EACH=1: a line each)");
-        }
+        BINDS.count();
     }
 }
 

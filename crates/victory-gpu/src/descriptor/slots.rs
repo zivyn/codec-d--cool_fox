@@ -210,6 +210,31 @@ mod tests {
         }
     }
 
+    /// No slots (a sampler heap's), a run longer than the heap, and the cursor on the last slot.
+    #[test]
+    fn the_edges_of_the_ring() {
+        let none = Taken::new(0);
+        assert_eq!(none.find_ring(0, 0, 1), None);
+        assert!(!none.any(0, 0));
+        assert_eq!(none.count(0, 0), 0);
+        assert_eq!(none.get(0), None);
+        let mut bits = Taken::new(100);
+        assert_eq!(bits.find_ring(0, 100, 101), None, "longer than the heap");
+        assert_eq!(bits.find_ring(0, 100, 100), Some(0));
+        assert_eq!(
+            bits.find_ring(99, 100, 1),
+            Some(99),
+            "the last slot, from the cursor"
+        );
+        assert_eq!(
+            bits.find_ring(99, 100, 2),
+            Some(0),
+            "a run does not wrap: the start of the ring"
+        );
+        bits.set(99, true);
+        assert_eq!(bits.find_ring(99, 100, 1), Some(0));
+    }
+
     /// A ring with every slot taken, or only runs too short, finds nothing; one free slot is found wherever it lies.
     #[test]
     fn a_full_ring_finds_nothing_and_one_free_slot_is_found() {

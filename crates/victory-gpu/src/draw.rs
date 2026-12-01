@@ -3128,10 +3128,10 @@ impl State {
                 // The list's tables grow from nothing (a list's state is made afresh): a first room for them, made here
                 // and not between two asks of the heap's lock (FIRSTBIND1: a thread growing this vector with others waiting).
                 if self.dynamic.capacity() == 0 {
-                    self.dynamic.reserve(64);
+                    self.dynamic.reserve(16);
                 }
                 if self.root_srv_slots.capacity() == 0 {
-                    self.root_srv_slots.reserve(64);
+                    self.root_srv_slots.reserve(16);
                 }
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1).or_else(|| {

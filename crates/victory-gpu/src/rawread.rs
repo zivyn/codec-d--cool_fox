@@ -32,6 +32,8 @@ pub(crate) enum Site {
     ExposureRate,
     /// `VICTORY_EXPOSURE_TRACE`: the traced dwords.
     ExposureTrace,
+    /// `VICTORY_BLOOM_SCALE`: the bloom factor of the composite.
+    Bloom,
     /// A read-back landing in the title's memory after a list ran (`host/landing.rs`).
     ReadBack,
     /// The occlusion counts read in place after they landed.
@@ -46,12 +48,13 @@ pub(crate) enum Site {
     DiagDump,
 }
 
-const NAMES: [&str; 11] = [
+const NAMES: [&str; 12] = [
     "list copy",
     "lux",
     "exposure",
     "exposure rate",
     "exposure trace",
+    "bloom",
     "read-back",
     "occlusion",
     "bvh calls",
@@ -304,6 +307,7 @@ mod tests {
             Site::Exposure,
             Site::ExposureRate,
             Site::ExposureTrace,
+            Site::Bloom,
             Site::ReadBack,
             Site::Occlusion,
             Site::Bvh,

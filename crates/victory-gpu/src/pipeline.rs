@@ -68,6 +68,9 @@ pub(crate) struct Shader {
     /// Whether it is the program that moves the title's lux block (`crate::lux`).
     #[cfg(windows)]
     pub(crate) lux: bool,
+    /// Whether it is the title's composite pass, the one that adds the bloom (`crate::bloom`).
+    #[cfg(windows)]
+    pub(crate) bloom: bool,
     /// Whether it is the title's exposure pass (`crate::exposure`).
     #[cfg(windows)]
     pub(crate) exposure: bool,
@@ -138,6 +141,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 lux: stage == "compute" && crate::lux::program(bytes),
                 #[cfg(windows)]
+                bloom: stage == "pixel" && crate::bloom::program(bytes),
                 exposure: stage == "pixel" && crate::exposure::program(bytes),
                 #[cfg(windows)]
                 exposure_pass: if stage == "pixel" { crate::exposure::pass(bytes) } else { None },

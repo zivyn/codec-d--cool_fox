@@ -20,6 +20,8 @@ mod ambient;
 #[cfg(windows)]
 mod background;
 #[cfg(windows)]
+mod bloom;
+#[cfg(windows)]
 mod lux;
 #[cfg(windows)]
 mod exposure;

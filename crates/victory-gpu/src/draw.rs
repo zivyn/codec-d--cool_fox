@@ -4504,6 +4504,39 @@ impl State {
         }
     }
 
+    /// `VICTORY_BLOOM_SCALE` (`crate::bloom`): before the title's composite draws, the factor it multiplies the bloom
+    /// image by is the title's own times the scale, in the constants its pixel stage reads (the first of them that has
+    /// the shape of this pass's). The counts say the pass was matched and how often the scale was applied.
+    fn force_bloom(&self, p: &HostPipeline) {
+        let Some(stage) = p.stages.iter().find(|s| s.shader.stage == "pixel") else {
+            return;
+        };
+        let scale = crate::bloom::scale();
+        for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table) {
+            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
+                continue;
+            };
+            let needs = crate::bloom::NEEDS;
+            if size >= needs
+                && crate::rawread::committed(crate::rawread::Site::Bloom, address as usize, needs as usize)
+                && let Some(factor) = crate::bloom::apply(address, scale)
+            {
+                if scale != 1.0 && crate::bloom::applied(crate::frame::current()) {
+                    once!(scale, factor, slot = u.slot, size, "VICTORY_BLOOM_SCALE: the composite is matched and the factor of its bloom term is scaled, once a frame");
+                }
+                return;
+            }
+        }
+        // (At a scale of 1 the lever only puts the title's factor back, and has nothing to find when it is there.)
+        if scale != 1.0 {
+            crate::bloom::missed();
+        }
+    }
+
     /// `VICTORY_EXPOSURE_BIAS` (`crate::exposure`): before the title's exposure pass draws, both limits of its exposure
     /// value are moved by the bias, in the constants its pixel stage reads.
     fn force_exposure(&self, p: &HostPipeline, bias: f32) {
@@ -5701,6 +5734,12 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if crate::bloom::wanted()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.stages.iter().any(|s| s.shader.bloom)
+        {
+            self.force_bloom(p);
+        }
         if let Some(bias) = crate::exposure::bias()
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
             && p.stages.iter().any(|s| s.shader.exposure)

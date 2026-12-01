@@ -5353,6 +5353,17 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// For the census of the front flush's jobs ([`crate::frontcensus`]): how the copy is watched now (0 by the kernel, 1 by the
+    /// guards, 2 not at all) and whether it has a twin in the card's memory.
+    pub(crate) fn census_kind(&self) -> (u8, bool) {
+        let watch = match self.watched.load(Ordering::Relaxed) {
+            GUARDED => 1,
+            NOT_WATCHED => 2,
+            _ => 0,
+        };
+        (watch, self.card.is_some())
+    }
+
     /// Whether a submission asks the kernel about the copy's ranges ahead:
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).

@@ -882,8 +882,8 @@ impl Batch {
         *lap = now;
     }
 
-    /// Brings `[from, to)` of a copy up to date, timed.
-    pub(super) fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+    /// Brings `[from, to)` of a copy up to date, timed. Returns the bytes it copied.
+    pub(super) fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) -> usize {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
@@ -896,6 +896,7 @@ impl Batch {
         }
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        copied
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -1368,6 +1369,8 @@ impl Batch {
             Vec::new()
         };
         let pool_began = std::time::Instant::now();
+        // (`VICTORY_FRONT_CENSUS`: the flush's own clock, for the plain and the inline ways below.)
+        let census = if plan.is_none() && !chunked { crate::frontcensus::FlushClock::begin() } else { None };
         if let Some(plan) = plan.take() {
             if inlined {
                 pieces::inline(&spans, many);
@@ -1379,7 +1382,7 @@ impl Batch {
             plan.give();
         } else if inlined {
             for group in &groups {
-                Self::refresh_group(&spans, group, many);
+                Self::refresh_group(&spans, group, many, census.as_deref());
             }
             crate::refresh1::job(pool_began.elapsed().as_nanos() as u64);
         } else if chunked {
@@ -1396,15 +1399,25 @@ impl Batch {
             });
         } else {
             // (The lane's wait here is counted by `_site`: [`waits::Site::Front`] is a `JoinRefresh`.)
+            let clock = census.clone();
             crate::shadow::wide_each(groups.len() + due.len(), move |g| {
                 let job_began = std::time::Instant::now();
                 // The textures first: they are the longer pieces.
                 match g.checked_sub(due.len()) {
-                    None => due[g].refresh(),
-                    Some(g) => Self::refresh_group(&spans, &groups[g], many),
+                    None => {
+                        let running = clock.as_deref().map(|clock| clock.start());
+                        due[g].refresh();
+                        if let Some(running) = running {
+                            running.texture_done();
+                        }
+                    }
+                    Some(g) => Self::refresh_group(&spans, &groups[g], many, clock.as_deref()),
                 }
                 crate::refresh1::job(job_began.elapsed().as_nanos() as u64);
             });
+        }
+        if let Some(clock) = &census {
+            clock.finish(pool_began.elapsed().as_nanos() as u64);
         }
         crate::refresh1::flushed(&crate::refresh1::Flush {
             spans: spans_in,
@@ -1480,7 +1493,15 @@ impl Batch {
 
     /// The spans of one copy (`group`: their numbers in `spans`), one after the other: those that a look finds nothing new in
     /// are left (`many`: the caller did not look at them all), the others brought up to date.
-    fn refresh_group(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)], group: &[usize], many: bool) {
+    fn refresh_group(
+        spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+        group: &[usize],
+        many: bool,
+        census: Option<&crate::frontcensus::FlushClock>,
+    ) {
+        // (`VICTORY_FRONT_CENSUS`: the job is timed around its own work and said done with its kind; what it does is the same.)
+        let running = census.map(|clock| clock.start());
+        let (mut counted, mut known, mut range, mut taken) = (0u64, 0u64, 0usize, 0usize);
         for &i in group {
             let (shadow, from, to) = &spans[i];
             if many && shadow.nothing_new(*from, *to - *from) {
@@ -1488,7 +1509,17 @@ impl Batch {
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            Self::update(shadow, *from, *to);
+            if running.is_some() {
+                let (published, covers, _) = crate::watch::coverage(*from, *to);
+                counted += 1;
+                known += u64::from(published || covers);
+                range += *to - *from;
+            }
+            taken += Self::update(shadow, *from, *to);
+        }
+        if let Some(running) = running {
+            let (watch, card) = group.first().map_or((0, false), |&i| spans[i].0.census_kind());
+            running.copy_done(crate::frontcensus::Class::of(watch, card, range), counted, known, taken as u64);
         }
     }
 
@@ -1728,7 +1759,7 @@ impl Batch {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
                     .drain(..)
-                    .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
+                    .map(|(shadow, from, to)| Box::new(move || drop(Self::update(&shadow, from, to))) as Box<dyn FnOnce() + Send>)
                     .collect();
                 crate::shadow::wide_run(jobs);
             }

@@ -289,6 +289,7 @@ impl Lines {
         crate::dirtylane::line(frames);
         crate::shadow::skipcheck::line(frames);
         crate::refresh1::line(frames);
+        crate::frontcensus::line(frames);
         crate::rpool1::line(frames);
         crate::join1::line(frames);
         super::pieces::line(frames);

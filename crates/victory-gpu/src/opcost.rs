@@ -159,7 +159,7 @@ impl Drop for Timer {
 
 /// The cycles this thread has run (0 where there is no counter).
 #[cfg(windows)]
-fn thread_cycles() -> u64 {
+pub(crate) fn thread_cycles() -> u64 {
     use windows_sys::Win32::System::Threading::GetCurrentThread;
     use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
     let mut cycles = 0u64;
@@ -169,7 +169,7 @@ fn thread_cycles() -> u64 {
 }
 
 #[cfg(not(windows))]
-fn thread_cycles() -> u64 {
+pub(crate) fn thread_cycles() -> u64 {
     0
 }
 
@@ -195,7 +195,7 @@ fn read_cost() -> u64 {
 }
 
 /// Thread cycles in a nanosecond (the counter runs at the rate of the timestamp counter), measured once.
-fn ghz() -> f64 {
+pub(crate) fn ghz() -> f64 {
     static GHZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *GHZ.get_or_init(|| {
         let (before, began) = (thread_cycles(), Instant::now());

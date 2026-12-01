@@ -1646,3 +1646,41 @@ fn a_flush_done_by_one_thread_leaves_what_the_pool_leaves() {
     }
     assert!(crate::refresh1::inlined_total() > inlined_before, "no flush was done by one thread");
 }
+
+/// The census of the front flush's jobs (perf/front1, `VICTORY_FRONT_CENSUS=2`) on for this thread's flushes until dropped, also by a
+/// panic: every job is timed around its own call and counted by kind, on the lane and on the kept threads.
+struct Census;
+
+impl Census {
+    fn on() -> Census {
+        crate::frontcensus::force(Some(2));
+        Census
+    }
+}
+
+impl Drop for Census {
+    fn drop(&mut self) {
+        crate::frontcensus::force(None);
+    }
+}
+
+/// The first model of this file with the census on: the hooks around a job leave what the refreshes do as it was, so after every
+/// round each range a copy was refreshed in holds title memory byte for byte, and the jobs were counted.
+#[test]
+fn refreshed_ranges_hold_title_memory_with_the_front_census() {
+    let _on = Census::on();
+    let before = crate::frontcensus::jobs_so_far();
+    in_front(refreshed_ranges_hold_title_memory);
+    assert!(crate::frontcensus::jobs_so_far() > before, "no job of the front flush was counted");
+}
+
+/// The stress model (writers on two threads, landings, flights, the copies refreshed while the title writes) with the census on: at
+/// every still moment the copies hold title memory and the card's side holds the copies' bytes, as without it; the counting is
+/// a clock read around a job and some atomic additions, and no thread waits for another because of it.
+#[test]
+fn landings_title_writes_and_light_refreshes_at_once_with_the_front_census() {
+    let _on = Census::on();
+    let before = crate::frontcensus::jobs_so_far();
+    in_front(|| at_once(false, false));
+    assert!(crate::frontcensus::jobs_so_far() > before, "no job of the front flush was counted");
+}

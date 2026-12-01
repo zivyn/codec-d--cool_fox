@@ -230,45 +230,81 @@ fn a_write_through_a_known_view_far_from_the_head_of_the_block_is_not_said() {
     }
 }
 
-/// The whole-block look and its model on two more threads: a writer that stores through the known view (every store opens
-/// the guard first) and the asking beside the planning (`ask_once`, with and without `VICTORY_GUARD_AHEAD`) run while this
-/// thread refreshes as a lane does (the answer of `writes`, the blocks it tells written read into the copy, then the look
-/// under the asking the answer came with). No look may say a copy stale, and the whole-block look must have run.
-#[test]
-fn a_writer_and_the_asking_beside_the_planning_never_make_the_whole_block_look_say_stale() {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    let _one = super::narrow_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    assert!(crate::safecopy::on());
-    for ahead in [false] {
-        let (g, _, _) = world(16);
-        let blocks = 16;
-        let len = blocks * PAGE;
-        let mut side = vec![0u8; len];
-        let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
-        let stop = AtomicBool::new(false);
-        let (before_equal, before_stale) = (super::strict::COUNT[super::strict::EQUAL].load(Relaxed), super::strict::COUNT[super::strict::CONFIRMED].load(Relaxed));
-        let mut taken = vec![0u64; blocks];
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                let mut n = 0u64;
-                while !stop.load(Relaxed) {
-                    n += 1;
-                    let at = g + (n as usize * 7919 % blocks) * PAGE + (n as usize * 104_729 % (PAGE - 8) & !7);
-                    // SAFETY: eight bytes of the view; a store to a read-only block faults into the handler, which opens it.
-                    unsafe { (at as *mut u64).write_volatile(n) };
-                    std::thread::sleep(std::time::Duration::from_micros(300));
+/// The whole-block look, the retake check and the copy itself against threads that write: a writer that spins storing through the
+/// view (even blocks; every store opens its block through the fault handler), an opener (odd blocks: the runtime remapping a block
+/// or opening it for writing, then a store through the open block, which no fault announces) and the asking beside the planning
+/// (`ask_once`), while this thread refreshes as a lane does. Each store carries a number
+/// that only grows; a store counts as completed once its number is in `last`. Read BEFORE the asking, `last` is what the refresh
+/// must have in the copy: every block's cell must be at least the number completed before the asking began (a write lost, or a
+/// block opened and skipped, shows as a cell that is behind). No look may say a copy stale or an open block not retaken, the writers
+/// must have made stores, and the whole-block look must have run. With `shadow_level` the refresh is `Shadow::update` itself (the
+/// real copy, its ledger and walk), and when the threads have stopped one more refresh must leave the copy equal to title memory.
+fn stress(shadow_level: bool) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+    let (g, _, _) = world(16);
+    let blocks = 16;
+    let len = blocks * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    let stop = AtomicBool::new(false);
+    let next = AtomicU64::new(0);
+    let stores = AtomicU64::new(0);
+    let last: Vec<AtomicU64> = (0..blocks).map(|_| AtomicU64::new(0)).collect();
+    let equal_before = count(super::strict::EQUAL);
+    let (confirmed, missed) = (count(super::strict::CONFIRMED), count(super::strict::RETAKE_MISSED));
+    let mut taken = vec![0u64; blocks];
+    // One store: the number into the head of the block, then completed.
+    let store = |block: usize| {
+        let n = next.fetch_add(1, Relaxed) + 1;
+        // SAFETY: eight bytes of the view; a store to a read-only block faults into the handler, which opens it.
+        unsafe { ((g + block * PAGE) as *mut u64).write_volatile(n) };
+        last[block].store(n, Release);
+        stores.fetch_add(1, Relaxed);
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Relaxed) {
+                for block in (0..blocks).step_by(2) {
+                    store(block);
                 }
-            });
-            s.spawn(|| {
-                while !stop.load(Relaxed) {
-                    crate::watch::ask_once(&[(g, g + len)]);
-                    std::thread::yield_now();
-                    crate::watch::ask_once_end();
+                std::hint::spin_loop();
+            }
+        });
+        s.spawn(|| {
+            let mut round = 0usize;
+            while !stop.load(Relaxed) {
+                for block in (1..blocks).step_by(2) {
+                    let at = g + block * PAGE;
+                    if round % 2 == 0 {
+                        crate::title_memory_remapped(at, PAGE);
+                    } else {
+                        crate::watch::opened_for_writing(at);
+                    }
+                    // (Open now: this store has no fault to announce it.)
+                    store(block);
                 }
-            });
-            for round in 0..250 {
+                round += 1;
+                std::thread::yield_now();
+            }
+        });
+        s.spawn(|| {
+            while !stop.load(Relaxed) {
+                crate::watch::ask_once(&[(g, g + len)]);
+                std::thread::yield_now();
+                crate::watch::ask_once_end();
+            }
+        });
+        for round in 0..250 {
+            let done: Vec<u64> = last.iter().map(|l| l.load(Acquire)).collect();
+            crate::frame::test_advance();
+            if shadow_level {
+                crate::watch::ask_once(&[(g, g + len)]);
+                let open = copy.open_blocks(g, g + len);
+                copy.update(g, len);
+                copy.retake_check(&open, g, g + len, 0);
+                crate::watch::ask_once_end();
+            } else {
+                let open = copy.open_blocks(g, g + len);
                 let (now, written) = crate::watch::writes(g, g + len, true).expect("guarded");
                 for block in 0..blocks {
                     let page = g / PAGE + block;
@@ -279,16 +315,83 @@ fn a_writer_and_the_asking_beside_the_planning_never_make_the_whole_block_look_s
                         taken[block] = now;
                     }
                 }
-                crate::frame::test_advance();
+                copy.retake_check(&open, g, g + len, now);
                 let found = copy.look_for_stale(g, g + len, now);
-                assert_eq!(found, 0, "round {round}, guard ahead {ahead}: a copy said stale under the asking {now}");
-                std::thread::yield_now();
+                assert_eq!(found, 0, "round {round}: a copy said stale under the asking {now}");
             }
-            stop.store(true, Relaxed);
-        });
-        assert_eq!(super::strict::COUNT[super::strict::CONFIRMED].load(Relaxed), before_stale, "no difference was confirmed");
-        assert!(super::strict::COUNT[super::strict::EQUAL].load(Relaxed) > before_equal, "the whole-block look ran (guard ahead {ahead})");
+            for block in 0..blocks {
+                // SAFETY: eight bytes of the copy.
+                let held = unsafe { (side.as_ptr().add(block * PAGE) as *const u64).read_volatile() };
+                assert!(
+                    held >= done[block],
+                    "round {round}, shadow level {shadow_level}: block {block} holds {held} where the store {} had completed before the asking",
+                    done[block]
+                );
+            }
+            std::thread::yield_now();
+        }
+        stop.store(true, Relaxed);
+    });
+    assert!(stores.load(Relaxed) > 100, "the writers made stores: {}", stores.load(Relaxed));
+    if shadow_level {
+        // The threads have stopped: one more refresh leaves the copy equal to title memory, every byte of it.
+        crate::watch::ask_once(&[(g, g + len)]);
+        copy.update(g, len);
+        crate::watch::ask_once_end();
+        let mut title = vec![0u8; len];
+        assert!(crate::host::read_into(g as *const u8, &mut title));
+        let at = side.iter().zip(&title).position(|(a, b)| a != b);
+        assert!(at.is_none(), "the copy differs from title memory at {at:?} after the writers stopped");
+    } else {
+        assert!(count(super::strict::EQUAL) > equal_before, "the whole-block look ran");
     }
+    assert_eq!(count(super::strict::CONFIRMED), confirmed, "no difference was confirmed");
+    assert_eq!(count(super::strict::RETAKE_MISSED), missed, "no open block was left alone");
+}
+
+#[test]
+fn a_writer_an_opener_and_the_asking_beside_the_planning_never_leave_a_completed_store_out_of_the_copy() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    stress(false);
+}
+
+#[test]
+fn the_same_through_the_real_copy_and_its_refresh() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    stress(true);
+}
+
+/// A block of a page shown at two views, opened through the other view or by the runtime splitting a view: the bit of the block
+/// goes (the opener clears it before the guard comes off), and the range is not covered.
+#[test]
+fn a_block_opened_through_another_view_or_by_a_split_is_not_published() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, alias, _) = world(4);
+    let len = 4 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    let first = crate::watch::asked_so_far() + 1000;
+    round(&copy, g, len, Some(first), || {});
+    assert!(crate::watch::block_published(g / PAGE + 1), "published after a refresh");
+    // SAFETY: a dword of the other view; a store to a read-only block faults into the handler, which opens it (and the block at g).
+    unsafe { ((alias + PAGE + 8) as *mut u32).write_volatile(1) };
+    assert!(!crate::watch::block_published(g / PAGE + 1), "opened through the other view");
+    assert!(!crate::watch::covered(g, g + len));
+    // Guarded again by the next refresh, then the runtime splits the view at block 2.
+    round(&copy, g, len, Some(first + 1), || {});
+    assert!(crate::watch::block_published(g / PAGE + 2), "published again");
+    crate::title_memory_splitting(g + 2 * PAGE, PAGE);
+    assert!(!crate::watch::block_published(g / PAGE + 2), "opened by the split");
+    assert!(!crate::watch::covered(g, g + len));
 }
 
 fn count(what: usize) -> u64 {

@@ -798,10 +798,10 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired_queue()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+    // (`VICTORY_BURY_STAT=1`: the object reports the time of its own drop, under its type's name.)
+    let boxed: Box<dyn std::any::Any> =
+        if fast::bury_stat() { Box::new(fast::Timed::new(object)) } else { Box::new(object) };
+    retired_queue().lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Any(boxed)));
 }
 
 /// [`retire`] for a resource.
@@ -945,8 +945,33 @@ fn bury(finished: u64) -> usize {
     }
     // (Dropped with no queue's lock held.)
     let n = done.len();
-    drop(done);
+    if fast::bury_stat() {
+        bury_timed(done);
+    } else {
+        drop(done);
+    }
     n
+}
+
+/// [`bury`]'s drops, one by one, each timed (`VICTORY_BURY_STAT=1`): the census says which drops are slow.
+fn bury_timed(done: Vec<(u64, Retired)>) {
+    for (_, item) in done {
+        let (kind, desc) = match &item {
+            // SAFETY: a plain query of a resource we hold.
+            Retired::Resource(r) => (0, Some(unsafe { r.GetDesc() })),
+            Retired::Any(_) => (1, None),
+        };
+        let began = std::time::Instant::now();
+        drop(item);
+        let us = began.elapsed().as_micros() as u64;
+        fast::drop_noted(kind, us, || match desc {
+            Some(d) => format!(
+                "(resource, dimension {} {}x{}x{}, {} mips, format {}, flags {:#x})",
+                d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0
+            ),
+            None => "(boxed object; its type is in the list after this line's totals if it took 0.2 ms or more)".to_string(),
+        });
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and

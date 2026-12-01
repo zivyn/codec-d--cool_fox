@@ -68,6 +68,144 @@ pub(super) mod stat {
 
 pub(super) static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
 
+/// The longest single free of retired objects the landing thread did itself since the last line (microseconds), and
+/// how many were [`SLOW_US`] or more. (A mean hides them: the 100 to 350 ms landings of the dayroom's streaming bursts
+/// were one `bury` of 30 to 113 ms a frame on this thread, relay1.)
+static BURY_MAX_US: AtomicU64 = AtomicU64::new(0);
+static BURY_SLOW: AtomicU64 = AtomicU64::new(0);
+const SLOW_US: u64 = 20_000;
+
+/// One free of retired objects done on the landing thread, `us` microseconds.
+pub(super) fn note_bury_here(us: u64) {
+    BURY_MAX_US.fetch_max(us, Relaxed);
+    if us >= SLOW_US {
+        BURY_SLOW.fetch_add(1, Relaxed);
+    }
+}
+
+/// `VICTORY_BURY_STAT=1`: every drop of a retired object is timed, and a line says which ones were slow.
+pub(super) fn bury_stat() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BURY_STAT").is_some_and(|v| v == "1"))
+}
+
+/// Upper bounds of the buckets of a drop's time, microseconds (the last bucket has none).
+const BUCKETS: [u64; 4] = [100, 1_000, 10_000, 100_000];
+
+/// The bucket a drop of `us` microseconds is counted in.
+pub(super) fn bucket(us: u64) -> usize {
+    BUCKETS.iter().position(|&b| us < b).unwrap_or(BUCKETS.len())
+}
+
+/// Drops by kind (0 a descriptor slot's resource, 1 anything else) and bucket: how many and their microseconds.
+static DROPS: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+static DROP_US: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+/// The slowest drop of each kind since the last line: microseconds and what it was.
+static SLOWEST: Mutex<[(u64, String); 2]> = Mutex::new([(0, String::new()), (0, String::new())]);
+/// Drops of 200 us or more by the type dropped (what the host retired as `Any`): name, count, microseconds, longest.
+static TYPES: Mutex<Vec<(&'static str, u64, u64, u64)>> = Mutex::new(Vec::new());
+
+/// A drop of `kind` that took `us` microseconds; `what` says what it was (only called for a new slowest of 1 ms or more).
+pub(super) fn drop_noted(kind: usize, us: u64, what: impl FnOnce() -> String) {
+    let b = bucket(us);
+    DROPS[kind][b].fetch_add(1, Relaxed);
+    DROP_US[kind][b].fetch_add(us, Relaxed);
+    if us >= 1_000 {
+        let mut slowest = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
+        if us > slowest[kind].0 {
+            slowest[kind] = (us, what());
+        }
+    }
+}
+
+/// A retired object of type `name` (boxed as `Any`) was dropped in `us` microseconds.
+pub(super) fn type_noted(name: &'static str, us: u64) {
+    if us < 200 {
+        return;
+    }
+    let mut types = TYPES.lock().unwrap_or_else(|e| e.into_inner());
+    match types.iter_mut().find(|t| t.0 == name) {
+        Some(t) => {
+            t.1 += 1;
+            t.2 += us;
+            t.3 = t.3.max(us);
+        }
+        None if types.len() < 32 => types.push((name, 1, us, us)),
+        None => {}
+    }
+}
+
+/// A retired object of any type: when it is dropped its time is noted under its type's name (`VICTORY_BURY_STAT=1`).
+pub(super) struct Timed<T: 'static> {
+    inner: std::mem::ManuallyDrop<T>,
+    name: &'static str,
+}
+
+impl<T: 'static> Timed<T> {
+    pub(super) fn new(inner: T) -> Self {
+        Timed { inner: std::mem::ManuallyDrop::new(inner), name: std::any::type_name::<T>() }
+    }
+}
+
+impl<T: 'static> Drop for Timed<T> {
+    fn drop(&mut self) {
+        let began = std::time::Instant::now();
+        // SAFETY: dropped here and nowhere else: `inner` is never touched again.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.inner) };
+        type_noted(self.name, began.elapsed().as_micros() as u64);
+    }
+}
+
+/// The census line of the drops (`VICTORY_BURY_STAT=1`).
+fn drops_line(frames: f64) {
+    let mut n = [[0u64; 5]; 2];
+    let mut us = [[0u64; 5]; 2];
+    for k in 0..2 {
+        for b in 0..5 {
+            n[k][b] = DROPS[k][b].swap(0, Relaxed);
+            us[k][b] = DROP_US[k][b].swap(0, Relaxed);
+        }
+    }
+    let slowest = std::mem::replace(&mut *SLOWEST.lock().unwrap_or_else(|e| e.into_inner()), [(0, String::new()), (0, String::new())]);
+    let types = std::mem::take(&mut *TYPES.lock().unwrap_or_else(|e| e.into_inner()));
+    let kind = |k: usize| {
+        let all: u64 = n[k].iter().sum();
+        let total: u64 = us[k].iter().sum();
+        let ms = |b: usize| us[k][b] as f64 / frames / 1000.0;
+        format!(
+            "{:.0} drops {:.2} ms (under 0.1 ms: {:.0}, {:.2} ms; under 1 ms: {:.0}, {:.2} ms; under 10 ms: {:.0}, {:.2} ms; under 100 ms: {:.0}, {:.2} ms; 100 ms or more: {:.0}, {:.2} ms), slowest {:.1} ms {}",
+            all as f64 / frames,
+            total as f64 / frames / 1000.0,
+            n[k][0] as f64 / frames,
+            ms(0),
+            n[k][1] as f64 / frames,
+            ms(1),
+            n[k][2] as f64 / frames,
+            ms(2),
+            n[k][3] as f64 / frames,
+            ms(3),
+            n[k][4] as f64 / frames,
+            ms(4),
+            slowest[k].0 as f64 / 1000.0,
+            slowest[k].1,
+        )
+    };
+    let mut by_type = String::new();
+    for (name, count, total, longest) in &types {
+        by_type.push_str(&format!(
+            "; {name}: {count} drops of 0.2 ms or more, {:.1} ms, longest {:.1} ms",
+            *total as f64 / 1000.0,
+            *longest as f64 / 1000.0
+        ));
+    }
+    tracing::info!(
+        "the frees of retired objects, each drop timed, per frame (VICTORY_BURY_STAT=1; every thread that frees): descriptor slots' resources {}; others {}{}",
+        kind(0),
+        kind(1),
+        by_type,
+    );
+}
+
 pub(super) fn count(which: usize, n: u64) {
     STATS[which].fetch_add(n, Relaxed);
 }
@@ -213,6 +351,18 @@ pub(super) fn log(frames: f64) {
         s[stat::SPIN_MISS],
         ms(stat::SPIN_US),
     );
+    let (longest, slow) = (BURY_MAX_US.swap(0, Relaxed), BURY_SLOW.swap(0, Relaxed));
+    if longest > 0 {
+        tracing::info!(
+            "the landing thread's frees of retired objects: longest single free {:.1} ms, {} of {:.0} ms or more (each is a landing the lane may stand behind)",
+            longest as f64 / 1000.0,
+            slow,
+            SLOW_US as f64 / 1000.0,
+        );
+    }
+    if bury_stat() {
+        drops_line(frames);
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +381,34 @@ mod tests {
         want(&mut at, 9);
         assert_eq!(next(at, 5), Some(9));
         assert_eq!(next(at, 9), None);
+    }
+
+    /// A drop is counted in the bucket of its time, and a retired object of any type reports the time of its own drop.
+    #[test]
+    fn a_drops_time_is_counted_in_its_bucket_and_the_wrapper_reports_its_type() {
+        assert_eq!(bucket(0), 0);
+        assert_eq!(bucket(99), 0);
+        assert_eq!(bucket(100), 1);
+        assert_eq!(bucket(999), 1);
+        assert_eq!(bucket(1_000), 2);
+        assert_eq!(bucket(99_999), 3);
+        assert_eq!(bucket(100_000), 4);
+        assert_eq!(bucket(u64::MAX), 4);
+        struct SlowOne(std::sync::Arc<AtomicBool>);
+        impl Drop for SlowOne {
+            fn drop(&mut self) {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                self.0.store(true, Relaxed);
+            }
+        }
+        let dropped = std::sync::Arc::new(AtomicBool::new(false));
+        let boxed: Box<dyn std::any::Any> = Box::new(Timed::new(SlowOne(dropped.clone())));
+        assert!(!dropped.load(Relaxed), "not dropped before the box is");
+        drop(boxed);
+        assert!(dropped.load(Relaxed), "the inner object was dropped with the wrapper");
+        let types = TYPES.lock().unwrap_or_else(|e| e.into_inner());
+        let ours = types.iter().find(|t| t.0.ends_with("SlowOne")).expect("the type is named");
+        assert!(ours.1 >= 1 && ours.3 >= 3_000, "{ours:?}");
     }
 
     /// A look that finds what it looks for says so at once, one that never does gives up after its budget, and neither

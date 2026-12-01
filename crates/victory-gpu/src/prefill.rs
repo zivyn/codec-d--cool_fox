@@ -140,7 +140,7 @@ pub(crate) fn pending() -> bool {
 
 /// A go of the lane's idle work took `wall`: the next one comes after as long (at most half of the lane's wall).
 pub(crate) fn rest(wall: std::time::Duration) {
-    RESUME_US.store(now_us() + wall.as_micros() as u64, Relaxed);
+    RESUME_US.fetch_max(now_us() + wall.as_micros() as u64, Relaxed);
 }
 
 /// What [`take_slice`] says of an offer.
@@ -226,6 +226,7 @@ fn put_back<T>(queue: &mut VecDeque<T>, rest: VecDeque<T>) {
 pub(crate) fn run() {
     // (`VICTORY_CARD_BEFORE_AHEAD`: first the twins of copies lists declared shader writes of, which take the lane's time as well
     // and set the pace themselves.)
+    let whole = std::time::Instant::now();
     crate::cardahead::run();
     if !on() {
         return;
@@ -334,7 +335,8 @@ pub(crate) fn run() {
     let wall = began.elapsed();
     NS.fetch_add(wall.as_nanos() as u64, Relaxed);
     // The next go after as long as this one took: at most half of the lane's wall (and of the kept threads').
-    RESUME_US.store(now_us() + wall.as_micros() as u64, Relaxed);
+    // (As long as the whole call took, the twins' go before it included: not as long as this part alone.)
+    rest(whole.elapsed());
     say_once_a_second();
 }
 

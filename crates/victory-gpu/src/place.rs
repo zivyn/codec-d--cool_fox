@@ -896,6 +896,10 @@ struct Placer {
     /// Mode 8 with `VICTORY_RESERVE_TC`: the title's TIME_CRITICAL thread that runs a core, and the processor it was given.
     tc: Option<u32>,
     tc_set: Option<u32>,
+    /// `VICTORY_TITLE_BOOST`: the title threads raised from normal priority, each with the level it had.
+    boosted: HashMap<u32, i32>,
+    boost_said: u32,
+    boost_level: i32,
 }
 
 impl Placer {
@@ -942,6 +946,9 @@ impl Placer {
             said8: None,
             tc: None,
             tc_set: None,
+            boosted: HashMap::new(),
+            boost_said: u32::MAX,
+            boost_level: 0,
         }
     }
 
@@ -967,6 +974,43 @@ impl Placer {
                 "placement at start: title first (VICTORY_PLACE={}) is not possible here ({why}): it would set nothing",
                 TITLE_FIRST
             ),
+        }
+    }
+
+    /// `VICTORY_TITLE_BOOST=<n>` (live in an A/B; 1: one level, 2: two): the title's threads at normal priority run `n`
+    /// levels above it, so that on a machine with every processor busy they are not behind the threads of ours that run at
+    /// the level above (the helpers at 11, the translators of lists at 10 like the title's render side) when they are
+    /// ready. The title's workers (12) and its TIME_CRITICAL thread are not touched; a thread the title gives another
+    /// priority later is left as the title set it. Off (0): every thread raised is put back.
+    fn boost_title(&mut self, rows: &[Row]) {
+        let level = crate::ab::live_value!("VICTORY_TITLE_BOOST", i32, |text| text
+            .and_then(|t| t.trim().parse::<i32>().ok())
+            .map_or(0, |n| n.clamp(0, 2)));
+        if level != self.boost_level {
+            // (Another level, or off: what was raised is put back, then raised again by the new level.)
+            for (tid, was) in self.boosted.drain() {
+                if let Some(t) = Opened::new(tid) {
+                    t.set_priority(was);
+                }
+            }
+            self.boost_level = level;
+        }
+        if level != 0 {
+            for r in rows.iter().filter(|r| r.kind == Kind::Title) {
+                if self.boosted.contains_key(&r.tid) {
+                    continue;
+                }
+                let Some(t) = Opened::new(r.tid) else { continue };
+                // (Only a thread at normal priority: the title's own choices above and below it stay.)
+                if t.priority() == 0 && t.set_priority(level) {
+                    self.boosted.insert(r.tid, 0);
+                }
+            }
+        }
+        let now = self.boosted.len() as u32;
+        if now != self.boost_said {
+            self.boost_said = now;
+            tracing::info!("title boost (VICTORY_TITLE_BOOST={level}): {now} title threads run {level} level(s) above normal");
         }
     }
 
@@ -1039,6 +1083,8 @@ impl Placer {
         self.own_sets.retain(|t| seen.contains(t));
         self.lowered.retain(|t, _| seen.contains(t));
         self.eco.retain(|t| seen.contains(t));
+        self.boosted.retain(|t, _| seen.contains(t));
+        self.boost_title(&rows);
 
         if mode == 0 {
             if self.engaged {

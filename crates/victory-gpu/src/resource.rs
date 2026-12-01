@@ -1716,6 +1716,27 @@ fn pending_bytes() -> u64 {
     PENDING_BYTES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(windows)]
+thread_local! {
+    static NO_RESIDENCY_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until it is dropped, [`host_resident`] on this thread says what the memory is now and does not wait for it.
+#[cfg(windows)]
+pub(crate) struct NoResidencyWait(bool);
+
+#[cfg(windows)]
+pub(crate) fn no_residency_wait() -> NoResidencyWait {
+    NoResidencyWait(NO_RESIDENCY_WAIT.replace(true))
+}
+
+#[cfg(windows)]
+impl Drop for NoResidencyWait {
+    fn drop(&mut self) {
+        NO_RESIDENCY_WAIT.set(self.0);
+    }
+}
+
 /// Whether the memory of the host copy of title texture `this` is resident, for a thread that is about to make a slot
 /// of a descriptor heap show it (lists already in the air read those slots by index: a slot that shows memory the
 /// system has not made resident is a page fault for them, which is what lost the device in runs n08, n11 and n15). True
@@ -1736,6 +1757,10 @@ pub(crate) fn host_resident(this: This) -> bool {
     };
     if ticket.done() {
         return true;
+    }
+    if NO_RESIDENCY_WAIT.get() {
+        // A slot's lock is held and the wait was made before it (`VICTORY_SLOT_ASIDE`): not again, with the lock.
+        return false;
     }
     let began = std::time::Instant::now();
     let bound = crate::degrade::bound(crate::degrade::Site::Resident).unwrap_or(std::time::Duration::from_millis(500));

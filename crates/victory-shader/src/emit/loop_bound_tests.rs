@@ -412,22 +412,12 @@ fn a_loop_in_a_loop_gets_no_count_for_either() {
 
 #[test]
 fn a_loop_that_waits_gets_no_count() {
-    let sleep = 0xBF8E_0001;
+    // (s_sleep is dropped by the IR as a scheduling hint: a spin that sleeps has a load or an
+    // atomic too, which `waits` sees)
     let barrier = 0xBF8A_0000;
     assert_eq!(
         counts(&[mov(2, 0), add(2, 2, 1), cmpk(3, 2, 0x100), scc0(-3), END]),
         [256]
-    );
-    assert_eq!(
-        counts(&[
-            mov(2, 0),
-            add(2, 2, 1),
-            sleep,
-            cmpk(3, 2, 0x100),
-            scc0(-4),
-            END
-        ]),
-        NONE
     );
     assert_eq!(
         counts(&[

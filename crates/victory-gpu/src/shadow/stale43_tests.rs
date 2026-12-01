@@ -995,7 +995,7 @@ impl tracing::Subscriber for Warns {
 /// Runs `work` on a thread of its own with a WARN subscriber installed, and returns the events it said. A work that does not end
 /// within 30 s ends the test run with `DEADLOCK` on stderr (the thread it leaves is stuck on a lock it asked for twice, or on one nobody
 /// releases): with the CRASH56 code, this is how both tests below end.
-fn said_at_warn(work: impl FnOnce() + Send + 'static) -> Vec<String> {
+pub(super) fn said_at_warn(work: impl FnOnce() + Send + 'static) -> Vec<String> {
     let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let (done, wait) = std::sync::mpsc::channel();
     let sink = std::sync::Arc::clone(&said);

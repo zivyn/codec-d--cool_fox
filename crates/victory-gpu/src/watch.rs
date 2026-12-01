@@ -3180,6 +3180,29 @@ pub(crate) fn block_published(block: usize) -> bool {
     published(block * BLOCK, (block + 1) * BLOCK)
 }
 
+/// SPINE S2: why the epoch word of `block` may not be read as "nothing wrote here" (`None`: it may). The word is a seqlock only
+/// for a block whose guard stands: this is read AFTER the word, and it says, in this order:
+/// - [`crate::epoch::Why::Kernel`]: the kernel is writing the range (ReadFile, DirectStorage: told at its begin and again at its
+///   drop, with bytes landing in between) or the runtime is changing what the block shows (a remap, an unmap in progress);
+/// - [`crate::epoch::Why::NoGuard`]: no guard of ours stands on the block (the kernel's write watch is all that tells of a write
+///   there, and the word only repeats the journal), or its bit is not published (a store is open, or bytes were put beside the
+///   guard: `published` reads `BESIDE` too);
+/// - [`crate::epoch::Why::Alias`]: another view of the same physical page is not published (a store through it opened this one
+///   as well, but its own opener is the one still at work).
+pub(crate) fn epoch_untrusted(block: usize) -> Option<crate::epoch::Why> {
+    use crate::epoch::Why;
+    if left_alone(block) || being_changed(block) {
+        return Some(Why::Kernel);
+    }
+    if !PROTECTED.any(block, block + 1) || !block_published(block) {
+        return Some(Why::NoGuard);
+    }
+    if crate::inplace::pages_of(block * BLOCK).iter().any(|&view| !block_published(view / BLOCK)) {
+        return Some(Why::Alias);
+    }
+    None
+}
+
 /// Whether shaders' writes went into a page of `[at, at + len)` in the last
 /// `frames` frames.
 pub(crate) fn landed_lately(at: usize, len: usize, frames: u64) -> bool {

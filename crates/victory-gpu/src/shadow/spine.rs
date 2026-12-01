@@ -55,7 +55,7 @@ impl Shadow {
     /// the asking): what the epoch says of each whole page of it. The copy's locks are tried, never waited for (a busy copy is
     /// counted, not looked at).
     pub(crate) fn epoch_span(&self, from: usize, to: usize) {
-        if !epoch::on() {
+        if !epoch::on() || !epoch::stats_on() {
             return;
         }
         let began = std::time::Instant::now();

@@ -40,8 +40,11 @@ mod strict;
 mod whole;
 pub(crate) mod zero;
 mod spine;
+mod spine2;
 #[cfg(test)]
 mod spine_tests;
+#[cfg(test)]
+mod spine2_tests;
 #[cfg(test)]
 mod refresh1_tests;
 #[cfg(test)]
@@ -7250,6 +7253,11 @@ impl Shadow {
         }
         let mut sampled: Vec<(usize, u32)> = Vec::new();
         let mut tally = crate::epoch::Tally::default();
+        // SPINE S2 (`VICTORY_SPINE_SKIP`): 1 skips the pages the epoch vouches for, 2 only audits the same decision. Only with the
+        // table kept (`epochs`).
+        let skip_mode = if epochs.is_some() { crate::epoch::skip_mode() } else { 0 };
+        let stats = crate::epoch::stats_on();
+        let mut skipped = 0u64;
         let since = self.ledger.since();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let last = (to - 1) / PAGE;
@@ -7274,13 +7282,60 @@ impl Shadow {
             let taken = (*at).max(ranged);
             let whole = (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to;
             // (SPINE S1: the word of the block, read before the page's bytes are; the verdict is against the stamp the page holds now.)
-            let epoch_now = epochs.as_ref().filter(|_| whole).map(|_| crate::epoch::sample(page));
+            // (With the S1 statistics off, only for the pages the walk takes: the skip's decision and the entry of a take.)
+            let epoch_now = epochs
+                .as_ref()
+                .filter(|_| whole && (stats || taken == 0 || write > taken))
+                .map(|_| crate::epoch::sample(page));
             let verdict = match (&epochs, epoch_now) {
                 (Some(seen), Some(now_word)) if taken != 0 => Some(seen.judge(page - base, *at, now_word)),
                 _ => None,
             };
             if epochs.is_some() && !whole {
                 tally.add(crate::epoch::C::Partial, 1);
+            }
+            // SPINE S2: a page the walk takes again that the copy held, the epoch exactly as the copy saw it, the guard up after
+            // the word was read, nothing of ours landed there lately, the word unmoved: the copy holds it as of now (`decide`).
+            if skip_mode > 0
+                && whole
+                && taken != 0
+                && write > taken
+                && !strict::left_out(page)
+                && let (Some(v), Some(word)) = (verdict, epoch_now)
+            {
+                let allow_landed = crate::epoch::skip_landed();
+                match crate::epoch::decide(
+                    v,
+                    || crate::watch::epoch_untrusted(page),
+                    || crate::watch::landed_lately(page * PAGE, PAGE, 2),
+                    allow_landed,
+                    || crate::epoch::sample(page) == word,
+                ) {
+                    crate::epoch::Decision::Skip if skip_mode == 1 => {
+                        // As a take would leave the copy and its record, with no byte read: the stamp, the entry (the word is
+                        // the one the copy saw, quiet), the ledger's entry and the shadow's list (the walk's decision stands
+                        // there, it is compared with the ledger's).
+                        if let Some(seen) = epochs.as_mut() {
+                            seen.record(page - base, now, word);
+                        }
+                        *at = now;
+                        skipped += 1;
+                        if mode > 0 && write != 0 {
+                            settles.push((page, now));
+                        }
+                        if mode == 1 && write > since {
+                            journal.push(page);
+                        }
+                        tally.page(crate::epoch::classify(v, true, false, || false));
+                        if let Some((first, known)) = run.take() {
+                            runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                        }
+                        continue;
+                    }
+                    crate::epoch::Decision::Skip => self.spine_audit(page, word, *at, now, &mut tally),
+                    crate::epoch::Decision::Fallback(why) => tally.fallback(why),
+                    crate::epoch::Decision::Take => {}
+                }
             }
             if (taken == 0 || write > taken) && !strict::left_out(page) {
                 // A page only partly in the range is copied in part: it
@@ -7391,7 +7446,14 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         let taking = std::time::Instant::now();
+        // (SPINE S2: the wall of the takes and their bytes, for the price of a byte the skip did not take.)
+        let priced = (skip_mode > 0).then(std::time::Instant::now);
         let bytes = self.take_all(runs);
+        if let Some(priced) = priced {
+            tally.add(crate::epoch::C::TakeNs, priced.elapsed().as_nanos() as u64);
+            tally.add(crate::epoch::C::TakeBytes, bytes as u64);
+        }
+        tally.add(crate::epoch::C::SkipPages, skipped);
         #[cfg(feature = "diagnostics")]
         crate::rpool1::taking(taking.elapsed().as_nanos() as u64);
         if epochs.is_some() {

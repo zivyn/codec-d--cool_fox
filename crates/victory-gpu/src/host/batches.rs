@@ -465,7 +465,7 @@ pub(super) fn refresh_check() -> bool {
 /// The spans the levers leave out of a front flush are kept for a look after it: by bytes (`VICTORY_REFRESH_CHECK`), and by
 /// the epoch table (`VICTORY_EPOCHS`, SPINE S1).
 fn noting_left_out() -> bool {
-    refresh_check() || crate::epoch::on()
+    refresh_check() || (crate::epoch::on() && crate::epoch::stats_on())
 }
 
 #[cfg(test)]

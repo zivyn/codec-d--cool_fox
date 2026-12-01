@@ -240,7 +240,50 @@ pub(crate) fn enabled() -> bool {
 #[cfg(not(test))]
 fn env_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // (The skip of S2 reads the table and the copies' entries: it keeps them.)
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_EPOCHS").is_some_and(|v| v == "1") || skip_mode() > 0
+    })
+}
+
+/// Whether the S1 shadow's own comparisons run: every page the walk looks at gets a verdict, the spans a lever leaves out are
+/// looked at (`VICTORY_EPOCHS=1`; always in the tests). With `VICTORY_SPINE_SKIP` alone the table and the copies' entries are
+/// kept and a verdict is made only for the pages the walk takes again.
+#[cfg(not(test))]
+pub(crate) fn stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_EPOCHS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+pub(crate) fn stats_on() -> bool {
+    true
+}
+
+/// SPINE S2 (`VICTORY_SPINE_SKIP`, off): 0 off, 1 a page the walk would take again that the epoch vouches for is not taken
+/// ([`decide`]), 2 audit (the same decision is made and compared with the bytes, nothing is skipped). Read once.
+#[cfg(not(test))]
+pub(crate) fn skip_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("VICTORY_SPINE_SKIP")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        }
+    })
+}
+
+/// Whether a page a landing of ours wrote lately may be skipped (`VICTORY_SPINE_SKIP_LANDED=1`; off: such a page is taken as
+/// before, for a landing puts its bytes beside the guard with no `begin`, gap G1 of `tasks\spine1.md`). Read once.
+#[cfg(not(test))]
+pub(crate) fn skip_landed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPINE_SKIP_LANDED").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]
@@ -265,6 +308,30 @@ pub(crate) fn on() -> bool {
 #[cfg(test)]
 pub(crate) fn force(on: bool) {
     FORCED.with(|f| f.set(on));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own `VICTORY_SPINE_SKIP` and `VICTORY_SPINE_SKIP_LANDED` for its thread.
+    static SKIP: std::cell::Cell<(u8, bool)> = const { std::cell::Cell::new((0, false)) };
+}
+
+/// A test's `VICTORY_SPINE_SKIP` (and whether pages a landing wrote lately may be skipped) for its thread; turns the
+/// epoch's decisions on with it.
+#[cfg(test)]
+pub(crate) fn force_skip(mode: u8, landed: bool) {
+    SKIP.with(|f| f.set((mode, landed)));
+    force(mode > 0);
+}
+
+#[cfg(test)]
+pub(crate) fn skip_mode() -> u8 {
+    SKIP.with(|f| f.get().0)
+}
+
+#[cfg(test)]
+pub(crate) fn skip_landed() -> bool {
+    SKIP.with(|f| f.get().1)
 }
 
 /// The block's word now.
@@ -456,9 +523,104 @@ pub(crate) enum C {
     Unseen,
     /// The same, with the epoch saying changed or open: the registry saw it (the copy was told to take it again).
     Seen,
+    // SPINE S2 (`VICTORY_SPINE_SKIP`).
+    /// Pages the walk would take again that were not taken (mode 1): the epoch vouched for them and nothing in the way
+    /// ([`decide`]); their bytes are `SkipPages * 64 KiB`.
+    SkipPages,
+    /// Audit (mode 2): pages the decision would have skipped, and what their bytes said when compared with title memory
+    /// inside a window in which the word did not move and the guard stayed up: `AuditWrong` the copy differed (a skip would
+    /// have left it stale: must be 0), `AuditRaced` a writer began or the guard went down meanwhile (no verdict),
+    /// `AuditUnread` title memory could not be read.
+    AuditPages,
+    AuditWrong,
+    AuditRaced,
+    AuditUnread,
+    /// Pages the walk would take again, the epoch says unchanged or does not know, and the page is taken as before: by reason.
+    FbUnknown,
+    FbNoGuard,
+    FbKernel,
+    FbAlias,
+    FbLanded,
+    FbMoved,
+    /// Nanoseconds and bytes of the takes of a refresh (the wall of `take_all`, whatever threads did it): the price of a byte
+    /// the skip did not take.
+    TakeNs,
+    TakeBytes,
 }
 
-const COUNTERS: usize = C::Seen as usize + 1;
+const COUNTERS: usize = C::TakeBytes as usize + 1;
+
+/// Why a page the walk would take again, that the epoch calls unchanged (or cannot judge), is taken as before.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Why {
+    /// The copy's entry is not of the stamp the page holds (another road advanced it: a landing, a patch, a whole copy).
+    Unknown,
+    /// No guard stands on the block, or it is not published (a writer may be open: the word says "quiet" only for a block whose
+    /// guard is up, read after the word), or it is memory no guard covers (the kernel's write watch, private heaps).
+    NoGuard,
+    /// The kernel is writing the range (a read into title memory, DirectStorage) or the runtime is changing what it shows.
+    Kernel,
+    /// Another view of the same physical page is open: a store through it is in the window.
+    Alias,
+    /// A landing of ours wrote shaders' bytes into the page lately: they go in beside the guard with no `begin`.
+    Landed,
+    /// The word moved between the verdict and the look at the guard.
+    Moved,
+}
+
+impl Why {
+    fn counter(self) -> C {
+        match self {
+            Why::Unknown => C::FbUnknown,
+            Why::NoGuard => C::FbNoGuard,
+            Why::Kernel => C::FbKernel,
+            Why::Alias => C::FbAlias,
+            Why::Landed => C::FbLanded,
+            Why::Moved => C::FbMoved,
+        }
+    }
+}
+
+/// What the skip does with a page the walk would take again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Decision {
+    /// The copy holds the block as of now: not taken.
+    Skip,
+    /// The epoch says the block changed or is open: taken, as the walk decides.
+    Take,
+    /// Taken as the walk decides, for the reason.
+    Fallback(Why),
+}
+
+/// SPINE S2: the decision for a page of a copy that held it before (a whole 64 KiB page with a stamp), which the walk would take
+/// again (the journal has a note above the stamp), given the epoch's `verdict` against the copy's entry. It skips only when the
+/// word is exactly what the copy saw (closed and quiet), the guard is up and published AFTER the word was read (`untrusted`
+/// says why not), no landing of ours wrote there lately (unless `allow_landed`) and the word has not moved by the time the
+/// guard was looked at (`unmoved`). Everything else is the walk's take. The closures are asked in this order, one by one.
+pub(crate) fn decide(
+    verdict: Verdict,
+    untrusted: impl FnOnce() -> Option<Why>,
+    landed: impl FnOnce() -> bool,
+    allow_landed: bool,
+    unmoved: impl FnOnce() -> bool,
+) -> Decision {
+    match verdict {
+        Verdict::Unknown => Decision::Fallback(Why::Unknown),
+        Verdict::Changed | Verdict::Open => Decision::Take,
+        Verdict::Unchanged => {
+            if let Some(why) = untrusted() {
+                return Decision::Fallback(why);
+            }
+            if !allow_landed && landed() {
+                return Decision::Fallback(Why::Landed);
+            }
+            if !unmoved() {
+                return Decision::Fallback(Why::Moved);
+            }
+            Decision::Skip
+        }
+    }
+}
 
 #[cfg(not(test))]
 static COUNTS: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -614,6 +776,11 @@ impl Tally {
         }
     }
 
+    /// A page the walk would take that the skip leaves to the take, for `why`.
+    pub(crate) fn fallback(&mut self, why: Why) {
+        self.0[why.counter() as usize] += 1;
+    }
+
     /// A page of a span left out.
     pub(crate) fn span_page(&mut self, what: C) {
         self.0[what as usize] += 1;
@@ -687,6 +854,37 @@ pub(crate) fn line(frames: f64) {
         per(t[T::SilentView as usize]),
         per(t[T::SilentOther as usize]),
     );
+    let mode = skip_mode();
+    if mode > 0 {
+        let skipped = c(C::SkipPages) as f64 * crate::watch::PAGE as f64;
+        // (The price of a byte: the wall of the takes over the bytes they took, on this run; an estimate of the wall a skipped page
+        // would have cost the refresh, not a measure of the frame.)
+        let ns_per_byte = c(C::TakeNs) as f64 / c(C::TakeBytes).max(1) as f64;
+        let audited = c(C::AuditPages);
+        tracing::info!(
+            "SPINE S2 skip (VICTORY_SPINE_SKIP={mode}{}), per frame: {:.0} blocks skipped = {:.2} MB not refreshed, EST {:.2} ms saved ({:.3} ns a byte taken, {:.2} MB taken); fallbacks to the full refresh: {:.0} no entry (another road advanced the stamp), {:.0} no guard / not published, {:.0} kernel write or remap in flight, {:.0} alias view open, {:.0} landed lately, {:.0} word moved; AUDIT (mode 2): {:.0} blocks the skip would have left, {:.0} WOULD-BE-WRONG (copy differs from title memory with the word and the guard unmoved: must be 0), {:.0} raced (no verdict), {:.0} unreadable",
+            if skip_landed() {
+                ", landed allowed"
+            } else {
+                ""
+            },
+            per(c(C::SkipPages)),
+            per(skipped as u64) / 1e6,
+            per(skipped as u64) * ns_per_byte / 1e6,
+            ns_per_byte,
+            per(c(C::TakeBytes)) / 1e6,
+            per(c(C::FbUnknown)),
+            per(c(C::FbNoGuard)),
+            per(c(C::FbKernel)),
+            per(c(C::FbAlias)),
+            per(c(C::FbLanded)),
+            per(c(C::FbMoved)),
+            per(audited),
+            c(C::AuditWrong) as f64 / frames,
+            per(c(C::AuditRaced)),
+            per(c(C::AuditUnread)),
+        );
+    }
 }
 
 #[cfg(test)]

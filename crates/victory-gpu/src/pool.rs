@@ -35,6 +35,8 @@ const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+/// The same with `VICTORY_STAGING_PACK`: 256 MiB.
+const PACK_KEPT: usize = 4;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -91,6 +93,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = STAGING.try_lock() {
         // (`VICTORY_STAGING_SPARE`, `VICTORY_RAM_LEAN`: fewer.)
         pool.most = crate::lean::staging_spare(STAGING_KEPT);
+        if pack_level() >= 1 {
+            // (`VICTORY_STAGING_PACK`: empty blocks are given back promptly.)
+            pool.most = pool.most.min(PACK_KEPT);
+        }
         let critical = crate::residency::critical_commit();
         pool.hold = staging_hold_ms(critical || pressure);
         let staging_limit = if critical {
@@ -101,6 +107,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             limit
         };
         pool.reclaim(tick, staging_limit, true);
+    }
+    if pack2_on() {
+        // (`VICTORY_STAGING_PACK2`: the lanes' empty blocks go as the others' do, and fewer are kept at rest.)
+        let staging_limit = if crate::residency::critical_commit() {
+            0
+        } else if pressure {
+            1
+        } else {
+            limit
+        };
+        LANES.sweep(tick, staging_limit);
     }
     if shared_on()
         && let Ok(mut pool) = SHARED.try_lock()
@@ -208,9 +225,31 @@ impl Ranges {
         self.place(len, align).is_some()
     }
 
+    /// The place for `len` bytes at a multiple of `align` in the smallest free range that holds it (the lowest of
+    /// equals): what [`Ranges::take_best`] would take, without taking it. Big ranges stay whole for the big pieces.
+    fn place_best(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        self.map
+            .iter()
+            .filter_map(|(&start, &size)| {
+                let at = start.next_multiple_of(align);
+                (at + len <= start + size).then_some((start, size, at))
+            })
+            .min_by_key(|&(start, size, at)| (start + size - at, start))
+    }
+
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.place(len, align)?;
+        let found = self.place(len, align)?;
+        Some(self.carve(found, len))
+    }
+
+    /// The same in the smallest range that holds it ([`Ranges::place_best`]).
+    fn take_best(&mut self, len: u64, align: u64) -> Option<u64> {
+        let found = self.place_best(len, align)?;
+        Some(self.carve(found, len))
+    }
+
+    fn carve(&mut self, (start, size, at): (u64, u64, u64), len: u64) -> u64 {
         self.map.remove(&start);
         if at > start {
             self.map.insert(start, at - start);
@@ -219,7 +258,7 @@ impl Ranges {
             self.map.insert(at + len, start + size - at - len);
         }
         self.free -= len;
-        Some(at)
+        at
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -283,6 +322,9 @@ struct Block<B> {
     drain_moved_at: u64,
     /// How many times in a row it was given up (`VICTORY_VRAM_RELIEF`); 0 once it was emptied.
     fails: u32,
+    /// The size class of the pieces it was filled with ([`class_of`]; with [`Pool::classes`]): set when a piece is
+    /// cut from it while it is empty.
+    class: u8,
 }
 
 struct Pool<B> {
@@ -311,11 +353,48 @@ struct Pool<B> {
     /// (`VICTORY_TRIM_PIN`, [`Pool::pin`]); none with the switch off.
     pinned: BTreeSet<usize>,
     /// Where a block let go is handed instead of dropped under the lock (`VICTORY_STAGING_ASIDE`, staging only).
-    grave: Option<fn(B)>,
+    grave: Option<fn(B, u64)>,
+    /// `VICTORY_STAGING_MAX_BLOCKS`: no block is made while this many stand (0: no limit). Set by the caller under the
+    /// pool's lock, per ask (a bake is not held to it).
+    ceiling: usize,
+    /// Set by [`Pool::grow`] when the ceiling refused a block; the caller takes it ([`Pool::take_capped`]).
+    capped: bool,
+    /// The ceiling's refusals: when the run of refusals began (0: none), when the last refusal was (ms), and the length of
+    /// the piece it refused.
+    refusing_since: u64,
+    refused_at: u64,
+    refused_len: u64,
+    /// The length of the piece being asked for ([`Pool::take_capped`]).
+    asking: u64,
+    /// While a run of refusals stands in the way, the number of blocks the valve lets the pool have (0: the ceiling).
+    raised_to: usize,
+    /// `VICTORY_STAGING_PACK`: a piece goes in the smallest free range that holds it ([`Ranges::take_best`]).
+    tight: bool,
+    /// `VICTORY_STAGING_PACK=2`: a piece goes first to a block that holds pieces of its size class ([`class_of`]).
+    classes: bool,
+    /// Bytes of each block of this pool ([`BLOCK`]; a lane of `VICTORY_STAGING_PACK2` has smaller ones, [`LANE_SIZE`]).
+    size: u64,
+}
+
+/// The size class of a piece: under 512 KiB, under 4 MiB, more. Blocks are filled with one class at a time so that the
+/// long-lived small pieces do not pin the blocks the big ones come and go in.
+fn class_of(len: u64) -> u8 {
+    if len < 512 << 10 {
+        0
+    } else if len < 4 << 20 {
+        1
+    } else {
+        2
+    }
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
+        Pool::with_size(most, BLOCK)
+    }
+
+    /// A pool whose blocks are `size` bytes.
+    const fn with_size(most: usize, size: u64) -> Pool<B> {
         Pool {
             blocks: Vec::new(),
             resting: VecDeque::new(),
@@ -328,6 +407,16 @@ impl<B: Clone> Pool<B> {
             owners: BTreeMap::new(),
             pinned: BTreeSet::new(),
             grave: None,
+            ceiling: 0,
+            capped: false,
+            refusing_since: 0,
+            refused_at: 0,
+            refused_len: 0,
+            asking: 0,
+            raised_to: 0,
+            tight: false,
+            classes: false,
+            size,
         }
     }
 
@@ -368,7 +457,7 @@ impl<B: Clone> Pool<B> {
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || len > if ripe.ahead > 0 { self.size } else { self.size / 2 } {
             return None;
         }
         self.rested(now);
@@ -386,7 +475,7 @@ impl<B: Clone> Pool<B> {
         };
         if ripe.ahead > 0 {
             self.note_unripe(i, ripe);
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(self.size)).count();
             if empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
             {
@@ -430,7 +519,7 @@ impl<B: Clone> Pool<B> {
     /// [`Pool::take_ripe`] without making a block (the caller makes them with no lock held, [`take_aside`]): a piece
     /// from a block that stands, or `None`.
     fn take_ripe_standing(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<(Piece, B, bool)> {
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || len > if ripe.ahead > 0 { self.size } else { self.size / 2 } {
             return None;
         }
         self.rested(now);
@@ -460,6 +549,7 @@ impl<B: Clone> Pool<B> {
     /// Where a piece of `len` bytes is cut from a block that stands and is ripe, if one has room.
     fn find(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
         let mut found = None;
+        let (tight, classes, class) = (self.tight, self.classes, class_of(len));
         if self.best {
             // The block with the least free that still has room: blocks fill
             // up one after the other, and those with a few pieces left in
@@ -470,10 +560,23 @@ impl<B: Clone> Pool<B> {
                 .enumerate()
                 .filter_map(|(i, b)| Some((i, b.as_ref()?)))
                 .filter(|(_, b)| b.draining == 0 && ripe.is(b) && b.free.fits(len, align))
-                .min_by_key(|(i, b)| (b.free.free(), *i))
+                // (With the classes: a block of this class that holds pieces, then an empty one, then a block of another
+                // class. Without: the fullest, an empty block being the emptiest.)
+                .min_by_key(|(i, b)| {
+                    let rank = match (classes, b.free.whole(self.size), b.class == class) {
+                        (false, ..) | (true, false, true) => 0u8,
+                        (true, true, _) => 1,
+                        (true, false, false) => 2,
+                    };
+                    (rank, b.free.free(), *i)
+                })
                 .map(|(i, _)| i);
             if let Some(i) = fullest {
-                found = self.blocks[i].as_mut().and_then(|b| b.free.take(len, align)).map(|start| (i, start));
+                found = self
+                    .blocks[i]
+                    .as_mut()
+                    .and_then(|b| if tight { b.free.take_best(len, align) } else { b.free.take(len, align) })
+                    .map(|start| (i, start));
             }
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
@@ -493,6 +596,10 @@ impl<B: Clone> Pool<B> {
     /// The piece of `len` bytes at `start` of block `i` (the place is taken from its free ranges already).
     fn cut(&mut self, i: usize, start: u64, len: u64) -> Option<(Piece, B, bool)> {
         let block = self.blocks[i].as_mut()?;
+        if block.free.free() + len == self.size {
+            // It was empty before this piece.
+            block.class = class_of(len);
+        }
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         block.empty_at = 0;
@@ -501,7 +608,7 @@ impl<B: Clone> Pool<B> {
 
     /// A piece from a block that stands, never making one (the caller made them aside, [`top_up`]).
     fn take_standing(&mut self, len: u64, align: u64, now: u64) -> Option<(Piece, B, bool)> {
-        if len == 0 || len > BLOCK / 2 {
+        if len == 0 || len > self.size / 2 {
             return None;
         }
         self.rested(now);
@@ -511,11 +618,31 @@ impl<B: Clone> Pool<B> {
 
     /// Blocks with nothing in them that are not being emptied.
     fn empty(&self) -> usize {
-        self.blocks.iter().flatten().filter(|b| b.draining == 0 && b.free.whole(BLOCK)).count()
+        self.blocks.iter().flatten().filter(|b| b.draining == 0 && b.free.whole(self.size)).count()
+    }
+
+    /// Whether the pool may make a block now: not within the pause after a failed one, and not past the ceiling (a refusal
+    /// is counted and sets `capped`; the valve may open, [`Pool::patience_over`]).
+    fn may_grow(&mut self, now: u64) -> bool {
+        if now < self.retry_growth_at {
+            return false;
+        }
+        if self.ceiling > 0 {
+            let blocks = self.blocks();
+            if blocks < self.ceiling {
+                // The burst is over: the valve's room goes with it.
+                self.raised_to = 0;
+            }
+            if blocks >= self.ceiling.max(self.raised_to) && !self.patience_over(now, blocks) {
+                self.capped = true;
+                return false;
+            }
+        }
+        true
     }
 
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
-        if now < self.retry_growth_at {
+        if !self.may_grow(now) {
             return None;
         }
         let block = make();
@@ -523,6 +650,60 @@ impl<B: Clone> Pool<B> {
             self.retry_growth_at = now.saturating_add(500);
         }
         block
+    }
+
+    /// A block is wanted and the ceiling stands (`blocks` stand): counts the refusal and the time the ceiling held (the gaps
+    /// between the refusals of a run), and says whether the run has lasted [`CAP_PATIENCE_MS`]: then the valve opens and the
+    /// pool may have a quarter more blocks than it has now (two at least) (every piece may be held by a texture that is sampled, and a ceiling
+    /// under the live pieces would hold the textures behind it for ever; the room follows the demand, not one block in
+    /// three seconds), and the run begins again. A run ends when a take of a piece as long as the one refused succeeds
+    /// ([`Pool::take_capped`]: the pieces that were given back are enough), or when nothing asked for [`CAP_RUN_MS`].
+    fn patience_over(&mut self, now: u64, blocks: usize) -> bool {
+        if self.refusing_since != 0 && now.saturating_sub(self.refused_at) > CAP_RUN_MS {
+            self.refusing_since = 0;
+        }
+        if self.refusing_since == 0 {
+            self.refusing_since = now.max(1);
+        } else {
+            CAP_STATS[1].fetch_add(now.saturating_sub(self.refused_at), Ordering::Relaxed);
+        }
+        self.refused_at = now;
+        self.refused_len = self.asking;
+        if now.saturating_sub(self.refusing_since) >= CAP_PATIENCE_MS {
+            self.refusing_since = now;
+            self.raised_to = blocks + blocks.div_ceil(4).max(2);
+            CAP_STATS[2].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        CAP_STATS[0].fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
+    /// [`Pool::take`] under `ceiling` blocks (0: none), and whether the ceiling is why nothing was taken.
+    fn take_capped(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ceiling: usize,
+        make: impl FnMut() -> Option<B>,
+    ) -> (Option<(Piece, B, bool)>, bool) {
+        self.ceiling = ceiling;
+        self.capped = false;
+        self.asking = len;
+        let taken = self.take(len, align, now, make);
+        self.ended_ask(len, taken.is_some())
+    }
+
+    /// The end of an ask under a ceiling ([`Pool::take_capped`], [`take_capped_aside`]): clears it, ends the run of refusals
+    /// when a piece as long as the refused one was taken, and says whether the ceiling is why nothing was.
+    fn ended_ask(&mut self, len: u64, taken: bool) -> bool {
+        self.ceiling = 0;
+        if taken && len >= self.refused_len {
+            // Progress for the piece that was refused (or a bigger one): the run is over.
+            self.refusing_since = 0;
+        }
+        std::mem::take(&mut self.capped)
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
@@ -536,7 +717,7 @@ impl<B: Clone> Pool<B> {
         self.blocks[i] =
             Some(Block {
                 memory,
-                free: Ranges::new(BLOCK),
+                free: Ranges::new(self.size),
                 used_to: 0,
                 made,
                 since: crate::host::now_ms(),
@@ -546,6 +727,7 @@ impl<B: Clone> Pool<B> {
                 drain_used: 0,
                 drain_moved_at: 0,
                 fails: 0,
+                class: 0,
             });
         i
     }
@@ -568,7 +750,7 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
-                any |= block.free.whole(BLOCK);
+                any |= block.free.whole(self.size);
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -578,13 +760,13 @@ impl<B: Clone> Pool<B> {
             let mut spare = 0;
             for block in &mut self.blocks {
                 let Some(b) = block else { continue };
-                if b.draining != 0 && b.free.whole(BLOCK) {
+                if b.draining != 0 && b.free.whole(self.size) {
                     // Emptied: it goes like any empty block past the spare ones.
                     b.draining = 0;
                     b.fails = 0;
                     COMPACTED[2].fetch_add(1, Ordering::Relaxed);
                 }
-                if !b.free.whole(BLOCK) {
+                if !b.free.whole(self.size) {
                     b.empty_at = 0;
                     continue;
                 }
@@ -599,11 +781,11 @@ impl<B: Clone> Pool<B> {
                 {
                     let gone = block.take().map(|b| b.memory);
                     match (self.grave, gone) {
-                        (Some(grave), Some(gone)) => grave(gone),
+                        (Some(grave), Some(gone)) => grave(gone, self.size),
                         (_, gone) => {
                             let began = crate::stall::start();
                             drop(gone);
-                            crate::stall::end(crate::stall::call::LET_GO, began, BLOCK >> 20);
+                            crate::stall::end(crate::stall::call::LET_GO, began, self.size >> 20);
                         }
                     }
                 }
@@ -613,6 +795,11 @@ impl<B: Clone> Pool<B> {
 
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
+    }
+
+    /// The bytes of the blocks that stand.
+    fn bytes(&self) -> u64 {
+        self.blocks() as u64 * self.size
     }
 
     /// Lets go of the empty blocks past `keep` now, whatever the hold says (the pieces that rested long enough are made
@@ -652,7 +839,7 @@ impl<B: Clone> Pool<B> {
         let owned = if relief { self.owned_by_block() } else { BTreeMap::new() };
         for (i, b) in self.blocks.iter_mut().enumerate() {
             let Some(b) = b else { continue };
-            let used = BLOCK - b.free.free();
+            let used = self.size - b.free.free();
             if relief && b.draining != 0 && used < b.drain_used {
                 b.drain_used = used;
                 b.drain_moved_at = now;
@@ -660,7 +847,7 @@ impl<B: Clone> Pool<B> {
             let limit = if relief { DRAIN_MS * 3 } else { DRAIN_MS };
             let timed_out = now.saturating_sub(b.draining) >= limit;
             let no_progress = relief && b.draining != 0 && crate::relief::stalled(now, b.drain_moved_at);
-            if b.draining != 0 && (timed_out || no_progress || stuck.contains(&i)) && !b.free.whole(BLOCK) {
+            if b.draining != 0 && (timed_out || no_progress || stuck.contains(&i)) && !b.free.whole(self.size) {
                 b.draining = 0;
                 if relief {
                     b.fails = b.fails.saturating_add(1);
@@ -694,7 +881,7 @@ impl<B: Clone> Pool<B> {
         }
         // The room in the blocks that stay, the empty ones too.
         let room: u64 = self.blocks.iter().flatten().filter(|b| b.draining == 0).map(|b| b.free.free()).sum();
-        let live_out: u64 = self.blocks.iter().flatten().filter(|b| b.draining != 0).map(|b| BLOCK - b.free.free()).sum();
+        let live_out: u64 = self.blocks.iter().flatten().filter(|b| b.draining != 0).map(|b| self.size - b.free.free()).sum();
         let mut left = room.saturating_sub(live_out);
         // (The blocks that never failed first, then by the bytes in them; with the switch off every block counts as one that never did.)
         let mut candidates: Vec<(u32, u64, usize)> = self
@@ -703,21 +890,21 @@ impl<B: Clone> Pool<B> {
             .enumerate()
             .filter_map(|(i, b)| {
                 let b = b.as_ref()?;
-                (b.draining == 0 && b.cool <= now && !b.free.whole(BLOCK) && !stuck.contains(&i))
-                    .then_some((if relief { b.fails } else { 0 }, BLOCK - b.free.free(), i))
+                (b.draining == 0 && b.cool <= now && !b.free.whole(self.size) && !stuck.contains(&i))
+                    .then_some((if relief { b.fails } else { 0 }, self.size - b.free.free(), i))
             })
             .collect();
         candidates.sort_unstable();
         let mut now_draining = draining;
         for (_, _, i) in candidates {
             // Taking this block out takes its room away and puts its pieces in the rest.
-            let after = left.saturating_sub(BLOCK);
-            if now_draining >= most || after < slack || left < BLOCK {
+            let after = left.saturating_sub(self.size);
+            if now_draining >= most || after < slack || left < self.size {
                 break;
             }
             if let Some(b) = self.blocks[i].as_mut() {
                 b.draining = now.max(1);
-                b.drain_used = BLOCK - b.free.free();
+                b.drain_used = self.size - b.free.free();
                 b.drain_moved_at = now.max(1);
             }
             COMPACTED[0].fetch_add(1, Ordering::Relaxed);
@@ -767,13 +954,13 @@ impl<B: Clone> Pool<B> {
             out.free += free;
             out.longest = out.longest.max(b.free.longest());
             out.draining += u32::from(b.draining != 0);
-            let at = if free >= BLOCK {
+            let at = if free >= self.size {
                 0
-            } else if free * 4 >= BLOCK * 3 {
+            } else if free * 4 >= self.size * 3 {
                 1
-            } else if free * 2 >= BLOCK {
+            } else if free * 2 >= self.size {
                 2
-            } else if free * 4 >= BLOCK {
+            } else if free * 4 >= self.size {
                 3
             } else {
                 4
@@ -846,27 +1033,27 @@ fn staging_aside() -> bool {
 }
 
 /// Blocks of staging let go, waiting for the thread that drops them.
-static GRAVE: (Mutex<Vec<Upload>>, std::sync::Condvar) = (Mutex::new(Vec::new()), std::sync::Condvar::new());
+static GRAVE: (Mutex<Vec<(Upload, u64)>>, std::sync::Condvar) = (Mutex::new(Vec::new()), std::sync::Condvar::new());
 static GRAVE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A block of staging let go: a thread of its own drops it (the release of 64 MiB of write-combined memory takes the
 /// system as long as its making), unless there is none.
-fn upload_grave(block: Upload) {
+fn upload_grave(block: Upload, size: u64) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("victory-grave".into()).spawn(|| {
             loop {
-                let dead: Vec<Upload> = {
+                let dead: Vec<(Upload, u64)> = {
                     let mut waiting = GRAVE.0.lock().unwrap_or_else(|e| e.into_inner());
                     while waiting.is_empty() {
                         waiting = GRAVE.1.wait(waiting).unwrap_or_else(|e| e.into_inner());
                     }
                     std::mem::take(&mut *waiting)
                 };
-                for block in dead {
+                for (block, size) in dead {
                     let began = crate::stall::start();
                     drop(block);
-                    crate::stall::end(crate::stall::call::LET_GO, began, BLOCK >> 20);
+                    crate::stall::end(crate::stall::call::LET_GO, began, size >> 20);
                 }
             }
         });
@@ -876,7 +1063,7 @@ fn upload_grave(block: Upload) {
         drop(block);
         return;
     }
-    GRAVE.0.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    GRAVE.0.lock().unwrap_or_else(|e| e.into_inner()).push((block, size));
     GRAVE.1.notify_one();
 }
 
@@ -930,6 +1117,86 @@ fn take_aside<B: Clone>(
         locked(pool).grown(memory, now(), r.started);
     }
     None
+}
+
+/// [`Pool::take_capped`] with the lock of the pool let go while a block is made (`VICTORY_STAGING_ASIDE`; [`take_aside`]'s
+/// pattern with the cap's ceiling): a piece from a block that stands, cut under the lock; when none has room one thread
+/// (the claim `making`) asks whether the pool may grow ([`Pool::may_grow`]: the pause after a failure, the ceiling and its
+/// valve), makes the block with no lock held and adds it, and the asks look again (four turns at most). Whoever gives a
+/// piece back, or cuts one from another block, waits for the lock only for the microseconds it is held. `set` is called
+/// under the lock each time the pool is taken (its packing, its grave), `note` under the lock before an answer is given
+/// (the lanes' byte counts), and `waited` gets the microseconds spent waiting for the lock. The second is true when the
+/// ceiling is why nothing was taken.
+#[allow(clippy::too_many_arguments)]
+fn take_capped_aside<B: Clone>(
+    pool: &Mutex<Pool<B>>,
+    making: &crate::claims::Claims,
+    len: u64,
+    align: u64,
+    now: impl Fn() -> u64,
+    ceiling: usize,
+    set: impl Fn(&mut Pool<B>),
+    note: impl Fn(&Pool<B>),
+    waited: Option<&AtomicU64>,
+    mut make: impl FnMut() -> Option<B>,
+) -> (Option<(Piece, B, bool)>, bool) {
+    const KEY: (u64, u64) = (0, 0);
+    let take_lock = || {
+        let asked = std::time::Instant::now();
+        let guard = locked(pool);
+        if let Some(waited) = waited {
+            waited.fetch_add(asked.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        guard
+    };
+    for _ in 0..4 {
+        let mut guard = take_lock();
+        set(&mut *guard);
+        // (As `take` has it: a piece of nothing or of more than half a block is not pooled, and no block is made for it.)
+        if len == 0 || len > guard.size / 2 {
+            return (None, false);
+        }
+        guard.capped = false;
+        guard.asking = len;
+        if let Some(got) = guard.take_ripe_standing(len, align, now(), Ripe::ALL) {
+            guard.ended_ask(len, true);
+            note(&*guard);
+            return (Some(got), false);
+        }
+        if now() < guard.retry_growth_at {
+            note(&*guard);
+            return (None, false);
+        }
+        let mut held = Some(guard);
+        let Some(_claim) = making.claim(KEY, || drop(held.take())) else {
+            // (The maker is done: look again.)
+            continue;
+        };
+        drop(held);
+        let mut guard = take_lock();
+        set(&mut *guard);
+        guard.capped = false;
+        guard.asking = len;
+        // (A block made while this one asked for the claim may hold the piece: another is not made for it.)
+        if let Some(got) = guard.take_ripe_standing(len, align, now(), Ripe::ALL) {
+            guard.ended_ask(len, true);
+            note(&*guard);
+            return (Some(got), false);
+        }
+        guard.ceiling = ceiling;
+        if !guard.may_grow(now()) {
+            let capped = guard.ended_ask(len, false);
+            note(&*guard);
+            return (None, capped);
+        }
+        guard.ceiling = 0;
+        drop(guard);
+        let memory = make();
+        let mut guard = take_lock();
+        guard.grown(memory, now(), 0);
+        note(&*guard);
+    }
+    (None, false)
 }
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -1044,12 +1311,12 @@ pub(crate) fn texture_bytes() -> u64 {
 }
 
 pub(crate) fn staging_bytes() -> u64 {
-    lock(&STAGING).blocks() as u64 * BLOCK
+    lock(&STAGING).blocks() as u64 * BLOCK + LANES.bytes()
 }
 
 /// The blocks of staging alive, or `None` while the pool is in use (not waited for: `crate::ram`'s thread asks).
 pub(crate) fn staging_blocks_now() -> Option<u64> {
-    STAGING.try_lock().ok().map(|pool| pool.blocks() as u64)
+    STAGING.try_lock().ok().map(|pool| pool.blocks() as u64 + LANES.bytes() / BLOCK)
 }
 
 /// Lets go of the empty blocks of staging past `keep` now (the pieces that rested long enough are made free first),
@@ -1059,10 +1326,11 @@ pub(crate) fn trim_staging(keep: usize) -> u64 {
     if keep == usize::MAX {
         return 0;
     }
+    let lanes = LANES.trim(now(), keep);
     let Ok(mut pool) = STAGING.try_lock() else {
-        return 0;
+        return lanes;
     };
-    pool.trim(now(), keep) as u64 * BLOCK
+    pool.trim(now(), keep) as u64 * BLOCK + lanes
 }
 
 /// Whether the blocks of staging are kept dense (`VICTORY_STAGING_DRAIN=1`; off by default, read once): a texture's
@@ -1096,15 +1364,16 @@ fn drain_staging(now: u64) {
     if !drain_on() {
         return;
     }
-    let blocks = {
-        let Ok(mut pool) = STAGING.try_lock() else {
-            return;
-        };
+    let mut blocks = BTreeSet::new();
+    if let Ok(mut pool) = STAGING.try_lock() {
         let before = COMPACTED[0].load(Ordering::Relaxed);
         pool.plan_drain(now, DRAIN_SLACK, DRAIN_STAGING_AT_ONCE);
         DRAINED[0].fetch_add(COMPACTED[0].load(Ordering::Relaxed).saturating_sub(before), Ordering::Relaxed);
-        pool.draining_blocks()
-    };
+        blocks.extend(pool.draining_blocks());
+    }
+    if pack2_on() {
+        LANES.plan_drain(now, &mut blocks);
+    }
     if blocks.is_empty() {
         return;
     }
@@ -1119,75 +1388,237 @@ fn drain_staging(now: u64) {
 pub(crate) fn staging_empty() -> [u64; 2] {
     let pool = lock(&STAGING);
     let empty = pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
-    [pool.blocks() as u64, empty as u64]
+    let lanes = LANES.report();
+    [pool.blocks() as u64 + lanes.blocks.iter().sum::<u64>(), empty as u64 + lanes.empty.iter().sum::<u64>()]
+}
+
+/// For the memory line (RAM5): the staging blocks against what is in them, and what the cap did.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line_staging() -> String {
+    let (blocks, free, resting) = {
+        let pool = lock(&STAGING);
+        let free: u64 = pool.blocks.iter().flatten().map(|b| b.free.free()).sum();
+        let resting: u64 = pool.resting.iter().map(|(_, p)| p.len).sum();
+        (pool.blocks() as u64, free, resting)
+    };
+    let all = blocks * BLOCK;
+    let live = all.saturating_sub(free + resting);
+    let pct = |n: u64| if all == 0 { 0.0 } else { n as f64 * 100.0 / all as f64 };
+    let main = format!(
+        "memory, staging blocks (VICTORY_STAGING_MAX_BLOCKS={}, VICTORY_STAGING_PACK={}): {} blocks {} MB, {:.0} % of it          in pieces in use ({} MB) and {:.0} % resting after they were given back ({} MB); cap: {} blocks refused (the textures          deferred), {} ms held, {} blocks let through after {} ms of refusals",
+        staging_cap(),
+        pack_level(),
+        blocks,
+        all >> 20,
+        pct(live),
+        live >> 20,
+        pct(resting),
+        resting >> 20,
+        CAP_STATS[0].load(Ordering::Relaxed),
+        CAP_STATS[1].load(Ordering::Relaxed),
+        CAP_STATS[2].load(Ordering::Relaxed),
+        CAP_PATIENCE_MS,
+    );
+    if !pack2_on() {
+        return main;
+    }
+    format!("{main}; {}", line_pack2())
+}
+
+/// `VICTORY_STAGING_PACK2` for the memory line: the lanes' blocks, the bytes they hold and how much of that is pieces in
+/// use and pieces resting, and what a producer waited.
+#[cfg(feature = "diagnostics")]
+fn line_pack2() -> String {
+    let r = LANES.report();
+    let mb = |a: [u64; LANES_N]| a.map(|n| (n >> 20).to_string()).join("/");
+    let count = |a: [u64; LANES_N]| a.map(|n| n.to_string()).join("/");
+    let (held, in_use, resting): (u64, u64, u64) = (r.held.iter().sum(), r.in_use.iter().sum(), r.resting.iter().sum());
+    let pct = |n: u64| if held == 0 { 0.0 } else { n as f64 * 100.0 / held as f64 };
+    let stat = |i: usize| PACK2[i].load(Ordering::Relaxed);
+    format!(
+        "staging PACK2 (VICTORY_STAGING_PACK2=1, lanes of 8/16/32/64 MiB blocks and 8 MiB for the pieces that stay): blocks {} ({}) hold {} MB ({} MB a lane), pieces in use {} MB ({:.0} %) and resting {} MB ({:.0} %), so the blocks are {:.0} % full of pieces and {:.0} % without a piece in use or resting; {} blocks empty ({}); since the start {} pieces cut, {} blocks made in {} ms of the system's calls (a producer waits that when no block has room), {} ms waiting for a lane's lock, {} pieces placed in a lane of larger blocks because the cap held their own, {} blocks let go",
+        r.blocks.iter().sum::<u64>(),
+        count(r.blocks),
+        held >> 20,
+        mb(r.held),
+        in_use >> 20,
+        pct(in_use),
+        resting >> 20,
+        pct(resting),
+        pct(in_use + resting),
+        100.0 - pct(in_use + resting),
+        r.empty.iter().sum::<u64>(),
+        count(r.empty),
+        stat(PACK2_CUT),
+        stat(PACK2_MADE),
+        stat(PACK2_MAKING_US) / 1000,
+        stat(PACK2_LOCK_US) / 1000,
+        stat(PACK2_SPILLS),
+        stat(PACK2_LET_GO),
+    )
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), (lock(&STAGING).blocks() as u64 * BLOCK + LANES.bytes()) >> 20]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
-pub(crate) struct StagingPiece(Piece);
+pub(crate) struct StagingPiece(Piece, u8);
+
+/// The lane of a piece of the one pool of 64 MiB blocks (`VICTORY_STAGING_PACK2` off).
+const NO_LANE: u8 = u8::MAX;
 
 impl StagingPiece {
-    /// The block of staging the piece lies in (for [`drain_staging`]).
+    /// The block of staging the piece lies in (for [`drain_staging`]): the number of the block in its pool, and with
+    /// `VICTORY_STAGING_PACK2` the lane's number (one more) above it.
     pub(crate) fn block(&self) -> usize {
-        self.0.block
+        block_id(self.1, self.0.block)
     }
+}
+
+/// A block's number across the lanes ([`StagingPiece::block`]).
+fn block_id(lane: u8, block: usize) -> usize {
+    if lane == NO_LANE { block } else { ((usize::from(lane) + 1) << 24) | block }
 }
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        if self.1 == NO_LANE {
+            lock(&STAGING).give(self.0, now());
+        } else {
+            LANES.give(usize::from(self.1), self.0, now());
+        }
     }
 }
 
+/// The most blocks of staging that stand (`VICTORY_STAGING_MAX_BLOCKS`, blocks of 64 MiB; 0 or unset: no limit; under
+/// 4 it is 4: the pieces of a texture are up to 32 MiB). Read once.
+pub(crate) fn staging_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        match std::env::var("VICTORY_STAGING_MAX_BLOCKS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(0) | None => 0,
+            Some(n) => n.max(4),
+        }
+    })
+}
+
+/// How the staging blocks are packed (`VICTORY_STAGING_PACK`, read once): 0, as before (the first block with room, the
+/// lowest place); 1, a piece goes to the fullest block with room for it and in it to the smallest free range that holds
+/// it, and 4 empty blocks at most are kept; 2, also by size class ([`class_of`]). With `VICTORY_STAGING_MAX_BLOCKS` set
+/// and no value here, 2.
+pub(crate) fn pack_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("VICTORY_STAGING_PACK").ok().and_then(|v| v.trim().parse::<u8>().ok()) {
+        Some(n) => n.min(2),
+        None if staging_cap() > 0 => 2,
+        None => 0,
+    })
+}
+
+/// Blocks of staging refused by the cap, milliseconds the cap held (the time between refusals of a run), and blocks
+/// made past it after [`CAP_PATIENCE_MS`] of a run.
+pub(crate) static CAP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Refusals more than this apart are two runs (the frames of the burst last seconds).
+const CAP_RUN_MS: u64 = 5000;
+/// A run of refusals this long opens the valve: a quarter more blocks than stand (two at least) (every piece may be held by a texture that is
+/// sampled).
+const CAP_PATIENCE_MS: u64 = 3000;
+
+/// The ceiling for an ask of the staging: the cap of [`staging_cap`] for the passes that can wait (`picking`: the pass
+/// that makes the textures shaders pick by index; its slots stay due and are asked again), none for a bake and none for a
+/// table-bound draw, which samples the texture at once and would read an empty one.
+fn cap_for(cap: usize, baking: bool, picking: bool) -> usize {
+    if baking || !picking { 0 } else { cap }
+}
+
+/// Why [`staging`] gave no piece.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Unstaged {
+    /// Not pooled (the pool is off, the piece is too big, or no block could be made): the caller may make a buffer of its own.
+    NotPooled,
+    /// `VICTORY_STAGING_MAX_BLOCKS` is reached and no block has room: the caller defers the texture to its next turn
+    /// (the pieces given back rest 2.5 s, and the textures that are let go give theirs).
+    Capped,
+}
+
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
-/// that buffer, and its mapping. `None`: not pooled.
-pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+/// that buffer, and its mapping. `Err`: not pooled, or held back by the cap. `long`: the texture is expected to keep it
+/// (`VICTORY_STAGING_PACK2` puts the small ones together, [`lane_for`]).
+pub(crate) fn staging(
+    host: &crate::host::Host,
+    bytes: u64,
+    long: bool,
+) -> Result<(StagingPiece, ID3D12Resource, u64, *mut u8), Unstaged> {
     if !on() {
-        return None;
+        return Err(Unstaged::NotPooled);
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     // `VICTORY_RAM_GOVERN`: the blocks alive, to say whether the PC has room for one more ([`crate::ram`]).
-    let alive = if crate::ram::on() || crate::ram::floor_on() { lock(&STAGING).blocks() as u64 } else { 0 };
-    let mut make = || {
-        // Only gate speculative bindless prefetch on staging-pool growth
-        // headroom; table-bound textures and decoration bakes are sampled
-        // immediately and would otherwise read uninitialized/reused VRAM.
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
-        }
-        if !crate::ram::admit_growth(alive, BLOCK, speculative, crate::texture::BAKING.get()) {
-            return None;
-        }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
+    let pack2 = pack2_on();
+    // (`VICTORY_RAM_FLOOR_MB` counts the blocks alive too.)
+    let alive = match (crate::ram::on() || crate::ram::floor_on(), pack2) {
+        (false, _) => 0,
+        (true, false) => lock(&STAGING).blocks() as u64,
+        (true, true) => LANES.bytes() / BLOCK,
     };
-    let (piece, memory, again) = if staging_aside() {
-        // The block is made with the pool's lock let go (`VICTORY_STAGING_ASIDE`): a CreateCommittedResource of 64 MiB of
-        // write-combined memory and its residency call, tens to hundreds of ms with the PC's memory short, held every
-        // thread that gives a piece back (the retired textures' drops on the relay thread among them) at this lock.
-        {
-            let mut pool = lock(&STAGING);
-            if pool.grave.is_none() {
-                pool.grave = Some(upload_grave);
-            }
-        }
-        // (As `take` has it: a piece of nothing or of more than half a block is not pooled, and no block is made for it.)
-        if bytes > BLOCK / 2 {
-            return None;
-        }
-        take_aside(&STAGING, &STAGING_MAKING, bytes, 512, now, || Ripe::ALL, || false, &mut make)?
+    // The cap holds the textures; a bake samples its inputs at once and is not held.
+    let cap = cap_for(staging_cap(), crate::texture::BAKING.get(), crate::texture::PICKING.get().is_some());
+    // `VICTORY_STAGING_ASIDE`: a block is made with the pool's lock let go (a CreateCommittedResource of 64 MiB of
+    // write-combined memory and its residency call take tens to hundreds of ms with the PC's memory short, and held every
+    // thread that gives a piece back, the retired textures' drops on the relay thread among them, at that lock), and a
+    // block the pool lets go is dropped by the grave thread, not under the lock. In the lanes each has its own lock and
+    // its own claim.
+    let aside = staging_aside();
+    let (taken, capped) = if pack2 {
+        // `VICTORY_STAGING_PACK2`: lanes by the piece's size, each with blocks of its own size; the cap is in bytes.
+        let grave = aside.then_some(upload_grave as fn(Upload, u64));
+        let (got, capped) = LANES.take_via(bytes, long, 512, now(), cap as u64 * BLOCK, grave, |size| {
+            let began = std::time::Instant::now();
+            let block = make_block(host, size, alive);
+            PACK2[PACK2_MAKING_US].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            block
+        });
+        (got.map(|(piece, lane, memory, again)| (piece, lane as u8, memory, again)), capped)
     } else {
-        lock(&STAGING).take(bytes, 512, now(), &mut make)?
+        let level = pack_level();
+        let set = |pool: &mut Pool<Upload>| {
+            pool.best = level >= 1;
+            pool.tight = level >= 1;
+            pool.classes = level >= 2;
+        };
+        let (got, capped) = if aside {
+            take_capped_aside(
+                &STAGING,
+                &STAGING_MAKING,
+                bytes,
+                512,
+                now,
+                cap,
+                |pool| {
+                    set(pool);
+                    if pool.grave.is_none() {
+                        pool.grave = Some(upload_grave);
+                    }
+                },
+                |_| {},
+                None,
+                || make_block(host, BLOCK, alive),
+            )
+        } else {
+            let mut pool = lock(&STAGING);
+            set(&mut *pool);
+            pool.take_capped(bytes, 512, now(), cap, || make_block(host, BLOCK, alive))
+        };
+        (got.map(|(piece, memory, again)| (piece, NO_LANE, memory, again)), capped)
     };
-    let owned = StagingPiece(piece);
+    let Some((piece, lane, memory, again)) = taken else {
+        return Err(if capped { Unstaged::Capped } else { Unstaged::NotPooled });
+    };
+    let owned = StagingPiece(piece, lane);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
     if again {
@@ -1196,7 +1627,292 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // SAFETY: the piece is ours alone.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
-    Some((owned, memory.0, piece.start, data))
+    Ok((owned, memory.0, piece.start, data))
+}
+
+/// A block of staging memory of `size` bytes, if the pool may grow now (the speculative passes wait for headroom; a bake and
+/// a table-bound draw sample at once and do not).
+fn make_block(host: &crate::host::Host, size: u64, alive: u64) -> Option<Upload> {
+    // Only gate speculative bindless prefetch on staging-pool growth
+    // headroom; table-bound textures and decoration bakes are sampled
+    // immediately and would otherwise read uninitialized/reused VRAM.
+    let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+    if speculative && !crate::residency::allow_staging_growth(false) {
+        return None;
+    }
+    if !crate::ram::admit_growth(alive, size, speculative, crate::texture::BAKING.get()) {
+        return None;
+    }
+    let (buffer, data) = host.upload_buffer(size)?;
+    crate::host::name(&buffer, || "staging of textures (a block)".into());
+    Some(Upload(buffer, data))
+}
+
+/// Whether the staging is cut from lanes of blocks of different sizes (`VICTORY_STAGING_PACK2=1`; off by default, read once).
+///
+/// One pool of 64 MiB blocks holds, at the world load's peak, 3.3 GB of blocks for 0.56 GB of pieces (RAM6: 17 %), and at
+/// rest 9 blocks (576 MB) for 47 MB of pieces: the textures a sampled texture keeps (110-190 of them, 0.1-1 MB each) lie
+/// in a block each, and a block holds 64 MiB of the PC's memory as long as one piece stays in it. With the lanes
+/// ([`LANE_SIZE`]) a piece goes to the lane of its size: the small pieces, which are the ones that stay, lie in blocks of
+/// 8 or 16 MiB, so that a piece that stays holds 8 or 16 MiB and not 64, and the big pieces, which come and go, lie in
+/// blocks of 32 and 64 MiB that no small piece holds. In each lane a piece goes to the fullest block that has room, in the
+/// smallest free range that holds it, and empty blocks past one or two are let go once nothing made a block for
+/// [`PACK2_BURST_MS`]. The pieces rest as before ([`REST`]). `VICTORY_STAGING_MAX_BLOCKS` holds in bytes across the
+/// lanes, and when a lane may not grow the piece takes room in a lane of larger blocks before the texture is deferred.
+pub(crate) fn pack2_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STAGING_PACK2").is_ok_and(|v| !matches!(v.trim(), "" | "0")))
+}
+
+/// The bytes of a block of each lane of `VICTORY_STAGING_PACK2`. A pool cuts a piece of at most half a block, so each
+/// lane holds two of its largest pieces in a block, and many more of the smaller ones.
+const LANE_SIZE: [u64; LANES_N] = [8 << 20, 16 << 20, 32 << 20, BLOCK, 8 << 20];
+/// The lanes: 0 to 3 by the size of the piece, and 4 for the small pieces that are expected to stay ([`lane_for`]).
+const LANES_N: usize = 5;
+const LONG_LANE: usize = 4;
+/// A piece shorter than these goes to lane 0, 1, 2; the others (up to 32 MiB) to lane 3.
+const LANE_UNDER: [u64; 3] = [512 << 10, 2 << 20, 8 << 20];
+/// Empty blocks a lane keeps while blocks are being made, and after [`PACK2_BURST_MS`] without one.
+const LANE_KEPT_BURST: [usize; LANES_N] = [2, 2, 2, 2, 1];
+const LANE_KEPT_REST: [usize; LANES_N] = [1, 1, 1, 0, 0];
+/// How long after the last block a lane made it is in a burst (ms).
+const PACK2_BURST_MS: u64 = 10_000;
+
+/// The lane of a piece of `len` bytes by its size.
+fn lane_of(len: u64) -> usize {
+    LANE_UNDER.iter().position(|&under| len < under).unwrap_or(3)
+}
+
+/// The lane of a piece that `long` says is expected to stay (the staging of a texture a draw samples through a table: it
+/// is kept, and checked, from then on) when it is small: in blocks of its own, where the pieces that stay are packed
+/// with one another and not spread over the blocks the pieces that come and go lie in (110-190 pieces of 0.1-1 MB
+/// stay at the world load's peak, and each pinned a block of 64 MiB).
+fn lane_for(len: u64, long: bool) -> usize {
+    if long && len < LANE_UNDER[1] { LONG_LANE } else { lane_of(len) }
+}
+
+/// What `VICTORY_STAGING_PACK2` did since the start: pieces cut, blocks made, microseconds the makers spent in the
+/// system's calls for them (what a producer waits when no block has room), microseconds spent waiting for a lane's
+/// lock, pieces that took room in a lane of larger blocks because the cap held their own, blocks let go.
+static PACK2: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const PACK2_CUT: usize = 0;
+const PACK2_MADE: usize = 1;
+const PACK2_MAKING_US: usize = 2;
+const PACK2_LOCK_US: usize = 3;
+const PACK2_SPILLS: usize = 4;
+const PACK2_LET_GO: usize = 5;
+
+/// The staging pools of `VICTORY_STAGING_PACK2`: one [`Pool`] for each lane, each with its own lock, and the bytes of the
+/// blocks each holds (for the cap, read without the lock).
+struct Lanes<B> {
+    pools: [Mutex<Pool<B>>; LANES_N],
+    bytes: [AtomicU64; LANES_N],
+    /// The block each lane is making with its lock let go (`VICTORY_STAGING_ASIDE`): one claim for each lane, so that a lane
+    /// making a block stops no other lane.
+    making: [crate::claims::Claims; LANES_N],
+}
+
+/// What the lanes hold, for the memory line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+struct LanesReport {
+    blocks: [u64; LANES_N],
+    empty: [u64; LANES_N],
+    /// Bytes of the blocks, of the pieces in use, and of the pieces resting after they were given back.
+    held: [u64; LANES_N],
+    in_use: [u64; LANES_N],
+    resting: [u64; LANES_N],
+}
+
+static LANES: Lanes<Upload> = Lanes::new();
+
+impl<B: Clone> Lanes<B> {
+    const fn new() -> Lanes<B> {
+        Lanes {
+            pools: [
+                Mutex::new(Pool::with_size(LANE_KEPT_REST[0], LANE_SIZE[0])),
+                Mutex::new(Pool::with_size(LANE_KEPT_REST[1], LANE_SIZE[1])),
+                Mutex::new(Pool::with_size(LANE_KEPT_REST[2], LANE_SIZE[2])),
+                Mutex::new(Pool::with_size(LANE_KEPT_REST[3], LANE_SIZE[3])),
+                Mutex::new(Pool::with_size(LANE_KEPT_REST[4], LANE_SIZE[4])),
+            ],
+            bytes: [const { AtomicU64::new(0) }; LANES_N],
+            making: [const { crate::claims::Claims::new() }; LANES_N],
+        }
+    }
+
+    /// The bytes of the blocks of all the lanes.
+    fn bytes(&self) -> u64 {
+        self.bytes.iter().map(|b| b.load(Ordering::Relaxed)).sum()
+    }
+
+    /// A piece of `len` bytes, the lane it lies in, its memory, and whether that part was used before; `cap` bytes of
+    /// blocks at most (0: no limit); `make(size)` makes a block of `size` bytes when the lane has no room. The second is
+    /// true when the cap is why nothing was given (the caller defers the texture): before that the piece takes room in a
+    /// lane of larger blocks that stand, if one has it. Nothing here waits for room: the ask that finds none makes a
+    /// block, as the one pool did, or is refused at once. With `aside` (`VICTORY_STAGING_ASIDE`: the grave blocks that go are
+    /// handed to) the lane's lock is let go while the block is made ([`take_capped_aside`]) and the blocks the lane lets go
+    /// go to the grave: nothing that gives a piece back to the lane waits for the system's call for a block.
+    #[allow(clippy::too_many_arguments)]
+    fn take_via(
+        &self,
+        len: u64,
+        long: bool,
+        align: u64,
+        now: u64,
+        cap: u64,
+        aside: Option<fn(B, u64)>,
+        mut make: impl FnMut(u64) -> Option<B>,
+    ) -> (Option<(Piece, usize, B, bool)>, bool) {
+        let lane = lane_for(len, long);
+        let size = LANE_SIZE[lane];
+        // The lane may have what the cap leaves after the others' blocks, one block at least.
+        let ceiling = if cap == 0 {
+            0
+        } else {
+            let others: u64 = (0..LANES_N).filter(|&j| j != lane).map(|j| self.bytes[j].load(Ordering::Relaxed)).sum();
+            (cap.saturating_sub(others) / size).max(1) as usize
+        };
+        let asked = std::time::Instant::now();
+        let mut make = || {
+            let block = make(size);
+            if block.is_some() {
+                PACK2[PACK2_MADE].fetch_add(1, Ordering::Relaxed);
+            }
+            block
+        };
+        let (got, capped) = if let Some(grave) = aside {
+            // (The clock runs on while a block is made.)
+            take_capped_aside(
+                &self.pools[lane],
+                &self.making[lane],
+                len,
+                align,
+                || now + asked.elapsed().as_millis() as u64,
+                ceiling,
+                |pool| {
+                    pool.best = true;
+                    pool.tight = true;
+                    pool.classes = false;
+                    if pool.grave.is_none() {
+                        pool.grave = Some(grave);
+                    }
+                },
+                |pool| self.bytes[lane].store(pool.bytes(), Ordering::Relaxed),
+                Some(&PACK2[PACK2_LOCK_US]),
+                make,
+            )
+        } else {
+            let mut pool = locked(&self.pools[lane]);
+            PACK2[PACK2_LOCK_US].fetch_add(asked.elapsed().as_micros() as u64, Ordering::Relaxed);
+            pool.best = true;
+            pool.tight = true;
+            pool.classes = false;
+            let taken = pool.take_capped(len, align, now, ceiling, make);
+            self.bytes[lane].store(pool.bytes(), Ordering::Relaxed);
+            taken
+        };
+        if let Some((piece, memory, again)) = got {
+            PACK2[PACK2_CUT].fetch_add(1, Ordering::Relaxed);
+            return (Some((piece, lane, memory, again)), false);
+        }
+        if capped {
+            // The cap holds the lane: room in the blocks of the lanes above it, never in a block made for it.
+            for j in lane_of(len) + 1..4 {
+                let mut pool = locked(&self.pools[j]);
+                pool.best = true;
+                pool.tight = true;
+                pool.classes = false;
+                if let Some((piece, memory, again)) = pool.take_standing(len, align, now) {
+                    PACK2[PACK2_CUT].fetch_add(1, Ordering::Relaxed);
+                    PACK2[PACK2_SPILLS].fetch_add(1, Ordering::Relaxed);
+                    return (Some((piece, j, memory, again)), false);
+                }
+            }
+        }
+        (None, capped)
+    }
+
+    /// [`Lanes::take_via`] with the lane's lock held while a block is made.
+    #[cfg(test)]
+    fn take(
+        &self,
+        len: u64,
+        long: bool,
+        align: u64,
+        now: u64,
+        cap: u64,
+        make: impl FnMut(u64) -> Option<B>,
+    ) -> (Option<(Piece, usize, B, bool)>, bool) {
+        self.take_via(len, long, align, now, cap, None, make)
+    }
+
+    /// A piece given back to its lane; it rests [`REST`] before it is cut again.
+    fn give(&self, lane: usize, piece: Piece, now: u64) {
+        locked(&self.pools[lane]).give(piece, now);
+    }
+
+    /// Once a second: the pieces that rested long enough are free, the empty blocks past the ones kept go (`limit` caps those
+    /// kept; fewer at rest), and the bytes are counted again. A lane in use is not waited for.
+    fn sweep(&self, now: u64, limit: usize) {
+        for (i, lane) in self.pools.iter().enumerate() {
+            let Ok(mut pool) = lane.try_lock() else {
+                continue;
+            };
+            let busy = now.saturating_sub(pool.grown_at) < PACK2_BURST_MS;
+            pool.most = if busy { LANE_KEPT_BURST[i] } else { LANE_KEPT_REST[i] };
+            pool.hold = 0;
+            let before = pool.blocks();
+            pool.reclaim(now, limit, true);
+            PACK2[PACK2_LET_GO].fetch_add(before.saturating_sub(pool.blocks()) as u64, Ordering::Relaxed);
+            self.bytes[i].store(pool.bytes(), Ordering::Relaxed);
+        }
+    }
+
+    /// Lets go of the empty blocks past `keep` in each lane now; the bytes that went. A lane in use is skipped.
+    fn trim(&self, now: u64, keep: usize) -> u64 {
+        let mut gone = 0;
+        for (i, lane) in self.pools.iter().enumerate() {
+            let Ok(mut pool) = lane.try_lock() else {
+                continue;
+            };
+            let before = pool.bytes();
+            pool.trim(now, keep);
+            gone += before - pool.bytes();
+            self.bytes[i].store(pool.bytes(), Ordering::Relaxed);
+        }
+        gone
+    }
+
+    /// `VICTORY_STAGING_DRAIN`: chooses the blocks to empty in each lane and adds their numbers ([`block_id`]) to `out`.
+    fn plan_drain(&self, now: u64, out: &mut BTreeSet<usize>) {
+        for (i, lane) in self.pools.iter().enumerate() {
+            let Ok(mut pool) = lane.try_lock() else {
+                continue;
+            };
+            let before = COMPACTED[0].load(Ordering::Relaxed);
+            let slack = 2 * pool.size;
+            pool.plan_drain(now, slack, DRAIN_STAGING_AT_ONCE);
+            DRAINED[0].fetch_add(COMPACTED[0].load(Ordering::Relaxed).saturating_sub(before), Ordering::Relaxed);
+            out.extend(pool.draining_blocks().into_iter().map(|b| block_id(i as u8, b)));
+        }
+    }
+
+    /// The blocks and the pieces in them, lane by lane.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    fn report(&self) -> LanesReport {
+        let mut out = LanesReport::default();
+        for (i, lane) in self.pools.iter().enumerate() {
+            let pool = locked(lane);
+            let free: u64 = pool.blocks.iter().flatten().map(|b| b.free.free()).sum();
+            out.blocks[i] = pool.blocks() as u64;
+            out.empty[i] = pool.blocks.iter().flatten().filter(|b| b.free.whole(pool.size)).count() as u64;
+            out.held[i] = pool.bytes();
+            out.resting[i] = pool.resting.iter().map(|(_, p)| p.len).sum();
+            out.in_use[i] = pool.bytes().saturating_sub(free + out.resting[i]);
+        }
+        out
+    }
 }
 
 /// Blocks made ahead when `VICTORY_SHARED_POOL_AHEAD` is not set: 28 (1.8 GB of the PC's memory; the cutscene bundle's
@@ -2116,7 +2832,8 @@ mod tests {
     #[test]
     fn a_block_let_go_goes_to_the_grave_and_not_to_a_drop_under_the_lock() {
         static HANDED: AtomicU64 = AtomicU64::new(0);
-        fn grave(block: u32) {
+        fn grave(block: u32, size: u64) {
+            assert_eq!(size, BLOCK);
             HANDED.fetch_add(u64::from(block), Ordering::Relaxed);
         }
         let mut pool: Pool<u32> = Pool::new(STAGING_KEPT);
@@ -2354,12 +3071,12 @@ mod tests {
         assert_eq!(resting(), before + 1);
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
-            let (piece, _, at, data) = staging(host, 4096).unwrap();
+            let (piece, _, at, data) = staging(host, 4096, false).unwrap();
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
             lock(&STAGING).rested(u64::MAX);
-            let (_piece, _, _, data) = staging(host, 4096).unwrap();
+            let (_piece, _, _, data) = staging(host, 4096, false).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
@@ -2883,5 +3600,585 @@ mod tests {
         assert_eq!(r.free, 5 * BLOCK - (8 + 24 + 40 + 60) * MB);
         assert_eq!(r.longest, BLOCK);
         assert_eq!(r.draining, 0);
+    }
+    /// RAM5: a piece goes in the smallest free range that holds it, so the big range stays for the big piece.
+    #[test]
+    fn the_best_fit_takes_the_smallest_range_that_holds_the_piece() {
+        let mut ranges = Ranges { map: BTreeMap::from([(0, 1 << 20), (2 << 20, 512 << 10)]), free: (1 << 20) + (512 << 10) };
+        let mut first_fit = Ranges { map: ranges.map.clone(), free: ranges.free };
+        assert_eq!(first_fit.take(400 << 10, 512), Some(0), "the lowest place");
+        assert_eq!(ranges.take_best(400 << 10, 512), Some(2 << 20), "the range that wastes least");
+        assert_eq!(ranges.free(), (1 << 20) + (112 << 10));
+        // Too big for the small range: the big one.
+        assert_eq!(ranges.take_best(600 << 10, 512), Some(0));
+        assert_eq!(ranges.take_best(600 << 10, 512), None, "no range holds it");
+        // Aligned: the place is the first multiple inside the range.
+        let mut odd = Ranges { map: BTreeMap::from([(100, 4096)]), free: 4096 };
+        assert_eq!(odd.take_best(1024, 512), Some(512));
+    }
+
+    /// RAM5: with a ceiling no block is made past it; the textures wait until pieces come back (they rest 2.5 s), and a
+    /// run of refusals that lasts opens the valve by the demand.
+    #[test]
+    fn the_ceiling_holds_the_blocks_until_pieces_come_back_or_the_wait_is_long() {
+        let mut pool: Pool<u32> = Pool::new(8);
+        pool.best = true;
+        pool.tight = true;
+        let made = std::cell::Cell::new(0u32);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let mut held = Vec::new();
+        // Three pieces of 20 MB fit in a block of 64.
+        for _ in 0..6 {
+            let (taken, capped) = pool.take_capped(20 * MB, 512, 0, 2, make);
+            assert!(!capped);
+            held.push(taken.unwrap().0);
+        }
+        assert_eq!((made.get(), pool.blocks()), (2, 2));
+        let (none, capped) = pool.take_capped(20 * MB, 512, 10, 2, make);
+        assert!(none.is_none() && capped, "the third block is refused");
+        assert_eq!(made.get(), 2, "and not made");
+        // Without a ceiling (a bake), it is made; three pieces fill it.
+        for _ in 0..3 {
+            let (bake, capped) = pool.take_capped(20 * MB, 512, 20, 0, make);
+            assert!(bake.is_some() && !capped);
+        }
+        assert_eq!(made.get(), 3);
+        // A piece given back is free after REST, and is cut again without a new block.
+        let gave = held[1];
+        pool.give(gave, 100);
+        let (none, capped) = pool.take_capped(20 * MB, 512, 100 + REST - 1, 3, make);
+        assert!(none.is_none() && capped, "it has not rested");
+        let (again, capped) = pool.take_capped(20 * MB, 512, 100 + REST, 3, make);
+        assert!(!capped);
+        assert_eq!(again.unwrap().0.start, gave.start);
+        assert_eq!(made.get(), 3);
+        // Refusals every 500 ms: the run is not broken by the takes of smaller pieces that succeed, and after 3 s the valve
+        // opens by a quarter of the blocks (two at least), at once, not one block for each 3 s.
+        let mut at = 5_000;
+        let mut tried = 0;
+        let through = loop {
+            at += 500;
+            tried += 1;
+            assert!(tried < 20, "never let through");
+            let (taken, capped) = pool.take_capped(30 * MB, 512, at, 3, make);
+            if let Some(taken) = taken {
+                assert!(!capped);
+                break taken;
+            }
+            assert!(capped);
+            // A small piece is served in between (the 4 MB left of a block): no progress for the 30 MB one.
+            let (small, _) = pool.take_capped(MB, 512, at, 3, make);
+            assert!(small.is_some() || tried > 1, "a small piece may find room");
+        };
+        assert!((6..=8).contains(&tried), "after {tried} tries: 3 s of refusals");
+        assert_eq!(made.get(), 4);
+        assert_eq!(through.1, 4);
+        // The valve gave room for two (3 / 4 rounded up, at least 2): one more block comes without waiting.
+        let (second, capped) = pool.take_capped(30 * MB, 512, at + 100, 3, make);
+        assert!(second.is_some() && !capped, "the room the valve opened");
+        let (third, capped) = pool.take_capped(30 * MB, 512, at + 200, 3, make);
+        assert!(third.is_some() && !capped, "the second block of it");
+        assert_eq!(made.get(), 5);
+        // (The new block holds a second piece of 30 MB; then it is full.)
+        let (fourth, capped) = pool.take_capped(30 * MB, 512, at + 300, 3, make);
+        assert!(fourth.is_some() && !capped);
+        assert_eq!(made.get(), 5);
+        let (none, capped) = pool.take_capped(30 * MB, 512, at + 400, 3, make);
+        assert!(none.is_none() && capped, "the room is used: held again");
+    }
+
+    /// RAM5: a run of refusals that is not served is not broken by a long wait between two of them while pieces stay out
+    /// (frames of seconds), and ends by a take of a piece as long as the one refused.
+    #[test]
+    fn the_run_of_refusals_ends_with_a_take_of_the_refused_size_and_not_with_a_gap_of_seconds() {
+        let mut pool: Pool<u32> = Pool::new(8);
+        pool.best = true;
+        let made = std::cell::Cell::new(0u32);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        for _ in 0..3 {
+            pool.take_capped(30 * MB, 512, 0, 2, make).0.unwrap();
+        }
+        // 3 blocks of 30 MB pieces would need 2: 2 stand, ceiling 2 (the 30 MB ones are 2 a block: 4 pieces fit in 2).
+        assert_eq!(pool.blocks(), 2);
+        pool.take_capped(30 * MB, 512, 0, 2, make).0.unwrap();
+        // Refusals 2.5 s apart (long frames): one run, so the valve opens at the second 3 s mark and not never.
+        let (none, capped) = pool.take_capped(30 * MB, 512, 10_000, 2, make);
+        assert!(none.is_none() && capped);
+        let (none, capped) = pool.take_capped(30 * MB, 512, 12_500, 2, make);
+        assert!(none.is_none() && capped, "2.5 s into the run");
+        // A small piece is served between (no progress for the 30 MB one): the run stands.
+        assert!(pool.take_capped(MB, 512, 13_000, 2, make).0.is_some());
+        assert_ne!(pool.refusing_since, 0);
+        let (taken, capped) = pool.take_capped(30 * MB, 512, 15_000, 2, make);
+        assert!(taken.is_some() && !capped, "5 s of one run: the valve is open");
+        assert_eq!(pool.blocks(), 3);
+        // A bake takes (a bigger piece, progress): the run is over, and the next refusal begins a new one.
+        let (taken, _) = pool.take_capped(31 * MB, 512, 15_100, 0, make);
+        assert!(taken.is_some());
+        assert_eq!(pool.refusing_since, 0);
+    }
+
+    /// RAM5 (review S1b): the cap holds the passes that can wait and no draw that samples at once.
+    #[test]
+    fn the_cap_is_for_the_pass_of_picked_textures_only() {
+        assert_eq!(cap_for(24, false, true), 24, "the pass of the textures picked by index: its slots are asked again");
+        assert_eq!(cap_for(24, true, true), 0, "a bake samples its inputs at once");
+        assert_eq!(cap_for(24, false, false), 0, "a draw through a table samples the texture at once");
+        assert_eq!(cap_for(0, false, true), 0, "no cap");
+    }
+
+    /// RAM5: with the classes a big piece goes to the block of big pieces before the one of small ones that is fuller,
+    /// and without them to the fullest; neither makes a block while one has room.
+    #[test]
+    fn the_size_classes_keep_small_pieces_out_of_the_blocks_of_big_ones() {
+        fn run(classes: bool) -> usize {
+            let mut pool: Pool<u32> = Pool::new(8);
+            pool.best = true;
+            pool.tight = true;
+            pool.classes = classes;
+            let made = std::cell::Cell::new(0u32);
+            let make = || {
+                made.set(made.get() + 1);
+                Some(made.get())
+            };
+            // Block 0: small pieces, then 32 MB (fits beside them); the next 32 MB does not fit: block 1 (class big).
+            for _ in 0..8 {
+                pool.take(100 << 10, 512, 0, make).unwrap();
+            }
+            assert_eq!(pool.take(32 * MB, 512, 0, make).unwrap().0.block, 0);
+            assert_eq!(pool.take(32 * MB, 512, 0, make).unwrap().0.block, 1);
+            assert_eq!(made.get(), 2);
+            let big = pool.take(6 * MB, 512, 0, make).unwrap().0;
+            assert_eq!(made.get(), 2, "it fits where it goes: no new block");
+            big.block
+        }
+        assert_eq!(run(false), 0, "the fullest block that has room");
+        assert_eq!(run(true), 1, "the block of big pieces");
+    }
+
+    /// RAMSTAGE1: the lane of a piece is by its size, and a piece fits twice in the blocks of its lane (the pool cuts
+    /// pieces of at most half a block).
+    #[test]
+    fn a_piece_goes_to_the_lane_of_its_size_and_fits_twice_in_its_blocks() {
+        let at = |len| lane_of(len);
+        assert_eq!([at(512), at((512 << 10) - 512), at(512 << 10), at((2 << 20) - 512), at(2 << 20)], [0, 0, 1, 1, 2]);
+        assert_eq!([at((8 << 20) - 512), at(8 << 20), at(32 << 20)], [2, 3, 3]);
+        // A small piece that is expected to stay has a lane of its own; a big one does not (it is not what stays).
+        assert_eq!([lane_for(100 << 10, true), lane_for((2 << 20) - 512, true), lane_for(2 << 20, true)], [LONG_LANE, LONG_LANE, 2]);
+        assert_eq!([lane_for(100 << 10, false), lane_for(32 << 20, true)], [0, 3]);
+        for len in [512, 100 << 10, (512 << 10) - 512, 512 << 10, (2 << 20) - 512, 2 << 20, (8 << 20) - 512, 8 << 20, 32 << 20] {
+            let lanes = Lanes::<u32>::new();
+            let (taken, capped) = lanes.take(len, false, 512, 0, 0, |size| Some(size as u32));
+            let (piece, lane, block, _) = taken.expect("a piece");
+            assert!(!capped);
+            assert_eq!(lane, lane_of(len));
+            assert_eq!(block, LANE_SIZE[lane] as u32, "a block of the lane's size was made");
+            assert!(piece.start + piece.len <= LANE_SIZE[lane] && len <= LANE_SIZE[lane] / 2);
+            assert_eq!(lanes.bytes(), LANE_SIZE[lane], "the cap sees the block");
+        }
+    }
+
+    /// The numbers of the model below: a piece's size (a mix of many small, some middle, a few big) from a generator.
+    fn model_piece(r: u64) -> u64 {
+        let more = r >> 12;
+        let len = match r % 100 {
+            0..=69 => (64 + more % 400) << 10,
+            70..=89 => (512 + more % 1400) << 10,
+            90..=97 => (2 << 20) + more % (6 << 20),
+            _ => (8 << 20) + more % (24 << 20),
+        };
+        len.next_multiple_of(512).min(32 << 20)
+    }
+
+    fn model_next(state: &mut u64) -> u64 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state >> 20
+    }
+
+    /// RAMSTAGE1, a model of the world load: 600 steps of 100 ms, 40 pieces cut in each, most given back after 1-4 steps and
+    /// 3 % of the small ones kept for the run (the stagings a sampled texture keeps), the pieces rest 2.5 s. The blocks held
+    /// by one pool of 64 MiB blocks packed as RAM5b does (best fit, size classes) and by the lanes: the lanes hold no more at
+    /// the most, and a good deal less when only the kept pieces are left (they hold 8 or 16 MiB each, not 64).
+    #[test]
+    fn the_lanes_hold_fewer_blocks_than_one_pool_for_the_same_pieces() {
+        const STEPS: u64 = 600;
+        let mut rng = 7u64;
+        // The script: for each step the pieces cut (length, steps alive; 0: kept).
+        let mut script: Vec<Vec<(u64, u64)>> = Vec::new();
+        for _ in 0..STEPS {
+            let mut step = Vec::new();
+            for _ in 0..40 {
+                let r = model_next(&mut rng);
+                let len = model_piece(r);
+                let keep = len < 512 << 10 && model_next(&mut rng) % 100 < 3;
+                step.push((len, if keep { 0 } else { 1 + model_next(&mut rng) % 4 }));
+            }
+            script.push(step);
+        }
+        // One pool, 64 MiB blocks.
+        let mut one: Pool<u32> = Pool::new(4);
+        one.best = true;
+        one.tight = true;
+        one.classes = true;
+        let lanes = Lanes::<u32>::new();
+        let (mut one_most, mut lanes_most) = (0u64, 0u64);
+        let mut due_one: Vec<Vec<Piece>> = vec![Vec::new(); STEPS as usize + 8];
+        let mut due_lanes: Vec<Vec<(usize, Piece)>> = vec![Vec::new(); STEPS as usize + 8];
+        let (mut n, mut m) = (0u32, 0u32);
+        let mut at = 0;
+        for (i, step) in script.iter().enumerate() {
+            at = 100 * i as u64;
+            for piece in due_one[i].drain(..) {
+                one.give(piece, at);
+            }
+            for (lane, piece) in due_lanes[i].drain(..) {
+                lanes.give(lane, piece, at);
+            }
+            for &(len, life) in step {
+                let (piece, _, _) = one
+                    .take(len, 512, at, || {
+                        n += 1;
+                        Some(n)
+                    })
+                    .expect("a piece");
+                let (taken, _) = lanes.take(len, life == 0, 512, at, 0, |_| {
+                    m += 1;
+                    Some(m)
+                });
+                let (lane_piece, lane, _, _) = taken.expect("a piece in a lane");
+                if life > 0 {
+                    due_one[i + life as usize].push(piece);
+                    due_lanes[i + life as usize].push((lane, lane_piece));
+                }
+            }
+            if i % 10 == 9 {
+                one.reclaim(at, 2, true);
+                lanes.sweep(at, 2);
+            }
+            one_most = one_most.max(one.bytes());
+            lanes_most = lanes_most.max(lanes.bytes());
+        }
+        // The run ends: everything not kept is given back, rests, and the sweep lets the empty blocks go.
+        for list in due_one.iter_mut() {
+            for piece in list.drain(..) {
+                one.give(piece, at);
+            }
+        }
+        for list in due_lanes.iter_mut() {
+            for (lane, piece) in list.drain(..) {
+                lanes.give(lane, piece, at);
+            }
+        }
+        at += 60_000;
+        one.reclaim(at, 2, true);
+        lanes.sweep(at, 2);
+        let (one_rest, lanes_rest) = (one.bytes(), lanes.bytes());
+        eprintln!(
+            "one pool: most {} MiB, at rest {} MiB; lanes: most {} MiB, at rest {} MiB",
+            one_most >> 20,
+            one_rest >> 20,
+            lanes_most >> 20,
+            lanes_rest >> 20
+        );
+        assert!(lanes_most <= one_most + BLOCK, "the lanes hold no more at the most: {lanes_most} against {one_most}");
+        assert!(lanes_rest < one_rest, "the lanes hold less at rest: {lanes_rest} against {one_rest}");
+        // The kept pieces (some 130 MiB) lie together in their own lane: little more than their own bytes is held.
+        assert!(lanes_rest <= 256 * MB, "the kept pieces are packed: {lanes_rest} bytes held");
+    }
+
+    /// RAMSTAGE1, the cap: in bytes across the lanes; a lane that may not grow takes room in a lane of larger blocks that
+    /// stands, and only then is refused (the texture is deferred); nothing waits.
+    #[test]
+    fn the_cap_is_in_bytes_and_a_refused_lane_takes_room_in_a_larger_one() {
+        let lanes = Lanes::<u32>::new();
+        let cap = BLOCK;
+        let made = std::cell::Cell::new(0u32);
+        let make = |_| {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        // A piece of 20 MiB: a block of 64 MiB in lane 3, which is the whole cap.
+        let (big, capped) = lanes.take(20 * MB, false, 512, 0, cap, make);
+        assert!(big.is_some() && !capped);
+        assert_eq!(lanes.bytes(), BLOCK);
+        // The small lane may make one block (the cap leaves it none, but a lane may always have one); the 8 MiB block fills.
+        let mut small = Vec::new();
+        for _ in 0..20 {
+            let (taken, capped) = lanes.take(400 << 10, false, 512, 0, cap, make);
+            assert!(!capped);
+            small.push(taken.unwrap());
+        }
+        assert!(small.iter().all(|(_, lane, _, _)| *lane == 0), "20 x 400 KiB fit the 8 MiB block");
+        // The next small piece needs a second block of lane 0: refused by the cap, and placed in lane 3's free 44 MiB.
+        let (taken, capped) = lanes.take(400 << 10, false, 512, 10, cap, make);
+        let (piece, lane, _, _) = taken.expect("room in the larger lane");
+        assert!(!capped);
+        assert_eq!(lane, 3);
+        assert!(piece.start + piece.len <= BLOCK);
+        assert_eq!(made.get(), 2, "no block was made for it");
+        assert!(PACK2[PACK2_SPILLS].load(Ordering::Relaxed) >= 1);
+        // A piece nothing has room for is refused at once, not waited for: 40 MiB of pieces fill lane 3's free space.
+        let (fill, _) = lanes.take(30 * MB, false, 512, 20, cap, make);
+        assert_eq!(fill.map(|f| f.1), Some(3));
+        let (none, capped) = lanes.take(30 * MB, false, 512, 30, cap, make);
+        assert!(none.is_none() && capped, "the cap says no, at once");
+        // Without a cap (a bake) a block is made.
+        let (bake, capped) = lanes.take(30 * MB, false, 512, 40, 0, make);
+        assert!(bake.is_some() && !capped);
+    }
+
+    /// RAMSTAGE1: at rest the lanes keep one empty block (none of the largest) and a burst keeps two, and a block with a
+    /// piece in it is never let go.
+    #[test]
+    fn the_empty_blocks_a_lane_keeps_fall_at_rest_and_a_block_with_a_piece_stays() {
+        let lanes = Lanes::<u32>::new();
+        let n = std::cell::Cell::new(0u32);
+        let make = |_| {
+            n.set(n.get() + 1);
+            Some(n.get())
+        };
+        let mut kept = None;
+        let mut pieces = Vec::new();
+        // Six blocks of lane 0 (8 MiB: five pieces of 1.5 MiB are not lane 0; use 4 MiB-ish by 100 KiB x 80 = 8 MiB).
+        for i in 0..6 * 80 {
+            let (taken, _) = lanes.take(100 << 10, false, 512, 0, 0, make);
+            let (piece, lane, _, _) = taken.unwrap();
+            assert_eq!(lane, 0);
+            if i == 3 {
+                kept = Some(piece);
+            } else {
+                pieces.push(piece);
+            }
+        }
+        assert!(lanes.bytes() >= 6 * LANE_SIZE[0]);
+        for piece in pieces {
+            lanes.give(0, piece, 100);
+        }
+        // In a burst (a block was made a moment ago) two empty blocks are kept, and the block that holds the kept piece.
+        lanes.sweep(100 + REST, usize::MAX);
+        assert_eq!(lanes.bytes(), 3 * LANE_SIZE[0], "the kept piece's block and two empty ones");
+        // At rest, after PACK2_BURST_MS without a block, one empty block is kept besides.
+        lanes.sweep(100 + REST + PACK2_BURST_MS, usize::MAX);
+        assert_eq!(lanes.bytes(), 2 * LANE_SIZE[0]);
+        // The piece goes: only the one empty block stays.
+        lanes.give(0, kept.unwrap(), 100 + REST + PACK2_BURST_MS);
+        lanes.sweep(100 + 2 * REST + PACK2_BURST_MS, usize::MAX);
+        assert_eq!(lanes.bytes(), LANE_SIZE[0]);
+    }
+
+    /// RAMSTAGE1, producers and fences: four threads cut and give back pieces of all sizes with a clock that moves; no two
+    /// live pieces overlap, none lies out of its block, none is cut again before it rested ([`REST`]), and when the run ends
+    /// everything is given back and the lanes keep one empty block at most in each.
+    #[test]
+    fn producers_never_overlap_or_reuse_a_piece_before_it_rested() {
+        let lanes = Lanes::<u32>::new();
+        // The clock is the same for all four threads in a step (a barrier begins each): a thread that is slow does not ask with
+        // a time other threads have gone past, which no caller of the pool does (it reads the time as it asks).
+        let barrier = std::sync::Barrier::new(4);
+        let blocks = AtomicU32::new(0);
+        let bad = AtomicU32::new(0);
+        // (lane, block, start, len, free at): live pieces have u64::MAX.
+        let books: Mutex<Vec<(usize, u32, u64, u64, u64)>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for t in 0..4u64 {
+                let (lanes, barrier, blocks, bad, books) = (&lanes, &barrier, &blocks, &bad, &books);
+                scope.spawn(move || {
+                    let mut rng = 11 + t;
+                    let mut held: VecDeque<(usize, u32, Piece, u64)> = VecDeque::new();
+                    for step in 0..2500u64 {
+                        barrier.wait();
+                        let now = 1_000 + step * 40;
+                        // The pieces whose time has come are given back (the book first: they rest from now).
+                        while held.front().is_some_and(|&(_, _, _, due)| due <= step) {
+                            let (lane, block, piece, _) = held.pop_front().unwrap();
+                            {
+                                let mut books = books.lock().unwrap();
+                                let entry = books
+                                    .iter_mut()
+                                    .find(|e| e.0 == lane && e.1 == block && e.2 == piece.start && e.3 == piece.len)
+                                    .expect("a piece that was cut");
+                                entry.4 = now + REST;
+                            }
+                            lanes.give(lane, piece, now);
+                        }
+                        let len = model_piece(model_next(&mut rng));
+                        let (taken, _) = lanes.take(len, step % 3 == 0, 512, now, 0, |_| Some(blocks.fetch_add(1, Ordering::Relaxed)));
+                        let (piece, lane, block, _) = taken.expect("a piece");
+                        if piece.start + piece.len > LANE_SIZE[lane] || piece.start % 512 != 0 || piece.len < len {
+                            bad.fetch_add(1, Ordering::Relaxed);
+                        }
+                        {
+                            let mut books = books.lock().unwrap();
+                            books.retain(|e| e.4 > now);
+                            let clash = books.iter().any(|e| {
+                                e.0 == lane && e.1 == block && e.2 < piece.start + piece.len && piece.start < e.2 + e.3
+                            });
+                            if clash {
+                                bad.fetch_add(1, Ordering::Relaxed);
+                            }
+                            books.push((lane, block, piece.start, piece.len, u64::MAX));
+                        }
+                        held.push_back((lane, block, piece, step + 1 + model_next(&mut rng) % 6));
+                        held.make_contiguous().sort_by_key(|&(_, _, _, due)| due);
+                        if step % 50 == 49 {
+                            lanes.sweep(now, 2);
+                        }
+                    }
+                    let now = 1_000 + 2500 * 40;
+                    for (lane, _, piece, _) in held {
+                        lanes.give(lane, piece, now);
+                    }
+                });
+            }
+        });
+        assert_eq!(bad.load(Ordering::Relaxed), 0, "overlap, a piece out of its block, or one cut again too soon");
+        let now = 1_000 + 2500 * 40 + 2 * REST + PACK2_BURST_MS;
+        lanes.sweep(now, 2);
+        let report = lanes.report();
+        assert_eq!(report.in_use, [0; LANES_N]);
+        assert_eq!(report.resting, [0; LANES_N]);
+        assert!(report.empty.iter().zip(&report.blocks).all(|(e, b)| e == b && *b <= 1), "{report:?}");
+    }
+
+    /// RAM7, `VICTORY_STAGING_PACK2` with `VICTORY_STAGING_ASIDE`: while a lane makes a block (a slow fake make), a piece given
+    /// back to that lane is taken at once, the other lanes are not held, and a block another lane lets go goes to the grave;
+    /// with the lane's lock held across the make (ASIDE off) the same give waits for the make. Returns how long the gives
+    /// waited, and the blocks handed to the grave.
+    fn lanes_while_a_block_is_made(aside: bool) -> (std::time::Duration, std::time::Duration, u64, u64) {
+        use std::sync::atomic::AtomicBool;
+        const MAKE_MS: u64 = 400;
+        static GRAVED: AtomicU64 = AtomicU64::new(0);
+        static GRAVED_SIZE: AtomicU64 = AtomicU64::new(0);
+        fn grave(_: u32, size: u64) {
+            GRAVED.fetch_add(1, Ordering::SeqCst);
+            GRAVED_SIZE.store(size, Ordering::SeqCst);
+        }
+        GRAVED.store(0, Ordering::SeqCst);
+        let via = aside.then_some(grave as fn(u32, u64));
+        let lanes = Lanes::<u32>::new();
+        let n = AtomicU32::new(0);
+        let fast = |_| Some(n.fetch_add(1, Ordering::Relaxed));
+        // Lane 0 (8 MiB blocks): three blocks of 81 pieces of 100 KiB, all in use. Lane 2 (32 MiB blocks): three blocks of
+        // eight pieces of 4 MiB, all given back at 100 and rested after REST.
+        let mut held = Vec::new();
+        for _ in 0..3 * 81 {
+            let (taken, _) = lanes.take_via(100 << 10, false, 512, 0, 0, via, fast);
+            let (piece, lane, _, _) = taken.unwrap();
+            assert_eq!(lane, 0);
+            held.push(piece);
+        }
+        let mut big = Vec::new();
+        for _ in 0..3 * 8 {
+            let (taken, _) = lanes.take_via(4 << 20, false, 512, 0, 0, via, fast);
+            let (piece, lane, _, _) = taken.unwrap();
+            assert_eq!(lane, 2);
+            big.push(piece);
+        }
+        for piece in big {
+            lanes.give(2, piece, 100);
+        }
+        assert_eq!(lanes.report().blocks[0..3], [3, 0, 3]);
+        let making = AtomicBool::new(false);
+        let slow = |_| {
+            making.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(MAKE_MS));
+            Some(1000)
+        };
+        let (mut gave, mut swept) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        std::thread::scope(|scope| {
+            // Lane 0 has no room: this ask makes a block (slowly).
+            let maker = scope.spawn(|| lanes.take_via(100 << 10, false, 512, 0, 0, via, slow));
+            while !making.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            // Pieces of the lane being made are given back, the way the retired textures' drops do on the relay thread.
+            let began = std::time::Instant::now();
+            for piece in held.drain(..5) {
+                lanes.give(0, piece, 200);
+            }
+            gave = began.elapsed();
+            // The other lane is swept: its empty blocks past the ones kept go (to the grave with ASIDE).
+            let began = std::time::Instant::now();
+            lanes.sweep(100 + REST + PACK2_BURST_MS, usize::MAX);
+            swept = began.elapsed();
+            let (taken, capped) = maker.join().unwrap();
+            // (From the block that was made or from room the sweep freed in the others: either way it has its piece.)
+            let (_, lane, _, _) = taken.expect("a piece for the ask that made a block");
+            assert!(!capped);
+            assert_eq!(lane, 0);
+        });
+        assert_eq!(lanes.report().blocks[0], 4, "the block that was made stands");
+        (gave, swept, GRAVED.load(Ordering::SeqCst), GRAVED_SIZE.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn with_aside_a_drop_never_waits_on_a_block_make_in_any_lane_and_the_blocks_let_go_go_to_the_grave() {
+        let ms = std::time::Duration::from_millis;
+        let (gave, swept, graved, size) = lanes_while_a_block_is_made(true);
+        assert!(gave < ms(150), "five pieces given back to a lane that was making a block waited {gave:?}");
+        assert!(swept < ms(150), "the sweep of the other lanes waited {swept:?}");
+        // Lane 2 kept one of its three empty blocks (at rest); the two it let go were handed to the grave, whole.
+        assert_eq!((graved, size), (2, LANE_SIZE[2]));
+        // The control: with the lane's lock held across the make (no ASIDE) the same gives wait for it.
+        let (gave, _, graved, _) = lanes_while_a_block_is_made(false);
+        assert!(gave >= ms(200), "without ASIDE the gives should have waited for the make: {gave:?}");
+        assert_eq!(graved, 0);
+    }
+
+    /// RAM7, ASIDE with the single pool and the cap: the pool's lock is let go while a block is made (one block for all the
+    /// askers), a piece given back is cut again at once, and the ceiling still refuses a block past it without a make.
+    #[test]
+    fn the_single_pool_with_aside_is_free_while_a_block_is_made_and_keeps_the_ceiling() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        static CLAIMS: crate::claims::Claims = crate::claims::Claims::new();
+        let pool: Mutex<Pool<u32>> = Mutex::new(Pool::new(STAGING_KEPT));
+        let made = AtomicUsize::new(0);
+        let making = AtomicBool::new(false);
+        let set = |p: &mut Pool<u32>| {
+            p.best = true;
+            p.tight = true;
+        };
+        let ask = |len: u64, now: u64, ceiling: usize, make: &(dyn Fn() -> Option<u32> + Sync)| {
+            take_capped_aside(&pool, &CLAIMS, len, 512, || now, ceiling, set, |_| {}, None, make)
+        };
+        let fast = || Some(1);
+        // One block holds two pieces of half of it, in use.
+        let a = ask(BLOCK / 2, 0, 0, &fast).0.expect("a block");
+        let b = ask(BLOCK / 2, 0, 0, &fast).0.expect("the other half");
+        assert_eq!((a.1, b.1), (1, 1));
+        // The ceiling (one block) refuses another and does not call the make.
+        let never = || -> Option<u32> { panic!("made a block for room there is, or past the ceiling") };
+        let refused = ask(BLOCK / 2, 0, 1, &never);
+        assert!(refused.0.is_none() && refused.1, "capped");
+        let slow = || {
+            made.fetch_add(1, Ordering::SeqCst);
+            making.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Some(2)
+        };
+        std::thread::scope(|scope| {
+            let askers: Vec<_> = (0..3).map(|_| scope.spawn(|| ask(BLOCK / 2, 0, 0, &slow))).collect();
+            while !making.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            let began = std::time::Instant::now();
+            locked(&pool).give(a.0, 0);
+            // (The pool answers while the block is made: a piece that rested is cut again.)
+            let got = ask(BLOCK / 4, REST, 0, &never);
+            assert!(got.0.is_some(), "a piece given back could not be cut while a block was made");
+            assert!(began.elapsed() < std::time::Duration::from_millis(150), "the pool was held while a block was made");
+            for asker in askers {
+                assert!(asker.join().unwrap().0.is_some());
+            }
+        });
+        // The three askers needed two blocks' room at most; the claim made them one at a time, never together.
+        assert!(made.load(Ordering::SeqCst) <= 2, "blocks made: {}", made.load(Ordering::SeqCst));
+        assert_eq!(locked(&pool).blocks(), 1 + made.load(Ordering::SeqCst));
     }
 }

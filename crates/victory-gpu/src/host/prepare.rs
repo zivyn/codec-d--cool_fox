@@ -779,6 +779,8 @@ impl Host {
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
+        // (`VICTORY_PREFILL_CHECK`: whole blocks of what the lane took early, against title memory.)
+        crate::prefill::check();
         stage.next("submit: the lists' steps");
         phase.next(crate::crit::p::STEPS);
         // With the summaries of the lists' steps [`onepass`]: the steps the card's plan takes, for each list in order (a

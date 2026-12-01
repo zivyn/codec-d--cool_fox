@@ -5590,6 +5590,10 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
+            // (`VICTORY_FRONT_PREFILL`: the lane may take this range early while it stands idle at lists.)
+            crate::prefill::offer(shadow, address, len);
+            // (`VICTORY_PREFAULT_COPIES`: a helper makes the copy's pages for the range present before the refresh writes them.)
+            crate::prefault::offer(shadow, address, len);
         }
     }
 
@@ -7067,6 +7071,7 @@ impl Host {
         }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
+            let resize_began = std::time::Instant::now();
             settle_now(WHY_SYNC);
             crate::streamline::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -7074,6 +7079,8 @@ impl Host {
                 p.swap_chain
                     .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
             };
+            crate::stallmark::step(crate::stallmark::RESIZE, resize_began);
+            crate::stallmark::event(crate::stallmark::RESIZED);
             match resized {
                 Ok(()) => {
                     if p.format != format {

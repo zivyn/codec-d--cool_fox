@@ -3766,7 +3766,31 @@ impl State {
     /// in place of others, and contents changed with no descriptor write,
     /// are missed (hook the page-mapping events for those).
     /// `VICTORY_HEAP_TEXTURES=0` turns it off.
+    ///
+    /// This is the pass with its time, bytes and slots counted (`crate::texpace`: what a frame's passes took, for the cap of
+    /// `VICTORY_TEX_PACE` and the counters of the frame-rate line).
     fn heap_textures(
+        &self,
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        sync: Option<&mut BakeSync>,
+    ) -> bool {
+        let began = std::time::Instant::now();
+        let (bytes, slots) = (HEAP_TEXTURE_BYTES.load(Ordering::Relaxed), HEAP_TEXTURES.load(Ordering::Relaxed));
+        let served = self.heap_textures_pass(list, heap, host, sync);
+        crate::stallmark::step(crate::stallmark::TEXTURE_PASS, began);
+        crate::texpace::note_pass(
+            crate::frame::current(),
+            began.elapsed(),
+            HEAP_TEXTURE_BYTES.load(Ordering::Relaxed).saturating_sub(bytes),
+            HEAP_TEXTURES.load(Ordering::Relaxed).saturating_sub(slots),
+            served,
+        );
+        served
+    }
+
+    fn heap_textures_pass(
         &self,
         list: &HostList,
         heap: &crate::descriptor::Heap,
@@ -3870,6 +3894,9 @@ impl State {
         let (mut due, census, timed) = host.texture_slots_due_at(frame, clock, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len() - timed;
+        // `VICTORY_TEX_PACE`: the backlog the first-picture rule looks at is the slots that need an upload, not every one due
+        // (thousands wait only for a look in steady play).
+        let upload_backlog = if crate::texpace::on() { host.texture_slots_upload_due(frame) } else { 0 };
         // TEXUP2 (`VICTORY_TEX_ONSCREEN=1`): the slots whose first level dropped (finer levels arrived) and the ones the
         // shaders were seen to sample come first, and their textures are told to be hot (`crate::texprio`).
         let onscreen: std::collections::HashSet<u32> = if crate::texprio::on() && !baking {
@@ -3882,6 +3909,14 @@ impl State {
                 let start = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 (crate::texprio::arrived(index, first), crate::lodfeed::seen_within(start, 3))
             })
+        } else {
+            std::collections::HashSet::new()
+        };
+        // `VICTORY_TEX_PACE`: what has been left due for long goes ahead of the rest of what is not on screen, and is given its
+        // whole upload (a texture is never held on its small levels, nor behind the others, for ever).
+        let aged: std::collections::HashSet<u32> = if crate::texpace::on() && !baking {
+            let now = crate::host::now_ms();
+            crate::texpace::promote(&mut due, &onscreen, |slot| crate::texpace::aged_now(slot, frame, now))
         } else {
             std::collections::HashSet::new()
         };
@@ -3947,6 +3982,8 @@ impl State {
             // (`crate::pace`): a share of what they would have, by how slow the frames are.
             None if !required => {
                 let (bytes, span) = crate::texpace::scaled(per_frame, span, crate::texpace::share(frame, crate::host::now_ms()));
+                // `VICTORY_TEX_PACE`: a cap on what the frame's passes take together, whatever the catch-up would.
+                let (bytes, span) = crate::texpace::capped(bytes, span, frame);
                 (span, bytes)
             }
             None => (span, per_frame),
@@ -3974,7 +4011,11 @@ impl State {
         // that changed half way must not leave a slot unpublished.
         let bake_ahead = sync.is_some() && bake_async();
         let _in_a_bakes_pass = bake_ahead.then(crate::texture::ahead::bake_pass);
-        for (index, write) in due {
+        // Where the loop is (for the slots it leaves due), and what the pass had uploaded when it began.
+        let mut at_now = 0usize;
+        let uploaded_before = (HEAP_TEXTURE_BYTES.load(Ordering::Relaxed), HEAP_TEXTURES.load(Ordering::Relaxed));
+        for (at_slot, &(index, write)) in due.iter().enumerate() {
+            at_now = at_slot + 1;
             // `VICTORY_RECHECK_MS`: the byte budget of uploads stops the uploads, not the looks (a look reads 48 KiB and
             // uploads nothing; a look that finds a change leaves its slot for a pass with bytes to spare). The time of
             // the pass stops both.
@@ -4423,6 +4464,33 @@ impl State {
             }
             let late = late && ahead.is_none();
             let _ = crate::residency::take_staging_deferred();
+            // `VICTORY_TEX_PACE`, the first picture: a texture the card holds nothing of yet is given its smallest levels
+            // now (while a backlog is due, or half of the frame's budget is gone) and the finer ones in the next frame.
+            let mut tail_left = false;
+            let verdict = match verdict {
+                // (Not the ones on screen, which the player looks at, nor the ones left due for long.)
+                Some(v)
+                    if !baking
+                        && !sync_bake
+                        && partly.is_none()
+                        && ahead.is_none()
+                        && view.is_some()
+                        && !onscreen.contains(&index)
+                        && !aged.contains(&index) =>
+                {
+                    match crate::texpace::tail_wanted(upload_backlog, SPENT.load(Ordering::Relaxed), bytes_at_most)
+                        .and_then(|tail| crate::texture::tail_verdict(resource, &v, tail))
+                    {
+                        Some((cut, left)) => {
+                            crate::texpace::note_tail(left);
+                            tail_left = true;
+                            Some(cut)
+                        }
+                        None => Some(v),
+                    }
+                }
+                other => other,
+            };
             if let Some(view) = &view
                 && ahead.is_none()
             {
@@ -4530,7 +4598,7 @@ impl State {
             // yet, makes it anew. (Kept for those until now: every partly
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
-            let memory = if again.is_none() && heap_recheck() {
+            let memory = if again.is_none() && !tail_left && heap_recheck() {
                 crate::texture::staged_memory(resource)
             } else {
                 None
@@ -4547,6 +4615,12 @@ impl State {
             if tracked {
                 crate::texture::levels::count_cause(cause, bytes);
             }
+            if tail_left {
+                // The first picture is up: the slot is due again in the next frame for the finer levels, as one that has no
+                // picture yet (the look then finds them without a noted digest and writes them).
+                host.texture_slot_tail(index, write, frame + 1);
+                continue;
+            }
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
@@ -4557,6 +4631,13 @@ impl State {
                 }
                 None => host.texture_slot_done(index, write, again),
             }
+        }
+        // `VICTORY_TEX_PACE`: what the pass left due for the frames after it, and for how long the oldest of it has waited.
+        if crate::texpace::on() {
+            let from = if served { due.len() } else { at_now.saturating_sub(1).min(due.len()) };
+            let up_bytes = HEAP_TEXTURE_BYTES.load(Ordering::Relaxed).saturating_sub(uploaded_before.0);
+            let up_slots = HEAP_TEXTURES.load(Ordering::Relaxed).saturating_sub(uploaded_before.1);
+            crate::texpace::note_left(frame, crate::host::now_ms(), &due[from..], up_bytes / up_slots.max(1));
         }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);

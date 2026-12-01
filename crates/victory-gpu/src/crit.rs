@@ -600,10 +600,23 @@ pub(crate) struct Phase {
 /// The lane begins phase `id` (one of `crit::p`). Free (no stamp) when the trace is off or the caller is not the lane.
 #[inline]
 pub(crate) fn phase(id: usize) -> Phase {
-    if !on() || !crate::host::waits::lane() {
+    if !(on() || stall_looks()) || !crate::host::waits::lane() {
         return Phase::none();
     }
     Phase::begin(id)
+}
+
+/// Whether the lane-stall line (`crate::lanestall`, diagnostics builds) needs the phases stamped without the trace.
+#[inline]
+fn stall_looks() -> bool {
+    #[cfg(any(test, feature = "diagnostics"))]
+    {
+        crate::lanestall::on()
+    }
+    #[cfg(not(any(test, feature = "diagnostics")))]
+    {
+        false
+    }
 }
 
 impl Phase {
@@ -651,11 +664,14 @@ impl Phase {
             phase: self.outer.phase,
             children: self.outer.children + total,
         });
-        SLOTS.add(
-            self.frame,
-            LP_SELF + self.id,
-            total.saturating_sub(inside.children),
-        );
+        let own = total.saturating_sub(inside.children);
+        // (Phases are also stamped for the lane-stall line without the trace: the ring is only written with it. The tests begin
+        // phases by hand, in a ring they opened.)
+        if on() || cfg!(test) {
+            SLOTS.add(self.frame, LP_SELF + self.id, own);
+        }
+        #[cfg(any(test, feature = "diagnostics"))]
+        crate::lanestall::phase(self.id, ticks_to_us(own) * 1000);
         self.began = 0;
     }
 }

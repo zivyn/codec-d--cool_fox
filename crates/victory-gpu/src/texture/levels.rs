@@ -285,6 +285,36 @@ pub(crate) fn commit(
     }
 }
 
+/// The first picture (`VICTORY_TEX_PACE`): of the levels `verdict` has the upload write, the smallest ones whose bytes fit in
+/// `tail` bytes together (the units are in the order of the levels, the block of the smallest last, so they are taken from the
+/// end), with the levels that get their tiles with them (`group`). `None` when that is no cut: no unit fits, or what fits is
+/// all of what the upload writes. The levels left are written by the next look at the slot (they have no digest noted).
+pub(crate) fn tail_of(units: &[Unit], verdict: &Verdict, tail: u64, group: impl Fn(u32) -> u32) -> Option<Verdict> {
+    let (mut take, mut used) = (0u32, 0u64);
+    for unit in units.iter().rev() {
+        if verdict.mask & unit.mask == 0 {
+            continue;
+        }
+        let bytes: u64 = unit.ranges.iter().map(|&(a, b)| b.saturating_sub(a) as u64).sum();
+        if used + bytes > tail {
+            break;
+        }
+        used += bytes;
+        take |= unit.mask;
+    }
+    if take == 0 {
+        return None;
+    }
+    let mut mask = 0u32;
+    for level in 0..32 {
+        if take >> level & 1 == 1 {
+            mask |= group(level);
+        }
+    }
+    let mask = mask & verdict.mask;
+    (mask != 0 && mask != verdict.mask).then_some(Verdict { held: verdict.held, mask })
+}
+
 /// The verdict of the look the pass made at a slot's texture, for the recording of the upload it is about to make
 /// (a thread-local like `PICKING`: the recording happens inside the call that follows).
 #[derive(Clone, Debug)]
@@ -376,6 +406,58 @@ mod tests {
             swizzle: Swizzle(9),
         })
         .expect("a layout")
+    }
+
+    /// Units of one level each, level 0 first, of `sizes` bytes, as `units` makes them for a texture whose levels the card
+    /// does not pack.
+    fn sized(sizes: &[usize]) -> Vec<Unit> {
+        let mut at = 0;
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(level, &bytes)| {
+                let unit = Unit { mask: 1 << level, ranges: vec![(at, at + bytes)] };
+                at += bytes;
+                unit
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_first_picture_takes_the_smallest_levels_that_fit_and_leaves_the_rest() {
+        // A 4096 x 4096 texture of 1-byte texels: 16 MiB, 4 MiB, 1 MiB, 256 KiB, 64 KiB, 16 KiB.
+        let sizes = [16 << 20, 4 << 20, 1 << 20, 256 << 10, 64 << 10, 16 << 10];
+        let units = sized(&sizes);
+        let all = Verdict { held: 0b11_1111, mask: 0b11_1111 };
+        let alone = |level: u32| 1u32 << level;
+        // 8 MiB: levels 1 to 5 (5.3 MiB) go first, level 0 (16 MiB) waits.
+        let cut = tail_of(&units, &all, 8 << 20, alone).expect("a cut");
+        assert_eq!(cut, Verdict { held: 0b11_1111, mask: 0b11_1110 });
+        // 1.5 MiB: levels 2 to 5.
+        assert_eq!(tail_of(&units, &all, 3 << 19, alone).unwrap().mask, 0b11_1100);
+        // 100 KiB: levels 4 and 5 only.
+        assert_eq!(tail_of(&units, &all, 100 << 10, alone).unwrap().mask, 0b11_0000);
+        // Not even the smallest fits, or all of it fits: no cut.
+        assert_eq!(tail_of(&units, &all, 10 << 10, alone), None);
+        assert_eq!(tail_of(&units, &all, 64 << 20, alone), None);
+        assert_eq!(tail_of(&units, &all, 0, alone), None);
+    }
+
+    #[test]
+    fn the_first_picture_only_cuts_what_the_upload_writes_and_keeps_levels_that_share_tiles_together() {
+        let units = sized(&[4 << 20, 1 << 20, 256 << 10, 64 << 10]);
+        // The upload writes levels 1 and 3 only: level 3 fits, level 1 (1 MiB) does not fit with it in 512 KiB.
+        let some = Verdict { held: 0b1111, mask: 0b1010 };
+        assert_eq!(tail_of(&units, &some, 512 << 10, |l| 1 << l).unwrap().mask, 0b1000);
+        // Levels 2 and 3 share their tiles: taking one takes both, even when only one is in the upload's mask.
+        let pair = |level: u32| if level >= 2 { 0b1100 } else { 1 << level };
+        let all = Verdict { held: 0b1111, mask: 0b1111 };
+        assert_eq!(tail_of(&units, &all, 64 << 10, pair).unwrap().mask, 0b1100);
+        // A group that reaches the whole upload is no cut.
+        assert_eq!(tail_of(&units, &all, 64 << 10, |_| 0b1111), None);
+        // One unit of everything (a layout whose levels are not told apart) cannot be cut.
+        let one = vec![Unit { mask: u32::MAX, ranges: vec![(0, 1 << 20)] }];
+        assert_eq!(tail_of(&one, &Verdict { held: 0b111, mask: 0b111 }, 8 << 20, |l| 1 << l), None);
     }
 
     #[test]

@@ -890,3 +890,16 @@ One live switch, `VICTORY_PARK_SPIN_US` (`Kind::Count`, off = 0), and one census
 ## What perf/bind4 adds to the A/B (2026-11-30)
 
 One more live entry in `ab/registry.rs`: `VICTORY_BINDLESS_CBV` (a flag; `descriptor/ring.rs`, `draw/runs.rs` `State::ring_delta`, `descriptor/host.rs` `HostHeap::ring`, `host.rs` `HostList::hold_ring`; A is off, B is on: `VICTORY_BINDLESS=1;VICTORY_BINDLESS_RUNS=3;VICTORY_TABLE_OVERLAY=1;VICTORY_OVERLAY_HOST=0;VICTORY_AB=10,VICTORY_BINDLESS_CBV`). It needs the runs of BIND2 at 3 or 4, which serve tables with constant buffers for programs translated with `VICTORY_TABLE_OVERLAY=1` (the translation switch that is in the shader cache's key: both arms have it and its own cache directory); it changes no translated shader. Read at each delta table a call needs: with it on and the call fitting a class (up to 32 constant buffers of title memory, none over 64 KiB, no placed copies in the list) the delta table is a call slot of the ring, leased by the list until it is reset; else it is made as before. Flipping it at any instant is safe: a delta table goes by what it was made as, and a lease is given back at the list's reset whatever the switch says. `constant buffer ring per frame` says what it did (delta tables from the ring and made as before and why, constant bytes written, list-thread ms in delta tables of either kind, call slots made, what is held).
+
+
+## What perf/cut10 adds to the A/B
+
+`VICTORY_TEX_PACE` (a count: the cap in MB a frame, `1` is 96; `VICTORY_AB=6,VICTORY_TEX_PACE` is off in the A phases and 96 MB in the B phases) and `VICTORY_TEX_PACE_TAIL` (MiB of the first picture; B phases use 8 unless it is set in the environment). Both are read at each pass (`texpace.rs`), so a flip is the next pass's budget. `ab/registry.rs` has the two names (sorted, after `VICTORY_TEXTURE_PACE_MS`). `VICTORY_LANE_STALL` is a diagnostics line, not an A/B switch.
+
+
+On perf/lanephase2 (from perf/lanephase1 21e8a297c), two more live switches, both counts, off arm = the unset variable:
+
+| switch | where | off / on | tests |
+|---|---|---|---|
+| `VICTORY_KEPT_THREADS` (`=<n>`, name it with a value, e.g. `=6`) | `shadow::kept_threads` / `wide_threads`, read at each call of the kept threads' work (`workers`, the loop of each kept thread, `wide_each`) | the default (a quarter of the processors, 2 to 6) / `n`; threads past the number asked for are made on the first call that asks and sleep while a smaller number stands; nothing is kept by it | (the text is parsed as a count; 0 or unset is the default) |
+| `VICTORY_KEPT_BURST` (`=<n>`, e.g. `=6`) | `Batch::front_go` (`host/batches.rs`), once per flush of a submission's refreshes | off / the flush expected to take 20 ms or more runs on `n` kept threads (at most processors / 2 less one) for its own length (`shadow::burst`; the extra threads wait on a condvar of their own); nothing is kept: the extra threads sleep again when the flush ends | (the text is parsed as a count) |

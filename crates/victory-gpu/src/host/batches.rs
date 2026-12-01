@@ -462,6 +462,75 @@ pub(super) fn refresh_check() -> bool {
     crate::shadow::skipcheck::on()
 }
 
+/// `VICTORY_KEPT_BURST=<n>` (0, the default: off): a flush of a submission's refreshes that is expected to take [`BURST_US`] or
+/// more of work (what its copies' refreshes took lately; of a copy not timed yet, its range at 8 KiB a microsecond: so the
+/// first fill of the copies a cutscene's entry makes) runs on `n` kept threads instead of the 3 an ordinary one wakes
+/// (`VICTORY_KEPT_THREADS` sets those). The extra threads sleep again when the flush is over. May change while the title runs
+/// (`VICTORY_AB=..,VICTORY_KEPT_BURST=6`; the off arm is 0).
+fn kept_burst() -> usize {
+    fn of_text(text: Option<&str>) -> usize {
+        text.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    }
+    crate::ab::live_value!("VICTORY_KEPT_BURST", usize, of_text)
+}
+
+/// The expected work, in microseconds, from which a flush is a burst ([`kept_burst`]): an ordinary flush is 1-5 ms.
+const BURST_US: u64 = 20_000;
+
+/// What a flush's spans are expected to take, each copy counted once: a copy that was timed, what a refresh of it took
+/// lately (`Shadow::refresh_cost`, the mean of ONE refresh, however many spans it has here); a copy that was not, its range at
+/// 8 KiB a microsecond, of the spans nothing took yet (`Shadow::untaken`: after the prefill the flush is a look at stamps,
+/// not a burst).
+fn burst_estimate(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> u64 {
+    let mut per: ByCopy<u64> = ByCopy::default();
+    for (shadow, from, to) in spans {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        match shadow.refresh_cost() {
+            0 => {
+                if shadow.untaken(*from as u64, *to as u64) {
+                    *per.entry(key).or_default() += (to.saturating_sub(*from) >> 13) as u64;
+                }
+            }
+            us => {
+                per.insert(key, u64::from(us));
+            }
+        }
+    }
+    per.values().sum()
+}
+
+/// One line for each of the first 24 bursts: what the flush was expected to take, the threads asked for, how long it took.
+fn burst_line(took: std::time::Duration, expected_us: u64, threads: usize, jobs: usize, left: usize) {
+    static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // (Every burst is counted for the line a second; the lines are for those that took what was expected.)
+    static SUM: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SUM[0].fetch_add(1, Ordering::Relaxed);
+    SUM[1].fetch_add(expected_us, Ordering::Relaxed);
+    SUM[2].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+    SUM[3].fetch_add(u64::from(took.as_micros() as u64 >= BURST_US), Ordering::Relaxed);
+    let now = crate::host::coarse_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 1000 && LAST_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let n = SUM[0].swap(0, Ordering::Relaxed);
+        if n > 0 {
+            tracing::info!(
+                "bursts of refreshes on kept threads (VICTORY_KEPT_BURST), since the last line: {n} flushes, {:.1} ms expected and {:.1} ms taken in all, {} of them took 20 ms or more (the rest were not worth one)",
+                SUM[1].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                SUM[2].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                SUM[3].swap(0, Ordering::Relaxed),
+            );
+        }
+    }
+    if took.as_micros() as u64 >= BURST_US && LINES.fetch_add(1, Ordering::Relaxed) < 24 {
+        tracing::info!(
+            "a flush of refreshes ran as a burst on {threads} kept threads (VICTORY_KEPT_BURST): {left} spans in {jobs} jobs, {:.1} ms expected, {:.1} ms taken",
+            expected_us as f64 / 1000.0,
+            took.as_secs_f64() * 1000.0,
+        );
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's own: what runs on this thread between the front flush of `refresh_front_pass` and the look at the copies the lane left
@@ -1367,6 +1436,15 @@ impl Batch {
         } else {
             Vec::new()
         };
+        // `VICTORY_KEPT_BURST`: a flush expected to take long (the first fill of new copies) wakes more kept threads for its own length.
+        let bursting = match kept_burst() {
+            0 => None,
+            _ if inlined => None,
+            threads => {
+                let big = burst_estimate(&spans) + due.len() as u64 * 200;
+                (big >= BURST_US).then(|| (crate::shadow::burst(threads), std::time::Instant::now(), big, threads))
+            }
+        };
         let pool_began = std::time::Instant::now();
         if let Some(plan) = plan.take() {
             if inlined {
@@ -1405,6 +1483,10 @@ impl Batch {
                 }
                 crate::refresh1::job(job_began.elapsed().as_nanos() as u64);
             });
+        }
+        if let Some((guard, since, big, threads)) = bursting {
+            drop(guard);
+            burst_line(since.elapsed(), big, threads, jobs, spans_left);
         }
         crate::refresh1::flushed(&crate::refresh1::Flush {
             spans: spans_in,

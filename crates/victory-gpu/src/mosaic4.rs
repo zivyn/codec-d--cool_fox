@@ -92,6 +92,158 @@ pub(crate) fn stable_on() -> bool {
     crate::ab::live_flag_bundle!("VICTORY_UPLOAD_STABLE")
 }
 
+/// `VICTORY_SEEN_DENSE=1` (MOSAIC9, off by default, live in the A/B): a texture of at least [`dense_min_bytes`] whose source
+/// was neither blank nor noisy at its upload gets the same follow-up a blank or noisy one gets (the dense table
+/// [`blank_gap_ms`] and the write watch armed at the upload), within caps of its own ([`PASS`], and `texwatch`'s share of
+/// the arms of a pass), and its dense looks also compare the WHOLE memory against what it read at the upload ([`full_on`]),
+/// which the three 16 KiB windows of a look cannot do. Needs the clock ([`clock_on`]).
+pub(crate) fn seen_dense_on() -> bool {
+    #[cfg(test)]
+    match TEST_FORCE[5].load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    crate::ab::live_flag!("VICTORY_SEEN_DENSE")
+}
+
+/// The least bytes of a texture [`seen_dense_on`] follows (`VICTORY_SEEN_DENSE_MIN_KB`, 512: a 1024x1024 BC1 with its mips is
+/// 700,416 bytes), and the most whose whole memory a dense look compares (8 MiB: a bigger one keeps the windows).
+pub(crate) fn dense_min_bytes() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_SEEN_DENSE_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(512)
+            << 10
+    })
+}
+pub(crate) const DENSE_FULL_MAX_BYTES: u64 = 8 << 20;
+
+/// Whether the dense looks of a followed texture compare its whole memory (`VICTORY_SEEN_DENSE_FULL=0` keeps the windows
+/// only; read once).
+pub(crate) fn full_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEEN_DENSE_FULL").is_none_or(|v| v != "0"))
+}
+
+/// The caps of one pass for [`seen_dense_on`]: slots given the dense table (`VICTORY_SEEN_DENSE_SLOTS`, 32: the 20 looks of
+/// each are budgeted with the blank ones'), and the bytes the whole-memory compares of the pass read
+/// (`VICTORY_SEEN_DENSE_MB`, 8 MiB: about a millisecond). The arms on the write watch have their own share in `texwatch`.
+pub(crate) fn dense_caps() -> (usize, u64) {
+    static CAPS: std::sync::OnceLock<(usize, u64)> = std::sync::OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let get = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(default)
+        };
+        (
+            get("VICTORY_SEEN_DENSE_SLOTS", 32) as usize,
+            get("VICTORY_SEEN_DENSE_MB", 8) << 20,
+        )
+    })
+}
+
+/// What one pass has spent of the caps of [`dense_caps`] (the frame it counts for resets it).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PassCaps {
+    frame: u64,
+    slots: usize,
+    bytes: u64,
+}
+
+impl PassCaps {
+    fn at(&mut self, frame: u64) {
+        if self.frame != frame {
+            *self = PassCaps {
+                frame,
+                ..PassCaps::default()
+            };
+        }
+    }
+
+    /// One more slot given the dense table in the pass of `frame`, if fewer than `most` were.
+    pub(crate) fn take_slot(&mut self, frame: u64, most: usize) -> bool {
+        self.at(frame);
+        if self.slots >= most {
+            return false;
+        }
+        self.slots += 1;
+        true
+    }
+
+    /// `bytes` more read by the compares of the pass of `frame`, if they fit in `most` (the first of a pass always does:
+    /// a texture bigger than the cap would never be compared otherwise).
+    pub(crate) fn take_bytes(&mut self, frame: u64, bytes: u64, most: u64) -> bool {
+        self.at(frame);
+        if self.bytes != 0 && self.bytes + bytes > most {
+            return false;
+        }
+        self.bytes += bytes;
+        true
+    }
+}
+
+pub(crate) static PASS: Mutex<PassCaps> = Mutex::new(PassCaps {
+    frame: 0,
+    slots: 0,
+    bytes: 0,
+});
+
+/// Whether a source of `len` bytes is one [`seen_dense_on`] follows or marks for the whole-memory compare: the switch is on,
+/// the clock is on, and the texture is big enough.
+pub(crate) fn big(len: u64) -> bool {
+    seen_dense_on() && clock_on() && len >= dense_min_bytes()
+}
+
+/// A big source that is not suspicious, uploaded in the pass of `frame`, is given the dense table (and counted) if the pass
+/// has slots left of its cap.
+pub(crate) fn promote(frame: u64) -> bool {
+    let ok = PASS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_slot(frame, dense_caps().0);
+    SEEN[if ok { 0 } else { 1 }].fetch_add(1, Relaxed);
+    ok
+}
+
+/// Whether the dense look of the pass of `frame` may read `len` bytes for a whole-memory compare ([`SEEN`] counts it).
+pub(crate) fn full_take(len: u64, frame: u64) -> bool {
+    if !full_on() || len == 0 || len > DENSE_FULL_MAX_BYTES {
+        return false;
+    }
+    let ok = PASS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_bytes(frame, len, dense_caps().1);
+    if !ok {
+        SEEN[12].fetch_add(1, Relaxed);
+    }
+    ok
+}
+
+/// MOSAIC9's counters (`VICTORY_SEEN_DENSE`; the last two count whatever the switch says, to compare arms): 0 slots given
+/// the dense table at an upload, 1 not given it for the cap of the pass; 2 arms on the write watch (at the upload or by a
+/// retry at a look), 3 left for the caps of the pass (retried at a look), 4 not watchable, 5 of the arms made by a retry; 6,
+/// 7, 8, 9 changes found by the 1st, 2nd, 3rd and later look of a marked slot (a followed one, or a big blank or noisy
+/// one); 10 whole-memory compares made, 11 of which found a change the three windows had not, 12 not made for the byte cap
+/// of the pass; 13 ns the compares and the baselines at the uploads took; 14 late findings (look 3 or later) of 512 KiB or
+/// more, 15 of them of marked slots.
+pub(crate) static SEEN: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// A late finding of a texture of `len` bytes (`followed`: the slot is marked for the dense follow).
+pub(crate) fn note_late_big(len: u64, followed: bool) {
+    if len >= 512 << 10 {
+        SEEN[14].fetch_add(1, Relaxed);
+        SEEN[15].fetch_add(u64::from(followed), Relaxed);
+    }
+}
+
 /// The interval between the two looks of [`stable_on`], the least between them, and how long a memory may keep changing
 /// before it is uploaded as it is.
 pub(crate) const STABLE_GAP_MS: u64 = 100;
@@ -130,10 +282,11 @@ pub(crate) fn alias_on() -> bool {
 }
 
 /// A test sets a switch for the process (the variables are read once): 0 as the environment says, 1 on, 2 off (3: the
-/// mode 2 of the first). In the order of [`mode`], [`alias_on`], [`watch_upload_on`], [`defer_on`], [`stable_on`].
+/// mode 2 of the first). In the order of [`mode`], [`alias_on`], [`watch_upload_on`], [`defer_on`], [`stable_on`],
+/// [`seen_dense_on`].
 #[cfg(test)]
-pub(crate) static TEST_FORCE: [std::sync::atomic::AtomicU8; 5] =
-    [const { std::sync::atomic::AtomicU8::new(0) }; 5];
+pub(crate) static TEST_FORCE: [std::sync::atomic::AtomicU8; 6] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; 6];
 
 /// Milliseconds since each upload for the looks, by default: 0.25, 0.75, 2, 4, 8, 14, 22, 32 and 60 s. The first five are
 /// where the frame schedule has looks too (4, 16, 56, 176, 576 frames: at 80 ms a frame 0.3, 1.3, 4.5, 14, 46 s); the rest
@@ -481,6 +634,8 @@ pub(crate) fn used() -> bool {
         || watch_upload_on()
         || defer_on()
         || stable_on()
+        || seen_dense_on()
+        || SEEN.iter().any(|c| c.load(Relaxed) != 0)
         || STABLE.iter().any(|c| c.load(Relaxed) != 0)
         || LOOKS
             .iter()
@@ -512,6 +667,33 @@ pub(crate) fn line() -> String {
     let [blank, filled, blank_ms] = [0, 1, 2].map(|i| ZERO[i].load(Relaxed));
     let [served, uploaded] = [0, 1].map(|i| SERVED[i].load(Relaxed));
     let [seen, aliased] = [0, 1].map(|i| LATE_SEEN[i].load(Relaxed));
+    let d = SEEN.each_ref().map(|c| c.load(Relaxed));
+    let dense = format!(
+        "; dense follow of the others (VICTORY_SEEN_DENSE={}, >= {} KiB): {} slots given the dense table ({} not, cap of {} a pass), \
+        write watch {} armed ({} by a retry at a look; {} left for the caps of the pass, {} not watchable), changes found by \
+        look 1 / 2 / 3 / later {} / {} / {} / {}, whole-memory compares {} ({} found what the windows missed, {} not made for \
+        the {} MiB a pass, {:.1} ms with the baselines), late findings of >= 512 KiB {} ({} of marked slots)",
+        u8::from(seen_dense_on()),
+        dense_min_bytes() >> 10,
+        d[0],
+        d[1],
+        dense_caps().0,
+        d[2],
+        d[5],
+        d[3],
+        d[4],
+        d[6],
+        d[7],
+        d[8],
+        d[9],
+        d[10],
+        d[11],
+        d[12],
+        dense_caps().1 >> 20,
+        d[13] as f64 / 1e6,
+        d[14],
+        d[15],
+    );
     format!(
         "mosaic4: looks by the clock (VICTORY_RECHECK_MS={}): {timed} looks handed to the passes because they were due by \
          their time alone, {deferred} left for a later pass by the budget of {} (x1 to x4 by the frame time), the oldest one \
@@ -539,7 +721,7 @@ pub(crate) fn line() -> String {
         watch_ms as f64 / 1e3 / by_watch.max(1) as f64,
         watch_ns as f64 / 1e6,
         u8::from(stable_on()),
-    )
+    ) + &dense
 }
 
 /// The tests that set the switches or read the lists that all of them share go one at a time.
@@ -740,6 +922,111 @@ mod tests {
         assert_eq!(due(None, Some(250), 10, 1000), (u64::MAX, 1250));
         assert_eq!(gap_ms(0), Some(250));
         assert_eq!(gap_ms(DEFAULT_TABLE_MS.len()), None);
+    }
+
+    /// MOSAIC9: the caps of a pass hold, and a new pass starts from nothing.
+    #[test]
+    fn the_caps_of_a_pass_hold_and_a_new_pass_starts_again() {
+        let mut caps = PassCaps::default();
+        assert_eq!((0..5).filter(|_| caps.take_slot(10, 3)).count(), 3, "slots");
+        assert!(caps.take_slot(11, 3), "a new pass");
+        // The bytes: the first compare of a pass always goes (a texture over the cap would never be compared), then the cap.
+        let mut caps = PassCaps::default();
+        assert!(caps.take_bytes(20, 9 << 20, 8 << 20));
+        assert!(!caps.take_bytes(20, 1, 8 << 20));
+        assert!(caps.take_bytes(21, 6 << 20, 8 << 20));
+        assert!(caps.take_bytes(21, 2 << 20, 8 << 20), "exactly the cap");
+        assert!(!caps.take_bytes(21, 1, 8 << 20));
+        assert_eq!(dense_caps(), (32, 8 << 20), "the defaults");
+    }
+
+    /// MOSAIC9: the switch, the clock and the size say which sources are followed, and the cap of slots a pass says how many.
+    #[test]
+    fn only_big_sources_are_followed_and_a_pass_follows_a_few() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_FORCE[5].store(2, Relaxed);
+        TEST_FORCE[0].store(1, Relaxed);
+        assert!(!big(700_416), "off");
+        TEST_FORCE[5].store(1, Relaxed);
+        assert!(big(700_416) && big(512 << 10));
+        assert!(!big((512 << 10) - 1), "small ones keep the frame schedule");
+        TEST_FORCE[0].store(2, Relaxed);
+        assert!(!big(700_416), "no clock, no dense looks");
+        TEST_FORCE[0].store(1, Relaxed);
+        let before = SEEN[0].load(Relaxed);
+        let given = (0..100).filter(|_| promote(7_000_001)).count();
+        assert_eq!(given, 32, "the cap of the pass");
+        assert_eq!(SEEN[0].load(Relaxed), before + 32);
+        assert!(promote(7_000_002), "the next pass");
+        TEST_FORCE[5].store(0, Relaxed);
+        TEST_FORCE[0].store(0, Relaxed);
+    }
+
+    /// MOSAIC9, end to end without the card: a texture whose source was a picture with a hole that the title fills later, in a
+    /// region the three 16 KiB windows do not read. The fingerprint never sees it (the blind spot): the frame schedule's
+    /// looks (a cutscene's 250 ms frames) find nothing at any look; the dense schedule with the whole-memory digest finds it
+    /// at the first look after the fill, which is at most a table gap (2 s) and a frame away.
+    #[test]
+    fn a_fill_outside_the_windows_is_found_within_the_dense_schedule() {
+        const LEN: usize = 1 << 20;
+        const HOLE: std::ops::Range<usize> = (200 << 10)..(400 << 10);
+        let picture: Vec<u8> = (0..LEN)
+            .map(|k| ((k as u32).wrapping_mul(2654435761) >> 24) as u8 | 1)
+            .collect();
+        let frames = [4u64, 12, 40, 120, 400];
+        // The moment (ms after the upload) of the look that finds the fill, if any look does; `dense`: the looks follow the
+        // dense table and compare the whole memory, else the frame schedule and the windows.
+        let found_at = |dense: bool, fill_ms: u64| -> Option<u64> {
+            let mut memory = picture.clone();
+            memory[HOLE].fill(0);
+            let at = memory.as_ptr() as u64;
+            let (print, _) = crate::texture::fingerprint_parts(at, LEN as u64);
+            let baseline = crate::texture::full_print(at, LEN as u64).unwrap();
+            let start = 1_000u64;
+            let (mut frame, mut clock, mut looks) = (0u64, start, 0u8);
+            let first = if dense { blank_gap_ms(0) } else { None };
+            let mut next = due(Some(frames[0]), first, frame, clock);
+            let mut filled = false;
+            while clock - start < 400_000 {
+                frame += 1;
+                clock += 250;
+                if !filled && clock - start >= fill_ms {
+                    let (a, b) = (HOLE.start, HOLE.end);
+                    memory[a..b].copy_from_slice(&picture[a..b]);
+                    filled = true;
+                }
+                if frame < next.0 && (next.1 == 0 || clock < next.1) {
+                    continue;
+                }
+                let at = memory.as_ptr() as u64;
+                assert_eq!(
+                    crate::texture::fingerprint_parts(at, LEN as u64).0,
+                    print,
+                    "the windows never see it"
+                );
+                if dense && crate::texture::full_print(at, LEN as u64) != Some(baseline) {
+                    return Some(clock - start);
+                }
+                match next_look(looks, dense, || false, None, None, 2, &frames, frame, clock) {
+                    Some((later, n)) => (next, looks) = (later, n),
+                    None => return None,
+                }
+            }
+            None
+        };
+        assert_eq!(
+            found_at(false, 14_000),
+            None,
+            "the windows alone never find it"
+        );
+        for fill in [300, 1_000, 5_000, 14_000, 27_000] {
+            let at = found_at(true, fill)
+                .unwrap_or_else(|| panic!("a fill at {fill} ms is never found"));
+            assert!(
+                (fill..=fill + 2_750).contains(&at),
+                "filled at {fill} ms, found at {at} ms"
+            );
+        }
     }
 
     #[test]

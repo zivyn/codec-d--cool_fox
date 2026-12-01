@@ -1444,9 +1444,22 @@ fn note_suspect(
     frame: u64,
     blank: bool,
 ) -> bool {
-    use crate::mosaic4::SUSPECT;
+    use crate::mosaic4::{SEEN, SUSPECT};
     let noisy = !blank && crate::mosaic4::noisy_source(at);
     let suspicious = blank || noisy;
+    // MOSAIC9 (`VICTORY_SEEN_DENSE`): a big source that is not suspicious is followed like one (the dense table, the write watch
+    // at the upload, within caps of their own); a big source of either kind also has its whole memory digested, for the
+    // looks to compare against.
+    let big = crate::mosaic4::big(len);
+    let promoted = big && !suspicious && crate::mosaic4::promote(frame);
+    let dense = if big && (suspicious || promoted) {
+        let began = std::time::Instant::now();
+        let full = if crate::mosaic4::full_take(len, frame) { crate::texture::full_print(at, len).unwrap_or(0) } else { 0 };
+        SEEN[13].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        (crate::mosaic4::clock(), full)
+    } else {
+        (0, 0)
+    };
     if blank {
         crate::mosaic4::ZERO[0].fetch_add(1, Ordering::Relaxed);
     }
@@ -1454,7 +1467,10 @@ fn note_suspect(
         SUSPECT[0].fetch_add(1, Ordering::Relaxed);
     }
     if suspicious || crate::mosaic4::clock_on() {
-        host.texture_slot_blank(index, write, if suspicious { crate::mosaic4::clock() } else { 0 });
+        host.texture_slot_blank(index, write, if suspicious { crate::mosaic4::clock() } else { 0 }, dense);
+    }
+    if promoted {
+        arm_dense(index, at, len, frame, false);
     }
     if suspicious && crate::mosaic4::watch_upload_on() {
         match crate::texwatch::arm_upload(index, at, len, frame) {
@@ -1464,7 +1480,26 @@ fn note_suspect(
             crate::texwatch::Arm::Already => 0,
         };
     }
-    suspicious || (crate::mosaic4::mode() == 2 && crate::lodfeed::seen_within(at, 3))
+    suspicious || promoted || (crate::mosaic4::mode() == 2 && crate::lodfeed::seen_within(at, 3))
+}
+
+/// MOSAIC9: arms a followed texture on the write watch within the caps of its own, and counts what came of it (`retry`: at a
+/// look, for one the caps of the pass left unarmed at its upload).
+fn arm_dense(index: u32, at: u64, len: u64, frame: u64, retry: bool) {
+    use crate::mosaic4::SEEN;
+    match crate::texwatch::arm_dense(index, at, len, frame) {
+        crate::texwatch::Arm::Armed => {
+            SEEN[2].fetch_add(1, Ordering::Relaxed);
+            SEEN[5].fetch_add(u64::from(retry), Ordering::Relaxed);
+        }
+        crate::texwatch::Arm::Later => {
+            SEEN[3].fetch_add(1, Ordering::Relaxed);
+        }
+        crate::texwatch::Arm::Not => {
+            SEEN[4].fetch_add(1, Ordering::Relaxed);
+        }
+        crate::texwatch::Arm::Already => {}
+    }
 }
 
 /// `VICTORY_BLANK_DEFER`: a slot never uploaded whose whole memory reads blank is not uploaded yet (true: it waits, due by
@@ -4012,9 +4047,29 @@ impl State {
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
             let mut found_by_look = false;
-            if let Some((at, len, print, looks, uploaded, blank)) = host.texture_slot_checked(index) {
+            if let Some((at, len, print, looks, uploaded, blank, (dense, full))) = host.texture_slot_checked(index) {
                 let (now, parts) = crate::texture::fingerprint_parts(at, len);
-                if now == print {
+                // MOSAIC9: a followed texture's dense looks compare ALL of its memory with what it read at the upload (the three
+                // windows of the fingerprint do not see a fill between them). A slot that has none yet (the budget of the
+                // pass at its upload left it out) takes it now.
+                let mut full_found = false;
+                let mut equal = now == print;
+                if equal && dense != 0 && crate::mosaic4::full_take(len, frame) {
+                    let began = std::time::Instant::now();
+                    match (full, crate::texture::full_print(at, len)) {
+                        (0, Some(now)) => host.texture_slot_full(index, write, now),
+                        (before, Some(now)) => {
+                            crate::mosaic4::SEEN[10].fetch_add(1, Ordering::Relaxed);
+                            if now != before {
+                                crate::mosaic4::SEEN[11].fetch_add(1, Ordering::Relaxed);
+                                (equal, full_found) = (false, true);
+                            }
+                        }
+                        _ => {}
+                    }
+                    crate::mosaic4::SEEN[13].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                if equal {
                     changed::baseline(index, parts);
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     // As it was: from here on a write to its memory is told (`VICTORY_TEX_WATCH`), the looks go on as a
@@ -4025,6 +4080,9 @@ impl State {
                     }
                     // `VICTORY_TEX_WATCH_UPLOAD`: a suspicious source that the caps of the pass left unarmed at its upload is
                     // armed at this look (`Already`: nothing to do).
+                    if dense != 0 && blank == 0 && crate::mosaic4::seen_dense_on() {
+                        arm_dense(index, at, len, frame, true);
+                    }
                     if blank != 0 && crate::mosaic4::watch_upload_on() {
                         use crate::mosaic4::SUSPECT;
                         match crate::texwatch::arm_upload(index, at, len, frame) {
@@ -4055,7 +4113,7 @@ impl State {
                     // same for the slots that were found changed late; with the clock, or when
                     // `VICTORY_RECHECK_LATE_MS` have passed, whichever is first.)
                     let mode = crate::mosaic4::mode();
-                    let suspicious = blank != 0 || (mode == 2 && crate::lodfeed::seen_within(at, 3));
+                    let suspicious = blank != 0 || dense != 0 || (mode == 2 && crate::lodfeed::seen_within(at, 3));
                     match crate::mosaic4::next_look(
                         looks,
                         suspicious,
@@ -4102,6 +4160,9 @@ impl State {
                 // finding (`changed`); the log is for the late ones (the title rewrote the texture in place long after
                 // its upload) and a few early ones (it filled the memory after writing the view).
                 let look = usize::from(looks);
+                if dense != 0 {
+                    crate::mosaic4::SEEN[6 + look.min(3)].fetch_add(1, Ordering::Relaxed);
+                }
                 let behind = changed::gap(look, frame.saturating_sub(uploaded), &RECHECK_FRAMES);
                 // (With `VICTORY_RECHECK_MS`: the look's gap in milliseconds, 0 when the clock is off.)
                 let ms_behind = if crate::mosaic4::clock_on() { crate::mosaic4::gap_ms(look).unwrap_or(0) } else { 0 };
@@ -4109,6 +4170,7 @@ impl State {
                 let class_n = changed::count(look, behind, windows);
                 if look >= changed::LATE {
                     changed::note_late(index);
+                    crate::mosaic4::note_late_big(len, dense != 0);
                     // MOSAIC4: a late finding (the look is the only thing that found it) says which other addresses show
                     // its pages (the diagnostics build, the first few and then one in 256).
                     #[cfg(feature = "diagnostics")]
@@ -4136,6 +4198,7 @@ impl State {
                                 frames_behind_at_most = behind,
                                 ms_behind_at_most = ms_behind,
                                 windows_changed = windows,
+                                full_compare_found = full_found,
                                 changed = n + 1,
                                 $what
                             )

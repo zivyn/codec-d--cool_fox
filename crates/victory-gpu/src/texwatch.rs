@@ -44,6 +44,12 @@ const ASKS_PER_PASS: usize = 512;
 const UPLOAD_BLOCKS_PER_PASS: usize = 256;
 const UPLOAD_NS_PER_PASS: u64 = 300_000;
 const UPLOAD_MAX_BLOCKS: usize = 64;
+/// Slots armed at their upload for `VICTORY_SEEN_DENSE` (MOSAIC9: a big texture whose source was not suspicious): a cap of their
+/// own on top of the ones above, so that they cannot take what the blank and noisy sources would have had: slots, blocks and ns
+/// a pass.
+const DENSE_ARMS_PER_PASS: u32 = 16;
+const DENSE_BLOCKS_PER_PASS: usize = 64;
+const DENSE_NS_PER_PASS: u64 = 100_000;
 /// Slots on private memory asked about in one pass.
 const KERNEL_PER_PASS: usize = 64;
 /// Slots armed at most.
@@ -118,6 +124,8 @@ struct State {
     /// Of the arms at an upload in that frame: the blocks, and the ns the askings took.
     up_blocks: usize,
     up_ns: u64,
+    /// Of the arms of `VICTORY_SEEN_DENSE` in that frame: the slots, the blocks, and the ns.
+    dense: (u32, usize, u64),
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -198,13 +206,30 @@ fn remove_locked(st: &mut State, index: u32) {
 /// Slot `index`'s texture, whole, was found as it was at a look of the pass at `frame`: from now on a write to its memory
 /// is told ([`poll`]). `at` and `len` are its memory. Not for a slot already armed on the same memory.
 pub(crate) fn arm(index: u32, at: u64, len: u64, frame: u64) -> Arm {
-    arm_at(index, at, len, frame, level(), false)
+    arm_at(index, at, len, frame, level(), Upload::No)
 }
 
 /// [`arm`] at the upload of a suspicious source (`VICTORY_TEX_WATCH_UPLOAD`, MOSAIC4): whatever `VICTORY_TEX_WATCH` says,
 /// as at level 1 (view memory guarded), within the same arms of a pass.
 pub(crate) fn arm_upload(index: u32, at: u64, len: u64, frame: u64) -> Arm {
-    arm_at(index, at, len, frame, 1, true)
+    arm_at(index, at, len, frame, 1, Upload::Suspicious)
+}
+
+/// [`arm_upload`] for a texture `VICTORY_SEEN_DENSE` follows: within the caps of its own ([`DENSE_ARMS_PER_PASS`],
+/// [`DENSE_BLOCKS_PER_PASS`], [`DENSE_NS_PER_PASS`]), which the blank and noisy sources' do not count.
+pub(crate) fn arm_dense(index: u32, at: u64, len: u64, frame: u64) -> Arm {
+    arm_at(index, at, len, frame, 1, Upload::Dense)
+}
+
+/// What an arm is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Upload {
+    /// At a clean look (`arm`).
+    No,
+    /// A blank or noisy source at its upload.
+    Suspicious,
+    /// A big source that was neither, at its upload (MOSAIC9).
+    Dense,
 }
 
 /// What the watch has cost the title's threads and the pass, since the start: the faults on watched blocks (a write that
@@ -213,7 +238,8 @@ pub(crate) fn cost() -> (u64, u64) {
     (crate::watch::texblocks::seen()[0], COUNTS[count::POLL_NS].load(Relaxed) + COUNTS[count::ARM_NS].load(Relaxed))
 }
 
-fn arm_at(index: u32, at: u64, len: u64, frame: u64, level: u8, upload: bool) -> Arm {
+fn arm_at(index: u32, at: u64, len: u64, frame: u64, level: u8, kind: Upload) -> Arm {
+    let upload = kind != Upload::No;
     if level == 0 || len == 0 {
         return Arm::Not;
     }
@@ -223,7 +249,7 @@ fn arm_at(index: u32, at: u64, len: u64, frame: u64, level: u8, upload: bool) ->
     {
         let mut st = lock();
         if st.frame != frame {
-            (st.frame, st.arms, st.up_blocks, st.up_ns) = (frame, 0, 0, 0);
+            (st.frame, st.arms, st.up_blocks, st.up_ns, st.dense) = (frame, 0, 0, 0, (0, 0, 0));
         }
         if let Some(old) = st.slots.get(&index) {
             if old.at == at && old.len == len && (old.guard || !guard) {
@@ -242,11 +268,20 @@ fn arm_at(index: u32, at: u64, len: u64, frame: u64, level: u8, upload: bool) ->
                 tally(count::NOT, 1);
                 return Arm::Not;
             }
-            if st.up_blocks + blocks > UPLOAD_BLOCKS_PER_PASS || st.up_ns > UPLOAD_NS_PER_PASS {
-                tally(count::LATER, 1);
-                return Arm::Later;
+            if kind == Upload::Dense {
+                let (arms, used, ns) = st.dense;
+                if arms >= DENSE_ARMS_PER_PASS || used + blocks > DENSE_BLOCKS_PER_PASS || ns > DENSE_NS_PER_PASS {
+                    tally(count::LATER, 1);
+                    return Arm::Later;
+                }
+                st.dense = (arms + 1, used + blocks, ns);
+            } else {
+                if st.up_blocks + blocks > UPLOAD_BLOCKS_PER_PASS || st.up_ns > UPLOAD_NS_PER_PASS {
+                    tally(count::LATER, 1);
+                    return Arm::Later;
+                }
+                st.up_blocks += blocks;
             }
-            st.up_blocks += blocks;
         }
         if st.slots.len() >= MOST_ARMED && !st.slots.contains_key(&index) {
             tally(count::REFUSED, 1);
@@ -291,7 +326,9 @@ fn arm_at(index: u32, at: u64, len: u64, frame: u64, level: u8, upload: bool) ->
         });
     tally(count::ARM_NS, began.elapsed().as_nanos() as u64);
     let mut st = lock();
-    if upload {
+    if kind == Upload::Dense {
+        st.dense.2 += began.elapsed().as_nanos() as u64;
+    } else if upload {
         st.up_ns += began.elapsed().as_nanos() as u64;
     }
     let st = &mut *st;
@@ -336,7 +373,7 @@ type Ask<'a> = dyn FnMut(usize, usize, bool) -> Option<(u64, Vec<(usize, u64)>)>
 /// at once. Takes the blocks touched since the last pass (and the next few slots on private memory) and asks the journal
 /// about the slots that lie there.
 pub(crate) fn poll(frame: u64) -> Vec<u32> {
-    if level() == 0 && !crate::mosaic4::watch_upload_on() {
+    if level() == 0 && !crate::mosaic4::watch_upload_on() && !crate::mosaic4::seen_dense_on() {
         return Vec::new();
     }
     resolve(frame, &mut |start, end, guard| {
@@ -351,7 +388,7 @@ fn resolve(frame: u64, ask: &mut Ask<'_>) -> Vec<u32> {
     {
         let mut st = lock();
         if st.frame != frame {
-            (st.frame, st.arms, st.up_blocks, st.up_ns) = (frame, 0, 0, 0);
+            (st.frame, st.arms, st.up_blocks, st.up_ns, st.dense) = (frame, 0, 0, 0, (0, 0, 0));
         }
         let mut cand: Vec<u32> = std::mem::take(&mut st.pending);
         for block in &blocks {
@@ -843,6 +880,39 @@ mod views {
         set(UPLOAD_NS_PER_PASS + 1);
         let kind = arm_upload(slots[2], at, BLOCK as u64, frame + 1);
         assert!(matches!(kind, Arm::Armed | Arm::Not), "{kind:?}");
+        for slot in slots {
+            disarm(slot);
+        }
+    }
+
+    /// MOSAIC9 (`VICTORY_SEEN_DENSE`): the arms at the upload of a big texture that was not suspicious have caps of their own
+    /// (slots, blocks, ns a pass), on the state alone: reaching one makes the next wait, none of it is taken from what the blank
+    /// and noisy sources may arm in the pass, and a new pass starts from nothing.
+    #[test]
+    fn dense_arms_have_caps_of_their_own_that_the_blank_ones_do_not_pay() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let memory = vec![0u8; 4 * BLOCK];
+        let at = memory.as_ptr() as u64;
+        let frame = 9_000_021;
+        let slots = [0xfee0_0640, 0xfee0_0641, 0xfee0_0642, 0xfee0_0643];
+        // The first arming begins the pass.
+        let kind = arm_dense(slots[0], at, BLOCK as u64, frame);
+        assert!(matches!(kind, Arm::Armed | Arm::Not), "{kind:?}");
+        let blank_before = lock().up_blocks;
+        for cap in [(DENSE_ARMS_PER_PASS, 0, 0), (0, DENSE_BLOCKS_PER_PASS, 0), (0, 0, DENSE_NS_PER_PASS + 1)] {
+            lock().dense = cap;
+            assert_eq!(arm_dense(slots[1], at, BLOCK as u64, frame), Arm::Later, "{cap:?}");
+        }
+        assert_eq!(lock().up_blocks, blank_before, "a dense arm takes none of the blank ones' blocks");
+        // The blank ones' own allowance is untouched by the dense one's being spent.
+        lock().dense = (DENSE_ARMS_PER_PASS, DENSE_BLOCKS_PER_PASS, DENSE_NS_PER_PASS + 1);
+        let kind = arm_upload(slots[2], at, BLOCK as u64, frame);
+        assert!(matches!(kind, Arm::Armed | Arm::Not), "a blank source still arms: {kind:?}");
+        // The next pass starts from nothing.
+        let kind = arm_dense(slots[1], at, BLOCK as u64, frame + 1);
+        assert!(matches!(kind, Arm::Armed | Arm::Not), "{kind:?}");
+        // A texture over the biggest one armed at an upload is left to its looks, dense or not.
+        assert_eq!(arm_dense(slots[3], at, ((UPLOAD_MAX_BLOCKS + 1) * BLOCK) as u64, frame + 2), Arm::Not);
         for slot in slots {
             disarm(slot);
         }

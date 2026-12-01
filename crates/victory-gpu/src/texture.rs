@@ -2052,6 +2052,20 @@ pub(crate) fn fingerprint_parts(at: u64, len: u64) -> (u64, [u64; 3]) {
     (print, parts)
 }
 
+/// MOSAIC9 (`VICTORY_SEEN_DENSE`): a digest of ALL of the title memory `[at, at + len)`, never 0 (`None`: none of it could be
+/// read). The three 16 KiB windows of [`fingerprint`] do not see a fill that lies between them; this does, at 0.13 ms a
+/// megabyte, in the thread's read buffer (the one [`unchanged`] uses: no memory of its own beyond the largest texture read).
+pub(crate) fn full_print(at: u64, len: u64) -> Option<u64> {
+    let size = len as usize;
+    with_read(size, |read| {
+        if crate::host::read_there(at as *const u8, read) == 0 {
+            return None;
+        }
+        let one = digest(read).0;
+        Some((one as u64 ^ (one >> 64) as u64) | 1)
+    })
+}
+
 /// Whether at least 99 of every 100 64-bit words of `buf` are zero, or are the same word as the first (MOSAIC4: a memory
 /// the title has not filled yet reads as zeros; the sum of `words`, `zero` and `same` over the windows of a fingerprint).
 fn census(buf: &[u8], first: &mut Option<u64>, words: &mut u64, zero: &mut u64, same: &mut u64) {
@@ -3061,7 +3075,7 @@ mod allocation_costs {
 
 #[cfg(test)]
 mod fingerprint_tests {
-    use super::{fingerprint, fingerprint_parts, fingerprint_scan};
+    use super::{fingerprint, fingerprint_parts, fingerprint_scan, full_print};
 
     /// The scan says a texture is blank (all zeros, or one word repeated, 99 %) and a picture is not; the windows of a
     /// fingerprint are the same either way.
@@ -3092,6 +3106,29 @@ mod fingerprint_tests {
         let blank_parts = fingerprint_parts(vec![0u8; LEN].as_ptr() as u64, LEN as u64).1;
         let filled = fingerprint_parts(half.as_ptr() as u64, LEN as u64).1;
         assert_eq!((filled[0] == blank_parts[0], filled[1] != blank_parts[1], filled[2] != blank_parts[2]), (true, true, true));
+    }
+
+    /// MOSAIC9: a fill that lies between the three 16 KiB windows is the blind spot of the fingerprint (the same print, the
+    /// same parts); the digest of the whole memory sees it, and sees one byte, in a window or out of it, and nothing else.
+    #[test]
+    fn a_fill_between_the_windows_is_seen_by_the_digest_of_the_whole_memory() {
+        const LEN: usize = 1 << 20;
+        let mut memory = vec![0u8; LEN];
+        let at = memory.as_ptr() as u64;
+        let (print, parts) = fingerprint_parts(at, LEN as u64);
+        let whole = full_print(at, LEN as u64).expect("readable");
+        assert!(whole != 0);
+        assert_eq!(full_print(at, LEN as u64), Some(whole), "the same memory, the same digest");
+        // A fill of 200 KiB from 100 KiB: after the first window (16 KiB), before the middle one (512 KiB).
+        for (k, b) in memory[100 << 10..300 << 10].iter_mut().enumerate() {
+            *b = (k as u32).wrapping_mul(2654435761) as u8 | 1;
+        }
+        assert_eq!(fingerprint_parts(at, LEN as u64), (print, parts), "the windows do not see it");
+        assert!(full_print(at, LEN as u64) != Some(whole), "the whole memory does");
+        // One byte of a window, and the last byte of the memory.
+        let again = full_print(at, LEN as u64).unwrap();
+        memory[LEN - 1] ^= 1;
+        assert!(full_print(at, LEN as u64) != Some(again));
     }
 
     /// MOSAIC4: a texture uploaded while its memory was all zeros (a black face) is found by a look when the title fills it:

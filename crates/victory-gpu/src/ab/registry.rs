@@ -211,6 +211,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_RPOOL", Kind::Modes(&["1", "all", "scratch", "chunk"])),
     ("VICTORY_RT_RESOLVE", Kind::Flag),
     ("VICTORY_SAME_RECORDS", Kind::Flag),
+    ("VICTORY_SEEN_DENSE", Kind::Flag),
     ("VICTORY_SEND_COPYQ", Kind::Flag),
     ("VICTORY_SEND_THREAD", Kind::Flag),
     ("VICTORY_SHAPE_CACHE", Kind::Flag),

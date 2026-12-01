@@ -1090,6 +1090,11 @@ fn tabled_out() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_TEXTURES").is_none_or(|v| v != "1"))
 }
 
+/// What a look at an uploaded slot is given (`TextureQueue::checked`): the memory (address, bytes), the fingerprint, the clean
+/// looks so far, the frame of the upload, the moment of a blank or noisy source (0: it was not), and the dense mark
+/// (`Waiting::dense`).
+pub(crate) type Checked = (u64, u64, u64, u8, u64, u64, (u64, u64));
+
 /// What the queue of textures picked by index knows of a title slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Waiting {
@@ -1101,6 +1106,9 @@ struct Waiting {
     /// The moment (`crate::mosaic4::clock`) the slot was uploaded from memory that read as blank (zeros), 0: it did not.
     /// Such a source is followed closely (`crate::mosaic4::blank_gap_ms`) and counted when a look finds it filled.
     blank: u64,
+    /// `VICTORY_SEEN_DENSE` (MOSAIC9): the moment (`crate::mosaic4::clock`) a big texture whose source was neither blank nor
+    /// noisy was given the dense table (0: it was not), and the digest of ALL its memory as read then (0: not read).
+    dense: (u64, u64),
     /// A re-upload held for stability (`VICTORY_UPLOAD_STABLE`): the fingerprint of the last sight of its changing memory
     /// (0: none), the moment of the first sight and of the last.
     stable: (u64, u64, u64),
@@ -1199,7 +1207,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         self.bits.put(index);
-        let old = self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, stable: (0, 0, 0), streaming: (0, 0), deferred: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        let old = self.slots.insert(index, Waiting { due, due_ms: 0, blank: 0, dense: (0, 0), stable: (0, 0, 0), streaming: (0, 0), deferred: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
         self.forget_deferred(old);
     }
 
@@ -1361,8 +1369,8 @@ impl TextureQueue {
 
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
     /// waiting for such a look.
-    fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64, u64)> {
-        self.slots.get(&index).filter(|w| w.checked.2 != 0).map(|w| (w.checked.0, w.checked.1, w.checked.2, w.checked.3, w.checked.4, w.blank))
+    fn checked(&self, index: u32) -> Option<Checked> {
+        self.slots.get(&index).filter(|w| w.checked.2 != 0).map(|w| (w.checked.0, w.checked.1, w.checked.2, w.checked.3, w.checked.4, w.blank, w.dense))
     }
 
     /// Slot `index` (as handed out with `write`) was uploaded from memory that read as blank at moment `since`; 0: it did
@@ -1446,9 +1454,17 @@ impl TextureQueue {
         kind
     }
 
-    fn set_blank(&mut self, index: u32, write: u64, since: u64) {
+    fn set_blank(&mut self, index: u32, write: u64, since: u64, dense: (u64, u64)) {
         if let Some(w) = self.same(index, write) {
             w.blank = since;
+            w.dense = dense;
+        }
+    }
+
+    /// Slot `index`'s whole-memory digest (see [`Waiting::dense`]) is `full` from now on (a look that found none).
+    fn set_full(&mut self, index: u32, write: u64, full: u64) {
+        if let Some(w) = self.same(index, write).filter(|w| w.dense.0 != 0) {
+            w.dense.1 = full;
         }
     }
 
@@ -1464,8 +1480,8 @@ impl TextureQueue {
         self.bits.put(index);
         // The timers of the holds (`VICTORY_BLANK_DEFER`, `VICTORY_UPLOAD_STABLE`) and the mark of a suspicious source go on
         // across a notice: a slot that gets a notice every frame is not given a new window each time (its 2 s are absolute).
-        let (blank, stable, streaming, deferred) = old.map_or((0, (0, 0, 0), (0, 0), 0), |w| (w.blank, w.stable, w.streaming, w.deferred));
-        self.slots.insert(index, Waiting { due, due_ms: 0, blank, stable, streaming, deferred, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        let (blank, dense, stable, streaming, deferred) = old.map_or((0, (0, 0), (0, 0, 0), (0, 0), 0), |w| (w.blank, w.dense, w.stable, w.streaming, w.deferred));
+        self.slots.insert(index, Waiting { due, due_ms: 0, blank, dense, stable, streaming, deferred, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2571,7 +2587,7 @@ impl HostHeap {
     }
 
     /// See [`TextureQueue::checked`].
-    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64, u64)> {
+    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<Checked> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
     }
 
@@ -2613,8 +2629,13 @@ impl HostHeap {
     }
 
     /// See [`TextureQueue::set_blank`].
-    pub(crate) fn texture_slot_blank(&self, index: u32, write: u64, since: u64) {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).set_blank(index, write, since);
+    pub(crate) fn texture_slot_blank(&self, index: u32, write: u64, since: u64, dense: (u64, u64)) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).set_blank(index, write, since, dense);
+    }
+
+    /// See [`TextureQueue::set_full`].
+    pub(crate) fn texture_slot_full(&self, index: u32, write: u64, full: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).set_full(index, write, full);
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -7063,6 +7084,31 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// MOSAIC9 (`VICTORY_SEEN_DENSE`): the dense mark of an uploaded slot is given with the blank mark and goes on across a
+    /// notice, the whole-memory digest is kept only by a marked slot, and a slot written anew starts unmarked.
+    #[test]
+    fn the_dense_mark_of_a_slot_goes_on_across_a_notice_and_a_digest_is_kept_only_by_a_marked_slot() {
+        let mut q = TextureQueue::default();
+        q.written(3, 1, 0, false);
+        let write = q.due(1, 10)[0].1;
+        q.recheck(3, write, 40, (0x1000, 0xa_0000), 99, 1, 1);
+        assert_eq!(q.checked(3).unwrap().6, (0, 0));
+        q.set_full(3, write, 5);
+        assert_eq!(q.checked(3).unwrap().6, (0, 0), "an unmarked slot keeps no digest");
+        q.set_blank(3, write, 0, (77, 5));
+        assert_eq!(q.checked(3).unwrap().6, (77, 5));
+        q.set_full(3, write, 6);
+        assert_eq!(q.checked(3).unwrap().6, (77, 6));
+        q.set_full(3, write + 1, 9);
+        assert_eq!(q.checked(3).unwrap().6, (77, 6), "a stale write number changes nothing");
+        // A notice makes it due again and keeps the mark, as it keeps the blank one.
+        q.changed(3, 20, 20);
+        assert_eq!(q.slots.get(&3).unwrap().dense, (77, 6));
+        // Written anew (a new view): unmarked.
+        q.written(3, 30, 30, false);
+        assert_eq!(q.slots.get(&3).unwrap().dense, (0, 0));
     }
 
     /// A slot the watch found written (`VICTORY_TEX_WATCH`) is due in the very pass that found it, whether it left the

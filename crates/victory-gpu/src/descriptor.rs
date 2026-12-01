@@ -34,6 +34,8 @@ pub(crate) mod slots;
 #[cfg(windows)]
 pub(crate) mod sparse;
 #[cfg(windows)]
+pub(crate) mod texview;
+#[cfg(windows)]
 pub(crate) mod usage;
 #[cfg(windows)]
 pub(crate) mod window;

@@ -5542,6 +5542,25 @@ fn make_twinned(
                     return None;
                 }
                 let texture = &copy.texture;
+                // `VICTORY_TEXVIEW_CACHE`: a view of this host copy, this level and this description that some list made
+                // before is copied from the cache (the key says all there is to the descriptor; `texview`).
+                let first = if copy.tiled.is_some() { crate::resource::first_shown(resource) } else { None };
+                let mut cached = None;
+                super::texview::asked(super::texview::SRV);
+                if super::texview::on() {
+                    let key = super::texview::Key::new(
+                        super::texview::SRV,
+                        [copy.serial, 0, 0],
+                        windows::core::Interface::as_raw(texture) as usize,
+                        first.unwrap_or(u32::MAX),
+                        desc.as_ref(),
+                    );
+                    match super::texview::probe(&key, at) {
+                        super::texview::Probe::Hit(_) => return Some(Some(texture.clone())),
+                        super::texview::Probe::Miss(miss) => cached = Some(miss),
+                        super::texview::Probe::Off => {}
+                    }
+                }
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
                 // pad, then first level, levels, plane): each distinct one
@@ -5575,7 +5594,7 @@ fn make_twinned(
                 // and has memory, if the title's view starts before it (a
                 // level without memory reads zeros: a black texture). The
                 // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
+                if let Some(first) = first
                     && first > 0
                 {
                     // SAFETY: a live resource.
@@ -5601,14 +5620,19 @@ fn make_twinned(
                 {
                     from_base(desc, copy.base);
                 }
-                // SAFETY: a live texture and a slot of our heap.
+                let since = super::texview::begin();
+                // SAFETY: a live texture and a slot of our heap (or of the cache's, copied to ours below).
                 unsafe {
                     device.CreateShaderResourceView(
                         texture,
                         desc.as_ref().map(std::ptr::from_ref),
-                        at,
+                        cached.as_ref().map_or(at, super::texview::Miss::handle),
                     )
                 };
+                super::texview::created(since);
+                if let Some(miss) = cached {
+                    miss.finish(at, 0);
+                }
                 Some(Some(texture.clone()))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
@@ -5620,7 +5644,7 @@ fn make_twinned(
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some((copy, twins)) = crate::resource::host_copies(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
                         buffer_uav(data as u64, len, uav_desc(desc), at, twin)
@@ -5628,6 +5652,7 @@ fn make_twinned(
                     _ => None,
                 };
             };
+            let texture = &copy.texture;
             if !crate::resource::host_resident(resource) {
                 return None;
             }
@@ -5646,36 +5671,71 @@ fn make_twinned(
                     );
                 }
             }
+            // `VICTORY_TEXVIEW_CACHE` (`texview`): the copy and its twins say which descriptor this is; `which` of the
+            // entry says which of the three resources it views.
+            let viewed = |which: u8| -> Option<&ID3D12Resource> {
+                match which {
+                    0 => Some(&copy.texture),
+                    1 => twins.as_ref().map(|t| &t.colour.texture),
+                    _ => twins.as_ref().and_then(|t| t.plane.as_ref()).map(|p| &p.texture),
+                }
+            };
+            let mut cached = None;
+            super::texview::asked(super::texview::UAV);
+            if super::texview::on() {
+                let serials = [
+                    copy.serial,
+                    twins.as_ref().map_or(0, |t| t.colour.serial),
+                    twins.as_ref().and_then(|t| t.plane.as_ref()).map_or(0, |p| p.serial),
+                ];
+                let key = super::texview::Key::new(
+                    super::texview::UAV,
+                    serials,
+                    windows::core::Interface::as_raw(texture) as usize,
+                    u32::MAX,
+                    desc.as_ref(),
+                );
+                match super::texview::probe(&key, at) {
+                    super::texview::Probe::Hit(which) => return viewed(which).map(|t| Some(t.clone())),
+                    super::texview::Probe::Miss(miss) => cached = Some(miss),
+                    super::texview::Probe::Off => {}
+                }
+            }
             let mut desc = desc.as_ref().map(uav_desc);
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
-            let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
+            let chosen = viewed(1)
+                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?, 1u8)))
                 // A view of the depth plane of a texture with a stencil
                 // plane: of that plane's own twin.
                 .or_else(|| {
-                    let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
+                    let twin = viewed(2)?;
+                    Some((twin, twin_uav(twin, desc.as_ref())?, 2u8))
                 });
-            let texture = match twin {
-                Some((twin, view)) => {
+            let (texture, which) = match chosen {
+                Some((twin, view, which)) => {
                     desc = Some(view);
-                    twin
+                    (twin, which)
                 }
-                None => texture,
+                None => (texture, 0),
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
-            // SAFETY: a live texture and a slot of our heap.
+            let since = super::texview::begin();
+            // SAFETY: a live texture and a slot of our heap (or of the cache's, copied to ours below).
             unsafe {
                 device.CreateUnorderedAccessView(
                     texture,
                     None::<&ID3D12Resource>,
                     desc.as_ref().map(std::ptr::from_ref),
-                    at,
+                    cached.as_ref().map_or(at, super::texview::Miss::handle),
                 )
             };
+            super::texview::created(since);
+            if let Some(miss) = cached {
+                miss.finish(at, which);
+            }
             Some(Some(texture.clone()))
         }
         View::Sampler(words) => {

@@ -450,6 +450,7 @@ pub(crate) fn twin_resource<'a>(
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane.
 #[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -3513,6 +3514,8 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        // The cached views of this host copy (`VICTORY_TEXVIEW_CACHE`) go with it.
+        crate::descriptor::texview::forget(self.serial);
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if self.tiled.is_none() {
@@ -3563,6 +3566,16 @@ pub(crate) fn host_resource<'a>(
     // list and no slot holds and that nothing asked for in seconds (the
     // asking just made is noted under the same lock).
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+}
+
+/// A title texture's host copy and its colour twin, if it has one, shared: made now if this is the texture's first use
+/// (what [`host_resource`] and [`twin_resource`] ask, in one look).
+#[cfg(windows)]
+pub(crate) fn host_copies(this: This) -> Option<(std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>)> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, true)
 }
 
 /// Whether `this` is a valid title resource created by this runtime.

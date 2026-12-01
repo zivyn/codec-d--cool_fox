@@ -462,6 +462,12 @@ pub(super) fn refresh_check() -> bool {
     crate::shadow::skipcheck::on()
 }
 
+/// The spans the levers leave out of a front flush are kept for a look after it: by bytes (`VICTORY_REFRESH_CHECK`), and by
+/// the epoch table (`VICTORY_EPOCHS`, SPINE S1).
+fn noting_left_out() -> bool {
+    refresh_check() || crate::epoch::on()
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's own: what runs on this thread between the front flush of `refresh_front_pass` and the look at the copies the lane left
@@ -1143,7 +1149,7 @@ impl Batch {
         let acted: Vec<(u32, usize, usize)>;
         // (`VICTORY_REFRESH_CHECK`, CHECK1/S2-2: what the lane and the prune leave out of the copies it keeps is looked at by bytes
         // after the flush, with the lever that left it out: `self.left`, made empty by the last flush.)
-        let noting = refresh_check();
+        let noting = noting_left_out();
         self.left.clear();
         let live: &[(u32, usize, usize)] = match act.as_mut() {
             Some(act) => {
@@ -1257,7 +1263,7 @@ impl Batch {
         let spans_in = spans.len();
         // (`VICTORY_REFRESH_CHECK`: the spans a lever leaves out are looked at by bytes when the flush is done, CHECK1/S2-2; those
         // `refresh_front_pass` left out are here already.)
-        let noting = refresh_check();
+        let noting = noting_left_out();
         // (The asking the decisions are as of: the pass's, read before it decided, or this flush's own.)
         let bound = if noting {
             match std::mem::take(&mut self.left_bound) {
@@ -1423,8 +1429,13 @@ impl Batch {
             check_front(check.copies, check.referenced, check.span_ranges);
         }
         // What the lane and the prune left out: the bytes of each span against title memory, under the asking that stands.
+        let bytes_too = refresh_check();
         for (shadow, from, to, lever) in &left {
-            shadow.look_skipped(*from, *to, *lever, bound);
+            if bytes_too {
+                shadow.look_skipped(*from, *to, *lever, bound);
+            }
+            // (SPINE S1: what the epoch says of the pages the lever left out.)
+            shadow.epoch_span(*from, *to);
         }
         if ahead {
             crate::watch::ask_ahead_done();

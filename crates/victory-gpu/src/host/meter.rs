@@ -288,6 +288,7 @@ impl Lines {
         crate::pagedrive::line(frames);
         crate::dirtylane::line(frames);
         crate::shadow::skipcheck::line(frames);
+        crate::epoch::line(frames);
         crate::refresh1::line(frames);
         crate::rpool1::line(frames);
         super::pieces::line(frames);

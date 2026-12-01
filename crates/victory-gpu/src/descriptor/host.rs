@@ -1241,25 +1241,29 @@ impl TextureQueue {
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
     ///   first 3D frames).
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        self.due_timed(frame, 0, max, 0).0
+        self.due_timed(frame, 0, max, 0, 0).order
     }
 
     /// [`TextureQueue::due`] and, in the same walk of the queue, the looks that are due at moment `clock` and not at frame
     /// `frame` (`VICTORY_RECHECK_MS`; clock 0: none), at most `budget` of them, as [`pick_timed`] chooses: with their write
     /// numbers, how many the budget left for a later pass, and how many ms overdue the oldest of those was.
-    fn due_timed(&self, frame: u64, clock: u64, max: usize, budget: usize) -> (Vec<(u32, u64)>, Vec<(u32, u64)>, usize, u64) {
+    fn due_timed(&self, frame: u64, clock: u64, max: usize, budget: usize, dense_budget: usize) -> DueTimed {
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
         let mut timed: Vec<(u8, u64, u32, u64)> = Vec::new();
+        let mut timed_dense: Vec<(u8, u64, u32, u64)> = Vec::new();
         for (&index, w) in self.slots.iter() {
             if w.due <= frame {
                 let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
                 class.push((w.written, index, w.write));
             } else if clock != 0 && w.due_ms != 0 && w.due_ms <= clock {
-                // A slot that only `VICTORY_SEEN_DENSE` follows goes after the blank and noisy sources' chains (their late looks, 4 to
-                // 60 s, are what a burst of young dense chains would delay).
-                let class = if w.blank == 0 && w.dense.0 != 0 { 32 } else { 0 };
-                timed.push((w.checked.3.saturating_add(class), w.due_ms, index, w.write));
+                // The chains only `VICTORY_SEEN_DENSE` follows have a budget of their own (a burst of young dense chains must not
+                // make the late looks of the blank and noisy ones, 4 to 60 s, wait), the small ones first.
+                if w.blank == 0 && w.dense.0 != 0 {
+                    timed_dense.push((crate::mosaic4::dense_key(w.checked.3, w.checked.1), w.due_ms, index, w.write));
+                } else {
+                    timed.push((w.checked.3, w.due_ms, index, w.write));
+                }
             }
         }
         // By the number of the write, counted over the run.
@@ -1277,8 +1281,11 @@ impl TextureQueue {
             }
         }
         order.truncate(max);
-        let (timed, left, oldest) = pick_timed(timed, clock, budget);
-        (order, timed, left, oldest)
+        let (mut timed, left, oldest) = pick_timed(timed, clock, budget);
+        let (dense, dense_left, dense_oldest) = pick_timed(timed_dense, clock, dense_budget);
+        let dense_taken = dense.len();
+        timed.extend(dense);
+        DueTimed { order, timed, left, oldest, dense_taken, dense_left, dense_oldest }
     }
 
     /// The entry of `index` if it is still the write the pass was handed.
@@ -1366,7 +1373,7 @@ impl TextureQueue {
     /// The looks that [`TextureQueue::due_timed`] takes at `clock` within `budget` (for the tests): with the number left.
     #[cfg(test)]
     fn timed(&self, frame: u64, clock: u64, budget: usize) -> (Vec<(u32, u64)>, usize) {
-        let (_, timed, left, _) = self.due_timed(frame, clock, 0, budget);
+        let DueTimed { timed, left, .. } = self.due_timed(frame, clock, 0, budget, budget);
         (timed, left)
     }
 
@@ -1510,6 +1517,19 @@ impl TextureQueue {
         }
         c
     }
+}
+
+/// What [`TextureQueue::due_timed`] picked: the slots due by their frame in the order to serve them, the looks due by the
+/// clock (the blank and noisy chains' and the dense chains' each within a budget of their own, the dense ones last) and how
+/// many of the dense ones are in them, what each class's budget left and the ms the oldest left was overdue.
+struct DueTimed {
+    order: Vec<(u32, u64)>,
+    timed: Vec<(u32, u64)>,
+    left: usize,
+    oldest: u64,
+    dense_taken: usize,
+    dense_left: usize,
+    dense_oldest: u64,
 }
 
 /// The looks due by their time alone (`(looks so far, due moment, slot, write)` each), at most `budget`, in the order to
@@ -2502,15 +2522,21 @@ impl HostHeap {
     /// `texture_slots_due` has them. The last is how many the clock's looks are.
     pub(crate) fn texture_slots_due_at(&self, frame: u64, clock: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5], usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        let budget = if clock == 0 { 0 } else { crate::mosaic4::budget_now(clock) };
+        let (budget, dense_budget) = if clock == 0 { (0, 0) } else { crate::mosaic4::budgets_now(clock) };
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         let census = textures.census(frame);
         if max == 0 {
             return (Vec::new(), census, 0);
         }
-        let (rest, mut due, left, oldest) = textures.due_timed(frame, clock, max, budget);
+        let DueTimed { order: rest, timed: mut due, left, oldest, dense_taken, dense_left, dense_oldest } =
+            textures.due_timed(frame, clock, max, budget, dense_budget);
         drop(textures);
         let timed = due.len();
+        if dense_taken != 0 || dense_left != 0 {
+            crate::mosaic4::SEEN[19].fetch_add(dense_taken as u64, Relaxed);
+            crate::mosaic4::SEEN[20].fetch_add(dense_left as u64, Relaxed);
+            crate::mosaic4::SEEN[21].fetch_max(dense_oldest, Relaxed);
+        }
         if timed != 0 || left != 0 {
             crate::mosaic4::LOOKS[0].fetch_add(timed as u64, Relaxed);
             crate::mosaic4::LOOKS[1].fetch_add(left as u64, Relaxed);
@@ -7779,27 +7805,44 @@ mod tests {
         assert!(by_whole[limit + 1..].iter().all(|k| matches!(k, Stable::Streaming | Stable::Throttled)), "{by_whole:?}");
     }
 
-    /// MOSAIC9 (REVIEW80 S2-4): of the looks due by the clock and over the budget, the chains of the blank and noisy sources go
-    /// before those a texture only the dense follow watches (young first within each class).
+    /// MOSAIC9C: the chains only the dense follow watches have a look budget of their own: a burst of them (young, more overdue)
+    /// cannot take the place of a blank chain's late look, they wait for their own budget (and are counted as left), the small
+    /// ones first, and the blank chain is served whatever the dense budget is.
     #[test]
-    fn a_dense_only_chain_does_not_delay_the_looks_of_a_blank_one() {
+    fn a_dense_only_chain_has_a_look_budget_of_its_own_and_does_not_delay_a_blank_one() {
         let mut q = TextureQueue::default();
-        q.written(1, 0, 0, false);
-        q.written(2, 0, 0, false);
+        for i in 1..=4 {
+            q.written(i, 0, 0, false);
+        }
         let due = q.due(0, 10);
         let w = |i: u32| due.iter().find(|d| d.0 == i).unwrap().1;
-        // 1: blank source, 6 looks done, due at 1100. 2: dense-only, no look yet (younger), due at 1000 (more overdue).
+        // 1: blank source, 6 looks done, due at 1100. 2, 3, 4: dense-only, no look yet (younger, and more overdue): 2 and 3 of a
+        // face's size (700,416 bytes), 4 of 2 MiB.
         q.recheck_by(1, w(1), (u64::MAX, 1_100), (0x1000, 0xa_0000), 5, 6, 0);
-        q.recheck_by(2, w(2), (u64::MAX, 1_000), (0x2000, 0xa_0000), 5, 0, 0);
+        q.recheck_by(2, w(2), (u64::MAX, 1_000), (0x2000, 700_416), 5, 0, 0);
+        q.recheck_by(3, w(3), (u64::MAX, 1_010), (0x3000, 700_416), 5, 0, 0);
+        q.recheck_by(4, w(4), (u64::MAX, 900), (0x4000, 2 << 20), 5, 0, 0);
         q.set_blank(1, w(1), 500, (0, 0));
-        q.set_blank(2, w(2), 0, (500, 9));
-        let (taken, left) = q.timed(1, 2_000, 1);
-        assert_eq!((taken.iter().map(|d| d.0).collect::<Vec<_>>(), left), (vec![1], 1), "the blank one first");
-        let (taken, left) = q.timed(1, 2_000, 2);
-        assert_eq!((taken.iter().map(|d| d.0).collect::<Vec<_>>(), left), (vec![1, 2], 0));
-        // Without the mark the younger chain goes first, as before.
-        q.set_blank(2, w(2), 0, (0, 0));
-        assert_eq!(q.timed(1, 2_000, 1).0[0].0, 2);
+        for i in 2..=4 {
+            q.set_blank(i, w(i), 0, (500, 9));
+        }
+        let ids = |v: &[(u32, u64)]| v.iter().map(|d| d.0).collect::<Vec<_>>();
+        // Blank budget 1, dense budget 1: the blank look goes, one dense look (a small one, the older), two left.
+        let r = q.due_timed(1, 2_000, 0, 1, 1);
+        assert_eq!((ids(&r.timed), r.left, r.dense_taken, r.dense_left), (vec![1, 2], 0, 1, 2));
+        assert!(r.dense_oldest >= 990, "the oldest left of the dense chains: {}", r.dense_oldest);
+        // Blank budget 1, dense budget 0: the blank look is served all the same, none of the dense ones.
+        let r = q.due_timed(1, 2_000, 0, 1, 0);
+        assert_eq!((ids(&r.timed), r.left, r.dense_taken, r.dense_left), (vec![1], 0, 0, 3));
+        // The big one goes after the small ones whatever its age.
+        let r = q.due_timed(1, 2_000, 0, 1, 3);
+        assert_eq!(ids(&r.timed), vec![1, 2, 3, 4]);
+        // Without the mark the younger chain competes with the blank one in the one budget, as before.
+        for i in 2..=4 {
+            q.set_blank(i, w(i), 0, (0, 0));
+        }
+        let r = q.due_timed(1, 2_000, 0, 1, 99);
+        assert_eq!((ids(&r.timed).len(), r.left, r.dense_taken), (1, 3, 0));
     }
 
     /// A notice (`changed`) between two sights does not give the hold a new window: the 2 s are absolute from the first sight, and a slot

@@ -1486,7 +1486,8 @@ fn note_suspect(
 /// came of it. A texture of more than 63 blocks (4 MiB) is left to its looks, as at an upload, without asking.
 fn arm_dense(index: u32, at: u64, len: u64, frame: u64) {
     use crate::mosaic4::SEEN;
-    if len >> 16 >= 63 {
+    // (`VICTORY_SEEN_DENSE_ARMS`, off: the dense looks and the whole compare alone, no fault on the title's threads.)
+    if !crate::mosaic4::dense_arms_on() || len >> 16 >= 63 {
         return;
     }
     match crate::texwatch::arm_dense(index, at, len, frame) {
@@ -4101,7 +4102,7 @@ impl State {
                 // digest of the whole memory (the windows' print is the same at every look of a fill they cannot see, which
                 // the hold would take for a memory that stopped moving).
                 let mut seen_print = now;
-                if equal && dense != 0 && full != 0 && crate::mosaic4::full_take(len, frame) {
+                if equal && dense != 0 && full != 0 && crate::mosaic4::full_look(looks) && crate::mosaic4::full_take(len, frame) {
                     let began = std::time::Instant::now();
                     if let Some(whole) = crate::texture::full_print(at, len) {
                         crate::mosaic4::SEEN[10].fetch_add(1, Ordering::Relaxed);
@@ -4205,6 +4206,7 @@ impl State {
                 found_by_look = true;
                 if full_found {
                     crate::mosaic4::SEEN[11].fetch_add(1, Ordering::Relaxed);
+                    crate::mosaic4::FULL_FOUND_AT[usize::from(looks).min(19)].fetch_add(1, Ordering::Relaxed);
                 }
                 crate::mosaic4::note_late_big(len, frame.saturating_sub(uploaded), false);
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);

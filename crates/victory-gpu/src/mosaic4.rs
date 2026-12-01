@@ -122,6 +122,38 @@ pub(crate) fn dense_min_bytes() -> u64 {
 }
 pub(crate) const DENSE_FULL_MAX_BYTES: u64 = 8 << 20;
 
+/// The looks (0-based index in the dense table: 0.25, 0.75, 2, 4, 6, 8, 10 ... s) at which a marked slot compares its whole memory
+/// (`VICTORY_SEEN_DENSE_FULL_AT`, a comma list, or `all`; default 1,2,3,6,12: 0.75, 2, 4, 10 and 22 s). MOS9: the compare found
+/// what the windows missed in about 2 % of its runs and cost 8-9 s of the pass thread a process at every look; the finds are
+/// counted by look ([`FULL_FOUND_AT`]) to say where to put them.
+pub(crate) fn full_look(look: u8) -> bool {
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let mask = *MASK
+        .get_or_init(|| full_mask(std::env::var("VICTORY_SEEN_DENSE_FULL_AT").ok().as_deref()));
+    look < 32 && mask >> look & 1 == 1
+}
+
+pub(crate) fn full_mask(text: Option<&str>) -> u32 {
+    const DEFAULT: u32 = 1 << 1 | 1 << 2 | 1 << 3 | 1 << 6 | 1 << 12;
+    match text.map(str::trim) {
+        None | Some("") => DEFAULT,
+        Some("all") => u32::MAX,
+        Some(list) => {
+            let parsed: Option<Vec<u32>> = list
+                .split(',')
+                .map(|p| p.trim().parse::<u32>().ok().filter(|&k| k < 32))
+                .collect();
+            match parsed {
+                Some(v) if !v.is_empty() => v.iter().fold(0, |m, &k| m | 1 << k),
+                _ => DEFAULT,
+            }
+        }
+    }
+}
+
+/// Changes only the whole compare saw, by the look (the table's index) it was made at.
+pub(crate) static FULL_FOUND_AT: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+
 /// Whether the dense looks of a followed texture compare its whole memory (`VICTORY_SEEN_DENSE_FULL=0` keeps the windows
 /// only; read once).
 pub(crate) fn full_on() -> bool {
@@ -298,8 +330,9 @@ pub(crate) fn baseline_take(len: u64, frame: u64) -> bool {
 /// the pass; 13 ns the compares and the baselines took; 14 findings by a look of a texture of 512 KiB or more at least
 /// [`LATE_FRAMES`] frames after its upload, 15 the same found by the write watch's notice; 16 baselines digested before an
 /// upload, 17 refused by the budget of the uploads' baselines; 18 re-uploads of a marked slot that kept its chain without
-/// asking the slot cap.
-pub(crate) static SEEN: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+/// asking the slot cap; 19 looks of the dense chains handed to the passes, 20 left for a later pass by THEIR budget
+/// ([`dense_looks_budget`]), 21 the oldest of those left, in ms overdue at its worst.
+pub(crate) static SEEN: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 
 /// Frames after its upload from which a finding is LATE for [`note_late_big`]: the third look of the frame schedule (4 + 12 +
 /// 40), the same age in both arms.
@@ -356,10 +389,10 @@ pub(crate) fn alias_on() -> bool {
 
 /// A test sets a switch for the process (the variables are read once): 0 as the environment says, 1 on, 2 off (3: the
 /// mode 2 of the first). In the order of [`mode`], [`alias_on`], [`watch_upload_on`], [`defer_on`], [`stable_on`],
-/// [`seen_dense_on`].
+/// [`seen_dense_on`], [`dense_arms_on`].
 #[cfg(test)]
-pub(crate) static TEST_FORCE: [std::sync::atomic::AtomicU8; 6] =
-    [const { std::sync::atomic::AtomicU8::new(0) }; 6];
+pub(crate) static TEST_FORCE: [std::sync::atomic::AtomicU8; 7] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; 7];
 
 /// Milliseconds since each upload for the looks, by default: 0.25, 0.75, 2, 4, 8, 14, 22, 32 and 60 s. The first five are
 /// where the frame schedule has looks too (4, 16, 56, 176, 576 frames: at 80 ms a frame 0.3, 1.3, 4.5, 14, 46 s); the rest
@@ -454,15 +487,57 @@ pub(crate) fn budget_for(frame_ms: u64) -> usize {
     budget() * (frame_ms / 32).clamp(1, 4) as usize
 }
 
-/// [`budget_for`] the time since the pass before, which this call notes (`clock` is [`clock`]).
-pub(crate) fn budget_now(clock: u64) -> usize {
+/// The most looks of the chains only `VICTORY_SEEN_DENSE` follows that one pass takes (`VICTORY_SEEN_DENSE_LOOKS`, 128), a
+/// budget of their own on top of [`budget`]'s, so that a burst of young dense chains cannot make the blank and noisy chains
+/// wait (MOS9: the oldest overdue look was 1.5-3.8 s with the dense chains in the one budget, 0.4-0.7 s without).
+pub(crate) fn dense_looks_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("VICTORY_SEEN_DENSE_LOOKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(128)
+    })
+}
+
+/// [`dense_looks_budget`] for a pass whose frame took `frame_ms`: x1 to x4 as [`budget_for`].
+pub(crate) fn dense_budget_for(frame_ms: u64) -> usize {
+    dense_looks_budget() * (frame_ms / 32).clamp(1, 4) as usize
+}
+
+/// The budgets (the blank and noisy chains', the dense ones') for the time since the pass before, which this call notes
+/// (`clock` is [`clock`]).
+pub(crate) fn budgets_now(clock: u64) -> (usize, usize) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let before = LAST.swap(clock, Relaxed);
-    budget_for(if before == 0 {
+    let ms = if before == 0 {
         0
     } else {
         clock.saturating_sub(before)
-    })
+    };
+    (budget_for(ms), dense_budget_for(ms))
+}
+
+/// `VICTORY_SEEN_DENSE_ARMS=1`: the followed textures are also armed on the write watch (a fault on a title thread per write to a
+/// watched block: 4x the faults of a run without it in MOS9). Off by default: the dense looks and the whole compare alone.
+/// Read once.
+pub(crate) fn dense_arms_on() -> bool {
+    #[cfg(test)]
+    match TEST_FORCE[6].load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEEN_DENSE_ARMS").is_some_and(|v| v == "1"))
+}
+
+/// Of the dense chains' looks, the sort key within their class: the number of looks so far, and 8 more for a texture over
+/// 1.5 MiB (the face-sized ones, 1024x1024 BC1 or BC7 with their mips, are 0.7 to 1.4 MiB: they go first; the only size
+/// signal there is without `VICTORY_LOD_FEEDBACK`).
+pub(crate) fn dense_key(looks: u8, len: u64) -> u8 {
+    looks.saturating_add(if len > 3 << 19 { 8 } else { 0 })
 }
 
 /// A clock for the looks: milliseconds since the first call, plus one, so that no moment is 0 (0 is "no time").
@@ -747,7 +822,8 @@ pub(crate) fn line() -> String {
          write watch {} armed at the first clean look ({} left for the caps, {} not watchable, {} released), changes found by \
          look 1 / 2 / 3 / later {} / {} / {} / {}, whole-memory compares {} ({} uploads for what the windows missed, {} not made \
          for the {} MiB a pass, {:.1} ms with the baselines), findings of >= 512 KiB at least {LATE_FRAMES} frames after the \
-         upload: {} by a look, {} by the watch",
+         upload: {} by a look, {} by the watch; dense chains' own budget of looks ({} a pass, VICTORY_SEEN_DENSE_ARMS={}): \
+         {} looks handed, {} left for a later pass, the oldest left {} ms overdue; whole compares at looks {:?}          (VICTORY_SEEN_DENSE_FULL_AT), what only they found, by look: {:?}",
         u8::from(seen_dense_on()),
         dense_min_bytes() >> 10,
         d[0],
@@ -772,6 +848,13 @@ pub(crate) fn line() -> String {
         d[13] as f64 / 1e6,
         d[14],
         d[15],
+        dense_looks_budget(),
+        u8::from(dense_arms_on()),
+        d[19],
+        d[20],
+        d[21],
+        (0..20u8).filter(|&k| full_look(k)).collect::<Vec<_>>(),
+        FULL_FOUND_AT.each_ref().map(|c| c.load(Relaxed)),
     );
     format!(
         "mosaic4: looks by the clock (VICTORY_RECHECK_MS={}): {timed} looks handed to the passes because they were due by \
@@ -1177,6 +1260,38 @@ mod tests {
             (SEEN[14].load(Relaxed), SEEN[15].load(Relaxed)),
             (look + 1, watch + 1)
         );
+    }
+
+    /// MOSAIC9C: which looks compare the whole memory, the dense budget's scale, the size order of the dense chains and the
+    /// switch of the arms.
+    #[test]
+    fn the_whole_compares_the_dense_budget_the_size_order_and_the_arms_switch() {
+        let default = full_mask(None);
+        assert_eq!(
+            (0..20u8)
+                .filter(|&k| default >> k & 1 == 1)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 6, 12]
+        );
+        assert_eq!(full_mask(Some("2, 3")), 1 << 2 | 1 << 3);
+        assert_eq!(full_mask(Some("all")), u32::MAX);
+        for odd in ["", "x", "1,,2", "40", "-1"] {
+            assert_eq!(full_mask(Some(odd)), default, "{odd:?}");
+        }
+        assert!(!full_look(0) && full_look(2) && !full_look(40));
+        assert_eq!(dense_budget_for(0), dense_looks_budget());
+        assert_eq!(dense_budget_for(240), 4 * dense_looks_budget());
+        assert_eq!(dense_looks_budget(), 128, "the default");
+        assert!(
+            dense_key(3, 700_416) < dense_key(0, 2 << 20),
+            "a face-sized texture goes first"
+        );
+        assert_eq!(dense_key(255, 2 << 20), 255);
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!dense_arms_on(), "off unless the variable says 1");
+        TEST_FORCE[6].store(1, Relaxed);
+        assert!(dense_arms_on());
+        TEST_FORCE[6].store(0, Relaxed);
     }
 
     #[test]

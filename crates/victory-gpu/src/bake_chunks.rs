@@ -1422,7 +1422,8 @@ mod tests {
                 out -= 1;
             }
         }
-        assert!(most < RING, "{most} lists were with the card at once: {events:?}");
+        // (The last chunk is sealed with no list after it: all RING lists can be with the thread at the end.)
+        assert!(most <= RING, "{most} lists were with the card at once: {events:?}");
         // The lists that were with the thread at the end come back through the stash or are in the chunker.
         for _ in 0..400 {
             if host.stashed.lock().unwrap().len() + c.ring.free.len() + usize::from(c.cur.is_some()) >= made {

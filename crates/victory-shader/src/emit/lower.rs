@@ -84,6 +84,8 @@ pub(crate) struct Lowered {
     pub bindless: Vec<(u8, u32)>,
     /// The root slots whose tables are read only at the entries the resource list names ([`overlay`]).
     pub sparse: Vec<u8>,
+    /// Whether a loop of the program has a proven count over its stage's limit ([`super::loop_bound`]).
+    pub loop_const_raised: bool,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
     /// Heap handles made with a non-uniform index.
@@ -557,6 +559,8 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The loops whose count is proven constant, by header: [`super::loop_bound`].
     loop_trips: HashMap<usize, u32>,
+    /// Whether a loop asked about its limit had a proven count over its stage's.
+    loop_raised: std::cell::Cell<bool>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// `VICTORY_HANG_GUARD`: its settings and the shared memory it uses ([`hang_guard`]).
@@ -2168,6 +2172,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             loop_trips: HashMap::new(),
+            loop_raised: std::cell::Cell::new(false),
             abort: None,
             guard,
             guard_wave: None,
@@ -2910,6 +2915,7 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             bindless,
             sparse,
+            loop_const_raised: self.loop_raised.get(),
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -9833,6 +9839,10 @@ impl<'a> Lower<'a> {
                 };
                 break;
             }
+            // (a loop with a proven count is not over its limit for being long: the limit is its count)
+            if let Some(n) = self.loop_trips.get(&h) {
+                bound = format!("{} (proven {n})", bound.replace(" (over the limit)", ""));
+            }
             let id = self.loop_number(h);
             let limit = self.loop_limit_of(h);
             let trips = self.loop_trips.get(&h).map_or_else(|| "unproven".to_string(), |n| n.to_string());
@@ -9865,12 +9875,16 @@ impl<'a> Lower<'a> {
 
     /// The iteration limit of the loop whose header is `to` ([`super::loop_limit_for`]).
     fn loop_limit_of(&self, to: usize) -> u32 {
-        super::loop_limit_for(
+        let (limit, raised) = super::loop_limit_for(
             self.loop_stage(),
             PROGRAM_TAG.get(),
             || self.loop_number(to),
             self.loop_trips.get(&to).copied(),
-        )
+        );
+        if raised {
+            self.loop_raised.set(true);
+        }
+        limit
     }
 
     /// The number of loop header `to` among the program's (by the order of the blocks).

@@ -46,7 +46,7 @@ fn build() -> [u8; 32] {
 }
 
 /// [`build`] for the programs the constant-count rule of loops changes (`VICTORY_LOOP_CONST`,
-/// `victory_shader::emit::take_loop_const_raised`): the rule and its cap are in this key and not
+/// `HostShader::loop_const_raised`): the rule and its cap are in this key and not
 /// in [`build`]'s, so that turning the rule on or off translates again only those programs.
 fn build_per_program() -> [u8; 32] {
     key(true)
@@ -152,20 +152,22 @@ fn dump_container(container: &[u8]) {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     dump_container(container);
-    // (and whether the program has a loop the constant-count rule is about: its entry is kept
-    // under the rule's own key when the rule is on, see `cached`)
-    let translate = |c: &[u8]| {
-        let shader = victory_shader::emit::translate(c).map_err(|e| e.to_string())?;
-        Ok((shader, victory_shader::emit::take_loop_const_raised()))
-    };
+    // (the translation says whether the program has a loop the constant-count rule is about:
+    // its entry is kept under the rule's own key when the rule is on, see `cached`)
+    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => {
             let own = victory_shader::emit::loop_const().then(build_per_program);
             cached(cache, &build(), own.as_ref(), container, translate)
         }
-        None => translate(container).map(|r| r.0),
+        None => translate(container),
     }
 }
+
+/// The id and version of the cache entries' converters ([`Translate`], [`Stored`]): one place, or
+/// an entry stored under a key the other never reads.
+const ID: &str = "shader.dxil";
+const VERSION: u32 = 1;
 
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
@@ -174,18 +176,18 @@ struct Translate<F> {
     ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<(HostShader, bool), String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
-        "shader.dxil"
+        ID
     }
     fn version(&self) -> u32 {
         // The build fingerprint in the input does the versioning.
-        1
+        VERSION
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let (shader, raised) = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader, raised))
+        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        Ok(encode(&shader))
     }
 }
 
@@ -194,10 +196,10 @@ struct Stored(Vec<u8>);
 
 impl Converter for Stored {
     fn id(&self) -> &'static str {
-        "shader.dxil"
+        ID
     }
     fn version(&self) -> u32 {
-        1
+        VERSION
     }
     fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
         Ok(self.0.clone())
@@ -205,7 +207,7 @@ impl Converter for Stored {
 }
 
 /// The entry at `path`, if there is a whole one (a damaged one is removed).
-fn read_entry(path: &std::path::Path) -> Option<(HostShader, bool)> {
+fn read_entry(path: &std::path::Path) -> Option<HostShader> {
     let bytes = std::fs::read(path).ok()?;
     let entry = decode(&bytes);
     if entry.is_none() {
@@ -225,7 +227,7 @@ fn cached(
     build: &[u8; 32],
     per_program: Option<&[u8; 32]>,
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<(HostShader, bool), String> + Send + Sync,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     let input = [&build[..], container].concat();
     let converter = Translate {
@@ -237,7 +239,7 @@ fn cached(
             let path = cache
                 .get_or_convert(&converter, &input)
                 .map_err(|e| format!("{e:#}"))?;
-            if let Some((shader, _)) = read_entry(&path) {
+            if let Some(shader) = read_entry(&path) {
                 let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                     (&MISSES, "translated and cached")
                 } else {
@@ -249,28 +251,30 @@ fn cached(
             }
         }
         MISSES.fetch_add(1, Ordering::Relaxed);
-        return translate(container).map(|r| r.0);
+        return translate(container);
     };
-    let own_input = [&per_program[..], container].concat();
     let path_of = |input: &[u8]| cache.path_for(&CacheKey::new(&converter, input));
-    let (shared, own) = (path_of(&input), path_of(&own_input));
-    if let Some((shader, raised)) = read_entry(&shared)
-        && !raised
+    let shared = path_of(&input);
+    if let Some(shader) = read_entry(&shared)
+        && !shader.loop_const_raised
     {
         HITS.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(path = %shared.display(), "shader from the cache");
         return Ok(shader);
     }
-    if let Some((shader, _)) = read_entry(&own) {
+    // (only a program the rule is about, or one not made yet, gets here)
+    let own_input = [&per_program[..], container].concat();
+    let own = path_of(&own_input);
+    if let Some(shader) = read_entry(&own) {
         HITS.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(path = %own.display(), "shader from the cache (its own key)");
         return Ok(shader);
     }
-    let (shader, raised) = translate(container)?;
+    let shader = translate(container)?;
     MISSES.fetch_add(1, Ordering::Relaxed);
     // (a failure to store is no failure: the next run translates again)
-    let key = if raised { &own_input } else { &input };
-    if let Err(e) = cache.get_or_convert(&Stored(encode(&shader, raised)), key) {
+    let key = if shader.loop_const_raised { &own_input } else { &input };
+    if let Err(e) = cache.get_or_convert(&Stored(encode(&shader)), key) {
         tracing::debug!(error = %format!("{e:#}"), "shader not cached");
     }
     Ok(shader)
@@ -313,7 +317,7 @@ fn root_type(code: u32) -> RootType {
 }
 
 /// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader, raised: bool) -> Vec<u8> {
+fn encode(s: &HostShader) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
@@ -374,11 +378,11 @@ fn encode(s: &HostShader, raised: bool) -> Vec<u8> {
     }
     word(&mut out, s.sparse.len() as u32);
     out.extend(&s.sparse);
-    word(&mut out, u32::from(raised));
+    word(&mut out, u32::from(s.loop_const_raised));
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<(HostShader, bool)> {
+fn decode(bytes: &[u8]) -> Option<HostShader> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -450,7 +454,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, bool)> {
     }
     let sparse = r.list()?;
     let raised = r.word()? != 0;
-    r.0.is_empty().then_some((HostShader {
+    r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
         user_data,
@@ -462,7 +466,8 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, bool)> {
         root_indexed_views,
         bindless,
         sparse,
-    }, raised))
+        loop_const_raised: raised,
+    })
 }
 
 #[cfg(test)]
@@ -498,6 +503,7 @@ mod tests {
             }],
             bindless: vec![(1, 8), (1, 16)],
             sparse: vec![0, 1],
+            loop_const_raised: false,
         }
     }
 
@@ -510,7 +516,7 @@ mod tests {
         let runs = AtomicU64::new(0);
         let translate = |_: &[u8]| {
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok((shader(), false))
+            Ok(shader())
         };
         assert_eq!(cached(&cache, &build, None, container, translate), Ok(shader()));
         assert_eq!(cached(&cache, &build, None, container, translate), Ok(shader()));
@@ -530,45 +536,70 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
         // Failures are not stored.
-        let fail = |_: &[u8]| Err::<(HostShader, bool), _>("unsupported".to_owned());
+        let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, None, b"other", fail).is_err());
     }
 
+    /// The translation of a program as the rule makes it: the program "long" has a loop the rule
+    /// is about (it says so whether the rule is on or not), and its code is another one with the
+    /// rule on; the others are the same either way.
+    fn made(container: &[u8], rule_on: bool) -> HostShader {
+        let long = container.starts_with(b"long");
+        let mut s = shader();
+        s.dxil = match (long, rule_on) {
+            (true, true) => b"long, rule on".to_vec(),
+            (true, false) => b"long, rule off".to_vec(),
+            (false, _) => b"plain".to_vec(),
+        };
+        s.loop_const_raised = long;
+        s
+    }
+
     /// With the constant-count rule on, a program it changes is kept under the rule's key and the
-    /// others under the shared key: a run with the rule off finds every program but those.
+    /// others under the shared key: a run with the rule off finds every program but those, and a
+    /// run with the rule on is never served the code made without it, or the other way round.
     #[test]
     fn the_programs_the_rule_changes_are_kept_apart() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
         let (build, rule) = ([7u8; 32], [9u8; 32]);
         let runs = AtomicU64::new(0);
-        // (the program "long" has a loop the rule is about: its translation says so, and is
-        // another one with the rule on)
+        let on = std::sync::atomic::AtomicBool::new(true);
         let translate = |c: &[u8]| {
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok((shader(), c.starts_with(b"long")))
+            Ok(made(c, on.load(Ordering::Relaxed)))
         };
         let count = || runs.load(Ordering::Relaxed);
+        let get = |rule_key: Option<&[u8; 32]>, c: &[u8]| {
+            on.store(rule_key.is_some(), Ordering::Relaxed);
+            cached(&cache, &build, rule_key, c, translate).unwrap()
+        };
         // the rule on: both translated, and once each
         for c in [b"long a".as_slice(), b"short".as_slice()] {
-            assert_eq!(cached(&cache, &build, Some(&rule), c, translate), Ok(shader()));
-            assert_eq!(cached(&cache, &build, Some(&rule), c, translate), Ok(shader()));
+            assert_eq!(get(Some(&rule), c), made(c, true));
+            assert_eq!(get(Some(&rule), c), made(c, true));
         }
         assert_eq!(count(), 2);
-        // the rule off: the other program is found, the one the rule changes is not
-        assert_eq!(cached(&cache, &build, None, b"short", translate), Ok(shader()));
+        // the rule off: the other program is found, the one the rule changes is not (and is
+        // not served the code made with the rule)
+        assert_eq!(get(None, b"short"), made(b"short", false));
         assert_eq!(count(), 2, "shared");
-        assert_eq!(cached(&cache, &build, None, b"long a", translate), Ok(shader()));
+        assert_eq!(get(None, b"long a"), made(b"long a", false));
         assert_eq!(count(), 3, "translated without the rule");
-        // the rule on again: neither is translated again (the long one is found under its key,
-        // not served from the entry made without the rule)
-        assert_eq!(cached(&cache, &build, Some(&rule), b"long a", translate), Ok(shader()));
-        assert_eq!(cached(&cache, &build, Some(&rule), b"short", translate), Ok(shader()));
+        assert_eq!(get(None, b"long a").dxil, b"long, rule off");
+        assert_eq!(count(), 3);
+        // the rule on again: neither is translated again, and the long one is found under its
+        // key, not served from the entry made without the rule
+        assert_eq!(get(Some(&rule), b"long a").dxil, b"long, rule on");
+        assert_eq!(get(Some(&rule), b"short"), made(b"short", true));
+        assert_eq!(count(), 3);
+        // and off again
+        assert_eq!(get(None, b"long a").dxil, b"long, rule off");
         assert_eq!(count(), 3);
         // another setting of the rule (its cap, say) is another key for the long one only
-        assert_eq!(cached(&cache, &build, Some(&[10; 32]), b"short", translate), Ok(shader()));
+        assert_eq!(get(Some(&[10; 32]), b"short"), made(b"short", true));
         assert_eq!(count(), 3);
-        assert_eq!(cached(&cache, &build, Some(&[10; 32]), b"long a", translate), Ok(shader()));
+        assert_eq!(get(Some(&[10; 32]), b"long a").dxil, b"long, rule on");
         assert_eq!(count(), 4);
     }
 
@@ -586,9 +617,10 @@ mod tests {
 
     #[test]
     fn entries_round_trip_and_reject_damage() {
-        let bytes = encode(&shader(), false);
-        assert_eq!(decode(&bytes), Some((shader(), false)));
-        assert_eq!(decode(&encode(&shader(), true)), Some((shader(), true)));
+        let bytes = encode(&shader());
+        assert_eq!(decode(&bytes), Some(shader()));
+        let raised = HostShader { loop_const_raised: true, ..shader() };
+        assert_eq!(decode(&encode(&raised)), Some(raised));
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);

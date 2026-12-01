@@ -16,7 +16,6 @@
 //! wrapping, signed or unsigned as the compare says). A loop for which any step cannot be shown
 //! has no entry: it keeps its stage's limit.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use crate::gfx10::{Fields, Operand};
@@ -25,28 +24,6 @@ use crate::ir::{self, Exit, Inst, Program, Reg, Value};
 /// The most iterations looked for: a loop of more is not proven (and a limit this high is
 /// never set: `VICTORY_LOOP_CONST_CAP` is at most this).
 pub(super) const MAX_TRIPS: u32 = 1 << 16;
-
-thread_local! {
-    /// Whether a translation of this thread had a loop that the rule makes longer than its
-    /// stage's limit (whether or not the rule is on): see [`take_raised`].
-    static RAISED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Notes that the program translated now has a loop whose proven count is over its stage's limit.
-pub(super) fn note_raised() {
-    RAISED.set(true);
-}
-
-/// Starts the account of a translation on this thread.
-pub(super) fn reset_raised() {
-    RAISED.set(false);
-}
-
-/// Whether the last translation of this thread (since [`reset_raised`]) had a loop with a
-/// constant count over its stage's limit: its translation depends on `VICTORY_LOOP_CONST`.
-pub fn take_raised() -> bool {
-    RAISED.replace(false)
-}
 
 /// What the rule makes of a loop's limit: `(limit, raised)` where `raised` is whether the loop's
 /// proven count is over `base` (the limit without the rule), and `limit` is what is used: the
@@ -190,8 +167,32 @@ fn holds(pred: &str, signed: bool, a: u32, b: u32) -> bool {
     }
 }
 
+/// Whether `inst` is one that a loop waits with or on: a coherent load, an atomic, a sleep, a
+/// barrier, a cache invalidate. A loop with one is a spin or a hand-over between waves: its
+/// round count is a bound the title's own data is meant to cut short, and it keeps the stage's.
+fn waits(inst: &Inst) -> bool {
+    let name = inst.name();
+    let coherent = match &inst.fields {
+        Fields::Buffer { cache, .. } | Fields::Flat { cache, .. } | Fields::Smem { cache, .. } => {
+            cache.glc
+        }
+        _ => false,
+    };
+    coherent
+        || name.contains("atomic")
+        || matches!(
+            name,
+            "s_sleep" | "s_barrier" | "s_dcache_inv" | "s_dcache_wb"
+        )
+        || name.starts_with("buffer_gl")
+        || (name.starts_with("ds_")
+            && (name.contains("_rtn") || name.contains("cmpst") || name.contains("gws")))
+}
+
 /// The header executions of every loop of `p` whose count is proven constant, at most
-/// [`MAX_TRIPS`], by the loop's header block.
+/// [`MAX_TRIPS`], by the loop's header block. Only a loop that has no loop inside it and is in
+/// none (limits of a nest multiply: an inner loop of 1000 rounds under an outer one cut at 128
+/// is 128,000 a pixel), that is entered only through its header, and that has no wait in it.
 pub(super) fn trips(p: &Program) -> HashMap<usize, u32> {
     let order = ir::reverse_postorder(&p.blocks);
     let mut rpo = vec![usize::MAX; p.blocks.len()];
@@ -199,8 +200,8 @@ pub(super) fn trips(p: &Program) -> HashMap<usize, u32> {
         rpo[b] = n;
     }
     let live = |b: usize| rpo[b] != usize::MAX;
-    let mut out = HashMap::new();
-    let mut facts: Option<Facts> = None;
+    // Every loop: header, the back edges' blocks, the natural loop.
+    let mut loops: Vec<(usize, Vec<usize>, HashSet<usize>)> = Vec::new();
     for &h in &order {
         let tails: Vec<usize> = p.blocks[h]
             .preds
@@ -208,7 +209,7 @@ pub(super) fn trips(p: &Program) -> HashMap<usize, u32> {
             .copied()
             .filter(|&q| live(q) && rpo[h] <= rpo[q])
             .collect();
-        if tails.is_empty() || p.blocks[h].phis.is_empty() {
+        if tails.is_empty() {
             continue;
         }
         // (the natural loop: what reaches a back edge without passing the header)
@@ -219,9 +220,36 @@ pub(super) fn trips(p: &Program) -> HashMap<usize, u32> {
                 work.extend(p.blocks[n].preds.iter().copied().filter(|&q| live(q)));
             }
         }
+        loops.push((h, tails, body));
+    }
+    let mut out = HashMap::new();
+    let mut facts: Option<Facts> = None;
+    for (h, tails, body) in &loops {
+        if p.blocks[*h].phis.is_empty() {
+            continue;
+        }
+        // (no loop in it, none around it)
+        if loops
+            .iter()
+            .any(|(o, _, ob)| o != h && (body.contains(o) || ob.contains(h)))
+        {
+            continue;
+        }
+        // (a block of the loop that is entered from outside it, other than the header: the flow
+        // is not a natural loop)
+        let entered = body.iter().any(|&n| {
+            n != *h
+                && p.blocks[n]
+                    .preds
+                    .iter()
+                    .any(|&q| live(q) && !body.contains(&q))
+        });
+        if entered || body.iter().any(|&n| p.blocks[n].insts.iter().any(waits)) {
+            continue;
+        }
         let facts = facts.get_or_insert_with(|| Facts::new(p, &order));
-        if let Some(n) = loop_trips(p, facts, h, &body, &tails, &rpo) {
-            out.insert(h, n);
+        if let Some(n) = loop_trips(p, facts, *h, body, tails, &rpo) {
+            out.insert(*h, n);
         }
     }
     out

@@ -77,6 +77,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         root_indexed_views: Vec::new(),
         bindless: Vec::new(),
         sparse: Vec::new(),
+        loop_const_raised: false,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

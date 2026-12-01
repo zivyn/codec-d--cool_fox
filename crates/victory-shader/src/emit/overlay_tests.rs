@@ -112,6 +112,7 @@ fn build(on: bool) -> HostShader {
         root_indexed_views: Vec::new(),
         bindless: lowered.bindless,
         sparse: lowered.sparse,
+        loop_const_raised: lowered.loop_const_raised,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

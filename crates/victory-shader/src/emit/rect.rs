@@ -415,6 +415,7 @@ mod tests {
             root_indexed_views: Vec::new(),
             bindless: Vec::new(),
             sparse: Vec::new(),
+            loop_const_raised: false,
         };
         (
             host(crate::native::HwStage::Vs, vs),

@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use super::wave64_tests::{lowered, native_of};
-use super::{HostShader, LoopLimits, loop_bound, lower};
+use super::{HostShader, LoopLimits, lower};
 use crate::ir;
 
 /// A loop that counts in s6 and goes round until `compare` (a compare of s6 that sets SCC when
@@ -31,19 +31,19 @@ fn through_after(n: u32) -> [u32; 8] {
 }
 
 /// The program lowered with `VICTORY_LOOP_LIMITS=spec` and the rule as `rule` says
-/// (`VICTORY_LOOP_CONST`, its cap), and whether the translation noted a raised loop.
+/// (`VICTORY_LOOP_CONST`, its cap), and whether the translation says it has a raised loop.
 fn shader(code: &[u32], spec: &str, rule: (bool, u32)) -> (HostShader, bool) {
     let native = native_of(code, false, 32);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     lower::set_program_tag(b"a program");
     lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = Some(LoopLimits::parse(spec)));
     lower::TEST_LOOP_CONST.set(Some(rule));
-    loop_bound::reset_raised();
     let result = lowered(&native, &p, &HashSet::new());
-    let raised = loop_bound::take_raised();
     lower::TEST_LOOP_CONST.set(None);
     lower::TEST_LOOP_LIMITS.with_borrow_mut(|t| *t = None);
-    (result.expect("lower"), raised)
+    let shader = result.expect("lower");
+    let raised = shader.loop_const_raised;
+    (shader, raised)
 }
 
 #[test]

@@ -115,7 +115,6 @@ mod loop_bound_tests;
 mod kept_wide;
 mod wide_class;
 pub use form::Form;
-pub use loop_bound::take_raised as take_loop_const_raised;
 pub use hang::{HANG_NOTE, audit_asked_for as hang_audit, say as say_hang_note};
 #[cfg(all(test, windows))]
 mod form_tests;
@@ -400,14 +399,15 @@ fn loop_limits() -> &'static LoopLimits {
 /// else the stage's own; and, where none of them is named, the loop's proven constant count
 /// `trips` ([`loop_bound`]) when that is over the stage's limit, the rule is on
 /// ([`loop_const`]) and the count is within [`loop_const_cap`]. `number` is asked only when a
-/// table is set. A loop the rule would make longer is noted ([`take_loop_const_raised`]) whether
-/// the rule is on or not.
+/// table is set. The second value is whether the rule has something to do with the loop (its
+/// proven count is over the stage's limit), whether the rule is on or not: the translation
+/// says so ([`HostShader::loop_const_raised`]).
 pub(super) fn loop_limit_for(
     stage: LoopStage,
     tag: u32,
     number: impl FnOnce() -> u32,
     trips: Option<u32>,
-) -> u32 {
+) -> (u32, bool) {
     #[cfg(test)]
     let named = match lower::TEST_LOOP_LIMITS.with_borrow(Clone::clone) {
         Some(table) => table.limit(stage, tag, number()),
@@ -422,13 +422,9 @@ pub(super) fn loop_limit_for(
         if table.is_empty() { None } else { table.limit(stage, tag, number()) }
     };
     if let Some(limit) = named.or(loop_limit_named()) {
-        return limit;
+        return (limit, false);
     }
-    let (limit, raised) = loop_bound::limit_with_rule(stage.default_limit(), trips, loop_const(), loop_const_cap());
-    if raised {
-        loop_bound::note_raised();
-    }
-    limit
+    loop_bound::limit_with_rule(stage.default_limit(), trips, loop_const(), loop_const_cap())
 }
 
 /// Whether a loop whose count the program itself fixes (a scalar counter set to a constant,
@@ -436,7 +432,7 @@ pub(super) fn loop_limit_for(
 /// where it is longer than its stage's limit; on unless `VICTORY_LOOP_CONST=0`. Such a loop
 /// cannot run for ever, so the cut only wrote nothing (the split-sum table's pixel loops of 256
 /// rounds against 128). Part of the translation, but of only the programs it changes: the shader
-/// cache keys on [`loop_const_fingerprint`] for those ([`take_loop_const_raised`]) and not for
+/// cache keys on [`loop_const_fingerprint`] for those ([`HostShader::loop_const_raised`]) and not for
 /// the others.
 pub fn loop_const() -> bool {
     #[cfg(test)]
@@ -448,8 +444,10 @@ pub fn loop_const() -> bool {
 }
 
 /// The most rounds a constant count may raise a loop's limit to (`VICTORY_LOOP_CONST_CAP`,
-/// decimal or `0x` hex, at most 65536; 4096 when unset): a loop of more rounds keeps its
-/// stage's limit.
+/// decimal or `0x` hex, at most 65536; 1024 when unset, which is what the pilot validated: more
+/// is an experiment); a loop of more rounds keeps its stage's limit. `0` raises nothing (the rule
+/// stays on in the key; `VICTORY_LOOP_CONST=0` is the switch that turns it off). A value that is
+/// not a number is said once and is the default.
 pub fn loop_const_cap() -> u32 {
     #[cfg(test)]
     if let Some((_, cap)) = lower::TEST_LOOP_CONST.get() {
@@ -457,14 +455,31 @@ pub fn loop_const_cap() -> u32 {
     }
     static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        parse_limit(std::env::var("VICTORY_LOOP_CONST_CAP").ok().as_deref())
-            .unwrap_or(4096)
-            .min(loop_bound::MAX_TRIPS)
+        let value = std::env::var("VICTORY_LOOP_CONST_CAP").ok();
+        let cap = parse_loop_const_cap(value.as_deref());
+        if cap.is_none() && value.is_some() {
+            eprintln!("warn: VICTORY_LOOP_CONST_CAP={value:?} is not a number: {LOOP_CONST_CAP} is used");
+        }
+        cap.unwrap_or(LOOP_CONST_CAP)
     })
 }
 
+/// The cap a constant count raises a limit to when `VICTORY_LOOP_CONST_CAP` names none.
+const LOOP_CONST_CAP: u32 = 1024;
+
+/// `VICTORY_LOOP_CONST_CAP`'s value: None when it is unset (the default) or not a number.
+/// 0 is a cap of nothing. Pure, for testing.
+fn parse_loop_const_cap(value: Option<&str>) -> Option<u32> {
+    let v = value?.trim();
+    let n = match v.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+        None => v.parse::<u32>().ok()?,
+    };
+    Some(n.min(loop_bound::MAX_TRIPS))
+}
+
 /// What `VICTORY_LOOP_CONST` and its cap make of a translation: the bytes the shader cache
-/// keys the programs that [`take_loop_const_raised`] names by (the others do not depend on them).
+/// keys the programs that [`HostShader::loop_const_raised`] names by (the others do not depend on them).
 pub fn loop_const_fingerprint() -> Vec<u8> {
     let mut out = vec![u8::from(loop_const())];
     out.extend_from_slice(&loop_const_cap().to_le_bytes());
@@ -715,7 +730,7 @@ pub const KEYED_BY_VALUE: &[&str] = &[
 ];
 
 /// The switches that change the translation of some programs only, and that the cache keys on
-/// for those programs alone ([`loop_const_fingerprint`], and [`take_loop_const_raised`] says which
+/// for those programs alone ([`loop_const_fingerprint`], and [`HostShader::loop_const_raised`] says which
 /// they are): `translation_fingerprint` leaves them out, so that turning one of them on or off
 /// translates again the programs it changes and no others. `fingerprint_tests` checks that each
 /// is read by the code and not in the fingerprint.
@@ -837,6 +852,11 @@ pub struct HostShader {
     /// makes only those entries of a table it makes afresh (`VICTORY_SPARSE_TABLES`). Metadata: the code emitted is
     /// the same; not in the `Debug` text (which `translate --list` hashes).
     pub sparse: Vec<u8>,
+    /// Whether the program has a loop whose proven count is over its stage's limit (the
+    /// constant-count rule of loops, `loop_bound.rs`), whether the rule is on or not: its
+    /// translation depends on `VICTORY_LOOP_CONST`, and the shader cache keeps it under the
+    /// rule's own key. Metadata: not in the `Debug` text (which `translate --list` hashes).
+    pub loop_const_raised: bool,
 }
 
 /// As the derive wrote it, but for `bindless`, which is named only when it holds something: `translate --list`
@@ -899,7 +919,6 @@ pub struct UserData {
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::set_program_tag(container);
-    loop_bound::reset_raised();
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -1826,6 +1845,7 @@ fn emit_program_plain(
         root_indexed_views: res.root_indexed_views.clone(),
         bindless: l.bindless,
         sparse: l.sparse,
+        loop_const_raised: l.loop_const_raised,
     };
     Ok((shader, wave_size))
 }
@@ -2656,6 +2676,7 @@ mod tests {
             root_indexed_views: Vec::new(),
             bindless: Vec::new(),
             sparse: Vec::new(),
+            loop_const_raised: false,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2670,6 +2691,7 @@ mod tests {
                 root_indexed_views: Vec::new(),
                 bindless: Vec::new(),
                 sparse: Vec::new(),
+                loop_const_raised: false,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3340,6 +3362,7 @@ mod tests {
             root_indexed_views: Vec::new(),
             bindless: Vec::new(),
             sparse: Vec::new(),
+            loop_const_raised: false,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3496,6 +3519,7 @@ mod tests {
                 root_indexed_views: Vec::new(),
                 bindless: Vec::new(),
                 sparse: Vec::new(),
+                loop_const_raised: false,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3914,6 +3938,7 @@ mod barycentric_tests {
             root_indexed_views: Vec::new(),
             bindless: Vec::new(),
             sparse: Vec::new(),
+            loop_const_raised: false,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

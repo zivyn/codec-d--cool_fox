@@ -4,6 +4,7 @@
 //! data, or whose counter is not provably one, gets none. No card needed.
 
 use super::loop_bound::{MAX_TRIPS, limit_with_rule, trips};
+use super::parse_loop_const_cap;
 use crate::ir;
 
 const END: u32 = 0xBF81_0000;
@@ -49,6 +50,11 @@ const fn cmp(op: u32, a: u32, b: u32) -> u32 {
 /// `s_cmp_* s<a>, <k>` against an inline constant.
 const fn cmp_k(op: u32, a: u32, k: u32) -> u32 {
     0xBF00_0000 | op << 16 | (128 + k) << 8 | a
+}
+
+/// `s_addk_i32 s<s>, imm`.
+const fn addk(s: u32, imm: u32) -> u32 {
+    0xB000_0000 | 0xf << 23 | s << 16 | imm
 }
 
 const fn scc0(simm: i16) -> u32 {
@@ -263,4 +269,188 @@ fn the_limit_is_the_count_plus_one_within_the_cap() {
         "no proof, no change"
     );
     assert_eq!(limit_with_rule(4096, Some(6000), true, 8192), (6001, true));
+}
+
+#[test]
+fn signed_and_unsigned_compares_meet_their_bound_across_a_wrap() {
+    // s2 starts at -2 (s_movk_i32 sign-extends): signed, it is below 5 for seven rounds...
+    let signed = [movk(2, 0xFFFE), add(2, 2, 1), cmpk(7, 2, 5), scc1(-3), END];
+    assert_eq!(counts(&signed), [7]);
+    // ...unsigned, 0xFFFFFFFF is not below 5: the first round leaves
+    let unsigned = [
+        movk(2, 0xFFFE),
+        add(2, 2, 1),
+        cmpk(0xd, 2, 5),
+        scc1(-3),
+        END,
+    ];
+    assert_eq!(counts(&unsigned), [1]);
+    // a negative immediate: s_cmpk_lt_i32 s2, -1 from -5 leaves when it reaches -1 (round 4);
+    // as unsigned the immediate is 65535 and 0xFFFFFFFC is above it at once
+    assert_eq!(
+        counts(&[
+            movk(2, 0xFFFB),
+            add(2, 2, 1),
+            cmpk(7, 2, 0xFFFF),
+            scc1(-3),
+            END
+        ]),
+        [4]
+    );
+    assert_eq!(
+        counts(&[
+            movk(2, 0xFFFB),
+            add(2, 2, 1),
+            cmpk(0xd, 2, 0xFFFF),
+            scc1(-3),
+            END
+        ]),
+        [1]
+    );
+    // a counter that meets zero by counting up from a negative start
+    assert_eq!(
+        counts(&[movk(2, 0xFFFC), add(2, 2, 1), cmpk(3, 2, 0), scc0(-3), END]),
+        [4]
+    );
+}
+
+#[test]
+fn s_addk_steps_and_negative_starts_count() {
+    // s2 += 3 until 18
+    assert_eq!(
+        counts(&[mov(2, 0), addk(2, 3), cmpk(3, 2, 18), scc0(-3), END]),
+        [6]
+    );
+    // s2 = 10; s2 -= 2 until 0
+    assert_eq!(
+        counts(&[movk(2, 10), addk(2, 0xFFFE), cmpk(3, 2, 0), scc0(-3), END]),
+        [5]
+    );
+}
+
+#[test]
+fn an_exit_a_path_can_skip_does_not_count() {
+    // both paths step alike, but a `continue` goes back before the test of the exit
+    let code = [
+        mov(2, 0),
+        add(2, 2, 1),
+        cmp_k(6, 5, 0), // s_cmp_eq_u32 s5, 0 (s5: data)
+        scc1(-3),       // continue
+        cmpk(3, 2, 0x100),
+        scc0(-5),
+        END,
+    ];
+    assert_eq!(counts(&code), NONE);
+}
+
+#[test]
+fn back_edges_with_different_steps_have_no_count() {
+    let code = [
+        mov(2, 0),
+        cmp_k(6, 5, 0),
+        scc1(4), // to the second tail
+        add(2, 2, 1),
+        cmpk(3, 2, 0x100),
+        scc0(-5),
+        END,
+        add(2, 2, 2),
+        cmpk(3, 2, 0x100),
+        scc0(-9),
+        END,
+    ];
+    assert_eq!(counts(&code), NONE);
+}
+
+#[test]
+fn a_cycle_with_two_entries_has_no_count() {
+    // the flow reaches the cycle at A by falling in and at B by a branch
+    let code = [
+        mov(2, 0),
+        cmp_k(6, 5, 0),
+        scc1(4),      // to B
+        add(2, 2, 1), // A
+        cmpk(3, 2, 0x40),
+        scc0(1), // to B
+        END,
+        add(2, 2, 1), // B
+        cmpk(3, 2, 0x40),
+        scc0(-7), // to A
+        END,
+    ];
+    assert_eq!(counts(&code), NONE);
+}
+
+#[test]
+fn a_loop_in_a_loop_gets_no_count_for_either() {
+    // the limits of a nest multiply: neither the inner nor the outer is raised
+    let code = [
+        mov(2, 0),
+        mov(3, 0),
+        add(3, 3, 1),
+        cmpk(3, 3, 0x10),
+        scc0(-3),
+        add(2, 2, 1),
+        cmpk(3, 2, 0x10),
+        scc0(-7),
+        END,
+    ];
+    assert_eq!(counts(&code), NONE);
+    // and the same loops one after the other are both counted
+    let code = [
+        mov(3, 0),
+        add(3, 3, 1),
+        cmpk(3, 3, 0x10),
+        scc0(-3),
+        mov(2, 0),
+        add(2, 2, 1),
+        cmpk(3, 2, 0x10),
+        scc0(-3),
+        END,
+    ];
+    assert_eq!(counts(&code), [16, 16]);
+}
+
+#[test]
+fn a_loop_that_waits_gets_no_count() {
+    let sleep = 0xBF8E_0001;
+    let barrier = 0xBF8A_0000;
+    assert_eq!(
+        counts(&[mov(2, 0), add(2, 2, 1), cmpk(3, 2, 0x100), scc0(-3), END]),
+        [256]
+    );
+    assert_eq!(
+        counts(&[
+            mov(2, 0),
+            add(2, 2, 1),
+            sleep,
+            cmpk(3, 2, 0x100),
+            scc0(-4),
+            END
+        ]),
+        NONE
+    );
+    assert_eq!(
+        counts(&[
+            mov(2, 0),
+            add(2, 2, 1),
+            barrier,
+            cmpk(3, 2, 0x100),
+            scc0(-4),
+            END
+        ]),
+        NONE
+    );
+}
+
+#[test]
+fn the_cap_switch_reads_numbers_and_zero_is_a_cap_of_nothing() {
+    assert_eq!(parse_loop_const_cap(None), None);
+    assert_eq!(parse_loop_const_cap(Some("1024")), Some(1024));
+    assert_eq!(parse_loop_const_cap(Some(" 0x200 ")), Some(512));
+    assert_eq!(parse_loop_const_cap(Some("0")), Some(0));
+    assert_eq!(parse_loop_const_cap(Some("1000000")), Some(MAX_TRIPS));
+    assert_eq!(parse_loop_const_cap(Some("lots")), None);
+    assert_eq!(parse_loop_const_cap(Some("-1")), None);
+    // a cap of nothing raises nothing, and still says the loop is one the rule is about
+    assert_eq!(limit_with_rule(128, Some(256), true, 0), (128, true));
 }

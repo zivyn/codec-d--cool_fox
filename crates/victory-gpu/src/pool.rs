@@ -3114,7 +3114,11 @@ mod tests {
         let (third, capped) = pool.take_capped(30 * MB, 512, at + 200, 3, make);
         assert!(third.is_some() && !capped, "the second block of it");
         assert_eq!(made.get(), 5);
-        let (none, capped) = pool.take_capped(30 * MB, 512, at + 300, 3, make);
+        // (The new block holds a second piece of 30 MB; then it is full.)
+        let (fourth, capped) = pool.take_capped(30 * MB, 512, at + 300, 3, make);
+        assert!(fourth.is_some() && !capped);
+        assert_eq!(made.get(), 5);
+        let (none, capped) = pool.take_capped(30 * MB, 512, at + 400, 3, make);
         assert!(none.is_none() && capped, "the room is used: held again");
     }
 

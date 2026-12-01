@@ -7654,7 +7654,7 @@ mod tests {
                 spent.set(spent.get() + 1_000);
                 did += 1;
                 assert!(served.insert(slot), "slot {slot} served twice");
-                q.recheck_by(slot, write, (u64::MAX, clock + 60_000), (0x1000, 0x1000), 7, 5, 0);
+                q.recheck_by(slot, write, (u64::MAX, clock + 100_000_000), (0x1000, 0x1000), 7, 5, 0);
             }
             busiest = busiest.max(did);
             cap.finish(spent.get());

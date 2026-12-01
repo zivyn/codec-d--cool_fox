@@ -230,6 +230,8 @@ impl Meter {
 impl Lines {
     /// Says the lines of `second`.
     fn say(&mut self, second: &Second) {
+        // The counts of the per-event lines of this second (`eventlog`): `n` of the line is the events since the last one.
+        crate::eventlog::flush();
         let (frames, ms, fps, draws) = (
             second.frames,
             second.ms(),

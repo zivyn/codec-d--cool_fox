@@ -229,8 +229,11 @@ pub(crate) struct HostHeap {
     /// ([`HostHeap::pin_tail`]), which no table is given while the pin holds.
     /// Taken after `next`'s lock, never before.
     tail: Mutex<std::collections::BTreeMap<u32, u64>>,
-    /// How many are in `tail` (written with `tail` held, under `next`'s lock): [`HostHeap::release`] takes the lock of
-    /// the pins only when there are any.
+    /// How many are in `tail`. **Every change of `tail` is in [`HostHeap::pin_tail`], with `next`'s lock held, and ends
+    /// with a store of `tail.len()` here** (a `debug_assert` there checks it): [`HostHeap::release`] reads it with `next`'s
+    /// lock held and takes the lock of the pins only when it is not 0, so a pin is either seen (it was made before the
+    /// release took `next`) or comes after the slots are given back. A new place that inserts into or removes from `tail`
+    /// must hold `next` and store the count, or `release` gives back pinned slots.
     tail_n: std::sync::atomic::AtomicUsize,
     /// Title slots past `count` that wait for a dynamic slot a table holds.
     tail_want: Mutex<Vec<u32>>,
@@ -3679,6 +3682,7 @@ impl HostHeap {
             if tail.remove(&index).is_some() {
                 guard.1.set(at as usize, false);
                 self.tail_n.store(tail.len(), std::sync::atomic::Ordering::Relaxed);
+                debug_assert_eq!(self.tail_n.load(std::sync::atomic::Ordering::Relaxed), tail.len());
                 self.free.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
                 drop((tail, guard));
@@ -3698,6 +3702,7 @@ impl HostHeap {
         }
         tail.insert(index, key);
         self.tail_n.store(tail.len(), std::sync::atomic::Ordering::Relaxed);
+        debug_assert_eq!(self.tail_n.load(std::sync::atomic::Ordering::Relaxed), tail.len());
         drop((tail, guard));
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => self.make_at(index, &view),
@@ -5629,7 +5634,7 @@ fn make_twinned(
             // plane): they say which planes shaders write, and as what.
             if crate::resource::depth_and_unordered(resource) {
                 static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                // (The first 32 at info, the rest at debug: FIRSTBIND1; `VICTORY_LOG_EACH=1` for the 512.)
+                // (The first 32 at info, the rest at debug: FIRSTBIND1; `VICTORY_LOG_EACH=1` for 33 to 512 too.)
                 let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if n < 32 || (n < 512 && crate::eventlog::each()) {
                     tracing::info!(
@@ -7730,6 +7735,11 @@ mod tests {
                 unsafe { (handle(slot) as *mut [u32; 3]).write_unaligned([0; 3]) };
                 heap.mirror(slot, handle(slot), true);
                 assert!(!heap.tail.lock().unwrap().contains_key(&slot));
+                assert_eq!(
+                    heap.tail_n.load(std::sync::atomic::Ordering::Relaxed),
+                    heap.tail.lock().unwrap().len(),
+                    "the count of pins follows the pins"
+                );
                 assert!(heap.kept_in(slot).is_none());
             } else {
                 // At or past the null slot: not shown anywhere.

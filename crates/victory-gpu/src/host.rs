@@ -4453,10 +4453,9 @@ impl Host {
         }
     }
 
-    #[allow(unused_unsafe)]
     fn make_list(&self, compute: bool) -> windows::core::Result<HostList> {
-        // SAFETY: plain object creation (now in [`ahead::pair`]; what is left makes no call that needs it).
-        unsafe {
+        // (The object creation, which needed `unsafe`, is in [`ahead::pair`].)
+        {
             // (`VICTORY_DRIVER_AHEAD=1`: one a helper made while nothing needed it, when it has one.)
             let (allocator, list) = match ahead::list(compute) {
                 Some(made) => made,

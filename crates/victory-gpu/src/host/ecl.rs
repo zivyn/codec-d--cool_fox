@@ -29,7 +29,12 @@ pub(super) fn one_call() -> bool {
 
 /// Whether the sync list goes in the call of the submission's lists (`VICTORY_SYNC_FOLD` or `VICTORY_ECL_BATCH`).
 pub(super) fn sync_fold() -> bool {
-    crate::ab::live_flag!("VICTORY_SYNC_FOLD") || crate::ab::live_flag!("VICTORY_ECL_BATCH")
+    sync_fold_on() || crate::ab::live_flag!("VICTORY_ECL_BATCH")
+}
+
+/// `VICTORY_SYNC_FOLD` itself: on unless `=0` since integ56 (CB1-AB1), off in this crate's own tests unless `=1`.
+pub(super) fn sync_fold_on() -> bool {
+    crate::ab::live_flag_bundle!("VICTORY_SYNC_FOLD")
 }
 
 /// The lists `0..len` of a submission cut into the calls they are given in: a call ends where the next of `cuts` (the

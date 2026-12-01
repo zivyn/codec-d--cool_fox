@@ -1,5 +1,5 @@
-//! `card_before` with the copying of its take beside the recording of its list (`VICTORY_CARD_BEFORE_PIPE=1`, off, live
-//! in the A/B), and the split of `card_before`'s wall that is always counted (no switch needed to read it).
+//! `card_before` with the copying of its take beside the recording of its list (`VICTORY_CARD_BEFORE_PIPE`, on unless `=0` since integ56,
+//! live in the A/B), and the split of `card_before`'s wall that is always counted (no switch needed to read it).
 //!
 //! ## What the lane did in `card_before` (dayroom, 10 calls a frame, 72 ms frames)
 //! Under the queue's order lock it numbered the send (`card_dirty`), took the bytes of the dirty ranges out of the copies'
@@ -29,7 +29,7 @@ use std::sync::atomic::AtomicU64;
 
 /// Whether `card_before` records its list while the pool copies its take.
 pub(super) fn on() -> bool {
-    crate::ab::live_flag!("VICTORY_CARD_BEFORE_PIPE")
+    crate::ab::live_flag_bundle!("VICTORY_CARD_BEFORE_PIPE")
 }
 
 /// The steps of `card_before`, in the order the code takes them (`SPLIT`).

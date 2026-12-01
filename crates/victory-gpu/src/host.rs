@@ -612,6 +612,16 @@ pub(crate) fn one_pass_on() -> bool {
     onepass::on()
 }
 
+/// The state of `VICTORY_CARD_BEFORE_PIPE` itself (on unless `=0` since integ56), for the line that says what is on by default.
+pub(crate) fn card_before_pipe_on() -> bool {
+    pipe::on()
+}
+
+/// The state of `VICTORY_SYNC_FOLD` itself (on unless `=0` since integ56), for the line that says what is on by default.
+pub(crate) fn sync_fold_on() -> bool {
+    ecl::sync_fold_on()
+}
+
 /// What `VICTORY_PRESENT_THREAD` is as read (3 unless set since integ55: bit 1 the call on its own thread, bit 2 the present's
 /// copy list without a round of the heaps' records; `=0` off), for the line that says what is on by default.
 pub(crate) fn present_thread_bits() -> u64 {

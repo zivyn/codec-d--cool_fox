@@ -13,14 +13,14 @@
 
 use super::*;
 
-/// The threads of the pool of [`begin_send`], the caller of the join included (`VICTORY_CARD_BEFORE_THREADS`, 4).
-fn send_threads() -> usize {
+/// The threads of the pool of [`begin_send`], the caller of the join included (`VICTORY_CARD_BEFORE_THREADS`, 6: the width CB1-AB1 measured).
+pub(crate) fn send_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("VICTORY_CARD_BEFORE_THREADS")
             .ok()
             .and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or(4usize).clamp(1, 16)
+        asked.unwrap_or(6usize).clamp(1, 16)
     })
 }
 

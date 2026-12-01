@@ -5099,6 +5099,12 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether the copy is in view memory the guards hold (the kernel refuses to be asked about it): what the refresh check's
+    /// `open_blocks` needs (taken from perf/lane16's `f062658e4`, this accessor alone).
+    pub(crate) fn asked_on_guards(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED && crate::watch::light()
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id

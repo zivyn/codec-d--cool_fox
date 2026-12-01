@@ -2855,6 +2855,7 @@ impl HostHeap {
         slots.dedup();
         let held = slots.len();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let tabled = held - slots.len();
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         // Uploaded before (out of the queue, or in it after an upload), and with the switch also the slot a notice made due
         // for the next frame (it kept nothing of what it held: `changed` reset it), and one that is due already.

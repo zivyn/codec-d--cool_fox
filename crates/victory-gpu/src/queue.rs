@@ -601,6 +601,13 @@ pub(crate) fn behind_line(frames: f64) {
     }
 }
 
+/// The fault handler saw the title store to a page the lane stands at a value of (`VICTORY_VALUE_WAKE`): the lane looks
+/// again at once. Takes no lock (a title thread is in the handler).
+#[cfg(windows)]
+pub(crate) fn wake_from_fault() {
+    behind::wake_from_fault();
+}
+
 /// Whether a queue may pass `wait`: memory holds the value, or, with
 /// submissions sent to the card without a wait (`crate::host::late`), it
 /// will once those in the air have run.

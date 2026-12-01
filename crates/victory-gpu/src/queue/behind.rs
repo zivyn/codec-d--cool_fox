@@ -97,6 +97,10 @@ pub(super) trait Work: Send {
     {
         vec![self]
     }
+    /// The memory value it stands at, if it does (the lane watches the page of it while idle, `VICTORY_VALUE_WAKE`).
+    fn value_wait(&self) -> Option<crate::list::ValueWait> {
+        None
+    }
     /// What the lane is idle for while this stands first in the line and is not free to go (the lane's waits, the idle kinds).
     fn idle_wait(&self) -> crate::host::waits::Wait {
         crate::host::waits::Wait::IdleGate
@@ -674,6 +678,7 @@ impl<W: Work> Lane<W> {
         let compute = role == Role::Compute;
         let split = self.split.load(Relaxed);
         let cv = if compute { &self.work_c } else { &self.work };
+        let mut met_streak = 0u32;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
@@ -701,18 +706,66 @@ impl<W: Work> Lane<W> {
                                 first.what.hurry();
                             }
                         }
+                        // (`VICTORY_VALUE_WAKE`: the pages of the values the first entries of the queues stand at are watched
+                        // for the title's store, and the wait ends at it: `crate::watch::lanewake`.)
+                        let mut values: [Option<crate::list::ValueWait>; 4] = [None; 4];
+                        let mut watching = false;
+                        let mut stored = false;
+                        if !compute && stands == crate::host::waits::Wait::IdleGate && value_wake() {
+                            let mut queues = [usize::MAX; 8];
+                            let (mut seen, mut n) = (0, 0);
+                            for e in state.items.iter().filter(|e| ours(e)) {
+                                if queues[..seen].contains(&e.queue) || seen == queues.len() {
+                                    continue;
+                                }
+                                queues[seen] = e.queue;
+                                seen += 1;
+                                if let (Some(wait), true) = (e.what.value_wait(), n < values.len()) {
+                                    values[n] = Some(wait);
+                                    n += 1;
+                                }
+                            }
+                            if n > 0 {
+                                // (Armed first, looked at after: a store before the watch is seen by the look, one after it
+                                // by the handler. The line is not held meanwhile.)
+                                drop(state);
+                                let met = crate::watch::lanewake::arm_check(&values);
+                                state = self.lock();
+                                // (A value met that the look did not take, three times with no value not met between: a
+                                // held entry, not a store; the wait is the 1 ms look as before.)
+                                if met && met_streak < 3 {
+                                    met_streak += 1;
+                                    break;
+                                }
+                                if !met {
+                                    met_streak = 0;
+                                }
+                                if !Self::looked_at(&state, compute) {
+                                    continue;
+                                }
+                                watching = true;
+                                stored = crate::watch::lanewake::pending();
+                            }
+                        }
                         let began = Instant::now();
+                        let began_ns = if watching { crate::watch::lanewake::now() } else { 0 };
                         #[cfg(feature = "diagnostics")]
                         let _idle = crate::parks::idle();
-                        let (back, out) =
-                            cv.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
-                        state = back;
+                        let timed_out = if stored {
+                            false
+                        } else {
+                            let (back, out) =
+                                cv.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                            state = back;
+                            out.timed_out()
+                        };
                         if !compute {
                             let idle_ns = began.elapsed().as_nanos() as u64;
                             crate::host::waits::idle(stands, idle_ns);
                             super::ahead::idle(idle_ns);
                         }
-                        if out.timed_out() {
+                        let woke = watching && crate::watch::lanewake::after(&values, began_ns, timed_out);
+                        if timed_out || woke {
                             break;
                         }
                     }
@@ -726,6 +779,9 @@ impl<W: Work> Lane<W> {
                 crate::parks::lane_sync();
             }
             self.look_role(limit, role);
+            if !compute {
+                crate::watch::lanewake::tidy();
+            }
             let mut state = self.lock();
             if compute {
                 state.served_c = state.served_c.max(asked);
@@ -1565,6 +1621,13 @@ impl Work for Job {
         jobs
     }
 
+    fn value_wait(&self) -> Option<crate::list::ValueWait> {
+        match self {
+            Job::Value(wait) => Some(*wait),
+            _ => None,
+        }
+    }
+
     fn idle_wait(&self) -> crate::host::waits::Wait {
         match self {
             Job::Lists(..) => crate::host::waits::Wait::IdleTranslate,
@@ -2234,6 +2297,18 @@ pub(super) fn wake() {
     LANE.wake();
 }
 
+/// The title stored to a page the lane stands at a value of: its wait ends (`VICTORY_VALUE_WAKE`, `crate::watch::lanewake`).
+/// Called from the fault handler: no lock, only the notify (the flag the lane reads is the module's own).
+pub(super) fn wake_from_fault() {
+    LANE.work.notify_one();
+}
+
+/// `VICTORY_VALUE_WAKE` (off unless `=1`; live in the A/B): while the lane stands at memory values the title writes, the
+/// pages of the values are watched and the title's store wakes it, in place of the 1 ms look alone.
+pub(super) fn value_wake() -> bool {
+    crate::ab::live_flag!("VICTORY_VALUE_WAKE")
+}
+
 /// This thread does work the line waits for.
 pub(super) fn no_drain_here() {
     OURS.set(true);
@@ -2406,6 +2481,9 @@ pub(super) fn line(frames: f64) {
     );
     crate::host::waits::report(frames, ms(BUSY));
     super::ahead::line(frames);
+    if let Some(text) = crate::watch::lanewake::line(frames) {
+        tracing::info!("{text}");
+    }
     let t: Vec<f64> = STOPS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
         "what ended the joining of parts, per frame (VICTORY_JOIN_PARTS, VICTORY_JOIN_WIDE_MB): a wait for a value not met {:.1}, a wait for a fence          nothing along signals {:.1}, the most parts {:.1}, the most lists {:.1}, a copy or a step of ours in the next part {:.1}, the next part reads          what the parts along write {:.1} (of them {:.1} only because of a range of 4 MiB or more declared writable), a present {:.1}, a call not          translated yet or parts along {:.1}, nothing more in the line {:.1}",

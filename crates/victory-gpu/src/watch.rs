@@ -32,6 +32,7 @@ use std::sync::{Condvar, Mutex, RwLock};
 
 mod faultstat;
 mod holds;
+pub(crate) mod lanewake;
 mod lean;
 mod park;
 mod private;
@@ -4806,6 +4807,17 @@ pub(crate) fn install() {
         let _in_handler = lean::Faulting::enter();
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
+        // A store to a page the lane stands at a value of (`VICTORY_VALUE_WAKE`, `lanewake`): the lane is woken, and a page
+        // made read-only for it is made read-write again here (one load when nothing is watched).
+        if lanewake::armed()
+            && r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && r.ExceptionInformation[0] == 1
+            && lanewake::store(r.ExceptionInformation[1])
+        {
+            probe.is(Kind::Seen);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // A page the shadow of the lazy landing trapped hard (`crate::pagetrap`, PAGE_NOACCESS): the first access of
         // any thread lands here, before anything else (the failing exit of our own copies would turn the page into
         // zeros). The handler makes it readable and the access goes on; a page that is not ours is passed on.

@@ -1031,8 +1031,8 @@ impl tracing::Subscriber for Warns {
 }
 
 /// Runs `work` on a thread of its own with a WARN subscriber installed, and returns the events it said. A work that does not end
-/// within 30 s fails the test (the thread it leaves is stuck on a lock it asked for twice, or on one nobody releases): with the
-/// CRASH56 code, this is how both tests below end.
+/// within 30 s ends the test run with `DEADLOCK` on stderr (the thread it leaves is stuck on a lock it asked for twice, or on one nobody
+/// releases): with the CRASH56 code, this is how both tests below end.
 fn said_at_warn(work: impl FnOnce() + Send + 'static) -> Vec<String> {
     let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let (done, wait) = std::sync::mpsc::channel();
@@ -1047,7 +1047,10 @@ fn said_at_warn(work: impl FnOnce() + Send + 'static) -> Vec<String> {
     match wait.recv_timeout(std::time::Duration::from_secs(30)) {
         Ok(()) => {}
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            panic!("DEADLOCK: the work did not end in 30 s with a subscriber at WARN (a log field asked for a lock its caller holds)")
+            // (Not a panic: the thread that is stuck holds what it holds, and the tests that come after it would wait for it as well: the
+            // run would hang instead of failing. The process ends here, with the reason on its stderr.)
+            eprintln!("DEADLOCK: the work did not end in 30 s with a subscriber at WARN (a log field asked for a lock its caller holds); ending the test run");
+            std::process::exit(101);
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the work panicked (see above)"),
     }

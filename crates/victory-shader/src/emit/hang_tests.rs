@@ -883,6 +883,12 @@ fn gated_module(body: Body, threads: u32, later: bool) -> Module {
     let (result, form, module) = gated(true, || lowered(&native, Mode::Audited, None));
     assert!(result.is_ok(), "{body:?} {threads} threads: {:?}", result.err());
     let module = module.expect("a module");
+    if form != Form::KeptSkipsWide {
+        // (what the translation says of the form, in the failure's output)
+        lower::TEST_WAVE_WHY.set(true);
+        let _ = gated(true, || lowered(&native, Mode::Audited, None));
+        lower::TEST_WAVE_WHY.set(false);
+    }
     assert_eq!(form, Form::KeptSkipsWide, "{body:?} {threads} threads: {}", module.audit_barriers().describe());
     module
 }

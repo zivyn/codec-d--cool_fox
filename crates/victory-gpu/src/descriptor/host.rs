@@ -8362,6 +8362,8 @@ mod tests {
         let Some(heap) = HostHeap::new(false, TITLE_VIEWS) else {
             return; // no host GPU
         };
+        // (Across both rounds: the second finds the slots made by the first.)
+        let written = Mutex::new(std::collections::BTreeSet::<(u32, u64)>::new());
         for aside in [false, true] {
             let step = 32usize;
             let mut records = vec![0u32; 8 * step / 4];
@@ -8370,7 +8372,6 @@ mod tests {
             let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
             // Slot 1, 513, 1025, 1537: one lock. One record each.
             let slots: Vec<(u32, u64)> = (0..4u32).map(|t| (1 + 512 * t, base + u64::from(t) * step as u64)).collect();
-            let written = Mutex::new(std::collections::BTreeSet::<(u32, u64)>::new());
             let running = std::sync::atomic::AtomicU32::new(slots.len() as u32);
             std::thread::scope(|scope| {
                 for (t, &(slot, handle)) in slots.iter().enumerate() {

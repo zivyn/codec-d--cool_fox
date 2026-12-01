@@ -4310,6 +4310,7 @@ mod combine;
 mod resq;
 pub(crate) mod awake;
 pub(crate) mod bus;
+pub(crate) mod pcie;
 pub(crate) mod ours;
 mod card_steps;
 pub(crate) mod indirects;

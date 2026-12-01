@@ -51,6 +51,10 @@ struct Seen {
     key: Key,
     /// A buffer's end: what a copy of it is made with.
     end: u64,
+    /// What it costs a frame by what the lists bind, before the title's writes are taken off (`VICTORY_HEAT_NET`), and the
+    /// bytes a frame the title writes into it.
+    gross_us: f64,
+    took: f64,
 }
 
 /// What a pass keeps from one to the next.
@@ -100,16 +104,29 @@ fn look(shadow: &Arc<Shadow>, key: Key, end: u64, frames: f64, p: &Params) -> Op
         return None;
     }
     let rolled = shadow.heat.roll(frames, p.bind_us);
+    // (`VICTORY_HEAT_NET`: a card side is sent every byte the title changes, so what that costs is taken off what the lists'
+    // reads cost where the copy lies now.)
+    let us = if p.net {
+        heat::net_us(rolled.us, rolled.took, p.took_weight)
+    } else {
+        rolled.us
+    };
     let cand = Cand {
         id: shadow.id,
         bytes: card_bytes_of(shadow),
-        us: rolled.us,
+        us,
         idle: rolled.idle,
         on_card: shadow.card.is_some(),
         promoted: shadow.promoted,
         movable: movable(shadow),
     };
-    Some(Seen { cand, key, end })
+    Some(Seen {
+        cand,
+        key,
+        end,
+        gross_us: rolled.us,
+        took: rolled.took,
+    })
 }
 
 /// Every copy in the tables, looked at.
@@ -224,7 +241,8 @@ impl Shadow {
         for (a, b) in old.heat.runs(self.len) {
             let (from, to) = (self.start + a, self.start + b.min(self.len));
             if from < to {
-                done += self.update(from as usize, (to - from) as usize) as u64;
+                // (Not `update`: the fill is ours, not what the title wrote, and is not counted in the copy's `took`.)
+                done += self.update_taking(from as usize, (to - from) as usize) as u64;
             }
         }
         done
@@ -431,6 +449,53 @@ pub(crate) fn heat_pass() {
             ours.iter().map(|c| (c.us * 1e3) as u64).sum(),
             Ordering::Relaxed,
         );
+        // The refresh side (cardres1): the same copies by what the lists bind alone, and what the title writes into them.
+        let took_of = |on_card: bool, promoted_only: bool| -> f64 {
+            seen.iter()
+                .filter(|s| {
+                    s.cand.on_card == on_card
+                        && (!promoted_only || s.cand.promoted)
+                        && s.cand.movable
+                })
+                .map(|s| s.took)
+                .sum()
+        };
+        LAST[heat::LAST_OURS_GROSS_US].store(
+            seen.iter()
+                .filter(|s| s.cand.on_card && s.cand.promoted)
+                .map(|s| (s.gross_us * 1e3) as u64)
+                .sum(),
+            Ordering::Relaxed,
+        );
+        LAST[heat::LAST_OURS_TOOK].store(took_of(true, true) as u64, Ordering::Relaxed);
+        // (The hot copies are the ones whose cost passes the least with the title's writes taken off; the ones the net rule
+        // dropped are those that passed by the lists alone.)
+        LAST[heat::LAST_HOT_TOOK].store(
+            seen.iter()
+                .filter(|s| {
+                    !s.cand.on_card
+                        && s.cand.movable
+                        && s.cand.us >= p.min_us
+                        && s.cand.score() >= p.min_score
+                })
+                .map(|s| s.took as u64)
+                .sum(),
+            Ordering::Relaxed,
+        );
+        if p.net {
+            let (mut held, mut held_bytes) = (0u64, 0u64);
+            for s in seen.iter().filter(|s| !s.cand.on_card && s.cand.movable) {
+                let by_lists = s.gross_us >= p.min_us
+                    && s.gross_us / (s.cand.bytes.max(1) as f64 / 1_048_576.0) >= p.min_score;
+                let by_net = s.cand.us >= p.min_us && s.cand.score() >= p.min_score;
+                if by_lists && !by_net {
+                    held += 1;
+                    held_bytes += s.cand.bytes;
+                }
+            }
+            heat::NET_HELD[0].fetch_add(held, Ordering::Relaxed);
+            heat::NET_HELD[1].fetch_add(held_bytes, Ordering::Relaxed);
+        }
         LAST[LAST_HOT].store(hot.len() as u64, Ordering::Relaxed);
         LAST[LAST_HOT_BYTES].store(hot.iter().map(|c| c.bytes).sum(), Ordering::Relaxed);
         LAST[LAST_HOT_US].store(

@@ -281,6 +281,7 @@ impl Lines {
         card_clock_line(frames, ms);
         spans::line(frames);
         bus::line(frames);
+        super::pcie::line(frames);
         crate::heat::line(frames);
         crate::shadow::place_line();
         crate::echo::line(frames);

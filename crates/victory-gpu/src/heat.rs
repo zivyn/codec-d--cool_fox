@@ -64,6 +64,14 @@ pub(crate) struct Params {
     /// Whether the copies on the card that went there first come, first served may be given back when the card is over its
     /// line or short of room for the textures, coldest first, as the promoted ones are (`VICTORY_PLACE_AUTO`; off here).
     pub give_first_come: bool,
+    /// Whether a copy's cost is net of what the title's CPU writes into it (`VICTORY_HEAT_NET=1`, off): a card side has to
+    /// be sent every byte the title changes, a copy in the PC's memory is only read, so a window the title rewrites every
+    /// frame gains less from a card side than the bytes its lists bind say (cardres1).
+    pub net: bool,
+    /// How many bytes read over the bus one byte the title writes into a copy costs, once the copy has a card side
+    /// (`VICTORY_HEAT_TOOK_X`, 2: the send up is a copy over the same bus, and the scatter, the compare and the lane's
+    /// `card_before` come on top; EST, SEND_COPYQ lowers it).
+    pub took_weight: f64,
 }
 
 impl Params {
@@ -94,6 +102,8 @@ impl Params {
             swap: get("VICTORY_HEAT_SWAP").is_none_or(|v| v != "0"),
             bind_us: float("VICTORY_HEAT_BIND_US", 1.0),
             give_first_come: false,
+            net: get("VICTORY_HEAT_NET").is_some_and(|v| v.trim() == "1"),
+            took_weight: float("VICTORY_HEAT_TOOK_X", 2.0),
         }
     }
 
@@ -116,6 +126,13 @@ pub(crate) fn benefit_us(bytes: f64, writes: f64, binds: f64, bind_us: f64) -> f
     (bytes + 2.0 * writes) / BUS_BYTES_PER_US + binds * bind_us
 }
 
+/// The cost of a copy per frame, microseconds, net of what a card side would add (`Params::net`): `us` (what its lists bind,
+/// priced at the bus's rate) less `weight` times the bytes the title writes into it a frame (`took`), at the bus's rate too.
+/// Never below 0: a copy the title rewrites as fast as the lists read it gains nothing from a card side.
+pub(crate) fn net_us(us: f64, took: f64, weight: f64) -> f64 {
+    (us - weight * took / BUS_BYTES_PER_US).max(0.0)
+}
+
 /// How many ranges of a copy's recent binds are kept for filling it ahead.
 const SLOTS: usize = 8;
 
@@ -129,6 +146,10 @@ pub(crate) struct Cell {
     us: AtomicU32,
     /// Passes since anything bound it.
     idle: AtomicU32,
+    /// Bytes the refreshes took into the copy since the last pass (what the title's CPU changed in it, as pages), and the
+    /// moving mean a frame as the bits of an `f32`.
+    took: AtomicU64,
+    took_mean: AtomicU32,
     /// Ranges bound, as 4 KiB pages: the first page in the high half, the pages in the low half; 0 is empty. The slot is
     /// the first page's remainder, so the same range lands in the same slot.
     runs: [AtomicU64; SLOTS],
@@ -141,6 +162,8 @@ pub(crate) struct Rolled {
     pub us: f64,
     /// Passes since anything bound it.
     pub idle: u32,
+    /// The bytes a frame the title's CPU wrote into the copy, as the refreshes took them (the moving mean).
+    pub took: f64,
 }
 
 impl Cell {
@@ -151,6 +174,8 @@ impl Cell {
             binds: AtomicU64::new(0),
             us: AtomicU32::new(0),
             idle: AtomicU32::new(0),
+            took: AtomicU64::new(0),
+            took_mean: AtomicU32::new(0),
             runs: [const { AtomicU64::new(0) }; SLOTS],
         }
     }
@@ -167,6 +192,13 @@ impl Cell {
         let pages = end.saturating_sub(first).min(u64::from(u32::MAX));
         if pages > 0 && first <= u64::from(u32::MAX) {
             self.runs[first as usize % SLOTS].store((first << 32) | pages, Ordering::Relaxed);
+        }
+    }
+
+    /// A refresh took `bytes` of what the title's CPU wrote into the copy.
+    pub(crate) fn took(&self, bytes: u64) {
+        if bytes > 0 {
+            self.took.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
@@ -196,13 +228,23 @@ impl Cell {
         // (Tiny means are zero: a copy nothing binds goes cold in a few passes, not asymptotically.)
         let us = if us < 0.01 { 0.0 } else { us };
         self.us.store((us as f32).to_bits(), Ordering::Relaxed);
+        let took_now = self.took.swap(0, Ordering::Relaxed) as f64 / frames;
+        let took_was = f64::from(f32::from_bits(self.took_mean.load(Ordering::Relaxed)));
+        let took = if took_was <= 0.0 {
+            took_now
+        } else {
+            0.5 * took_was + 0.5 * took_now
+        };
+        let took = if took < 1.0 { 0.0 } else { took };
+        self.took_mean
+            .store((took as f32).to_bits(), Ordering::Relaxed);
         let idle = if bytes == 0 && binds == 0 {
             self.idle.fetch_add(1, Ordering::Relaxed).saturating_add(1)
         } else {
             self.idle.store(0, Ordering::Relaxed);
             0
         };
-        Rolled { us, idle }
+        Rolled { us, idle, took }
     }
 
     /// The moving mean of the cost per frame, microseconds, as the last pass left it.
@@ -541,7 +583,7 @@ pub(crate) mod stat {
 /// What the last pass saw, for the frame line: copies on the card that are ours (count, bytes), what they cost a frame
 /// there (microseconds, as the bus's scale says), the card's use and line and the textures' room over their floor (MB,
 /// -1 for no limit), and the copies off the card that were hot (count, microseconds a frame, bytes).
-pub(crate) static LAST: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+pub(crate) static LAST: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 pub(crate) const LAST_OURS: usize = 0;
 pub(crate) const LAST_OURS_BYTES: usize = 1;
@@ -554,6 +596,15 @@ pub(crate) const LAST_HOT_US: usize = 7;
 pub(crate) const LAST_HOT_BYTES: usize = 8;
 pub(crate) const LAST_TRACKED: usize = 9;
 pub(crate) const LAST_PEAK_USED_MB: usize = 10;
+/// What the copies on the card that are ours cost a frame by what the lists bind of them before the title's writes are taken
+/// off (microseconds x 1000), the bytes a frame the title writes into them, and the same bytes for the hot copies off the
+/// card (cardres1).
+pub(crate) const LAST_OURS_GROSS_US: usize = 11;
+pub(crate) const LAST_OURS_TOOK: usize = 12;
+pub(crate) const LAST_HOT_TOOK: usize = 13;
+
+/// Hot copies the net rule held back, and their card bytes, summed over the passes since the last line (cardres1).
+pub(crate) static NET_HELD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A write was declared to a copy that a promotion had replaced: the card side that took its place may be older than
 /// what those shaders write. Counted (it must stay 0), and everything promoted is put back by the next pass.
@@ -628,7 +679,59 @@ pub(crate) fn line(frames: f64) {
     }
     if let Some(text) = line_text(frames) {
         tracing::info!("{text}");
+        tracing::info!("{}", net_line_text());
     }
+}
+
+/// The refresh side of the promotions, for the frame line (cardres1): what a card side asks of the bus besides the reads it
+/// saves. Bytes a frame, as the last pass saw them.
+pub(crate) fn net_line_text() -> String {
+    let last = |i: usize| LAST[i].load(Ordering::Relaxed) as f64;
+    let held = NET_HELD[0].swap(0, Ordering::Relaxed);
+    let held_bytes = NET_HELD[1].swap(0, Ordering::Relaxed);
+    net_text(
+        params().net,
+        params().took_weight,
+        last(LAST_OURS_GROSS_US) / 1e3,
+        last(LAST_OURS_US) / 1e3,
+        last(LAST_OURS_TOOK),
+        last(LAST_HOT_TOOK),
+        held,
+        held_bytes,
+    )
+}
+
+/// The text of [`net_line_text`]: `gross_us` and `net_cost_us` are the cost a frame of the promoted copies where they lay before,
+/// without and with the title's writes taken off (microseconds), `took` and `hot_took` the bytes a frame the title writes into
+/// the promoted copies and into the hot copies still off the card, `held` the hot copies the net rule held back since the
+/// last line (and `held_bytes` their card bytes).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn net_text(
+    net: bool,
+    weight: f64,
+    gross_us: f64,
+    net_cost_us: f64,
+    took: f64,
+    hot_took: f64,
+    held: u64,
+    held_bytes: u64,
+) -> String {
+    let bus_mb = |us: f64| us * BUS_BYTES_PER_US / 1e6;
+    format!(
+        "heat, refresh side (VICTORY_HEAT_NET={}, a byte the title writes counts {:.1}x a byte read): the promoted copies save at most {:.1} MB a frame of reads over the bus (an upper bound: bound, not read; {:.2} ms at 6 GB/s) and are sent {:.2} MB a frame of the title's writes (+{:.2} MB equivalent at {:.1}x), net {:.1} MB ({:.2} ms); the hot copies still off the card are written {:.2} MB a frame by the title; {} hot copies ({:.1} MB of card) held back for being rewritten since the last line",
+        u8::from(net),
+        weight,
+        bus_mb(gross_us),
+        gross_us / 1e3,
+        took / 1e6,
+        took * (weight - 1.0).max(0.0) / 1e6,
+        weight,
+        bus_mb(net_cost_us),
+        net_cost_us / 1e3,
+        hot_took / 1e6,
+        held,
+        held_bytes as f64 / 1e6,
+    )
 }
 
 /// Starts the thread of the passes, once, if the switch is on or the A/B names it. Called from the host's sweep.
@@ -988,5 +1091,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_copy_the_title_rewrites_as_fast_as_it_is_read_gains_nothing_from_a_card_side() {
+        // 1 MB bound a frame costs 1e6 / 6000 = 166.7 us at the bus's rate.
+        let us = benefit_us(1e6, 0.0, 0.0, 1.0);
+        assert!((us - 166.666).abs() < 0.01);
+        // Nothing written: unchanged. Weight 0: unchanged.
+        assert_eq!(net_us(us, 0.0, 2.0), us);
+        assert_eq!(net_us(us, 5e5, 0.0), us);
+        // 100 KB a frame written at 2x takes 33.3 us off.
+        assert!((net_us(us, 1e5, 2.0) - (us - 33.333)).abs() < 0.01);
+        // Written as fast as it is read, at 2x: nothing, and never below 0.
+        assert_eq!(net_us(us, 1e6, 2.0), 0.0);
+        assert_eq!(net_us(0.0, 1e6, 2.0), 0.0);
+    }
+
+    #[test]
+    fn the_net_switch_and_its_weight_come_from_the_environment_and_default_off() {
+        let p = params();
+        assert!(!p.net);
+        assert_eq!(p.took_weight, 2.0);
+        let table = |name: &str| match name {
+            "VICTORY_HEAT_NET" => Some("1".to_string()),
+            "VICTORY_HEAT_TOOK_X" => Some("3.5".to_string()),
+            _ => None,
+        };
+        let p = Params::from(&table);
+        assert!(p.net);
+        assert_eq!(p.took_weight, 3.5);
+        let bad = |name: &str| match name {
+            "VICTORY_HEAT_NET" => Some("yes".to_string()),
+            "VICTORY_HEAT_TOOK_X" => Some("-1".to_string()),
+            _ => None,
+        };
+        let p = Params::from(&bad);
+        assert!(!p.net);
+        assert_eq!(p.took_weight, 2.0);
+    }
+
+    #[test]
+    fn the_bytes_the_title_writes_are_a_moving_mean_a_frame_and_go_cold_with_it() {
+        let cell = Cell::new();
+        // 10 frames, 1 MB written in all: 100 KB a frame.
+        cell.took(600_000);
+        cell.took(400_000);
+        cell.took(0);
+        let first = cell.roll(10.0, 1.0);
+        assert_eq!(first.took, 100_000.0);
+        // Another pass with 300 KB a frame: the mean of the two.
+        cell.took(3_000_000);
+        let second = cell.roll(10.0, 1.0);
+        assert_eq!(second.took, 200_000.0);
+        // Passes with nothing written fall away and are zero in a few.
+        let mut last = second.took;
+        for _ in 0..40 {
+            let r = cell.roll(10.0, 1.0);
+            assert!(r.took <= last);
+            last = r.took;
+        }
+        assert_eq!(last, 0.0);
+        // Frames below 1 count as 1.
+        cell.took(4096);
+        assert_eq!(cell.roll(0.0, 1.0).took, 4096.0);
+    }
+
+    #[test]
+    fn the_refresh_line_says_the_bytes_the_card_side_saves_and_the_ones_it_asks() {
+        // 100 us a frame of reads (600 KB at 6 GB/s), the title writes 100 KB a frame into them: net 100 - 33.3 us.
+        let text = net_text(true, 2.0, 100.0, 66.7, 1e5, 2e5, 3, 12_000_000);
+        assert!(text.contains("VICTORY_HEAT_NET=1"), "{text}");
+        assert!(
+            text.contains("save at most 0.6 MB a frame of reads"),
+            "{text}"
+        );
+        assert!(
+            text.contains("sent 0.10 MB a frame of the title's writes"),
+            "{text}"
+        );
+        assert!(text.contains("net 0.4 MB"), "{text}");
+        assert!(
+            text.contains("written 0.20 MB a frame by the title"),
+            "{text}"
+        );
+        assert!(
+            text.contains("3 hot copies (12.0 MB of card) held back"),
+            "{text}"
+        );
+        let off = net_text(false, 2.0, 0.0, 0.0, 0.0, 0.0, 0, 0);
+        assert!(off.contains("VICTORY_HEAT_NET=0"), "{off}");
     }
 }

@@ -29,7 +29,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::replay;
@@ -153,6 +153,7 @@ impl Front {
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
+            recording.sched.store(true, Relaxed);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
@@ -264,6 +265,153 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+thread_local! {
+    /// On a translator, its number (`usize::MAX` on any other thread).
+    static ME: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// What a translator is doing, for the STUCK dump (`Recording::at`): the translators are at most 32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Phase {
+    /// Nothing: it waits for a recording.
+    Idle = 0,
+    /// It took a recording and has not begun it.
+    Taken = 1,
+    /// It translates a chunk (the calls it makes to the driver while it does are not told apart).
+    Translating = 2,
+    /// It makes the list of ours the recording goes to (`Host::new_list_of`: `CreateCommandAllocator`, `CreateCommandList`).
+    MakingList = 3,
+    /// It has finished a recording and tells the line (`queue::line_moved`), which takes the lane's lock.
+    LaneLock = 4,
+}
+
+impl Phase {
+    fn of(n: u8) -> Phase {
+        match n {
+            1 => Phase::Taken,
+            2 => Phase::Translating,
+            3 => Phase::MakingList,
+            4 => Phase::LaneLock,
+            _ => Phase::Idle,
+        }
+    }
+
+    /// What the dump says.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Phase::Idle => "idle",
+            Phase::Taken => "has taken it and not begun",
+            Phase::Translating => "translating (calls into the driver included)",
+            Phase::MakingList => "making the list of ours in the driver (CreateCommandList)",
+            Phase::LaneLock => "telling the line (waiting for or taking the lane's mutex)",
+        }
+    }
+}
+
+static PHASES: [AtomicU8; 32] = [const { AtomicU8::new(0) }; 32];
+
+fn at_phase(phase: Phase) {
+    let me = ME.get();
+    if me < PHASES.len() {
+        PHASES[me].store(phase as u8, Relaxed);
+    }
+}
+
+fn phase_of(thread: usize) -> Phase {
+    PHASES.get(thread).map_or(Phase::Idle, |p| Phase::of(p.load(Relaxed)))
+}
+
+/// Where a recording of a submission in the line is (the recordings are the title's lists: one each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum At {
+    /// Translated to its end (it is closed: what `Recording::done` says).
+    Done,
+    /// A chunk waits in the translators' queue and no translator has the recording.
+    NotPicked,
+    /// No chunk waits and no translator has it, and it is not translated to its end: the title's recording of it has not been
+    /// handed over to the end (a list that is still being written; not so for a submitted list, which the submit closes).
+    NoChunk,
+    /// This translator (`victory-list-<n>`) has it, in this phase.
+    With(usize, Phase),
+}
+
+/// What the recordings of one submission are doing, counted without a lock (for the STUCK dump).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ListsAt {
+    pub(crate) total: usize,
+    pub(crate) done: usize,
+    pub(crate) not_picked: usize,
+    pub(crate) no_chunk: usize,
+    /// With a translator, by phase (index: `Phase as usize`).
+    pub(crate) with: [usize; 5],
+    /// The first translators seen with one: `(translator, phase)`; `with_n` of them.
+    pub(crate) first: [(u8, u8); 3],
+    pub(crate) with_n: usize,
+}
+
+impl ListsAt {
+    /// What the recordings of a submission are doing.
+    pub(crate) fn of(recordings: &[Arc<Recording>]) -> ListsAt {
+        let mut out = ListsAt { total: recordings.len(), ..ListsAt::default() };
+        for r in recordings {
+            match r.at() {
+                At::Done => out.done += 1,
+                At::NotPicked => out.not_picked += 1,
+                At::NoChunk => out.no_chunk += 1,
+                At::With(thread, phase) => {
+                    out.with[phase as usize] += 1;
+                    if out.with_n < out.first.len() {
+                        out.first[out.with_n] = (thread as u8, phase as u8);
+                    }
+                    out.with_n += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// The text of the dump: `done` of `total` is what OUR translation has reached (a recording counts when its translation has
+    /// reached its Close call); the rest, by where each one is.
+    pub(crate) fn say(&self) -> String {
+        let left = self.total - self.done;
+        if left == 0 {
+            return format!("all {} recordings are translated", self.total);
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if self.not_picked > 0 {
+            parts.push(format!("{} not picked up by a translator yet (a chunk waits in their queue)", self.not_picked));
+        }
+        if self.no_chunk > 0 {
+            parts.push(format!(
+                "{} with no chunk waiting and not at their end (the title's recording is not all handed over)",
+                self.no_chunk
+            ));
+        }
+        if self.with_n > 0 {
+            let who: Vec<String> = self
+                .first
+                .iter()
+                .take(self.with_n.min(self.first.len()))
+                .map(|&(t, p)| format!("victory-list-{t}: {}", Phase::of(p).name()))
+                .collect();
+            let more = self.with_n.saturating_sub(self.first.len());
+            parts.push(format!(
+                "{} with a translator ({}{})",
+                self.with_n,
+                who.join("; "),
+                if more > 0 { format!("; and {more} more") } else { String::new() }
+            ));
+        }
+        format!(
+            "{} of {} recordings translated (by our translators: a recording counts when its Close call is translated); {left} not: {}",
+            self.done,
+            self.total,
+            parts.join(", ")
+        )
+    }
+}
+
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
@@ -278,6 +426,12 @@ pub(crate) struct Recording {
     queue: AtomicU32,
     /// The frame the title was in when it was made and the moment (`VICTORY_CRIT`; 0: not kept).
     born: (u64, u64),
+    /// The translator that has it now (its number plus one; 0: none): from the moment it takes the recording from [`READY`]
+    /// to the end of its run. For the STUCK dump ([`Recording::at`]).
+    by: AtomicU8,
+    /// A chunk of it is handed over and not translated yet (it is in [`READY`] or being translated): mirrors
+    /// `Inner::scheduled`, for the dump, which takes no lock.
+    sched: AtomicBool,
 }
 
 #[derive(Default)]
@@ -303,6 +457,23 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             queue: AtomicU32::new(u32::MAX),
             born: crate::crit::recording_born(),
+            by: AtomicU8::new(0),
+            sched: AtomicBool::new(false),
+        }
+    }
+
+    /// Where it is, for the STUCK dump (atomics only: nothing is locked).
+    pub(crate) fn at(&self) -> At {
+        if self.done() {
+            return At::Done;
+        }
+        match self.by.load(Relaxed) {
+            0 if self.sched.load(Relaxed) => At::NotPicked,
+            0 => At::NoChunk,
+            by => {
+                let thread = usize::from(by) - 1;
+                At::With(thread, phase_of(thread))
+            }
         }
     }
 
@@ -348,14 +519,18 @@ impl Recording {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    self.sched.store(false, Relaxed);
                     return;
                 };
                 if inner.back == 0 {
+                    // (The first chunk: the list of ours is made, in the driver, with this recording's lock held.)
+                    at_phase(Phase::MakingList);
                     inner.back = back_list(self.kind) as usize;
                     self.noting(inner.back, &mut tag_back);
                 }
                 (chunk, inner.back as This)
             };
+            at_phase(Phase::Translating);
             let began = std::time::Instant::now();
             let began_stamp = crate::crit::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
@@ -377,7 +552,10 @@ impl Recording {
                 drop(inner);
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
+                // (The line's lock: the lane may hold it, or take it again before this returns.)
+                at_phase(Phase::LaneLock);
                 crate::queue::line_moved();
+                at_phase(Phase::Translating);
             }
         }
     }
@@ -458,6 +636,7 @@ fn start() {
     TRANSLATORS.store(threads, Relaxed);
     for i in 0..threads {
         let worker = move || {
+            ME.set(i);
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::cores::prioritize("victory-list", crate::cores::Role::Translator);
             crate::queue::no_drain_here();
@@ -472,6 +651,9 @@ fn start() {
                         let takes = !spare || active::spare_takes(ready.len() + TRANSLATING.load(Relaxed), cap);
                         if takes && let Some(r) = ready.pop_front() {
                             TRANSLATING.fetch_add(1, Relaxed);
+                            // (Under the queue's lock: a recording is never seen in neither place.)
+                            r.by.store(i as u8 + 1, Relaxed);
+                            at_phase(Phase::Taken);
                             break r;
                         }
                         ready = if spare {
@@ -493,6 +675,9 @@ fn start() {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
+                // (Not a plain store: the title may have handed over another chunk since, and another translator taken the recording.)
+                let _ = recording.by.compare_exchange(i as u8 + 1, 0, Relaxed, Relaxed);
+                at_phase(Phase::Idle);
                 TRANSLATING.fetch_sub(1, Relaxed);
                 crate::host::retire_flush_here();
             }
@@ -2335,5 +2520,38 @@ mod tests {
         }
         assert!(pairs > 2000 && kept > 500, "the streams have hazards and waits ({pairs}, {kept})");
         assert!(skipped > 100, "and some waits are left out ({skipped})");
+    }
+
+    /// The STUCK dump tells, for the recordings of a submission that are not translated, whether a translator has each and what it
+    /// is doing, or that none has it (a chunk waits, or none does); and that `done` counts OUR translation.
+    #[test]
+    fn the_dump_says_where_each_recording_of_a_submission_is() {
+        let made: Vec<Arc<Recording>> = (0..6).map(|_| Arc::new(Recording::new(0))).collect();
+        // 0 translated to its end; 1 waits in the queue; 2 has no chunk waiting; 3 and 4 are with translators 30 and 31 (high
+        // numbers: the real translators are the first eight); 5 with translator 31 too.
+        made[0].done.store(true, Release);
+        made[1].sched.store(true, Relaxed);
+        made[3].by.store(31, Relaxed);
+        made[4].by.store(32, Relaxed);
+        made[5].by.store(32, Relaxed);
+        PHASES[30].store(Phase::LaneLock as u8, Relaxed);
+        PHASES[31].store(Phase::MakingList as u8, Relaxed);
+        assert_eq!(made[1].at(), At::NotPicked);
+        assert_eq!(made[2].at(), At::NoChunk);
+        assert_eq!(made[3].at(), At::With(30, Phase::LaneLock));
+        let at = ListsAt::of(&made);
+        assert_eq!((at.total, at.done, at.not_picked, at.no_chunk, at.with_n), (6, 1, 1, 1, 3));
+        assert_eq!((at.with[Phase::LaneLock as usize], at.with[Phase::MakingList as usize]), (1, 2));
+        let said = at.say();
+        assert!(said.starts_with("1 of 6 recordings translated"), "{said}");
+        assert!(said.contains("1 not picked up by a translator yet"), "{said}");
+        assert!(said.contains("no chunk waiting"), "{said}");
+        assert!(said.contains("victory-list-30: telling the line (waiting for or taking the lane's mutex)"), "{said}");
+        assert!(said.contains("victory-list-31: making the list of ours in the driver"), "{said}");
+        // Done: nothing to say but that.
+        made.iter().for_each(|r| r.done.store(true, Release));
+        assert_eq!(ListsAt::of(&made).say(), "all 6 recordings are translated");
+        PHASES[30].store(0, Relaxed);
+        PHASES[31].store(0, Relaxed);
     }
 }

@@ -14,6 +14,8 @@ mod behind;
 #[cfg(windows)]
 mod clane;
 #[cfg(windows)]
+mod prio;
+#[cfg(windows)]
 pub(crate) mod timelines;
 
 const QUEUE_IIDS: [Iid; 4] = [
@@ -470,6 +472,24 @@ pub(crate) fn no_drain_here() {
 #[cfg(windows)]
 pub(crate) fn heaps_early_switch() -> bool {
     behind::heaps_early_switch()
+}
+
+/// `VICTORY_FENCE_PRIO` is on: a title thread's fence wait puts what its signal stands behind first (PRIOFENCE1).
+#[cfg(windows)]
+pub(crate) fn fence_prio() -> bool {
+    behind::prio_on()
+}
+
+/// A title thread waits for a fence: the lists of what its signal stands behind are translated first.
+#[cfg(windows)]
+pub(crate) fn prio_scan() {
+    behind::prio_scan();
+}
+
+/// For the STUCK dump: the fences the title's threads waited for and what their signals stand behind in the line.
+#[cfg(windows)]
+pub(crate) fn polled_report() -> String {
+    behind::polled_report()
 }
 
 /// The state of `VICTORY_LIST_URGENT` itself (on unless `=0` since integ51), for the line that says what is on by default.

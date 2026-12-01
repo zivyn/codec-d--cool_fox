@@ -248,7 +248,13 @@ pub(super) fn told(fence: usize, value: u64, stamps: Told, behind: usize) {
     let (free, taken) = clock();
     let [lane, busy, card, landing] = parts(stamps, free, taken, crate::syncshim::micros());
     let (_, kind) = crate::fence::call_of(fence as crate::object::This, value);
-    crate::fence::told(kind, lane, busy, card, landing, behind as u64);
+    // The lane part, split: how much of it the lane was idle (the rest it was in its own phases).
+    let idle = if stamps.call != 0 {
+        crate::idlelog::between(stamps.call, stamps.line)
+    } else {
+        [0; 3]
+    };
+    crate::fence::told(kind, lane, busy, card, landing, behind as u64, idle);
 }
 
 #[cfg(test)]

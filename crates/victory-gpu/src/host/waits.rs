@@ -285,6 +285,15 @@ pub(crate) fn flight(what: Wait, number: u64) {
 /// The lane stood idle `ns`, and the line was in the state `what` says.
 pub(crate) fn idle(what: Wait, ns: u64) {
     debug_assert!(what.idle());
+    // (For the census of the signals that went behind flights: how much of the lane's time was idle, PRIOFENCE1.)
+    crate::idlelog::note(
+        match what {
+            Wait::IdleTranslate => crate::idlelog::LISTS,
+            Wait::IdleGate => crate::idlelog::GATE,
+            _ => crate::idlelog::TITLE,
+        },
+        ns,
+    );
     note(what, ns);
 }
 

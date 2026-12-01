@@ -226,8 +226,17 @@ pub(super) fn give_back(mut memory: Memory) {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+    let mut over: Vec<Memory> = Vec::new();
     while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+        over.push(spare.remove(0));
+    }
+    drop(spare);
+    // (Past what is kept: released after the lock, and by the reaper's thread with `VICTORY_DROP_REAPER`; the buffers' release is a
+    // kernel call under the driver's allocation lock.)
+    if !over.is_empty() {
+        let bytes = over.iter().map(|m| m.size).sum::<u64>();
+        crate::reaper::start();
+        crate::reaper::give_sized(over, bytes);
     }
 }
 

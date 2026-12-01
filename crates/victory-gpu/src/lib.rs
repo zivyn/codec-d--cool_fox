@@ -95,6 +95,7 @@ mod picked;
 mod wide;
 #[cfg(windows)]
 mod pool;
+mod reaper;
 #[cfg(windows)]
 mod ram;
 pub mod rescue;
@@ -211,6 +212,8 @@ mod titlestat;
 mod upload;
 #[cfg(windows)]
 mod threadcpu;
+#[cfg(windows)]
+mod idlelog;
 #[cfg(windows)]
 mod stuck;
 #[cfg(windows)]

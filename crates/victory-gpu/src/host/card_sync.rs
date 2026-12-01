@@ -599,10 +599,16 @@ impl Host {
     /// ([`Host::card_back`]): its lists are free for the next plan. Called
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
-    pub(super) fn card_done(&self, plan: CardPlan) {
-        if let Some(looks) = plan.looks {
+    pub(super) fn card_done(&self, mut plan: CardPlan) {
+        // What the plan held and is let go of here (the look's two buffers, the copies it kept alive) is released by a thread of its
+        // own with `VICTORY_DROP_REAPER`: the last holder's drop is a kernel call (`DestroyAllocation`) under the driver's
+        // allocation lock, which the translators wait for, and this runs on the landing's worker.
+        crate::reaper::start();
+        let looks = plan.looks.take();
+        if let Some(looks) = &looks {
             looks.read();
         }
+        let _released = crate::reaper::Deferred::new((looks, std::mem::take(&mut plan.ranges), std::mem::take(&mut plan._synced)));
         if let Some(memory) = plan.sends {
             send::give_back(memory);
         }

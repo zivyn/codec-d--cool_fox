@@ -39,11 +39,16 @@ pub(crate) fn mode() -> u8 {
 
 pub(crate) fn mode_of(text: Option<&str>) -> u8 {
     match text.map(str::trim) {
+        Some("0") => 0,
         Some("1") => 1,
         Some("2") => 2,
-        _ => 0,
+        _ => UNSET,
     }
 }
+
+/// What `VICTORY_RECHECK_MS` is when nothing sets it: 2 since integ55 (MOSAIC6: 0 of 6 face defects with the switches of this
+/// file on, against 3 of 6 without, no cost in the day), as before (0) in this crate's own tests. `=0` turns it off.
+const UNSET: u8 = if cfg!(test) { 0 } else { 2 };
 
 /// Whether the looks have a clock at all ([`mode`] 1 or 2).
 pub(crate) fn clock_on() -> bool {
@@ -59,7 +64,7 @@ pub(crate) fn watch_upload_on() -> bool {
         2 => return false,
         _ => {}
     }
-    crate::ab::live_flag!("VICTORY_TEX_WATCH_UPLOAD")
+    crate::ab::live_flag_bundle!("VICTORY_TEX_WATCH_UPLOAD")
 }
 
 /// `VICTORY_BLANK_DEFER=1`: a texture whose source is blank at its first upload is not uploaded yet; it is looked at again
@@ -71,7 +76,7 @@ pub(crate) fn defer_on() -> bool {
         2 => return false,
         _ => {}
     }
-    crate::ab::live_flag!("VICTORY_BLANK_DEFER")
+    crate::ab::live_flag_bundle!("VICTORY_BLANK_DEFER")
 }
 
 /// `VICTORY_UPLOAD_STABLE=1`: a texture that was uploaded is uploaded again only when its memory reads the same at two
@@ -84,7 +89,7 @@ pub(crate) fn stable_on() -> bool {
         2 => return false,
         _ => {}
     }
-    crate::ab::live_flag!("VICTORY_UPLOAD_STABLE")
+    crate::ab::live_flag_bundle!("VICTORY_UPLOAD_STABLE")
 }
 
 /// The interval between the two looks of [`stable_on`], the least between them, and how long a memory may keep changing
@@ -548,8 +553,8 @@ mod tests {
     #[test]
     fn the_mode_of_the_clock_is_off_one_or_two() {
         assert_eq!(
-            [None, Some("1"), Some(" 2 "), Some("3"), Some("")].map(mode_of),
-            [0, 1, 2, 0, 0]
+            [None, Some("0"), Some("1"), Some(" 2 "), Some("3"), Some("")].map(mode_of),
+            [UNSET, 0, 1, 2, UNSET, UNSET]
         );
         let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (forced, mode_now) in [(1, 1), (2, 0), (3, 2)] {

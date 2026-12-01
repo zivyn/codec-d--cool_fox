@@ -149,14 +149,15 @@ line, `switches on by default in this build`, says what each is as read.
 | `VICTORY_DLSS_ROOM` (since 47) | With DLSS, keeps a margin under the lowest video memory budget of the last 90 seconds, so NVIDIA's code does not refuse an upscaling when Windows' budget flaps. 0 refusals in the last gate runs. | `=0` |
 | `VICTORY_COMMIT_RESCUE` (since 50g) | When Windows refuses memory because the PC's commit is full, the game lets go of what it keeps for reuse and asks again before giving up, and holds the title's watchdog while the PC is short of memory. Does nothing while the PC has memory. | `=0` |
 | `VICTORY_RESIDENT_ASYNC`, `VICTORY_SHARED_POOL`, `VICTORY_SHARED_POOL_AHEAD=28`, `VICTORY_LOCK_ASIDE`, `VICTORY_LIST_URGENT`, `VICTORY_ALIAS_RUNS`, `VICTORY_UNMAP_LATER`, `VICTORY_FENCE_EARLY` (since 51, the cutscene bundle; mode 3 since 54) | Less stalling in the opening cutscene and the first screens: the game's threads stop waiting for memory to be made resident and for each other's tables, the mapping calls of the title cost less, and fences are set sooner. In the pilot's cutscene runs the seconds spent in frames over half a second fell by about two thirds, with no picture difference. It keeps 28 blocks of 64 MiB (1.8 GB) of the PC's memory made at the first screens (fewer, or none, while the PC is short of memory). | `=0` each (`VICTORY_SHARED_POOL_AHEAD=0` makes no blocks ahead) |
+| `VICTORY_MOSAIC`, `VICTORY_RECHECK_MS=2`, `VICTORY_TEX_WATCH_UPLOAD`, `VICTORY_BLANK_DEFER`, `VICTORY_UPLOAD_STABLE` (since 55, the face-defect fix) | A texture that the game fills a moment after it is uploaded (the waitress's face as random colour noise or black in the opening cutscene) is looked at again by the clock, told of a CPU fill at once by the write watch, a texture of all zeros is not uploaded before it is filled (2 s at most), and a re-upload waits for the memory to read the same twice. In the test starts: 0 face defects in 12 starts against 3 in 6 without; no cost in the 12-minute day. | `=0` each |
 | `VICTORY_VRAM_TRIM` (since vgrow1) | Less of the graphics card's memory held for nothing: the scratch of the game's command lists is packed (about 400 MB less after ten minutes of play), and the texture blocks that cannot be emptied are left alone instead of being retried. Long sessions (over about 12 minutes) stay under the card's budget, so DLSS keeps working instead of answering out of memory. | `=0` |
 | `VICTORY_VRAM_RELIEF` (since vgrow2) | When the card is at its memory budget the game gives memory back instead of only counting it: empty texture blocks and heaps go back at once, texture blocks that cannot be emptied stop blocking the ones that can, and a heap of rarely looked-at detail levels is emptied so the card can take it back. Only textures nobody looked at for 20 seconds lose detail, and they get it back when they are looked at again. | `=0` |
 | `VICTORY_ROOM_GOVERN` | When the card runs short of memory, lowers the budget the game is counted against a little at a time, so textures lose detail instead of the game freezing. Does nothing while there is room. | `=0` |
 | `VICTORY_HEAPS_EARLY`, `VICTORY_LAND_UNWATCH`, `VICTORY_PAGE_REFRESH=2` (since 41d and 40) | Move work off the thread that limits the frame: descriptor rounds ahead of a submission, no write watch on pages a landing wrote, and refreshes only of the pages the game wrote. A few milliseconds of frame. | `=0` each |
 | The fluid mode (DLSS Super Resolution and frame generation, see above), `VICTORY_AMBIENT_GAIN=1.6`, `VICTORY_TEXTURE_TAIL_MB=1024`, `VICTORY_FRAME_BUDGET` | Upscaling and doubled frames; the stand-in indirect light (the picture would be darker without it); a blurred last mip instead of black for a texture that does not fit; and a 5 second cap on how long a frame waits for a shader, after which the draw is skipped. | See the table at the end |
 
-Off by default, and best left alone unless asked: `VICTORY_XMA_CHAIN` (an audio fix that showed no gain), `VICTORY_MOSAIC`
-and `VICTORY_TILE_REST_MS` (cutscene experiments), `VICTORY_DSP_CONVOLVE` (TV and reverb audio, by ear only), the
+Off by default, and best left alone unless asked: `VICTORY_XMA_CHAIN` (an audio fix that showed no gain),
+`VICTORY_TILE_REST_MS` (a cutscene experiment), `VICTORY_DSP_CONVOLVE` (TV and reverb audio, by ear only), the
 ray-tracing structure builder, and most of the 500 other switches in [switches.md](switches.md), which has the default of
 each one.
 
@@ -235,8 +236,8 @@ to `-48`). "Not seen" means not seen on a current build, not proven gone. Freque
   `integ/validation-28`. The texture settings of `integ/validation-46f` took about 7.6 seconds off it. It is the slowest
   part of the game, and nobody has yet found a way to shorten it further.
 - **The waitress's face can be a field of random colour noise** (2 of 6 test starts), and the phone close-up can show a torn
-  fan of stretched triangles (1 of 6). The first is a texture that is uploaded wrong in some starts; `VICTORY_MOSAIC=2` is an
-  experimental mitigation (0 noisy faces in 2 starts, too few to call it fixed). Some shots show smearing on the diner
+  fan of stretched triangles (1 of 6). The first is a texture that is uploaded wrong in some starts; the fix since 55 (`VICTORY_MOSAIC`,
+  `VICTORY_RECHECK_MS=2` and three more, on by default) showed 0 noisy faces in 12 starts against 3 in 6 without it. Some shots show smearing on the diner
   walk-in. Frames that are pure white are the scripted fades and the "PROLOGUE" title, not a bug.
 - The very first scene ("NINE MONTHS AGO", the car, the close-up of the face) has no console reference to compare with.
 
@@ -389,7 +390,7 @@ in the console wins over the built-in default. It lasts only as long as that con
 | `VICTORY_HEAP_PRIVATE` | `=0` gives the title's descriptor heaps back their old, slower memory (a few ms of frame). |
 | `VICTORY_UPLOAD_LEVELS`, `VICTORY_TEX_ONSCREEN`, `VICTORY_ROOM_PRIO`, `VICTORY_TEX_RECHECK_LATE` | The texture settings that are on by default (the section above); `=0` turns each off. Try them off only to see whether one is behind a texture problem. |
 | `VICTORY_ROOM_GOVERN`, `VICTORY_DLSS_ROOM` | The two safeguards against a full card (the section above); `=0` turns each off. |
-| `VICTORY_MOSAIC` | `2` is an experimental mitigation for the random-colour noise on faces in the cutscene (unproven); off by default. |
+| `VICTORY_MOSAIC` | On by default (`1`, since 55: the noise score the face-defect fix picks the suspicious textures by; `=0` off). `2` also looks again every frame at a noisy source (experimental). |
 | `VICTORY_HOTKEYS` | `0` turns the Ctrl+Shift+F5 key off. |
 | `VICTORY_FLUID_MIN_VRAM_MB` | The memory budget the fluid mode needs to turn on (6500 by default). |
 | `VICTORY_POOL_COMPACT`, `VICTORY_BETWEEN_FIT`, `VICTORY_TEXTURE_ROOM_PERCENT` | The fluid mode's three memory settings; `=0` puts the first two back, a higher percent (90) gives textures more room. |

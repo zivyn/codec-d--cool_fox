@@ -732,7 +732,8 @@ integ/validation-41d (a85031742) plus, all `--no-ff`: perf/smt1, perf/title4, pe
 
 | switch | read by | what a flip changes | tests |
 |---|---|---|---|
-| `VICTORY_RECHECK_MS` (`=1`) | `mosaic4::clock_on` (the pass's look schedule, `draw.rs`; the queue's `timed`) | whether the looks at uploaded textures are also due by time (`mosaic4::gap_ms`); read at each look and each pass, a look already scheduled by time that is passed over while it is off is due by its frame as before | `descriptor::host::tests` (fake clock) |
+| `VICTORY_RECHECK_MS` (`=1`; since integ55 the default is 2 and `=0` is arm A off) | `mosaic4::clock_on` (the pass's look schedule, `draw.rs`; the queue's `timed`) | whether the looks at uploaded textures are also due by time (`mosaic4::gap_ms`); read at each look and each pass, a look already scheduled by time that is passed over while it is off is due by its frame as before | `descriptor::host::tests` (fake clock) |
+| `VICTORY_TEX_WATCH_UPLOAD`, `VICTORY_BLANK_DEFER`, `VICTORY_UPLOAD_STABLE` (on by default since integ55; name each `=0`) | `mosaic4::watch_upload_on`, `defer_on`, `stable_on` (`live_flag_bundle!`: on unless `=0` in the executable, off in the crate's own tests) | arm A is the default (on); to compare against off name the switch `=0`, as for `VICTORY_ASK_MERGE`. `VICTORY_RECHECK_MS` is the same (`=0`); `VICTORY_MOSAIC` is read once and is not live (`=0` at the start) | `mosaic4::tests`, `ab::registry::tests` |
 | `VICTORY_ALIAS_NOTICES` (`=1`) | `mosaic4::alias_on` (`descriptor::host::written`, `texture_slots_remapped`) | whether a write noted by address also makes due the slots at the other addresses of the same pages; a range kept while on and taken while off is dropped | `descriptor::host::tests` (two views of one section) |
 
 

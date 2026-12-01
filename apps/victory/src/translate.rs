@@ -963,6 +963,16 @@ fn shape_columns(
     out.push(("x_wf_loops", shaped));
     out.push(("x_wf_blocks", proven_blocks.len() as u32));
     out.push(("x_sendmsg", sendmsg));
+    // The group: its lanes, the declared mesh maxima, the LDS the program asks for (a compute
+    // program's `COMPUTE_PGM_RSRC2.LDS_SIZE`, 512-byte units; a mesh program's bytes).
+    let (threads, max_v, max_p, lds) = match &native.io {
+        victory_shader::native::StageIo::Cs(cs) => {
+            (cs.threads[0] * cs.threads[1] * cs.threads[2], 0, 0, (cs.rsrc2 >> 15 & 0x1FF) * 512)
+        }
+        victory_shader::native::StageIo::Ms(ms) => (ms.threads, ms.max_vertices, ms.max_primitives, ms.lds_bytes),
+        _ => (0, 0, 0, 0),
+    };
+    out.extend([("x_threads", threads), ("x_mesh_maxv", max_v), ("x_mesh_maxp", max_p), ("x_lds_bytes", lds)]);
     let kinds = |k: ResourceType| native.used.iter().filter(|u| u.kind == k).count() as u32;
     let guarded = st.guards.iter().flatten().filter(|g| g.is_some()).count() as u32;
     let (mut lane, mut uniform) = (0u32, 0u32);

@@ -887,6 +887,43 @@ fn held_only_copies() -> bool {
 /// hold, and the bytes of those (what the bus did not carry).
 pub(crate) static UPLOAD_COPIES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// The keys one `upload_from` registered in a list ([`HostList::first_use`]): one for the level, and one for the texture
+/// if this call was its first (`plain`).
+struct Claim {
+    level: usize,
+    plain: Option<usize>,
+}
+
+impl Claim {
+    /// Registers the keys of a call for `resource` from level `first`; `None`: the list has asked already (once for each
+    /// first level, and not again for one that the list's upload of larger ones held too). `staged_from` is the first
+    /// level the texture's staging holds, asked only when the texture was asked about before.
+    fn make(
+        first_use: impl Fn(usize) -> bool,
+        resource: usize,
+        first: u32,
+        staged_from: impl FnOnce() -> u32,
+    ) -> Option<Claim> {
+        let level = 1 << 63 | resource << 4 | first as usize & 15;
+        if !first_use(level) {
+            return None;
+        }
+        let fresh = first_use(resource);
+        if !fresh && staged_from() <= first {
+            return None;
+        }
+        Some(Claim { level, plain: fresh.then_some(resource) })
+    }
+
+    /// The upload did not happen: the list asks again.
+    fn release(self, forget: impl Fn(usize)) {
+        forget(self.level);
+        if let Some(plain) = self.plain {
+            forget(plain);
+        }
+    }
+}
+
 /// [`upload`] of the levels from `first` on, the ones a view shows: of a
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
@@ -904,18 +941,21 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
+    let Some(claim) = Claim::make(|key| list.first_use(key), resource as usize, first, || staged_from(resource)) else {
         return;
-    }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
-        return;
-    }
+    };
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
     let texture = &copy.texture;
     ahead::listed(&copy);
     let Some(staging) = staging(resource, &copy, first) else {
+        // A deferred staging (the cap of the blocks, the commit, the card's budget) is asked again in this very list: the
+        // keys are given back, or a second pass of the same list (the early pass and the ordinary one of a bind) finds
+        // them, returns, and the slot is marked served with its texture empty.
+        if crate::residency::staging_deferred_pending() {
+            claim.release(|key| list.forget_use(key));
+        }
         return;
     };
     use std::sync::atomic::Ordering::Relaxed;
@@ -2506,7 +2546,7 @@ fn make_staging(
         Err(crate::pool::Unstaged::Capped) => {
             // `VICTORY_STAGING_MAX_BLOCKS`: the blocks are as many as allowed and none has room; no buffer of its own
             // either. The texture is asked again at its next turn (the pieces given back come free, 2.5 s).
-            crate::residency::note_staging_deferred();
+            crate::residency::note_staging_capped();
             return None;
         }
         Err(crate::pool::Unstaged::NotPooled) => {
@@ -3048,5 +3088,56 @@ mod fingerprint_tests {
         let small = vec![1u8; 40 << 10];
         let (_, parts) = fingerprint_parts(small.as_ptr() as u64, small.len() as u64);
         assert!(parts[0] != 0 && parts[1] == 0 && parts[2] == 0);
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::Claim;
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+
+    /// RAM5 (review S1a): a list asks about a texture once for each first level; a staging that was deferred (the cap of
+    /// the blocks) gives the keys back, so that the second pass of the same list (the early pass and the ordinary one of
+    /// a bind) asks again and the slot is not marked served with its texture empty.
+    #[test]
+    fn a_deferred_staging_gives_its_keys_back_so_that_the_second_pass_of_the_list_asks_again() {
+        let keys = RefCell::new(HashSet::new());
+        let first_use = |key: usize| keys.borrow_mut().insert(key);
+        let forget = |key: usize| {
+            keys.borrow_mut().remove(&key);
+        };
+        let texture = 0x1000usize;
+        // The first pass: asked, the staging is deferred.
+        let claim = Claim::make(first_use, texture, 0, || u32::MAX).expect("the first ask of the list");
+        // Without the release (the code before): the second pass finds the keys and returns, as if it had uploaded.
+        assert!(Claim::make(first_use, texture, 0, || u32::MAX).is_none(), "the keys stand");
+        claim.release(forget);
+        assert!(keys.borrow().is_empty(), "both keys are back");
+        let again = Claim::make(first_use, texture, 0, || u32::MAX).expect("the second pass asks again");
+        // This time the staging is made: the keys stay, and a third ask is not made (once for each first level).
+        drop(again);
+        assert!(Claim::make(first_use, texture, 0, || 0).is_none());
+    }
+
+    /// A call that was not the first for the texture (another level was asked before) gives back its level key only; the
+    /// texture's own key stays, as the earlier call put it.
+    #[test]
+    fn a_call_after_the_first_of_the_texture_gives_back_only_its_own_level() {
+        let keys = RefCell::new(HashSet::new());
+        let first_use = |key: usize| keys.borrow_mut().insert(key);
+        let forget = |key: usize| {
+            keys.borrow_mut().remove(&key);
+        };
+        let texture = 0x2000usize;
+        let _first = Claim::make(first_use, texture, 3, || 3).expect("level 3");
+        let before = keys.borrow().len();
+        // Level 0: the staging holds from level 3, so it is wanted too.
+        let second = Claim::make(first_use, texture, 0, || 3).expect("level 0 is another first level");
+        assert_eq!(keys.borrow().len(), before + 1, "only the level key is new");
+        second.release(forget);
+        assert_eq!(keys.borrow().len(), before);
+        // And a level the list's earlier upload of larger ones held is not asked at all.
+        assert!(Claim::make(first_use, texture, 5, || 3).is_none());
     }
 }

@@ -142,6 +142,8 @@ const NO_ENTRY: u32 = u32::MAX;
 
 /// The most descriptors a group's dense table spans (a table of descriptors past it keeps the search).
 const DENSE_MOST: u32 = 4096;
+/// Slots a pass over the due texture slots goes past when the cap of the staging blocks refused them ([`crate::pool::staging_cap`]), before it stops.
+const CAPPED_SKIPS: u8 = 8;
 
 /// `by_descriptor` (sorted by descriptor number, one item each) laid out by number.
 fn dense_of(by_descriptor: &[(u32, usize)]) -> Vec<u32> {
@@ -3848,6 +3850,8 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        // Slots passed over in this pass because the cap of the staging blocks refused them ([`CAPPED_SKIPS`]).
+        let mut capped_skips = 0u8;
         // Read once for the pass: a bake that sent some of its uploads to the copy queue waits for them, and a switch
         // that changed half way must not leave a slot unpublished.
         let bake_ahead = sync.is_some() && bake_async();
@@ -4207,6 +4211,7 @@ impl State {
             }
             let late = late && ahead.is_none();
             let _ = crate::residency::take_staging_deferred();
+            let _ = crate::residency::take_staging_capped();
             if let Some(view) = &view
                 && ahead.is_none()
             {
@@ -4227,6 +4232,15 @@ impl State {
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
                 served = false;
+                // Refused by the cap of the staging blocks only: this slot waits for a piece to come back, and the next
+                // slots (smaller pieces, or none needed) go on; a few of them, so that one pass stays bounded.
+                if crate::residency::take_staging_capped()
+                    && !crate::residency::upload_refused()
+                    && capped_skips < CAPPED_SKIPS
+                {
+                    capped_skips += 1;
+                    continue;
+                }
                 break;
             }
             if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {

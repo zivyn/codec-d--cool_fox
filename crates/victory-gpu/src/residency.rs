@@ -31,6 +31,23 @@ pub(crate) fn allocation_error(error: &windows::core::Error) {
 
 thread_local! {
     static STAGING_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STAGING_CAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `VICTORY_STAGING_MAX_BLOCKS` refused the staging (and it is deferred, [`note_staging_deferred`]): the pass of the slots
+/// goes on to the next slot, whose piece may fit.
+pub(crate) fn note_staging_capped() {
+    STAGING_CAPPED.set(true);
+    note_staging_deferred();
+}
+
+pub(crate) fn take_staging_capped() -> bool {
+    STAGING_CAPPED.replace(false)
+}
+
+/// Whether a staging was deferred since the flag was last taken, without taking it.
+pub(crate) fn staging_deferred_pending() -> bool {
+    STAGING_DEFERRED.get()
 }
 
 pub(crate) fn note_staging_deferred() {

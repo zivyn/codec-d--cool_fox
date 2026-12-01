@@ -346,9 +346,15 @@ struct Pool<B> {
     ceiling: usize,
     /// Set by [`Pool::grow`] when the ceiling refused a block; the caller takes it ([`Pool::take_capped`]).
     capped: bool,
-    /// The ceiling's refusals: when the first of the run began, and when the last was (ms).
+    /// The ceiling's refusals: when the run of refusals began (0: none), when the last refusal was (ms), and the length of
+    /// the piece it refused.
     refusing_since: u64,
     refused_at: u64,
+    refused_len: u64,
+    /// The length of the piece being asked for ([`Pool::take_capped`]).
+    asking: u64,
+    /// While a run of refusals stands in the way, the number of blocks the valve lets the pool have (0: the ceiling).
+    raised_to: usize,
     /// `VICTORY_STAGING_PACK`: a piece goes in the smallest free range that holds it ([`Ranges::take_best`]).
     tight: bool,
     /// `VICTORY_STAGING_PACK=2`: a piece goes first to a block that holds pieces of its size class ([`class_of`]).
@@ -384,6 +390,9 @@ impl<B: Clone> Pool<B> {
             capped: false,
             refusing_since: 0,
             refused_at: 0,
+            refused_len: 0,
+            asking: 0,
+            raised_to: 0,
             tight: false,
             classes: false,
         }
@@ -594,9 +603,16 @@ impl<B: Clone> Pool<B> {
         if now < self.retry_growth_at {
             return None;
         }
-        if self.ceiling > 0 && self.blocks() >= self.ceiling && !self.patience_over(now) {
-            self.capped = true;
-            return None;
+        if self.ceiling > 0 {
+            let blocks = self.blocks();
+            if blocks < self.ceiling {
+                // The burst is over: the valve's room goes with it.
+                self.raised_to = 0;
+            }
+            if blocks >= self.ceiling.max(self.raised_to) && !self.patience_over(now, blocks) {
+                self.capped = true;
+                return None;
+            }
         }
         let block = make();
         if block.is_none() {
@@ -605,19 +621,26 @@ impl<B: Clone> Pool<B> {
         block
     }
 
-    /// A block is wanted and the ceiling stands: counts the refusal and the time the ceiling held (a run of refusals less than
-    /// [`CAP_RUN_MS`] apart), and says whether the run has lasted [`CAP_PATIENCE_MS`]: then one block is made past the
-    /// ceiling (every piece may be held by a texture that is sampled, and the ceiling would hold the textures behind it
-    /// for as long), and the run begins again.
-    fn patience_over(&mut self, now: u64) -> bool {
-        if self.refused_at == 0 || now.saturating_sub(self.refused_at) > CAP_RUN_MS {
-            self.refusing_since = now;
+    /// A block is wanted and the ceiling stands (`blocks` stand): counts the refusal and the time the ceiling held (the gaps
+    /// between the refusals of a run), and says whether the run has lasted [`CAP_PATIENCE_MS`]: then the valve opens and the
+    /// pool may have a quarter more blocks than it has now (two at least) (every piece may be held by a texture that is sampled, and a ceiling
+    /// under the live pieces would hold the textures behind it for ever; the room follows the demand, not one block in
+    /// three seconds), and the run begins again. A run ends when a take of a piece as long as the one refused succeeds
+    /// ([`Pool::take_capped`]: the pieces that were given back are enough), or when nothing asked for [`CAP_RUN_MS`].
+    fn patience_over(&mut self, now: u64, blocks: usize) -> bool {
+        if self.refusing_since != 0 && now.saturating_sub(self.refused_at) > CAP_RUN_MS {
+            self.refusing_since = 0;
+        }
+        if self.refusing_since == 0 {
+            self.refusing_since = now.max(1);
         } else {
             CAP_STATS[1].fetch_add(now.saturating_sub(self.refused_at), Ordering::Relaxed);
         }
         self.refused_at = now;
+        self.refused_len = self.asking;
         if now.saturating_sub(self.refusing_since) >= CAP_PATIENCE_MS {
             self.refusing_since = now;
+            self.raised_to = blocks + blocks.div_ceil(4).max(2);
             CAP_STATS[2].fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -636,8 +659,13 @@ impl<B: Clone> Pool<B> {
     ) -> (Option<(Piece, B, bool)>, bool) {
         self.ceiling = ceiling;
         self.capped = false;
+        self.asking = len;
         let taken = self.take(len, align, now, make);
         self.ceiling = 0;
+        if taken.is_some() && len >= self.refused_len {
+            // Progress for the piece that was refused (or a bigger one): the run is over.
+            self.refusing_since = 0;
+        }
         (taken, std::mem::take(&mut self.capped))
     }
 
@@ -1265,10 +1293,18 @@ pub(crate) fn pack_level() -> u8 {
 /// Blocks of staging refused by the cap, milliseconds the cap held (the time between refusals of a run), and blocks
 /// made past it after [`CAP_PATIENCE_MS`] of a run.
 pub(crate) static CAP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// Refusals less than this apart are one run.
-const CAP_RUN_MS: u64 = 1000;
-/// A run of refusals this long lets one block through (every piece may be held by a texture that is sampled).
+/// Refusals more than this apart are two runs (the frames of the burst last seconds).
+const CAP_RUN_MS: u64 = 5000;
+/// A run of refusals this long opens the valve: a quarter more blocks than stand (two at least) (every piece may be held by a texture that is
+/// sampled).
 const CAP_PATIENCE_MS: u64 = 3000;
+
+/// The ceiling for an ask of the staging: the cap of [`staging_cap`] for the passes that can wait (`picking`: the pass
+/// that makes the textures shaders pick by index; its slots stay due and are asked again), none for a bake and none for a
+/// table-bound draw, which samples the texture at once and would read an empty one.
+fn cap_for(cap: usize, baking: bool, picking: bool) -> usize {
+    if baking || !picking { 0 } else { cap }
+}
 
 /// Why [`staging`] gave no piece.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1294,7 +1330,7 @@ pub(crate) fn staging(
     // `VICTORY_RAM_GOVERN`: the blocks alive, to say whether the PC has room for one more ([`crate::ram`]).
     let alive = if crate::ram::on() { lock(&STAGING).blocks() as u64 } else { 0 };
     // The cap holds the textures; a bake samples its inputs at once and is not held.
-    let cap = if crate::texture::BAKING.get() { 0 } else { staging_cap() };
+    let cap = cap_for(staging_cap(), crate::texture::BAKING.get(), crate::texture::PICKING.get().is_some());
     let (taken, capped) = {
         let mut pool = lock(&STAGING);
         let level = pack_level();
@@ -3014,7 +3050,7 @@ mod tests {
     }
 
     /// RAM5: with a ceiling no block is made past it; the textures wait until pieces come back (they rest 2.5 s), and a
-    /// run of refusals that lasts lets one block through.
+    /// run of refusals that lasts opens the valve by the demand.
     #[test]
     fn the_ceiling_holds_the_blocks_until_pieces_come_back_or_the_wait_is_long() {
         let mut pool: Pool<u32> = Pool::new(8);
@@ -3036,7 +3072,7 @@ mod tests {
         let (none, capped) = pool.take_capped(20 * MB, 512, 10, 2, make);
         assert!(none.is_none() && capped, "the third block is refused");
         assert_eq!(made.get(), 2, "and not made");
-        // Without a ceiling (a bake), it is made.
+        // Without a ceiling (a bake), it is made; three pieces fill it.
         for _ in 0..3 {
             let (bake, capped) = pool.take_capped(20 * MB, 512, 20, 0, make);
             assert!(bake.is_some() && !capped);
@@ -3051,9 +3087,10 @@ mod tests {
         assert!(!capped);
         assert_eq!(again.unwrap().0.start, gave.start);
         assert_eq!(made.get(), 3);
-        // Refusals less than a second apart for 3 s let one block through, then the run begins again.
-        let mut tried = 0;
+        // Refusals every 500 ms: the run is not broken by the takes of smaller pieces that succeed, and after 3 s the valve
+        // opens by a quarter of the blocks (two at least), at once, not one block for each 3 s.
         let mut at = 5_000;
+        let mut tried = 0;
         let through = loop {
             at += 500;
             tried += 1;
@@ -3064,14 +3101,64 @@ mod tests {
                 break taken;
             }
             assert!(capped);
+            // A small piece is served in between (the 4 MB left of a block): no progress for the 30 MB one.
+            let (small, _) = pool.take_capped(MB, 512, at, 3, make);
+            assert!(small.is_some() || tried > 1, "a small piece may find room");
         };
         assert!((6..=8).contains(&tried), "after {tried} tries: 3 s of refusals");
         assert_eq!(made.get(), 4);
         assert_eq!(through.1, 4);
-        let (second, capped) = pool.take_capped(30 * MB, 512, at + 500, 3, make);
-        assert!(second.is_some() && !capped, "the new block has room for another");
-        let (none, capped) = pool.take_capped(30 * MB, 512, at + 600, 3, make);
-        assert!(none.is_none() && capped, "the next is held again");
+        // The valve gave room for two (3 / 4 rounded up, at least 2): one more block comes without waiting.
+        let (second, capped) = pool.take_capped(30 * MB, 512, at + 100, 3, make);
+        assert!(second.is_some() && !capped, "the room the valve opened");
+        let (third, capped) = pool.take_capped(30 * MB, 512, at + 200, 3, make);
+        assert!(third.is_some() && !capped, "the second block of it");
+        assert_eq!(made.get(), 5);
+        let (none, capped) = pool.take_capped(30 * MB, 512, at + 300, 3, make);
+        assert!(none.is_none() && capped, "the room is used: held again");
+    }
+
+    /// RAM5: a run of refusals that is not served is not broken by a long wait between two of them while pieces stay out
+    /// (frames of seconds), and ends by a take of a piece as long as the one refused.
+    #[test]
+    fn the_run_of_refusals_ends_with_a_take_of_the_refused_size_and_not_with_a_gap_of_seconds() {
+        let mut pool: Pool<u32> = Pool::new(8);
+        pool.best = true;
+        let made = std::cell::Cell::new(0u32);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        for _ in 0..3 {
+            pool.take_capped(30 * MB, 512, 0, 2, make).0.unwrap();
+        }
+        // 3 blocks of 30 MB pieces would need 2: 2 stand, ceiling 2 (the 30 MB ones are 2 a block: 4 pieces fit in 2).
+        assert_eq!(pool.blocks(), 2);
+        pool.take_capped(30 * MB, 512, 0, 2, make).0.unwrap();
+        // Refusals 2.5 s apart (long frames): one run, so the valve opens at the second 3 s mark and not never.
+        let (none, capped) = pool.take_capped(30 * MB, 512, 10_000, 2, make);
+        assert!(none.is_none() && capped);
+        let (none, capped) = pool.take_capped(30 * MB, 512, 12_500, 2, make);
+        assert!(none.is_none() && capped, "2.5 s into the run");
+        // A small piece is served between (no progress for the 30 MB one): the run stands.
+        assert!(pool.take_capped(MB, 512, 13_000, 2, make).0.is_some());
+        assert_ne!(pool.refusing_since, 0);
+        let (taken, capped) = pool.take_capped(30 * MB, 512, 15_000, 2, make);
+        assert!(taken.is_some() && !capped, "5 s of one run: the valve is open");
+        assert_eq!(pool.blocks(), 3);
+        // A bake takes (a bigger piece, progress): the run is over, and the next refusal begins a new one.
+        let (taken, _) = pool.take_capped(31 * MB, 512, 15_100, 0, make);
+        assert!(taken.is_some());
+        assert_eq!(pool.refusing_since, 0);
+    }
+
+    /// RAM5 (review S1b): the cap holds the passes that can wait and no draw that samples at once.
+    #[test]
+    fn the_cap_is_for_the_pass_of_picked_textures_only() {
+        assert_eq!(cap_for(24, false, true), 24, "the pass of the textures picked by index: its slots are asked again");
+        assert_eq!(cap_for(24, true, true), 0, "a bake samples its inputs at once");
+        assert_eq!(cap_for(24, false, false), 0, "a draw through a table samples the texture at once");
+        assert_eq!(cap_for(0, false, true), 0, "no cap");
     }
 
     /// RAM5: with the classes a big piece goes to the block of big pieces before the one of small ones that is fuller,

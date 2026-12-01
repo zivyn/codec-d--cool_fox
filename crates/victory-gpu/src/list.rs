@@ -874,7 +874,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     unpark(this);
     #[cfg(windows)]
     with_state(this, |host, state| {
-        host.reset();
+        host.reset_fenced();
         state.reset(pipeline);
     });
     crate::pipeline::bound(pipeline);

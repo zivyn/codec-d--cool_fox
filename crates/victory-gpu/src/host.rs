@@ -4863,8 +4863,20 @@ impl HostList {
     }
 
     /// Only after the list's last submission finished (every one is waited
-    /// for).
+    /// for): the prelude pairs it leased are free at once ([`pools::Lent::give_back`] with 0). The thread that lands the
+    /// flights ([`crate::list::recycle`]) and the lists that waited for their own submission call this one.
     pub(crate) fn reset(&self) {
+        self.reset_at(0);
+    }
+
+    /// The title's reset of a list: the same, but the prelude pairs the list leased are held until every submission begun
+    /// or queued so far has finished ([`pools::horizon`]), so that a reset that comes before the submission ran (an order
+    /// nothing here has been seen to break) costs a delay of a few ms and not a prelude overwritten under the card.
+    pub(crate) fn reset_fenced(&self) {
+        self.reset_at(pools::horizon());
+    }
+
+    fn reset_at(&self, horizon: u64) {
         self.gens.bump(gens::Cause::Reset);
         // (The census of the list's epochs goes to the frame's with each use of the list.)
         self.gens.flush();
@@ -4878,7 +4890,7 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         // Its submissions ran: the prelude pairs it leased are free for the next submission.
-        self.lent.give_back(0);
+        self.lent.give_back(horizon);
         self.has_placed.store(false, Ordering::Relaxed);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6128,6 +6140,11 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// Takes back a [`HostList::first_use`] of `key`: the list asks about it again (a texture whose staging was deferred).
+    pub(crate) fn forget_use(&self, key: usize) {
+        self.deferred().textures.remove(&key);
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the

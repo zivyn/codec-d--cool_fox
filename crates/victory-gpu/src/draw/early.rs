@@ -320,6 +320,11 @@ static MADE_BYTES: AtomicU64 = AtomicU64::new(0);
 static MAX_STEP_US: AtomicU64 = AtomicU64::new(0);
 static PAUSES: AtomicU64 = AtomicU64::new(0);
 static BUSY_US: AtomicU64 = AtomicU64::new(0);
+static RESIDENT_US: AtomicU64 = AtomicU64::new(0);
+
+/// A step whose memory was made resident at this many microseconds a call or more (the card is at its budget) makes the
+/// walk rest longer.
+const SLOW_RESIDENT_US: u64 = 2000;
 
 /// The helper is started, once, when the title's view heap has its host heap (`Heap::host`); with the switch off nothing.
 pub(crate) fn start() {
@@ -384,6 +389,10 @@ fn say(why: &str) {
         cycles = CYCLES.load(Relaxed),
         mb = MADE_BYTES.load(Relaxed) >> 20,
         busy_ms = BUSY_US.load(Relaxed) / 1000,
+        resident_ms_in_steps = RESIDENT_US.load(Relaxed) / 1000,
+        copies_made = crate::shadow::copy_made()[0],
+        copies_pc_ms = crate::shadow::copy_made()[1] / 1000,
+        copies_card_ms = crate::shadow::copy_made()[2] / 1000,
         max_step_us = MAX_STEP_US.load(Relaxed),
         pauses = PAUSES.load(Relaxed),
         at_s = BEGAN.get().map_or(0, |t| t.elapsed().as_secs()),
@@ -395,6 +404,7 @@ fn run(cfg: Config) {
     lower_priority();
     let mut said = Instant::now();
     let mut over = false;
+    let (mut slow, mut seen_calls, mut seen_micros) = (0u32, 0u64, 0u64);
     loop {
         if FIRST_PASS.load(Acquire) || crate::descriptor::host::device_removed().is_some() {
             return;
@@ -449,19 +459,33 @@ fn run(cfg: Config) {
         })
         .flatten();
         let used = began.elapsed();
+        // MakeResident answers of the step (every thread's: a card near its budget answers in milliseconds, and the walk
+        // makes room for the others then: its rest grows fourfold, to half a second, until the answers are quick again).
+        let [calls, micros, _] = crate::host::resident_totals();
+        let (calls_in, micros_in) = (
+            calls - seen_calls.min(calls),
+            micros - seen_micros.min(micros),
+        );
+        (seen_calls, seen_micros) = (calls, micros);
+        RESIDENT_US.fetch_add(micros_in, Relaxed);
+        slow = if calls_in > 0 && micros_in / calls_in >= SLOW_RESIDENT_US {
+            (slow * 4).clamp(1, 64)
+        } else {
+            slow / 2
+        };
         STEPS.fetch_add(1, Relaxed);
         BUSY_US.fetch_add(used.as_micros() as u64, Relaxed);
         MAX_STEP_US.fetch_max(used.as_micros() as u64, Relaxed);
         let rest = match ended {
             None => Duration::from_millis(250),
-            Some(Ended::More) => cfg.gap,
+            Some(Ended::More) => cfg.gap * slow.max(1),
             Some(Ended::Cycle(looked)) => {
                 CYCLES.fetch_add(1, Relaxed);
                 // A cycle that found nothing new: the title is not writing (a loading screen's quiet), look again in a while.
                 if looked == 0 {
                     Duration::from_millis(250)
                 } else {
-                    cfg.gap
+                    cfg.gap * slow.max(1)
                 }
             }
         };

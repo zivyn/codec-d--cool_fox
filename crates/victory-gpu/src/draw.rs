@@ -1624,6 +1624,8 @@ fn throttled(
 /// they show are to be refreshed.
 fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
     let started = std::time::Instant::now();
+    let resident_before = crate::host::resident_totals();
+    let copies_before = crate::shadow::copy_made();
     // What the title wrote and a round has not made yet (`VICTORY_BINDLESS_LAZY`) is noted first: the pass looks at
     // the slots written since the last one.
     heap.flush_lazy();
@@ -1780,6 +1782,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             copies = spans.len(),
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
+            // (Every thread's MakeResident answers while the pass ran: what share of `ms` the card's memory took, which
+            // the fluid mode's settings change; HEAPPASS1.)
+            copies_made = crate::shadow::copy_made()[0].saturating_sub(copies_before[0]),
+            copies_pc_ms = crate::shadow::copy_made()[1].saturating_sub(copies_before[1]) / 1000,
+            copies_card_ms = crate::shadow::copy_made()[2].saturating_sub(copies_before[2]) / 1000,
+            resident_calls = crate::host::resident_totals()[0] - resident_before[0].min(crate::host::resident_totals()[0]),
+            resident_ms = (crate::host::resident_totals()[1] - resident_before[1].min(crate::host::resident_totals()[1])) / 1000,
             "buffer views of the heap made ready for shaders that pick them by index"
         );
     }

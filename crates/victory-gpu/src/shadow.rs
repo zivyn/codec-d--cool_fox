@@ -3513,6 +3513,15 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// The copies of title buffers made so far, all threads: how many, the microseconds of making the PC's side
+/// (`shared_buffer`) and of the card's side (`card_for`): what a pass's `ms` is made of (HEAPPASS1).
+static COPY_MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`COPY_MADE`]: calls, PC-side microseconds, card-side microseconds.
+pub(crate) fn copy_made() -> [u64; 3] {
+    [0, 1, 2].map(|i| COPY_MADE[i].load(Ordering::Relaxed))
+}
+
 thread_local! {
     /// The bytes of the copies this thread made so far ([`made_here`]).
     static MADE_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -9104,11 +9113,17 @@ fn keep_quiet(shadow: &Shadow, gpu_only: bool) {
 /// rounded up to 64 KiB in the PC's memory), in the PC's memory and, when
 /// [`card_for`] gives one, in the card's.
 fn make_copy(start: u64, len: u64, size: u64, gpu_only: bool) -> Option<Arc<Shadow>> {
+    let timed = std::time::Instant::now();
     let (buffer, data) = host()?.shared_buffer(size)?;
+    let pc_us = timed.elapsed().as_micros() as u64;
     crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", start));
     // A big one, with `cards`: shaders get a buffer in the card's own
     // memory, and the one just made is the CPU's side.
-    let (buffer, card) = match card_for(size) {
+    let on_card = card_for(size);
+    COPY_MADE[0].fetch_add(1, Ordering::Relaxed);
+    COPY_MADE[1].fetch_add(pc_us, Ordering::Relaxed);
+    COPY_MADE[2].fetch_add(timed.elapsed().as_micros() as u64 - pc_us, Ordering::Relaxed);
+    let (buffer, card) = match on_card {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", start));
             // (A count a second: ~700 lines a process otherwise, FIRSTBIND1; `VICTORY_LOG_EACH=1` for a line each.)

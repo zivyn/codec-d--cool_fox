@@ -658,7 +658,7 @@ pub(crate) fn relooked(index: u32, outcome: Outcome) {
     }
     if ROLL_ACTIVE.load(Relaxed) {
         let mut roll = ROLL.lock().unwrap_or_else(|e| e.into_inner());
-        roll.outcome(index, outcome);
+        roll.outcome(index, outcome, crate::host::now_ms());
     }
 }
 
@@ -704,7 +704,7 @@ pub(crate) fn count_outcome_in(
 }
 
 /// The pass found slot `index`, made due by the forced look, changed: a line about the texture (`memory`: where it is).
-pub(crate) fn relook_found(index: u32, memory: Option<(u64, u64)>, on_screen: bool) {
+pub(crate) fn relook_found(index: u32, memory: Option<(u64, u64)>, on_screen: Option<bool>) {
     if ROLL_ACTIVE.load(Relaxed) {
         roll_found(index, memory, on_screen);
     }
@@ -744,7 +744,7 @@ pub(crate) fn relook_found(index: u32, memory: Option<(u64, u64)>, on_screen: bo
     );
 }
 
-// ---- VICTORY_RELOOK_ROLL (TEXDEBT1) ----
+// ---- VICTORY_RELOOK_ROLL (TEXDEBT1, TEXDEBT1B) ----
 
 /// `VICTORY_RELOOK_ROLL=<s>`: seconds for the roll to compare every placed slot once (may have a fraction; 0 or text: off).
 pub(crate) fn roll_cycle_ms() -> Option<u64> {
@@ -752,36 +752,118 @@ pub(crate) fn roll_cycle_ms() -> Option<u64> {
     *AT.get_or_init(|| parse_relook(std::env::var("VICTORY_RELOOK_ROLL").ok().as_deref()))
 }
 
-/// The roll never makes more than this many slots due in one pass, and makes none while this many are waiting for the
-/// pass (a slow frame, or a card with no room, must not pile the compares up).
+/// Whether the uploads describe their textures (format, size: `info_of`): the detector or the roll asked.
+pub(crate) fn describing() -> bool {
+    detect_on() || roll_cycle_ms().is_some()
+}
+
+/// The roll never makes more than this many slots due in one pass, and not more than the bytes of their spans that the
+/// time since the last batch allows (`ROLL_BYTES_PER_S`, between the least and the most of a pass: the spans are at full
+/// size, so this over-counts a texture that holds only its small levels).
 pub(crate) const ROLL_MAX_PER_PASS: usize = 512;
+pub(crate) const ROLL_BYTES_PER_S: u64 = 256 << 20;
+pub(crate) const ROLL_BYTES_LEAST: u64 = 4 << 20;
+pub(crate) const ROLL_BYTES_MOST: u64 = 64 << 20;
+/// No batch while this many slots of the roll wait for the pass, or while the queue, minus the roll's own slots, had this
+/// many slots due at the last pass (a load, a card with no room: the roll is a background class).
 pub(crate) const ROLL_MAX_WAITING: usize = 2048;
+pub(crate) const ROLL_MAX_DUE: u64 = 256;
 /// The least gap between two batches (ms).
 pub(crate) const ROLL_GAP_MS: u64 = 50;
+/// The time the pass spends on slots of the roll, at most (ns); the rest are left due for the next pass.
+pub(crate) const ROLL_PASS_NS: u64 = 4_000_000;
+/// A slot the roll uploaded is compared whole again this long after (ms): a title still writing outside the three windows
+/// of the gate shows as a difference.
+pub(crate) const ROLL_VERIFY_MS: u64 = 1_000;
+/// An entry the pass has not finished is dropped after two cycles, and at least this long (ms).
+pub(crate) const ROLL_EXPIRE_MIN_MS: u64 = 10_000;
+/// The most of the slots the byte cap left that are carried to the next batch.
+const ROLL_OWED_MOST: f64 = 64.0;
 
 static ROLL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ROLL: LazyLock<Mutex<Roll>> = LazyLock::new(|| Mutex::new(Roll::default()));
 static ROLL_GATE: Mutex<Gate> = Mutex::new(Gate::new(5, 10_000, 100));
+/// What the pass has spent on slots of the roll since the last batch (ns).
+static ROLL_PASS: AtomicU64 = AtomicU64::new(0);
 
 /// Counters of the roll: made due, same, found changed, uploaded again, left to the draws (tabled).
 pub(crate) static ROLL_COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-/// 0 changed on screen (the room's note); 1..=4 changed by the path that should have had them: write watch armed and the
-/// follow still on / armed and the follow ended / not armed and the follow on / not armed and the follow ended;
-/// 5 cycles completed; 6 batches made; 7 batches skipped for a backlog; 8 ns spent in the pass on rolled slots.
-pub(crate) static ROLL_MORE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const M_SCREEN_YES: usize = 0;
+/// 1..=4: changed, by the path that should have had them (armed / not x followed / ended).
+const M_CLASS: usize = 1;
+const M_CYCLES: usize = 5;
+const M_BATCHES: usize = 6;
+const M_SKIP_WAITING: usize = 7;
+const M_NS: usize = 8;
+const M_SCREEN_NO: usize = 9;
+const M_SCREEN_UNKNOWN: usize = 10;
+const M_SKIP_LOAD: usize = 11;
+const M_EXPIRED: usize = 12;
+const M_DEAD: usize = 13;
+const M_VERIFY_MADE: usize = 14;
+const M_VERIFY_SAME: usize = 15;
+const M_VERIFY_UPLOADED: usize = 16;
+const M_TURNS_TIME: usize = 17;
+const M_TURNS_BAKING: usize = 18;
+const M_MAX_PASS_NS: usize = 19;
+const M_WAITING_MEMORY: usize = 20;
+const M_LEN: usize = 21;
+pub(crate) static ROLL_MORE: [AtomicU64; M_LEN] = [const { AtomicU64::new(0) }; M_LEN];
+
+/// What the pass has to say of a slot the roll made due.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    /// The pass found its memory differing.
+    changed: bool,
+    /// The path that should have had it (see `texture_slots_roll`).
+    class: u8,
+    /// When it was made due (ms).
+    made_ms: u64,
+    /// A whole compare after an upload of the roll, not a roll of its own.
+    verify: bool,
+    /// Where its texture starts and the bytes of its span.
+    span: (u64, u64),
+}
+
+/// The slots `texture_slots_roll` made due, and what it left out.
+#[derive(Default)]
+pub(crate) struct Made {
+    /// Each slot with the class of the path that should have had it.
+    pub made: Vec<(u32, u8)>,
+    /// Slots of the snapshot that no longer hold a placed view of the texture at its address.
+    pub dead: usize,
+    /// Slots in the middle of a wait for their memory.
+    pub waiting: usize,
+}
+
+/// The slots of `batch` that are still where the snapshot saw them (`here(slot, start)`), and how many are not.
+pub(crate) fn alive_of(
+    batch: &[(u32, u64, u64)],
+    here: impl Fn(u32, u64) -> bool,
+) -> (Vec<u32>, usize) {
+    let alive: Vec<u32> = batch
+        .iter()
+        .filter(|t| here(t.0, t.1))
+        .map(|t| t.0)
+        .collect();
+    let dead = batch.len() - alive.len();
+    (alive, dead)
+}
 
 /// What the roll keeps between passes.
 #[derive(Default)]
 pub(crate) struct Roll {
-    /// The placed slots of this cycle (a snapshot taken when it began) and the next one to take.
-    slots: Vec<u32>,
+    /// The placed slots of this cycle (a snapshot taken when it began: slot, address, bytes) and the next one to take.
+    slots: Vec<(u32, u64, u64)>,
     cursor: usize,
-    /// The moment of the last batch (0: none yet) and the fraction of a slot owed.
+    /// The moment of the last batch (0: none yet), of the last prune, and the fraction of a slot owed.
     last_ms: u64,
+    last_prune: u64,
     owed: f64,
-    /// Slots made due that the pass has not finished: whether it found them changed, and the class of the path.
-    set: HashMap<u32, bool>,
-    class: HashMap<u32, u8>,
+    /// Slots made due that the pass has not finished.
+    set: HashMap<u32, Entry>,
+    /// Slots the roll uploaded, to compare whole again at the moment given.
+    verify: Vec<(u64, (u32, u64, u64))>,
 }
 
 /// How many slots are due at `now` for a cycle of `cycle_ms` over `total` slots since `last` (a fraction carried in
@@ -803,103 +885,267 @@ pub(crate) fn roll_batch(total: usize, cycle_ms: u64, elapsed_ms: u64, owed: f64
     )
 }
 
-/// The next `take` of `len` slots from `cursor`: the range, the cursor after it and whether the cycle ended.
-pub(crate) fn roll_next(
+/// The next slots from `cursor`: at most `count` of them and, after the first, as many as their bytes add up to
+/// `bytes`; the range, the cursor after it and whether the cycle ended.
+pub(crate) fn roll_take(
+    slots: &[(u32, u64, u64)],
     cursor: usize,
-    len: usize,
-    take: usize,
+    count: usize,
+    bytes: u64,
 ) -> (std::ops::Range<usize>, usize, bool) {
-    let from = cursor.min(len);
-    let to = (from + take).min(len);
-    (from..to, if to >= len { 0 } else { to }, to >= len)
+    let from = cursor.min(slots.len());
+    let mut to = from;
+    let mut sum = 0u64;
+    while to < slots.len() && to - from < count && (to == from || sum < bytes) {
+        sum = sum.saturating_add(slots[to].2);
+        to += 1;
+    }
+    (
+        from..to,
+        if to >= slots.len() { 0 } else { to },
+        to >= slots.len(),
+    )
 }
 
 impl Roll {
-    fn outcome(&mut self, index: u32, outcome: Outcome) {
-        let before = self.set.get(&index).copied();
-        if !count_outcome_in(&mut self.set, &ROLL_COUNT, index, outcome) {
+    /// The pass looked at `index` and `outcome` at `now`.
+    fn outcome(&mut self, index: u32, outcome: Outcome, now: u64) {
+        let Some(e) = self.set.get_mut(&index).copied() else {
+            return;
+        };
+        let more = |i: usize| ROLL_MORE[i].fetch_add(1, Relaxed);
+        if e.verify {
+            match outcome {
+                Outcome::Same => {
+                    self.set.remove(&index);
+                    more(M_VERIFY_SAME);
+                }
+                Outcome::Changed => {
+                    if let Some(e) = self.set.get_mut(&index) {
+                        e.changed = true;
+                    }
+                }
+                Outcome::Uploaded => {
+                    self.set.remove(&index);
+                    more(M_VERIFY_UPLOADED);
+                }
+                Outcome::Tabled => {
+                    self.set.remove(&index);
+                }
+            }
             return;
         }
-        // The class of a slot is counted once, when it is first found changed.
-        if matches!(outcome, Outcome::Changed | Outcome::Uploaded) && before == Some(false) {
-            if let Some(&c) = self.class.get(&index) {
-                ROLL_MORE[1 + usize::from(c.min(3))].fetch_add(1, Relaxed);
+        match outcome {
+            Outcome::Same => {
+                self.set.remove(&index);
+                ROLL_COUNT[1].fetch_add(1, Relaxed);
             }
-        }
-        if !self.set.contains_key(&index) {
-            self.class.remove(&index);
+            Outcome::Changed => {
+                if !e.changed {
+                    if let Some(e) = self.set.get_mut(&index) {
+                        e.changed = true;
+                    }
+                    ROLL_COUNT[2].fetch_add(1, Relaxed);
+                    more(M_CLASS + usize::from(e.class.min(3)));
+                }
+            }
+            Outcome::Uploaded => {
+                self.set.remove(&index);
+                if !e.changed {
+                    ROLL_COUNT[2].fetch_add(1, Relaxed);
+                    more(M_CLASS + usize::from(e.class.min(3)));
+                }
+                ROLL_COUNT[3].fetch_add(1, Relaxed);
+                self.verify
+                    .push((now + ROLL_VERIFY_MS, (index, e.span.0, e.span.1)));
+            }
+            Outcome::Tabled => {
+                self.set.remove(&index);
+                ROLL_COUNT[4].fetch_add(1, Relaxed);
+            }
         }
     }
 }
 
-/// One pass of the roll: makes the next batch of placed slots due (`texture_slots_roll`).
+/// One pass of the roll, without the host: expires the entries the pass never finished, makes the slots of the last
+/// uploads due for their whole compare, and makes the next batch of the snapshot due (`make_due`). `due_now` is the
+/// queue's count of slots due at the last pass. `placed` takes a new snapshot when a cycle begins.
+pub(crate) fn roll_step(
+    roll: &mut Roll,
+    now: u64,
+    cycle_ms: u64,
+    due_now: u64,
+    placed: impl FnOnce() -> Vec<(u32, u64, u64)>,
+    mut make_due: impl FnMut(&[(u32, u64, u64)]) -> Made,
+) {
+    let more = |i: usize, n: usize| ROLL_MORE[i].fetch_add(n as u64, Relaxed);
+    if roll.last_ms == 0 {
+        roll.last_ms = now.max(1);
+        return;
+    }
+    // An entry the pass never finished (released, read through a table, not mapped, held for room, not a texture) goes
+    // after two cycles: nothing else would ever take it out.
+    if now >= roll.last_prune + 1_000 {
+        roll.last_prune = now;
+        let expire = (2 * cycle_ms).max(ROLL_EXPIRE_MIN_MS);
+        let before = roll.set.len();
+        roll.set
+            .retain(|_, e| now.saturating_sub(e.made_ms) < expire);
+        more(M_EXPIRED, before - roll.set.len());
+    }
+    // The whole compare after an upload of the roll.
+    if roll.verify.iter().any(|v| v.0 <= now) {
+        let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut roll.verify)
+            .into_iter()
+            .partition(|v| v.0 <= now);
+        roll.verify = wait;
+        let batch: Vec<(u32, u64, u64)> = ready.into_iter().map(|v| v.1).collect();
+        let made = make_due(&batch);
+        more(M_VERIFY_MADE, made.made.len());
+        more(M_DEAD, made.dead);
+        for (slot, class) in made.made {
+            let span = batch
+                .iter()
+                .find(|t| t.0 == slot)
+                .map_or((0, 0), |t| (t.1, t.2));
+            roll.set.insert(
+                slot,
+                Entry {
+                    changed: false,
+                    class,
+                    made_ms: now,
+                    verify: true,
+                    span,
+                },
+            );
+        }
+    }
+    let elapsed = now.saturating_sub(roll.last_ms);
+    if elapsed < ROLL_GAP_MS {
+        return;
+    }
+    roll.last_ms = now;
+    if roll.set.len() > ROLL_MAX_WAITING {
+        more(M_SKIP_WAITING, 1);
+        roll.owed = 0.0;
+        return;
+    }
+    if due_now.saturating_sub(roll.set.len() as u64) >= ROLL_MAX_DUE {
+        more(M_SKIP_LOAD, 1);
+        roll.owed = 0.0;
+        return;
+    }
+    if roll.slots.is_empty() {
+        roll.slots = placed();
+        roll.cursor = 0;
+    }
+    let (take, owed) = roll_batch(roll.slots.len(), cycle_ms, elapsed, roll.owed);
+    roll.owed = owed;
+    if take == 0 {
+        return;
+    }
+    let bytes =
+        (ROLL_BYTES_PER_S.saturating_mul(elapsed) / 1_000).clamp(ROLL_BYTES_LEAST, ROLL_BYTES_MOST);
+    let (range, cursor, ended) = roll_take(&roll.slots, roll.cursor, take, bytes);
+    // What the byte cap kept back is owed to the next batch, to a bound.
+    roll.owed = (roll.owed + (take - range.len()) as f64).min(ROLL_OWED_MOST);
+    roll.cursor = cursor;
+    let batch: Vec<(u32, u64, u64)> = roll.slots[range]
+        .iter()
+        .filter(|t| !roll.set.contains_key(&t.0))
+        .copied()
+        .collect();
+    if ended {
+        roll.slots = Vec::new();
+        more(M_CYCLES, 1);
+    }
+    let made = make_due(&batch);
+    more(M_BATCHES, 1);
+    more(M_DEAD, made.dead);
+    more(M_WAITING_MEMORY, made.waiting);
+    ROLL_COUNT[0].fetch_add(made.made.len() as u64, Relaxed);
+    for (slot, class) in made.made {
+        let span = batch
+            .iter()
+            .find(|t| t.0 == slot)
+            .map_or((0, 0), |t| (t.1, t.2));
+        roll.set.insert(
+            slot,
+            Entry {
+                changed: false,
+                class,
+                made_ms: now,
+                verify: false,
+                span,
+            },
+        );
+    }
+}
+
+/// One pass of the roll on the host heap.
 pub(crate) fn roll_tick(
     host: &crate::descriptor::host::HostHeap,
     frame: u64,
     now: u64,
     cycle_ms: u64,
 ) {
-    let mut roll = ROLL.lock().unwrap_or_else(|e| e.into_inner());
-    if roll.last_ms == 0 {
-        roll.last_ms = now.max(1);
-        ROLL_ACTIVE.store(true, Relaxed);
-        return;
+    // What the pass before spent on slots of the roll.
+    let last = ROLL_PASS.swap(0, Relaxed);
+    ROLL_MORE[M_MAX_PASS_NS].fetch_max(last, Relaxed);
+    let due_now = crate::draw::HEAP_TEXTURES_QUEUE[1].load(Relaxed);
+    {
+        let mut roll = ROLL.lock().unwrap_or_else(|e| e.into_inner());
+        roll_step(
+            &mut roll,
+            now,
+            cycle_ms,
+            due_now,
+            || host.texture_slots_placed(),
+            |batch| host.texture_slots_roll(batch, frame),
+        );
     }
-    let elapsed = now.saturating_sub(roll.last_ms);
-    if elapsed >= ROLL_GAP_MS {
-        if roll.set.len() > ROLL_MAX_WAITING {
-            ROLL_MORE[7].fetch_add(1, Relaxed);
-            roll.last_ms = now;
-            roll.owed = 0.0;
-        } else {
-            if roll.slots.is_empty() {
-                roll.slots = host.texture_slots_placed();
-                roll.cursor = 0;
-            }
-            let (take, owed) = roll_batch(roll.slots.len(), cycle_ms, elapsed, roll.owed);
-            roll.owed = owed;
-            roll.last_ms = now;
-            if take > 0 {
-                let (range, cursor, ended) = roll_next(roll.cursor, roll.slots.len(), take);
-                roll.cursor = cursor;
-                let batch: Vec<u32> = roll.slots[range].to_vec();
-                if ended {
-                    roll.slots = Vec::new();
-                    ROLL_MORE[5].fetch_add(1, Relaxed);
-                }
-                let made = host.texture_slots_roll(&batch, frame);
-                ROLL_MORE[6].fetch_add(1, Relaxed);
-                ROLL_COUNT[0].fetch_add(made.len() as u64, Relaxed);
-                for (slot, class) in made {
-                    roll.set.insert(slot, false);
-                    roll.class.insert(slot, class);
-                }
-            }
-        }
-    }
-    drop(roll);
+    ROLL_ACTIVE.store(true, Relaxed);
     static LAST_LINE: AtomicU64 = AtomicU64::new(0);
     if now >= LAST_LINE.load(Relaxed) + 10_000 {
         let first = LAST_LINE.swap(now, Relaxed) == 0;
         if !first {
             let waiting = ROLL.lock().unwrap_or_else(|e| e.into_inner()).set.len();
-            let ns = ROLL_MORE[8].load(Relaxed);
+            let ns = ROLL_MORE[M_NS].load(Relaxed);
+            let more = |i: usize| ROLL_MORE[i].load(Relaxed);
+            let (same, changed, tabled) = (
+                ROLL_COUNT[1].load(Relaxed),
+                ROLL_COUNT[2].load(Relaxed),
+                ROLL_COUNT[4].load(Relaxed),
+            );
             tracing::info!(
-                cycle_s = cycle_ms / 1000,
-                compared = ROLL_COUNT[0].load(Relaxed),
-                same = ROLL_COUNT[1].load(Relaxed),
-                found_changed = ROLL_COUNT[2].load(Relaxed),
+                cycle_ms,
+                made_due = ROLL_COUNT[0].load(Relaxed),
+                compared = same + changed + tabled,
+                same,
+                found_changed = changed,
                 uploaded_again = ROLL_COUNT[3].load(Relaxed),
-                left_to_draws_tabled = ROLL_COUNT[4].load(Relaxed),
-                changed_on_screen = ROLL_MORE[0].load(Relaxed),
-                changed_armed_followed = ROLL_MORE[1].load(Relaxed),
-                changed_armed_follow_ended = ROLL_MORE[2].load(Relaxed),
-                changed_unarmed_followed = ROLL_MORE[3].load(Relaxed),
-                changed_unarmed_follow_ended = ROLL_MORE[4].load(Relaxed),
-                cycles = ROLL_MORE[5].load(Relaxed),
-                batches = ROLL_MORE[6].load(Relaxed),
-                batches_skipped_for_backlog = ROLL_MORE[7].load(Relaxed),
+                left_to_draws_tabled = tabled,
+                changed_on_screen = more(M_SCREEN_YES),
+                changed_not_on_screen = more(M_SCREEN_NO),
+                changed_screen_unknown = more(M_SCREEN_UNKNOWN),
+                changed_armed_followed = more(M_CLASS),
+                changed_armed_follow_ended = more(M_CLASS + 1),
+                changed_unarmed_followed = more(M_CLASS + 2),
+                changed_unarmed_follow_ended = more(M_CLASS + 3),
+                verify_made = more(M_VERIFY_MADE),
+                verify_same = more(M_VERIFY_SAME),
+                verify_found_changed_and_uploaded = more(M_VERIFY_UPLOADED),
+                cycles = more(M_CYCLES),
+                batches = more(M_BATCHES),
+                batches_skipped_for_waiting = more(M_SKIP_WAITING),
+                batches_skipped_for_load = more(M_SKIP_LOAD),
+                expired = more(M_EXPIRED),
+                dead_in_snapshot = more(M_DEAD),
+                left_waiting_for_memory = more(M_WAITING_MEMORY),
+                turns_left_for_time = more(M_TURNS_TIME),
+                turns_left_for_baking = more(M_TURNS_BAKING),
                 still_waiting = waiting,
+                max_pass_ms_on_rolled_slots = more(M_MAX_PASS_NS) as f64 / 1e6,
                 ms_in_pass_total = ns / 1_000_000,
                 ms_in_pass_per_process_s = ns as f64 / 1e6 / (now.max(1) as f64 / 1e3),
                 frame,
@@ -909,20 +1155,41 @@ pub(crate) fn roll_tick(
     }
 }
 
+/// Counts where a texture found changed stands: on screen by the room's note (`Tiled::onscreen`), not, or unknown (no
+/// host copy made level by level to ask).
+fn tally_screen(on_screen: Option<bool>) {
+    let i = match on_screen {
+        Some(true) => M_SCREEN_YES,
+        Some(false) => M_SCREEN_NO,
+        None => M_SCREEN_UNKNOWN,
+    };
+    ROLL_MORE[i].fetch_add(1, Relaxed);
+}
+
+/// `Some(true)` etc. as a word for a line.
+fn tri(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    }
+}
+
 /// The pass found a slot of the roll changed: counted (on screen by the room's note), a few lines about the textures.
-fn roll_found(index: u32, memory: Option<(u64, u64)>, on_screen: bool) {
+fn roll_found(index: u32, memory: Option<(u64, u64)>, on_screen: Option<bool>) {
     let first = {
         let mut roll = ROLL.lock().unwrap_or_else(|e| e.into_inner());
-        let first = roll.set.get(&index).is_some_and(|&changed| !changed);
-        roll.outcome(index, Outcome::Changed);
+        let first = roll
+            .set
+            .get(&index)
+            .is_some_and(|e| !e.verify && !e.changed);
+        roll.outcome(index, Outcome::Changed, crate::host::now_ms());
         first
     };
     if !first {
         return;
     }
-    if on_screen {
-        ROLL_MORE[0].fetch_add(1, Relaxed);
-    }
+    tally_screen(on_screen);
     let now = crate::host::now_ms();
     if !gate(&ROLL_GATE, now) {
         return;
@@ -938,29 +1205,59 @@ fn roll_found(index: u32, memory: Option<(u64, u64)>, on_screen: bool) {
         height = info.height,
         levels = info.levels,
         tiled = info.tiled,
-        on_screen,
+        on_screen = tri(on_screen),
         "flat: VICTORY_RELOOK_ROLL: the memory of this texture differs from what was uploaded (found by the roll)"
     );
 }
 
-/// Times the pass's work on a slot of the roll: dropped at the end of its turn, adds the time to the counter.
+/// Times the pass's work on a slot of the roll: dropped at the end of its turn, adds the time to the counters.
 pub(crate) struct RollTimer(std::time::Instant);
 
 impl Drop for RollTimer {
     fn drop(&mut self) {
-        ROLL_MORE[8].fetch_add(self.0.elapsed().as_nanos() as u64, Relaxed);
+        let ns = self.0.elapsed().as_nanos() as u64;
+        ROLL_MORE[M_NS].fetch_add(ns, Relaxed);
+        ROLL_PASS.fetch_add(ns, Relaxed);
     }
 }
 
-/// A timer for slot `index` if the roll made it due and has not seen it finished (None: no cost beyond the flag).
-pub(crate) fn roll_timer(index: u32) -> Option<RollTimer> {
+/// What the pass does with a due slot as far as the roll is concerned.
+pub(crate) enum Turn {
+    /// Not a slot of the roll: as always.
+    Free,
+    /// A slot of the roll the pass leaves due for now (a bake's pass, or the time for the rolled slots is used up).
+    Skip,
+    /// A slot of the roll: its time is counted until the guard drops.
+    Timed(RollTimer),
+}
+
+/// The turn of slot `index` in a pass (`baking`: a decoration bake's pass, which has no stable gate and must not serve the
+/// roll).
+pub(crate) fn roll_turn(index: u32, baking: bool) -> Turn {
     if !ROLL_ACTIVE.load(Relaxed) {
-        return None;
+        return Turn::Free;
     }
-    let roll = ROLL.lock().unwrap_or_else(|e| e.into_inner());
-    roll.set
-        .contains_key(&index)
-        .then(|| RollTimer(std::time::Instant::now()))
+    let rolled = ROLL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set
+        .contains_key(&index);
+    if !rolled {
+        return Turn::Free;
+    }
+    turn_of(baking, ROLL_PASS.load(Relaxed))
+}
+
+fn turn_of(baking: bool, spent_ns: u64) -> Turn {
+    if baking {
+        ROLL_MORE[M_TURNS_BAKING].fetch_add(1, Relaxed);
+        Turn::Skip
+    } else if spent_ns >= ROLL_PASS_NS {
+        ROLL_MORE[M_TURNS_TIME].fetch_add(1, Relaxed);
+        Turn::Skip
+    } else {
+        Turn::Timed(RollTimer(std::time::Instant::now()))
+    }
 }
 
 /// Every pass that has nothing better: the forced look at its second, the roll, the sweep, and the census lines.
@@ -1293,9 +1590,10 @@ mod tests {
         assert_eq!(relook_at_ms(), None);
         // The hooks of the pass cost nothing and change nothing while the forced look is not active.
         relooked(1, Outcome::Same);
-        relook_found(1, None, false);
+        relook_found(1, None, None);
         assert_eq!(roll_cycle_ms(), None);
-        assert!(roll_timer(1).is_none());
+        assert!(!describing());
+        assert!(matches!(roll_turn(1, false), Turn::Free));
     }
 
     #[test]
@@ -1318,37 +1616,315 @@ mod tests {
         assert_eq!(roll_batch(10, 0, 50, 0.0), (0, 0.0));
     }
 
-    #[test]
-    fn the_roll_cursor_walks_the_slots_in_turn_and_wraps() {
-        assert_eq!(roll_next(0, 10, 4), (0..4, 4, false));
-        assert_eq!(roll_next(4, 10, 4), (4..8, 8, false));
-        assert_eq!(roll_next(8, 10, 4), (8..10, 0, true));
-        assert_eq!(roll_next(0, 10, 10), (0..10, 0, true));
-        assert_eq!(
-            roll_next(50, 10, 4),
-            (10..10, 0, true),
-            "a shorter snapshot than the cursor"
-        );
-        assert_eq!(roll_next(0, 0, 4), (0..0, 0, true));
+    // The roll's tests share its counters (process statics): one at a time, and by their change.
+    static ROLL_TEST: Mutex<()> = Mutex::new(());
+
+    fn roll_lock() -> MutexGuard<'static, ()> {
+        ROLL_TEST.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn m(i: usize) -> u64 {
+        ROLL_MORE[i].load(Relaxed)
+    }
+
+    fn snap(n: u32) -> Vec<(u32, u64, u64)> {
+        (0..n)
+            .map(|i| (i, 0x10000 * (u64::from(i) + 1), 0x1000))
+            .collect()
+    }
+
+    fn made_all(batch: &[(u32, u64, u64)]) -> Made {
+        Made {
+            made: batch.iter().map(|t| (t.0, 0)).collect(),
+            dead: 0,
+            waiting: 0,
+        }
+    }
+
+    fn rolling() -> Roll {
+        Roll {
+            last_ms: 1,
+            ..Roll::default()
+        }
+    }
+
+    fn entry(made_ms: u64, class: u8) -> Entry {
+        Entry {
+            changed: false,
+            class,
+            made_ms,
+            verify: false,
+            span: (0x7000, 0x3000),
+        }
     }
 
     #[test]
-    fn the_roll_counts_into_its_own_counters_and_the_class_once() {
-        let counters: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-        let mut set: HashMap<u32, bool> =
-            [(1, false), (2, false), (3, false)].into_iter().collect();
-        assert!(count_outcome_in(&mut set, &counters, 1, Outcome::Same));
-        assert!(count_outcome_in(&mut set, &counters, 2, Outcome::Changed));
-        assert!(count_outcome_in(&mut set, &counters, 2, Outcome::Uploaded));
-        assert!(count_outcome_in(&mut set, &counters, 3, Outcome::Tabled));
-        assert!(!count_outcome_in(&mut set, &counters, 9, Outcome::Same));
-        let got: Vec<u64> = counters.iter().map(|c| c.load(Relaxed)).collect();
-        assert_eq!(got, [0, 1, 1, 1, 1]);
-        // The roll's own table forgets a finished slot and its class.
-        let mut roll = Roll::default();
-        roll.set.insert(5, false);
-        roll.class.insert(5, 2);
-        roll.outcome(5, Outcome::Same);
-        assert!(roll.set.is_empty() && roll.class.is_empty());
+    fn the_roll_takes_slots_by_count_and_by_bytes_and_wraps() {
+        let s: Vec<(u32, u64, u64)> = (0..10).map(|i| (i, 0, 100)).collect();
+        assert_eq!(roll_take(&s, 0, 4, u64::MAX), (0..4, 4, false));
+        assert_eq!(roll_take(&s, 4, 4, u64::MAX), (4..8, 8, false));
+        assert_eq!(roll_take(&s, 8, 4, u64::MAX), (8..10, 0, true));
+        assert_eq!(
+            roll_take(&s, 0, 10, 250),
+            (0..3, 3, false),
+            "the bytes cut the batch"
+        );
+        assert_eq!(
+            roll_take(&s, 0, 10, 0),
+            (0..1, 1, false),
+            "one slot at least"
+        );
+        assert_eq!(
+            roll_take(&s, 50, 4, u64::MAX),
+            (10..10, 0, true),
+            "a shorter snapshot than the cursor"
+        );
+        assert_eq!(roll_take(&[], 0, 4, 100), (0..0, 0, true));
+    }
+
+    #[test]
+    fn the_alive_slots_are_the_ones_still_where_the_snapshot_saw_them() {
+        let batch = [(1, 10, 0), (2, 20, 0), (3, 30, 0)];
+        let (alive, dead) = alive_of(&batch, |slot, start| {
+            slot != 2 && start == u64::from(slot) * 10
+        });
+        assert_eq!((alive, dead), (vec![1, 3], 1));
+        // A slot that moved to another texture is dead as well.
+        let (alive, dead) = alive_of(&batch, |_, start| start != 30);
+        assert_eq!((alive, dead), (vec![1, 2], 1));
+    }
+
+    #[test]
+    fn entries_the_pass_never_finishes_expire_and_do_not_latch_the_roll() {
+        let _g = roll_lock();
+        let mut r = rolling();
+        for i in 0..3000u32 {
+            r.set.insert(i, entry(0, 0));
+        }
+        let (skip, expired, batches) = (m(M_SKIP_WAITING), m(M_EXPIRED), m(M_BATCHES));
+        let mut called = 0;
+        roll_step(
+            &mut r,
+            1_100,
+            30_000,
+            0,
+            || snap(10),
+            |b| {
+                called += 1;
+                made_all(b)
+            },
+        );
+        assert_eq!(called, 0, "more than 2,048 wait: no batch");
+        assert_eq!(m(M_SKIP_WAITING) - skip, 1);
+        assert_eq!(r.set.len(), 3000, "not old enough to expire yet");
+        // Two cycles on (60 s) they are gone and the roll goes on.
+        roll_step(
+            &mut r,
+            61_000,
+            30_000,
+            0,
+            || snap(10_000),
+            |b| {
+                called += 1;
+                made_all(b)
+            },
+        );
+        assert_eq!(m(M_EXPIRED) - expired, 3000);
+        assert_eq!(called, 1);
+        assert_eq!(m(M_BATCHES) - batches, 1);
+        assert_eq!(
+            r.set.len(),
+            ROLL_MAX_PER_PASS,
+            "a batch after a long stall is the cap, no more"
+        );
+        // And a short cycle expires after 10 s at least.
+        let mut r = rolling();
+        r.set.insert(1, entry(1_000, 0));
+        roll_step(&mut r, 5_000, 1_000, u64::MAX, Vec::new, |_| {
+            panic!("loaded")
+        });
+        assert!(r.set.contains_key(&1), "5 s: not yet");
+        roll_step(&mut r, 11_100, 1_000, u64::MAX, Vec::new, |_| {
+            panic!("loaded")
+        });
+        assert!(r.set.is_empty(), "past 10 s");
+    }
+
+    #[test]
+    fn a_batch_counts_the_dead_and_the_waiting_slots_and_keeps_the_class_of_the_made_ones() {
+        let _g = roll_lock();
+        let mut r = rolling();
+        let (dead, waiting, made) = (m(M_DEAD), m(M_WAITING_MEMORY), ROLL_COUNT[0].load(Relaxed));
+        // A cycle of 1 s over 4 slots: 3 slots in the 999 ms since the start.
+        roll_step(
+            &mut r,
+            1_000,
+            1_000,
+            0,
+            || snap(4),
+            |b| {
+                assert_eq!(b.len(), 3);
+                Made {
+                    made: vec![(1, 2)],
+                    dead: 2,
+                    waiting: 1,
+                }
+            },
+        );
+        assert_eq!(m(M_DEAD) - dead, 2);
+        assert_eq!(m(M_WAITING_MEMORY) - waiting, 1);
+        assert_eq!(ROLL_COUNT[0].load(Relaxed) - made, 1);
+        assert_eq!(r.set[&1].class, 2);
+        assert!(!r.set[&1].verify);
+        assert_eq!(
+            r.set[&1].span,
+            (0x20000, 0x1000),
+            "the span of the snapshot"
+        );
+    }
+
+    #[test]
+    fn no_batch_while_the_queue_has_its_own_load_and_slots_already_waiting_are_not_made_again() {
+        let _g = roll_lock();
+        let mut r = rolling();
+        let load = m(M_SKIP_LOAD);
+        roll_step(&mut r, 1_000, 1_000, 300, || snap(4), |_| panic!("a load"));
+        assert_eq!(m(M_SKIP_LOAD) - load, 1);
+        // The roll's own slots in the queue do not count as a load: 300 due, 100 of them the roll's.
+        for i in 0..100u32 {
+            r.set.insert(100 + i, entry(2_000, 0));
+        }
+        r.set.insert(1, entry(2_000, 0));
+        let mut seen = Vec::new();
+        roll_step(
+            &mut r,
+            2_000,
+            1_000,
+            300,
+            || snap(4),
+            |b| {
+                seen = b.iter().map(|t| t.0).collect();
+                made_all(b)
+            },
+        );
+        assert!(
+            !seen.is_empty() && !seen.contains(&1),
+            "slot 1 is waiting already: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_slot_the_roll_uploaded_is_compared_whole_a_second_later_and_once() {
+        let _g = roll_lock();
+        let mut r = rolling();
+        r.set.insert(7, entry(1_000, 1));
+        let (class, uploaded, made, same, again) = (
+            m(M_CLASS + 1),
+            ROLL_COUNT[3].load(Relaxed),
+            m(M_VERIFY_MADE),
+            m(M_VERIFY_SAME),
+            m(M_VERIFY_UPLOADED),
+        );
+        r.outcome(7, Outcome::Uploaded, 5_000);
+        assert!(r.set.is_empty());
+        assert_eq!(r.verify, [(6_000, (7, 0x7000, 0x3000))]);
+        assert_eq!(
+            m(M_CLASS + 1) - class,
+            1,
+            "uploaded without a changed note: counted once, by its class"
+        );
+        assert_eq!(ROLL_COUNT[3].load(Relaxed) - uploaded, 1);
+        // Not yet.
+        roll_step(&mut r, 5_500, 30_000, u64::MAX, Vec::new, |_| {
+            panic!("not due")
+        });
+        // Due: made due with its own span, as a verify.
+        let mut batches = Vec::new();
+        roll_step(&mut r, 6_000, 30_000, u64::MAX, Vec::new, |b| {
+            batches.push(b.to_vec());
+            made_all(b)
+        });
+        assert_eq!(batches, [vec![(7, 0x7000, 0x3000)]]);
+        assert!(r.verify.is_empty());
+        assert!(r.set[&7].verify);
+        assert_eq!(r.set[&7].span, (0x7000, 0x3000));
+        assert_eq!(m(M_VERIFY_MADE) - made, 1);
+        // Found changed again by the whole compare and uploaded: counted as such, and not verified again.
+        r.outcome(7, Outcome::Changed, 6_100);
+        r.outcome(7, Outcome::Uploaded, 6_200);
+        assert_eq!(m(M_VERIFY_UPLOADED) - again, 1);
+        assert!(r.set.is_empty() && r.verify.is_empty());
+        // The other way: the same.
+        r.set.insert(
+            8,
+            Entry {
+                verify: true,
+                ..entry(6_000, 0)
+            },
+        );
+        r.outcome(8, Outcome::Same, 6_300);
+        assert_eq!(m(M_VERIFY_SAME) - same, 1);
+        assert!(r.set.is_empty());
+    }
+
+    #[test]
+    fn a_slot_found_changed_counts_its_class_once_and_the_tabled_ones_are_left_to_the_draws() {
+        let _g = roll_lock();
+        let mut r = rolling();
+        r.set.insert(4, entry(1_000, 3));
+        r.set.insert(5, entry(1_000, 0));
+        let (class, found, tabled) = (
+            m(M_CLASS + 3),
+            ROLL_COUNT[2].load(Relaxed),
+            ROLL_COUNT[4].load(Relaxed),
+        );
+        r.outcome(4, Outcome::Changed, 2_000);
+        r.outcome(4, Outcome::Changed, 2_050);
+        assert_eq!(m(M_CLASS + 3) - class, 1);
+        assert_eq!(ROLL_COUNT[2].load(Relaxed) - found, 1);
+        r.outcome(4, Outcome::Uploaded, 2_100);
+        assert_eq!(
+            ROLL_COUNT[2].load(Relaxed) - found,
+            1,
+            "uploaded after a changed note: not counted twice"
+        );
+        assert_eq!(r.verify.len(), 1, "an upload of the roll is verified");
+        r.outcome(5, Outcome::Tabled, 2_100);
+        assert_eq!(ROLL_COUNT[4].load(Relaxed) - tabled, 1);
+        assert_eq!(r.verify.len(), 1, "a tabled slot was not uploaded");
+        r.outcome(9, Outcome::Same, 2_100);
+    }
+
+    #[test]
+    fn where_a_changed_texture_stands_on_screen_is_counted_apart_from_unknown() {
+        let _g = roll_lock();
+        let before = [m(M_SCREEN_YES), m(M_SCREEN_NO), m(M_SCREEN_UNKNOWN)];
+        tally_screen(Some(true));
+        tally_screen(Some(false));
+        tally_screen(Some(false));
+        tally_screen(None);
+        let after = [m(M_SCREEN_YES), m(M_SCREEN_NO), m(M_SCREEN_UNKNOWN)];
+        assert_eq!(
+            [
+                after[0] - before[0],
+                after[1] - before[1],
+                after[2] - before[2]
+            ],
+            [1, 2, 1]
+        );
+        assert_eq!(
+            (tri(Some(true)), tri(Some(false)), tri(None)),
+            ("yes", "no", "unknown")
+        );
+    }
+
+    #[test]
+    fn a_bake_pass_and_a_spent_pass_leave_the_slots_of_the_roll_due() {
+        let _g = roll_lock();
+        let (baking, time) = (m(M_TURNS_BAKING), m(M_TURNS_TIME));
+        assert!(matches!(turn_of(true, 0), Turn::Skip));
+        assert!(matches!(turn_of(false, ROLL_PASS_NS), Turn::Skip));
+        assert!(matches!(turn_of(false, ROLL_PASS_NS - 1), Turn::Timed(_)));
+        assert_eq!((m(M_TURNS_BAKING) - baking, m(M_TURNS_TIME) - time), (1, 1));
     }
 }

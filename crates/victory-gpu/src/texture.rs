@@ -1875,7 +1875,7 @@ impl Staging {
         ranges::STATS[3].fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
         ranges::TIME[2].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         // `VICTORY_FLAT_DETECT`: what this memory is, for the lines about a texture that stays blank.
-        if crate::flat::detect_on()
+        if crate::flat::describing()
             && let Some(first) = self.footprints.first()
         {
             crate::flat::describe(

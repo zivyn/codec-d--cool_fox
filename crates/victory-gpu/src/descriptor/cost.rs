@@ -302,9 +302,7 @@ pub(crate) enum Aside {
 
 #[inline]
 pub(crate) fn aside_add(what: Aside, n: u64) {
-    if crate::crit::own::on() {
-        ASIDE[what as usize].fetch_add(n, Relaxed);
-    }
+    ASIDE[what as usize].fetch_add(n, Relaxed);
 }
 
 /// What a thread has to let go after the last slot lock it holds is let go (`VICTORY_SLOT_ASIDE`): the resources a slot
@@ -313,11 +311,13 @@ pub(crate) fn aside_add(what: Aside, n: u64) {
 pub(crate) struct Later<T> {
     depth: u32,
     items: Vec<T>,
+    /// The vector of the last batch, given back ([`Later::give_back`]): the next batch does not allocate.
+    spare: Vec<T>,
 }
 
 impl<T> Later<T> {
     pub(crate) const fn new() -> Self {
-        Later { depth: 0, items: Vec::new() }
+        Later { depth: 0, items: Vec::new(), spare: Vec::new() }
     }
 
     /// A lock is taken that holds `put`s back.
@@ -337,7 +337,19 @@ impl<T> Later<T> {
     /// A lock is let go: what was held back, when it was the last.
     pub(crate) fn leave(&mut self) -> Vec<T> {
         self.depth = self.depth.saturating_sub(1);
-        if self.depth == 0 { std::mem::take(&mut self.items) } else { Vec::new() }
+        if self.depth == 0 && !self.items.is_empty() {
+            std::mem::replace(&mut self.items, std::mem::take(&mut self.spare))
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The vector [`Later::leave`] gave, emptied, to be used again.
+    pub(crate) fn give_back(&mut self, mut batch: Vec<T>) {
+        batch.clear();
+        if batch.capacity() > self.spare.capacity() {
+            self.spare = batch;
+        }
     }
 
     #[cfg(test)]
@@ -397,9 +409,12 @@ impl Drop for MadeGuard<'_> {
         // SAFETY: dropped once, here; nothing touches the guard after.
         unsafe { std::mem::ManuallyDrop::drop(&mut self.guard) };
         if self.aside {
-            let items = LATER.try_with(|l| l.borrow_mut().leave()).unwrap_or_default();
-            for old in items {
-                crate::host::retire_resource(old);
+            let mut items = LATER.try_with(|l| l.borrow_mut().leave()).unwrap_or_default();
+            if !items.is_empty() {
+                for old in items.drain(..) {
+                    crate::host::retire_resource(old);
+                }
+                let _ = LATER.try_with(|l| l.borrow_mut().give_back(items));
             }
         }
     }
@@ -624,6 +639,16 @@ mod tests {
         // The outer: all of them, in order.
         assert_eq!(later.leave(), vec![2, 3, 4]);
         assert_eq!(later.depth(), 0);
+        // The vector given back is the next batch's: no allocation for it.
+        let mut batch = vec![2, 3, 4];
+        batch.reserve(64);
+        let capacity = batch.capacity();
+        later.give_back(batch);
+        later.enter();
+        assert_eq!(later.put(6), None);
+        let again = later.leave();
+        assert_eq!(again, vec![6]);
+        assert!(later.items.capacity() >= capacity, "the spare vector is the next batch's");
         assert_eq!(later.put(5), Some(5));
         // A lock let go that was never taken does nothing.
         assert!(later.leave().is_empty());

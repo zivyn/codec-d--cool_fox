@@ -99,6 +99,31 @@ pub(crate) fn run_with(
     seed: u64,
     gone: Option<(usize, std::ops::Range<usize>)>,
 ) -> Result<Report, String> {
+    run_in(m, threads, user, seed, gone, None)
+}
+
+/// [`run`], where the threads `slow.0` are `slow.1` times slower than the others: each time one of them
+/// is picked to run it is let go on in one case of `slow.1` (a half of a console wave that comes late
+/// to a meeting: the model gives every instruction the same cost, a walk that costs a host wave with no
+/// lane in nothing on a card costs it as much here).
+pub(crate) fn run_slow(
+    m: &Module,
+    threads: usize,
+    user: &[u32],
+    seed: u64,
+    slow: (std::ops::Range<usize>, u64),
+) -> Result<Report, String> {
+    run_in(m, threads, user, seed, None, Some(slow))
+}
+
+fn run_in(
+    m: &Module,
+    threads: usize,
+    user: &[u32],
+    seed: u64,
+    gone: Option<(usize, std::ops::Range<usize>)>,
+    slow: Option<(std::ops::Range<usize>, u64)>,
+) -> Result<Report, String> {
     let mut sim = Sim { m, user, mem: HashMap::new(), report: Report::default(), seed: seed | 1, kill: gone, passed: 0 };
     let mut ts: Vec<Thread> = (0..threads)
         .map(|_| Thread {
@@ -127,6 +152,14 @@ pub(crate) fn run_with(
             continue;
         }
         let t = runnable[(sim.next() % runnable.len() as u64) as usize];
+        // (the slow ones are held back while any other thread can run; alone they go at full speed)
+        if let Some((range, factor)) = &slow
+            && range.contains(&t)
+            && !runnable.iter().all(|u| range.contains(u))
+            && sim.next() % factor != 0
+        {
+            continue;
+        }
         for _ in 0..1 + sim.next() % 6 {
             if ts[t].state != State::Run {
                 break;

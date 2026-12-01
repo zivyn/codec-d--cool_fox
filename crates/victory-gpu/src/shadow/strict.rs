@@ -39,6 +39,11 @@ pub(super) const NS: usize = 7;
 pub(super) const UNRESOLVED: usize = 8;
 pub(super) const RETAKE_LOOKED: usize = 9;
 pub(super) const RETAKE_MISSED: usize = 10;
+/// Whether the tests of the whole-block look of left-out spans have it on (the others keep the sampled look).
+#[cfg(test)]
+thread_local! {
+    pub(super) static STRICT_SKIPPED_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 /// Blocks of skipped spans compared whole (not part of the array above: kept apart so that the array's meaning stays one frame line).
 pub(super) static SKIPPED_WHOLE: AtomicU64 = AtomicU64::new(0);
 
@@ -297,6 +302,12 @@ impl Shadow {
     /// The whole-block look for a span a lever left out of the front flush (`skipcheck`), under the decision's asking `bound`: a
     /// rotating sixteenth of the blocks whose guard is up. True if it took the block.
     pub(super) fn strict_skipped(&self, at: usize, end: usize, bound: u64, source: &'static str) -> bool {
+        // (The tests of what the levers leave out count what the sampled look says of a lever that is broken on purpose: the whole-block
+        // look of the spans is asked for by the tests of its own.)
+        #[cfg(test)]
+        if !STRICT_SKIPPED_IN_TEST.with(|f| f.get()) {
+            return false;
+        }
         let page = at / PAGE;
         if !its_turn(page, crate::frame::current(), if cfg!(test) { 1 } else { 16 }) || !Self::guard_up(at, bound) {
             return false;

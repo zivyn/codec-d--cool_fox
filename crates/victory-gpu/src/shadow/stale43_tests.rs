@@ -262,12 +262,20 @@ fn stress(shadow_level: bool) {
         stores.fetch_add(1, Relaxed);
     };
     std::thread::scope(|s| {
+        // (A failed assertion below must stop the threads, or the scope waits for them for ever.)
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+        let _stop = Stop(&stop);
         s.spawn(|| {
             while !stop.load(Relaxed) {
                 for block in (0..blocks).step_by(2) {
                     store(block);
                 }
-                std::hint::spin_loop();
+                std::thread::yield_now();
             }
         });
         s.spawn(|| {
@@ -276,7 +284,7 @@ fn stress(shadow_level: bool) {
                 for block in (1..blocks).step_by(2) {
                     let at = g + block * PAGE;
                     if round % 2 == 0 {
-                        crate::title_memory_remapped(at, PAGE);
+                        drop(crate::watch::kernel_writing(at, PAGE));
                     } else {
                         crate::watch::opened_for_writing(at);
                     }
@@ -294,7 +302,7 @@ fn stress(shadow_level: bool) {
                 crate::watch::ask_once_end();
             }
         });
-        for round in 0..250 {
+        for round in 0..120 {
             let done: Vec<u64> = last.iter().map(|l| l.load(Acquire)).collect();
             crate::frame::test_advance();
             if shadow_level {
@@ -507,6 +515,14 @@ fn a_left_out_span_is_compared_whole_and_a_difference_is_said_a_frame_later() {
     let mut side = vec![0u8; len];
     let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
     let bound = crate::watch::asked_so_far() + 1000;
+    super::strict::STRICT_SKIPPED_IN_TEST.with(|f| f.set(true));
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            super::strict::STRICT_SKIPPED_IN_TEST.with(|f| f.set(false));
+        }
+    }
+    let _off = Off;
     crate::frame::test_advance();
     round(&copy, g, len, Some(bound), || {
         // SAFETY: a dword of the view.

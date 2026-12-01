@@ -624,7 +624,8 @@ impl Shadow {
                 copy_holds_by = held,
                 range = format_args!("{from:#x}..{to:#x}"),
                 asking = upto,
-                detail = %self.stale_detail(page * PAGE),
+                // (`copied` is the table the caller HOLDS, often with its guard: the detail reads the stamp from it, never locks it again.)
+                detail = %self.stale_detail_held(page * PAGE, &format!("{:?}", copied.get(page.wrapping_sub(base)).copied())),
                 "a copy of title memory is behind the journal after its refresh: a block of the range was told written by an asking at or below the refresh's, after the copy took it, and the refresh did not take it again (VICTORY_REFRESH_CHECK=1, no bytes compared)"
             );
         }

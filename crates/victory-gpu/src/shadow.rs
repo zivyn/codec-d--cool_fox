@@ -7127,12 +7127,28 @@ impl Shadow {
     /// the other views of its page with the same, and the last landing that told this copy it held the block (its
     /// numbers: the block's last write before, the landing's own, whether the copy was told, whether the kernel's bits
     /// were taken off).
+    ///
+    /// For a caller that holds no lock of this copy's table (`copied`). It only TRIES the table: a log line must never wait for it,
+    /// and a caller that holds it (a refresh, [`Shadow::behind_in_skipped`]) would wait for itself (std's Mutex is not reentrant:
+    /// CRASH56, the title froze); such a caller reads the stamp from the table it holds and gives it to
+    /// [`Shadow::stale_detail_held`].
     fn stale_detail(&self, at: usize) -> String {
         let page = at / PAGE;
         let base = self.start as usize / PAGE;
-        let held = self.copied.lock().unwrap_or_else(|e| e.into_inner()).get(page.wrapping_sub(base)).copied();
+        let held = match self.copied.try_lock() {
+            Ok(copied) => format!("{:?}", copied.get(page.wrapping_sub(base)).copied()),
+            Err(std::sync::TryLockError::Poisoned(e)) => format!("{:?}", e.into_inner().get(page.wrapping_sub(base)).copied()),
+            Err(std::sync::TryLockError::WouldBlock) => "unknown (the copy's table was in use)".to_string(),
+        };
+        self.stale_detail_held(at, &held)
+    }
+
+    /// [`Shadow::stale_detail`] for a caller that holds `copied`: `held` is what it reads in the table it holds for the block (as
+    /// `{:?}` of an `Option<u64>`). Takes no lock of the copy's table.
+    fn stale_detail_held(&self, at: usize, held: &str) -> String {
+        let page = at / PAGE;
         let mut text = format!(
-            "block {page:#x}: the copy holds it by asking {held:?}, the journal says written by asking {}, the ledger holds {:?} (since {}), asking numbers reached {}, guard up {}, landed on in the last 2 frames {} and the last 60 {}; shown at {} other views",
+            "block {page:#x}: the copy holds it by asking {held}, the journal says written by asking {}, the ledger holds {:?} (since {}), asking numbers reached {}, guard up {}, landed on in the last 2 frames {} and the last 60 {}; shown at {} other views",
             crate::watch::journal_written(page),
             self.ledger.noted(page),
             self.ledger.since(),

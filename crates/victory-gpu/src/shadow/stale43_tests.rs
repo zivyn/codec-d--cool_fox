@@ -948,3 +948,180 @@ fn a_left_out_span_behind_the_journal_is_said_without_bytes() {
     crate::watch::ask_once_end();
     assert_eq!(count(super::strict::BEHIND), behind, "after the refresh nothing is behind");
 }
+
+// CRASH56 (2026-12-01): the warn of a copy found behind the journal builds its `detail` field with a call that locked the copy's table
+// (`copied`) which the caller held, and the title froze. Tests have no subscriber, so no field of an event is ever built in them: the
+// tests above passed. These install one at WARN, which builds every field as the game's log does, and give the work a deadline.
+
+/// A subscriber that takes the events at WARN and above and keeps each one's fields as text (`name=value | ...`).
+struct Warns(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0 += &format!("{}={} | ", field.name(), value);
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0 += &format!("{}={:?} | ", field.name(), value);
+    }
+}
+
+impl tracing::Subscriber for Warns {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(fields.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Runs `work` on a thread of its own with a WARN subscriber installed, and returns the events it said. A work that does not end
+/// within 30 s fails the test (the thread it leaves is stuck on a lock it asked for twice, or on one nobody releases): with the
+/// CRASH56 code, this is how both tests below end.
+fn said_at_warn(work: impl FnOnce() + Send + 'static) -> Vec<String> {
+    let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (done, wait) = std::sync::mpsc::channel();
+    let sink = std::sync::Arc::clone(&said);
+    std::thread::Builder::new()
+        .name("warn-subscriber-test".into())
+        .spawn(move || {
+            tracing::subscriber::with_default(Warns(sink), work);
+            let _ = done.send(());
+        })
+        .expect("a thread");
+    match wait.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("DEADLOCK: the work did not end in 30 s with a subscriber at WARN (a log field asked for a lock its caller holds)")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the work panicked (see above)"),
+    }
+    std::mem::take(&mut *said.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// What the warn of a block behind the journal must say, whatever path found it: the source, the block, and the detail with the stamp the
+/// copy holds read from its table (`block 0x..: the copy holds it by asking Some(N), the journal says written by asking M, ...`).
+fn assert_behind_said(said: &[String], source: &str, block: usize) {
+    let all = said.join("\n");
+    let line = said
+        .iter()
+        .find(|line| line.contains("behind the journal after its refresh"))
+        .unwrap_or_else(|| panic!("the warn of a copy behind the journal was not said: {all}"));
+    assert!(line.contains(&format!("source={source} | ")), "the source is named: {line}");
+    assert!(line.contains(&format!("block={block:#x} | ")), "the block is named: {line}");
+    assert!(
+        line.contains(&format!("detail=block {block:#x}: the copy holds it by asking Some(")),
+        "the detail has the stamp of the block: {line}"
+    );
+    assert!(line.contains(", the journal says written by asking "), "and the journal's number: {line}");
+    assert!(!line.contains("unknown (the copy's table was in use)"), "the stamp was read from the table the caller holds: {line}");
+}
+
+/// CRASH56, the skip path: `behind_in_skipped` holds `copied` while the warn builds its detail.
+#[test]
+fn a_left_out_span_behind_the_journal_is_said_with_its_detail_and_does_not_deadlock() {
+    use super::skipcheck::Skip;
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, alias, _) = world(4);
+    let len = 4 * PAGE;
+    let side: &'static mut [u8] = vec![0u8; len].leak();
+    let copy = std::sync::Arc::new(Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false));
+    crate::frame::test_advance();
+    crate::watch::ask_once(&[(g, g + len)]);
+    copy.update(g, len);
+    crate::watch::ask_once_end();
+    // The title writes block 1; the next asking notes it; the lane leaves the span out, with no refresh.
+    // SAFETY: a dword of the view; a store to a read-only block faults into the handler, which opens it.
+    unsafe { ((alias + PAGE + 8) as *mut u32).write_volatile(0x77) };
+    crate::frame::test_advance();
+    let (bound, _) = crate::watch::writes(g, g + len, true).expect("guarded");
+    let behind = count(super::strict::BEHIND);
+    let said = said_at_warn({
+        let copy = std::sync::Arc::clone(&copy);
+        move || {
+            let _on = skipped_looks_on();
+            copy.look_skipped(g, g + len, Skip::Lane, bound);
+        }
+    });
+    assert!(count(super::strict::BEHIND) > behind, "the span was left out with a block behind the journal");
+    assert_behind_said(&said, "the dirty lane (VICTORY_DIRTY_LANE)", g / PAGE + 1);
+}
+
+/// CRASH56, the refresh path: `copy_stale` holds `copied` while `behind_the_journal` says the warn.
+#[test]
+fn a_refresh_that_skips_a_block_is_said_with_its_detail_and_does_not_deadlock() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, alias, _) = world(4);
+    let len = 4 * PAGE;
+    let side: &'static mut [u8] = vec![0u8; len].leak();
+    let copy = std::sync::Arc::new(Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false));
+    let behind = count(super::strict::BEHIND);
+    let said = said_at_warn({
+        let copy = std::sync::Arc::clone(&copy);
+        move || {
+            let _check = CheckOn::new();
+            let refresh = || {
+                crate::frame::test_advance();
+                crate::watch::ask_once(&[(g, g + len)]);
+                copy.update(g, len);
+                crate::watch::ask_once_end();
+            };
+            refresh();
+            refresh();
+            // The title writes block 1 through a view the runtime knows, and the refresh leaves that block out.
+            // SAFETY: a dword of the view; a store to a read-only block faults into the handler, which opens it.
+            unsafe { ((alias + PAGE + 8) as *mut u32).write_volatile(0x1234_5678) };
+            super::strict::LEAVE_OUT_IN_TEST.with(|c| c.set(Some(g / PAGE + 1)));
+            let _leave = Undo::new(|| super::strict::LEAVE_OUT_IN_TEST.with(|c| c.set(None)));
+            refresh();
+        }
+    });
+    assert!(count(super::strict::BEHIND) > behind, "the copy is behind the journal and the check says so");
+    assert_behind_said(&said, "the refresh", g / PAGE + 1);
+}
+
+/// The detail of a block does not wait for the table of the copy: a caller that holds it (or any other thread) gets "unknown" for the
+/// stamp, at once.
+#[test]
+fn the_detail_of_a_block_does_not_wait_for_the_copys_table() {
+    let _one = super::narrow_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(crate::safecopy::on());
+    let (g, _, _) = world(2);
+    let len = 2 * PAGE;
+    let mut side = vec![0u8; len];
+    let copy = Shadow::unbacked(g as u64, side.as_mut_ptr(), len as u64, false);
+    let free = copy.stale_detail(g);
+    assert!(free.contains("the copy holds it by asking ") && !free.contains("unknown"), "{free}");
+    let table = copy.copied.lock().unwrap_or_else(|e| e.into_inner());
+    let busy = copy.stale_detail(g);
+    assert!(busy.contains("the copy holds it by asking unknown (the copy's table was in use),"), "{busy}");
+    // What a caller that holds the table says: the stamp it reads from it.
+    let held = copy.stale_detail_held(g, &format!("{:?}", table.first().copied()));
+    assert!(held.contains(&format!("the copy holds it by asking {:?},", table.first().copied())), "{held}");
+    drop(table);
+}

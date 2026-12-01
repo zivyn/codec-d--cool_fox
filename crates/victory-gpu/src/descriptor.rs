@@ -2046,11 +2046,25 @@ pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle:
     let view = match words(desc) {
         Some([lo, hi, size, _]) => {
             let address = u64::from(lo) | u64::from(hi) << 32;
+            // (A hint for `VICTORY_PREMAKE`: the buffer is about to be used.)
+            #[cfg(windows)]
+            crate::premake::note_address(address);
             View::Constant(address, size)
         }
         None => View::Constant(0, 0),
     };
     record(handle, view);
+}
+
+/// A hint for `VICTORY_PREMAKE`: the title made a view of `resource`; if it is a buffer, it is about to be used.
+#[cfg(windows)]
+#[inline]
+fn note_buffer(resource: This) {
+    if crate::premake::level() & crate::premake::VIEWS != 0
+        && let Some((data, _)) = crate::resource::buffer_bytes(resource)
+    {
+        crate::premake::note_address(data as u64);
+    }
 }
 
 /// Device method.
@@ -2063,6 +2077,8 @@ pub(crate) extern "system" fn create_srv(
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
     #[cfg(windows)]
     let _call = cost::call(cost::Kind::Srv);
+    #[cfg(windows)]
+    note_buffer(resource);
     record(handle, View::Shader(resource as usize, words(desc)));
 }
 
@@ -2077,6 +2093,8 @@ pub(crate) extern "system" fn create_uav(
     let _own = crate::crit::own::scope(crate::crit::own::Cat::Descriptor);
     #[cfg(windows)]
     let _call = cost::call(cost::Kind::Uav);
+    #[cfg(windows)]
+    note_buffer(resource);
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }

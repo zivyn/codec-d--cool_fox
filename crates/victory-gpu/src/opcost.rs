@@ -57,9 +57,16 @@ pub(crate) enum Op {
     CreateView,
     /// The driver's `CopyDescriptorsSimple` of one slot made from a descriptor already made (`copy_from`, `copy_to`).
     CopyDesc,
+    /// `shadow::make_copy` of a title buffer's first use, by a thread that translates (a spare of `VICTORY_PREMAKE` taken
+    /// or not: the PC's side, the card's verdict and side, the registration).
+    MakeCopy,
+    /// The claim on a buffer's copy: the wait for another thread that is making it.
+    ClaimWait,
+    /// The card's verdict on a copy (`shadow::card_room_for`): the video memory query, the cap, the card's own buffer.
+    CardVerdict,
 }
 
-const N: usize = 18;
+const N: usize = 21;
 const NAMES: [&str; N] = [
     "view_at",
     "shadow lookup",
@@ -79,6 +86,9 @@ const NAMES: [&str; N] = [
     "record_key",
     "create_view",
     "copy_descriptor",
+    "make_copy",
+    "claim_wait",
+    "card_verdict",
 ];
 
 /// One call in this many reads the thread's cycle counter (`VICTORY_LIST_OPS=2`); a power of two.
@@ -572,7 +582,10 @@ mod tests {
         assert_eq!(NAMES[Op::RecordKey as usize], "record_key");
         assert_eq!(NAMES[Op::CreateView as usize], "create_view");
         assert_eq!(NAMES[Op::CopyDesc as usize], "copy_descriptor");
-        assert_eq!(Op::CopyDesc as usize + 1, N);
+        assert_eq!(NAMES[Op::MakeCopy as usize], "make_copy");
+        assert_eq!(NAMES[Op::ClaimWait as usize], "claim_wait");
+        assert_eq!(NAMES[Op::CardVerdict as usize], "card_verdict");
+        assert_eq!(Op::CardVerdict as usize + 1, N);
     }
 
     #[test]

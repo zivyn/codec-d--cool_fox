@@ -95,6 +95,8 @@ mod wide;
 #[cfg(windows)]
 mod pool;
 #[cfg(windows)]
+mod premake;
+#[cfg(windows)]
 mod ram;
 pub mod rescue;
 #[cfg(all(windows, feature = "diagnostics"))]

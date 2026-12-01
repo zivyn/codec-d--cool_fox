@@ -690,8 +690,17 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
-/// [`card_for`] in the card's own memory.
+/// [`card_for`] in the card's own memory, timed: how long the verdict on a copy takes and what it was
+/// ([`crate::premake`]: the refusals CUT10 saw in the thousands at the scene entry).
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+    let began = std::time::Instant::now();
+    let _time = crate::opcost::time(crate::opcost::Op::CardVerdict);
+    let made = card_room_verdict(size);
+    crate::premake::verdict(began.elapsed());
+    made
+}
+
+fn card_room_verdict(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
@@ -714,7 +723,9 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     let hundredths = copy_line(size, card_room_kept_on(), big_first());
     // (And, while the layer's budget is lowered, `crate::room`: nothing new that takes the card past it. The buffer is
     // served from its copy in the PC's memory, which the card reads over the bus.)
+    let asked = std::time::Instant::now();
     let memory = host.video_memory();
+    crate::premake::video(asked.elapsed());
     if let Some([budget, used, ..]) = memory
         && (used + size > budget / 100 * hundredths
             || crate::room::denies(memory, size, crate::room::Kind::CardCopy))
@@ -722,6 +733,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
         // 32nd.
+        crate::premake::why(crate::premake::ROOM);
         let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
         let bytes = CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed) + size;
         if size >= big_copy() {
@@ -773,6 +785,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         // Said: with no line, a buffer left in the PC's memory by the cap
         // looks like any other (the first 16, then every 64th).
+        crate::premake::why(crate::premake::CAP);
         CARD_LEFT[0].fetch_add(size, Ordering::Relaxed);
         let n = CARD_CAPPED.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 16 || n.is_multiple_of(64) {
@@ -798,6 +811,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let buffer = host.uav_buffer(size);
+    crate::premake::why(crate::premake::MADE_CARD);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         if is_small {
@@ -8701,6 +8715,8 @@ pub(crate) fn register(resource: usize, start: u64, len: u64, gpu_only: bool) {
         },
     );
     changed(start, start + len);
+    drop(map);
+    crate::premake::note_registered(start, len);
 }
 
 /// The buffer registered at (`start`, `resource`) lies in a heap the title's CPU writes and no shader can write
@@ -8721,7 +8737,29 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = buffers_for(1);
     if let Some(entry) = map.remove(&(start, resource)) {
         changed(start, entry.end);
+        drop(map);
+        crate::premake::note_gone(start, resource, entry.end - start);
     }
+}
+
+/// What the helper of `VICTORY_PREMAKE` may do for the title buffer that holds `address`: a spare of its copy's size
+/// ([`crate::premake`]), when its copy is not made and would be an ordinary one of the PC's memory (not served in place).
+pub(crate) fn premake_target(address: u64) -> crate::premake::Target {
+    use crate::premake::Target;
+    let map = buffers_read();
+    let Some((key, entry)) = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end > address) else {
+        return Target::Elsewhere;
+    };
+    if entry.shadow.is_some() {
+        return Target::Already;
+    }
+    let blen = entry.end - key.0;
+    // (Memory the title declares read-only to the GPU, and what `VICTORY_INPLACE` and the zero-copy classes open in place,
+    // is not copied: nothing to make a spare for.)
+    if crate::inplace::level() >= 2 || crate::inplace::zero_level() > 0 {
+        return Target::Elsewhere;
+    }
+    Target::Make(*key, blen.next_multiple_of(1 << 16))
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -8936,6 +8974,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return entry.shadow.clone();
     }
     if !made_aside() {
+        let _made = crate::opcost::time(crate::opcost::Op::MakeCopy);
         let shadow = make_copy(key.0, blen, size, gpu_only)?;
         entry.shadow = Some(shadow);
         return entry.shadow.clone();
@@ -8946,11 +8985,18 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     // buffer) keeps every ask of every thread, the title's own included, waiting.
     // Whoever asks for the same buffer meanwhile waits for it.
     let mut held = Some(map);
-    let Some(_claim) = MAKING.claim(key, || drop(held.take())) else {
+    let claim = {
+        let _wait = crate::opcost::time(crate::opcost::Op::ClaimWait);
+        MAKING.claim(key, || drop(held.take()))
+    };
+    let Some(_claim) = claim else {
         return lookup(address, len, any);
     };
     drop(held);
-    let made = make_copy(key.0, blen, size, gpu_only);
+    let made = {
+        let _made = crate::opcost::time(crate::opcost::Op::MakeCopy);
+        make_copy(key.0, blen, size, gpu_only)
+    };
     let mut map = buffers_for(4);
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() && entry.end == end_of {
@@ -9091,7 +9137,11 @@ fn keep_quiet(shadow: &Shadow, gpu_only: bool) {
 /// rounded up to 64 KiB in the PC's memory), in the PC's memory and, when
 /// [`card_for`] gives one, in the card's.
 fn make_copy(start: u64, len: u64, size: u64, gpu_only: bool) -> Option<Arc<Shadow>> {
-    let (buffer, data) = host()?.shared_buffer(size)?;
+    // A spare made ahead (`VICTORY_PREMAKE`), or the host's.
+    let (buffer, data) = match crate::premake::take(size) {
+        Some(spare) => spare,
+        None => host()?.shared_buffer(size)?,
+    };
     crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", start));
     // A big one, with `cards`: shaders get a buffer in the card's own
     // memory, and the one just made is the CPU's side.

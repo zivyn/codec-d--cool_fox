@@ -1461,6 +1461,7 @@ fn note_suspect(
             crate::texwatch::Arm::Armed => SUSPECT[3].fetch_add(1, Ordering::Relaxed),
             crate::texwatch::Arm::Later => SUSPECT[4].fetch_add(1, Ordering::Relaxed),
             crate::texwatch::Arm::Not => SUSPECT[5].fetch_add(1, Ordering::Relaxed),
+            crate::texwatch::Arm::Already => 0,
         };
     }
     suspicious || (crate::mosaic4::mode() == 2 && crate::lodfeed::seen_within(at, 3))
@@ -1470,7 +1471,12 @@ fn note_suspect(
 /// the clock every `DEFER_GAP_MS`, up to `DEFER_MS`, then it is uploaded as it is).
 fn defer_blank(host: &crate::descriptor::host::HostHeap, index: u32, write: u64, address: u64, len: u64) -> bool {
     use crate::descriptor::host::Defer;
-    let (_, _, blank) = crate::texture::fingerprint_scan(address, len, true);
+    // Only a texture of some size, plainly not filled (all zeros: a flat colour is a picture), and not on screen: a small one
+    // is cheap to upload again, and a fade through a texture put off for 2 s would be wrong.
+    if len < crate::mosaic4::DEFER_MIN_BYTES || crate::lodfeed::seen_within(address, 3) {
+        return false;
+    }
+    let blank = crate::texture::zero_source(address, len);
     match host.texture_slot_defer(index, write, crate::mosaic4::clock(), blank) {
         Defer::Wait(first) => {
             crate::mosaic4::SUSPECT[6].fetch_add(u64::from(first), Ordering::Relaxed);
@@ -4008,6 +4014,24 @@ impl State {
                     if crate::texwatch::arm(index, at, len, frame) == crate::texwatch::Arm::Later {
                         host.texture_slot_recheck(index, write, frame + 2, (at, len), print, looks, uploaded);
                         continue;
+                    }
+                    // `VICTORY_TEX_WATCH_UPLOAD`: a suspicious source that the caps of the pass left unarmed at its upload is
+                    // armed at this look (`Already`: nothing to do).
+                    if blank != 0 && crate::mosaic4::watch_upload_on() {
+                        use crate::mosaic4::SUSPECT;
+                        match crate::texwatch::arm_upload(index, at, len, frame) {
+                            crate::texwatch::Arm::Armed => {
+                                SUSPECT[3].fetch_add(1, Ordering::Relaxed);
+                                SUSPECT[10].fetch_add(1, Ordering::Relaxed);
+                            }
+                            crate::texwatch::Arm::Later => {
+                                SUSPECT[4].fetch_add(1, Ordering::Relaxed);
+                            }
+                            crate::texwatch::Arm::Not => {
+                                SUSPECT[5].fetch_add(1, Ordering::Relaxed);
+                            }
+                            crate::texwatch::Arm::Already => {}
+                        }
                     }
                     // MOSAIC1 (`VICTORY_MOSAIC=2`): a source that was as noisy as random bytes at its last upload is
                     // looked at again next frame, until it changes (the title has filled it) or the time is up.

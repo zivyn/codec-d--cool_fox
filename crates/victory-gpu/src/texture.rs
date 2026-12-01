@@ -2064,6 +2064,30 @@ fn census(buf: &[u8], first: &mut Option<u64>, words: &mut u64, zero: &mut u64, 
     }
 }
 
+/// Whether the memory is ALL ZEROS (99 % of the 64-bit words of the windows of [`fingerprint_scan`] are zero): not one
+/// repeated word, a flat colour. For [`crate::mosaic4::defer_on`]: only a texture the title has plainly not filled yet is put off.
+pub(crate) fn zero_source(at: u64, len: u64) -> bool {
+    const WINDOW: usize = 16 << 10;
+    let len = len as usize;
+    let list = if len <= 3 * WINDOW {
+        [(0, len), (0, 0), (0, 0)]
+    } else {
+        [(0, WINDOW), ((len / 2) & !0xfff, WINDOW), (len - WINDOW, WINDOW)]
+    };
+    let windows: &[(usize, usize)] = &list;
+    let mut buf = vec![0u8; if len <= 3 * WINDOW { len } else { WINDOW }];
+    let (mut words, mut zero) = (0u64, 0u64);
+    for &(from, bytes) in windows.iter().filter(|w| w.1 != 0) {
+        buf[..bytes].fill(0);
+        crate::host::copy_mapped(buf.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+        for chunk in buf[..bytes].chunks_exact(8) {
+            words += 1;
+            zero += u64::from(chunk.iter().all(|&b| b == 0));
+        }
+    }
+    words > 0 && zero * 100 >= words * 99
+}
+
 /// [`fingerprint_parts`], and with `blank` asked for (it costs a pass over the bytes read, once at an upload, not at a look):
 /// whether the memory the windows read was all zeros or one repeated word (99 % of the words), which is what a texture reads
 /// as before the title filled it, and what the pages that are not there read as. The three windows of a texture that is
@@ -3096,6 +3120,26 @@ mod fingerprint_tests {
         memory[300_000] = 1;
         let untouched = vec![0u8; LEN];
         assert_eq!(fingerprint(at, LEN as u64), fingerprint(untouched.as_ptr() as u64, LEN as u64));
+    }
+
+    /// Only zeros are a zero source: a flat colour is not.
+    #[test]
+    fn a_zero_source_is_zeros_and_not_one_repeated_word() {
+        use super::zero_source;
+        const LEN: usize = 1 << 20;
+        let mut memory = vec![0u8; LEN];
+        assert!(zero_source(memory.as_ptr() as u64, LEN as u64));
+        memory[100] = 1;
+        memory[LEN - 5] = 2;
+        assert!(zero_source(memory.as_ptr() as u64, LEN as u64), "a few bytes");
+        let flat = vec![0xABu8; LEN];
+        assert!(!zero_source(flat.as_ptr() as u64, LEN as u64));
+        assert!(fingerprint_scan(flat.as_ptr() as u64, LEN as u64, true).2, "blank for the clock's looks, not for the put-off");
+        let small = vec![0u8; 20 << 10];
+        assert!(zero_source(small.as_ptr() as u64, small.len() as u64));
+        let mut half = vec![0u8; LEN];
+        half[LEN / 2..].iter_mut().enumerate().for_each(|(k, b)| *b = (k * 7 + 1) as u8);
+        assert!(!zero_source(half.as_ptr() as u64, LEN as u64));
     }
 
     /// The windows say which part of a texture's memory changed, and the fingerprint is the same number as before.

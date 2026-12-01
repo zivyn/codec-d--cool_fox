@@ -95,12 +95,22 @@ pub(crate) const STABLE_MS: u64 = 2_000;
 
 /// Re-uploads held for stability: first sights of a change (waited); looks that found the memory still changing; confirmed
 /// by two equal looks (uploaded); uploaded for the limit.
-pub(crate) static STABLE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) static STABLE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A texture that reached the limit of [`STABLE_MS`] once is STREAMING: for [`STREAM_MS`] it is uploaded without waiting for
+/// a second sight, but at most once every [`STREAM_GAP_MS`] (a texture the title rewrites every frame, a video or a
+/// progressive fill, would otherwise never be uploaded while notices keep coming, or only every 2 s).
+pub(crate) const STREAM_MS: u64 = 10_000;
+pub(crate) const STREAM_GAP_MS: u64 = 250;
 
 /// How long a blank source waits for the title to fill it before it is uploaded as it is (black textures exist), and the
 /// gap between the looks meanwhile.
 pub(crate) const DEFER_MS: u64 = 2_000;
 pub(crate) const DEFER_GAP_MS: u64 = 250;
+/// Only a source of all zeros (not one repeated word: a flat colour is a picture) and of at least this many bytes is put
+/// off, and at most this many slots at a time (a load has thousands of blank textures).
+pub(crate) const DEFER_MIN_BYTES: u64 = 64 << 10;
+pub(crate) const DEFER_MOST: usize = 256;
 
 /// `VICTORY_ALIAS_NOTICES=1`: a write noted at one address makes due the slots at the other addresses of the same pages.
 /// Live in the A/B.
@@ -285,7 +295,7 @@ pub(crate) static ZERO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// (a notice, `VICTORY_TEX_WATCH_UPLOAD`); 2 the ms those had shown the old bytes, summed; 3 armed at the upload; 4 not
 /// armed for the cap of the pass (their looks go on); 5 not watchable; 6 first uploads put off (`VICTORY_BLANK_DEFER`);
 /// 7 looks at a source that was put off; 8 of them filled before the end of the wait; 9 uploaded as they were at its end.
-pub(crate) static SUSPECT: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub(crate) static SUSPECT: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// Whether a source that is not blank is suspicious all the same for the clock: noisy by the MOSAIC score at its upload.
 pub(crate) fn noisy_source(at: u64) -> bool {
@@ -488,8 +498,10 @@ pub(crate) fn line() -> String {
         off_filled,
         off_as_is,
     ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|i| SUSPECT[i].load(Relaxed));
+    let retried = SUSPECT[10].load(Relaxed);
     let (faults, watch_ns) = crate::texwatch::cost();
-    let [st_wait, st_moving, st_steady, st_limit] = [0, 1, 2, 3].map(|i| STABLE[i].load(Relaxed));
+    let [st_wait, st_moving, st_steady, st_limit, st_stream] =
+        [0, 1, 2, 3, 4].map(|i| STABLE[i].load(Relaxed));
     let [ranges, expanded, slots, us, capped, dropped] =
         [0, 1, 2, 3, 4, 5].map(|i| ALIAS[i].load(Relaxed));
     let [blank, filled, blank_ms] = [0, 1, 2].map(|i| ZERO[i].load(Relaxed));
@@ -506,9 +518,9 @@ pub(crate) fn line() -> String {
          {filled} found filled by a look, mean lasted {:.1} s; suspicious sources (mode {}): {} tracked ({blank} blank, \
          {noisy} noisy), found filled {filled} by a look and {by_watch} by the write watch (mean lasted {:.1} s and {:.1} s); \
          the budget of the clock's looks: {reserved} granted, {timed} used, {deferred} left; the write watch armed at the upload: \
-         {armed} armed, {arm_later} left to their looks for the cap of the pass, {arm_not} not watchable, {faults} faults of \
+         {armed} armed ({retried} by a retry at a look), {arm_later} refused for the caps of the pass (blocks, time, arms; retried), {arm_not} not watchable, {faults} faults of \
          the title's threads on watched blocks, {:.1} ms asking and arming; re-uploads held for stability (VICTORY_UPLOAD_STABLE={}): {st_wait} first sights of a change, {st_moving} looks that found it \
-         still changing, {st_steady} uploaded after two equal looks, {st_limit} uploaded for the limit of {STABLE_MS} ms; \
+         still changing, {st_steady} uploaded after two equal looks, {st_limit} uploaded for the limit of {STABLE_MS} ms (then streaming), {st_stream} uploaded as streaming; \
          blank sources put off: {put_off} slots, \
          {off_looks} looks at them, {off_filled} filled before the end of the wait, {off_as_is} uploaded as they were",
         u8::from(clock_on()),

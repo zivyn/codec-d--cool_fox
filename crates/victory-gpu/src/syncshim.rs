@@ -975,6 +975,9 @@ fn fence_line() {
         ) {
             tracing::info!("{line}");
         }
+        if let Some(line) = crate::host::sig_early_line(if frames > 0.0 { frames } else { wall }, frames > 0.0) {
+            tracing::info!("{line}");
+        }
     }
 }
 

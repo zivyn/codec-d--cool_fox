@@ -34,6 +34,9 @@ use super::*;
 pub(super) struct Told {
     pub(super) call: u64,
     pub(super) line: u64,
+    /// With `VICTORY_SIG_EARLY`: for a signal put in front of the flights of other queues, how many items had entered the line
+    /// when it was (what the old order told it behind), 0 if it was not moved ([`super::sigearly`]).
+    pub(super) until: u64,
 }
 
 /// The stamps of a signal of `value` on `fence` that goes into the line now.
@@ -44,6 +47,7 @@ pub(super) fn stamp(fence: usize, value: u64) -> Told {
     Told {
         call,
         line: crate::syncshim::micros().max(1),
+        until: 0,
     }
 }
 
@@ -249,6 +253,8 @@ pub(super) fn told(fence: usize, value: u64, stamps: Told, behind: usize) {
     let [lane, busy, card, landing] = parts(stamps, free, taken, crate::syncshim::micros());
     let (_, kind) = crate::fence::call_of(fence as crate::object::This, value);
     crate::fence::told(kind, lane, busy, card, landing, behind as u64);
+    // (`VICTORY_SIG_EARLY`: a signal that was put in front of the flights of other queues.)
+    super::sigearly::told(stamps.until, crate::syncshim::micros());
 }
 
 #[cfg(test)]
@@ -339,6 +345,7 @@ mod tests {
         let told = Told {
             call: 100,
             line: 400,
+            until: 0,
         };
         // In the line at 400; the thread that lands was busy until 900; the card was waited for until 1_500 (it took the
         // items); set at 2_000.
@@ -353,7 +360,16 @@ mod tests {
         assert_eq!(parts(told, 1_500, 1_500, 2_000), [300, 1_100, 0, 500]);
         // No call known: no lane; a clock that shows less than it did: nothing negative.
         assert_eq!(
-            parts(Told { call: 0, line: 400 }, 900, 1_500, 2_000),
+            parts(
+                Told {
+                    call: 0,
+                    line: 400,
+                    until: 0
+                },
+                900,
+                1_500,
+                2_000
+            ),
             [0, 500, 600, 500]
         );
         assert_eq!(parts(told, 0, 100, 50), [300, 0, 0, 0]);
@@ -715,7 +731,15 @@ mod tests {
     }
 
     fn signal_at(fence: usize, value: u64, line: u64) -> Late {
-        Late::Signal(fence, value, Told { call: 0, line })
+        Late::Signal(
+            fence,
+            value,
+            Told {
+                call: 0,
+                line,
+                until: 0,
+            },
+        )
     }
 
     /// `=3`: a signal that has not waited and has few flights behind it goes with them (`=1` would cut); one that has waited

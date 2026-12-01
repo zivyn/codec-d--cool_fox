@@ -1424,6 +1424,8 @@ pub(super) fn host_max_wave() -> u32 {
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_LOOP_NOTES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A test's `VICTORY_WAVE_WHY`, for its thread only.
+    pub(super) static TEST_WAVE_WHY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A test's `VICTORY_HALF_EXIT`, for its thread only.
     pub(super) static TEST_HALF_EXIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's `VICTORY_LDS_FIRST_INIT`, for its thread only.

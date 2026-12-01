@@ -3773,6 +3773,9 @@ impl State {
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
+        // `VICTORY_TEX_PACE`: the backlog the first-picture rule looks at is the slots that need an upload, not every one due
+        // (thousands wait only for a look in steady play).
+        let upload_backlog = if crate::texpace::on() { host.texture_slots_upload_due(frame) } else { 0 };
         // TEXUP2 (`VICTORY_TEX_ONSCREEN=1`): the slots whose first level dropped (finer levels arrived) and the ones the
         // shaders were seen to sample come first, and their textures are told to be hot (`crate::texprio`).
         let onscreen: std::collections::HashSet<u32> = if crate::texprio::on() && !baking {
@@ -3784,6 +3787,14 @@ impl State {
                 let start = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 (crate::texprio::arrived(index, first), crate::lodfeed::seen_within(start, 3))
             })
+        } else {
+            std::collections::HashSet::new()
+        };
+        // `VICTORY_TEX_PACE`: what has been left due for long goes ahead of the rest of what is not on screen, and is given its
+        // whole upload (a texture is never held on its small levels, nor behind the others, for ever).
+        let aged: std::collections::HashSet<u32> = if crate::texpace::on() && !baking {
+            let now = crate::host::now_ms();
+            crate::texpace::promote(&mut due, &onscreen, |slot| crate::texpace::aged_now(slot, frame, now))
         } else {
             std::collections::HashSet::new()
         };
@@ -4241,8 +4252,17 @@ impl State {
             // now (while a backlog is due, or half of the frame's budget is gone) and the finer ones in the next frame.
             let mut tail_left = false;
             let verdict = match verdict {
-                Some(v) if !baking && !sync_bake && partly.is_none() && ahead.is_none() && view.is_some() => {
-                    match crate::texpace::tail_wanted(on_time, SPENT.load(Ordering::Relaxed), bytes_at_most)
+                // (Not the ones on screen, which the player looks at, nor the ones left due for long.)
+                Some(v)
+                    if !baking
+                        && !sync_bake
+                        && partly.is_none()
+                        && ahead.is_none()
+                        && view.is_some()
+                        && !onscreen.contains(&index)
+                        && !aged.contains(&index) =>
+                {
+                    match crate::texpace::tail_wanted(upload_backlog, SPENT.load(Ordering::Relaxed), bytes_at_most)
                         .and_then(|tail| crate::texture::tail_verdict(resource, &v, tail))
                     {
                         Some((cut, left)) => {
@@ -4345,9 +4365,6 @@ impl State {
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
             }
-            // The first picture is up: the slot is due again in the next frame for the finer levels (the look then finds
-            // them without a noted digest and writes them).
-            let again = if tail_left { Some((frame + 1, 1)) } else { again };
             if tabled {
                 // Nothing was staged here, so nothing is counted or spent,
                 // and the staging buffer stays: taking it away made the
@@ -4362,7 +4379,7 @@ impl State {
             // yet, makes it anew. (Kept for those until now: every partly
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
-            let memory = if again.is_none() && heap_recheck() {
+            let memory = if again.is_none() && !tail_left && heap_recheck() {
                 crate::texture::staged_memory(resource)
             } else {
                 None
@@ -4378,6 +4395,12 @@ impl State {
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             if tracked {
                 crate::texture::levels::count_cause(cause, bytes);
+            }
+            if tail_left {
+                // The first picture is up: the slot is due again in the next frame for the finer levels, as one that has no
+                // picture yet (the look then finds them without a noted digest and writes them).
+                host.texture_slot_tail(index, write, frame + 1);
+                continue;
             }
             match memory {
                 // Whole and uploaded: looked at again (see above).

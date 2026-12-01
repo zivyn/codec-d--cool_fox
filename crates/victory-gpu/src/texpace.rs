@@ -165,8 +165,9 @@ pub(crate) fn capped(bytes: u64, span: Duration, frame: u64) -> (u64, Duration) 
 }
 
 /// The first-picture rule: how many bytes of smallest levels a texture the card holds nothing of is given first, or `None`
-/// (the rule does not act). It acts while a backlog is due (the pass is in its catch-up) or half of what the frame may spend
-/// is spent: a texture that would fit whole in a quiet frame is uploaded whole.
+/// (the rule does not act). It acts while a backlog is due (`due`: the slots that need an upload, not the ones that only
+/// wait to be looked at: those are thousands in steady play) or half of what the frame may spend is spent: a texture that
+/// would fit whole in a quiet frame is uploaded whole.
 pub(crate) fn tail_rule(due: usize, spent: u64, at_most: u64, tail: u64) -> Option<u64> {
     if tail == 0 {
         return None;
@@ -180,6 +181,38 @@ pub(crate) fn tail_wanted(due: usize, spent: u64, at_most: u64) -> Option<u64> {
         return None;
     }
     tail_rule(due, spent, at_most, tail_mb() << 20)
+}
+
+/// Frames and milliseconds after which a slot the passes keep leaving due is put ahead of the others and given its whole
+/// upload (no first-picture cut).
+const AGED_FRAMES: u64 = 60;
+const AGED_MS: u64 = 2_000;
+
+/// Whether a slot left since `(frame, ms)` has waited long enough at `now` to be promoted.
+pub(crate) fn is_aged(since: (u64, u64), frame: u64, now_ms: u64) -> bool {
+    frame.saturating_sub(since.0) >= AGED_FRAMES || now_ms.saturating_sub(since.1) >= AGED_MS
+}
+
+/// Stable order of `due` for a pass under the cap: what is on screen first (as `texprio::order` left it), then the slots
+/// that have been left due for long, then the rest. Returns the slots promoted for their age.
+pub(crate) fn promote(
+    due: &mut [(u32, u64)],
+    onscreen: &std::collections::HashSet<u32>,
+    aged: impl Fn(u32) -> bool,
+) -> std::collections::HashSet<u32> {
+    let old: std::collections::HashSet<u32> =
+        due.iter().map(|&(slot, _)| slot).filter(|&slot| !onscreen.contains(&slot) && aged(slot)).collect();
+    if !old.is_empty() {
+        due.sort_by_key(|&(slot, _)| if onscreen.contains(&slot) { 0u8 } else if old.contains(&slot) { 1 } else { 2 });
+    }
+    old
+}
+
+/// Whether slot `slot` has been left due for [`AGED_FRAMES`] frames or [`AGED_MS`] ms (by the tracker of the passes that
+/// left it).
+pub(crate) fn aged_now(slot: u32, frame: u64, now_ms: u64) -> bool {
+    let guard = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|l| l.since.get(&slot).copied()).is_some_and(|since| is_aged(since, frame, now_ms))
 }
 
 /// Counters, never reset (the lines take the difference from the last they gave).
@@ -285,6 +318,10 @@ static LEFT: Mutex<Option<Left>> = Mutex::new(None);
 /// A pass at `frame` ended with `left` still due (empty: it reached all of them); `mean` is the mean bytes of the slots it
 /// uploaded, which is what the left ones are taken to need (an estimate). Only with the cap on.
 pub(crate) fn note_left(frame: u64, now_ms: u64, left: &[(u32, u64)], mean: u64) {
+    // (Nothing left now and nothing before: no map to rebuild.)
+    if left.is_empty() && LEFT_NOW.load(Relaxed) == 0 {
+        return;
+    }
     let mut guard = LEFT.lock().unwrap_or_else(|e| e.into_inner());
     let tracker = guard.get_or_insert_with(Left::default);
     let (frames, ms) = tracker.update(frame, now_ms, left.iter().map(|&(slot, _)| slot));
@@ -409,6 +446,24 @@ mod tests {
         assert_eq!(tail_rule(10, 47 << 20, 96 << 20, tail), None);
         assert_eq!(tail_rule(10, 48 << 20, 96 << 20, tail), Some(tail));
         assert_eq!(tail_rule(5000, 0, 96 << 20, 0), None);
+    }
+
+    #[test]
+    fn a_slot_left_for_long_goes_ahead_of_the_rest_but_behind_what_is_on_screen() {
+        assert!(!is_aged((100, 10_000), 159, 11_999));
+        assert!(is_aged((100, 10_000), 160, 10_001));
+        assert!(is_aged((100, 10_000), 101, 12_000));
+        let mut due = vec![(1u32, 10u64), (2, 20), (3, 30), (4, 40), (5, 50)];
+        let onscreen: std::collections::HashSet<u32> = [3u32].into_iter().collect();
+        let old = promote(&mut due, &onscreen, |slot| slot == 5 || slot == 2 || slot == 3);
+        // 3 is on screen (first, not counted as aged), then the aged 2 and 5 in their order, then 1 and 4.
+        let order: Vec<u32> = due.iter().map(|d| d.0).collect();
+        assert_eq!(order, [3, 2, 5, 1, 4]);
+        assert_eq!(old, [2u32, 5].into_iter().collect());
+        // Nothing aged: the order is not touched.
+        let mut same = vec![(1u32, 1u64), (2, 2)];
+        assert!(promote(&mut same, &onscreen, |_| false).is_empty());
+        assert_eq!(same, [(1, 1), (2, 2)]);
     }
 
     #[test]

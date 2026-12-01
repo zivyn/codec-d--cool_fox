@@ -3747,6 +3747,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        let _time = crate::opcost::time(crate::opcost::Op::MakeAt);
         super::window::clear();
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_none() {

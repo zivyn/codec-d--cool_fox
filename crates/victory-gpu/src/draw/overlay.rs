@@ -150,6 +150,7 @@ pub(super) struct Fill<'a> {
 /// Makes the heap slot `index` the view of entry `k` of the table, and brings what it names up to date
 /// (`readable`): the body of `State::tables`' loop, which the delta tables run for their entries too.
 pub(super) fn fill_entry(f: &Fill, k: u32, index: u32) {
+    let _time = crate::opcost::time(crate::opcost::Op::Fill);
     let &Fill { list, host, heap, group, table, title_first, recording, list_views, skip, selected, dense } = f;
     let slot = group.slot;
     // A view this list has made before: its descriptor copied,
@@ -202,7 +203,11 @@ pub(super) fn fill_entry(f: &Fill, k: u32, index: u32) {
                 host.constant_at(index, &buffer, gpu, size);
                 return;
             }
-            let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+            let scratch = {
+                let _time = crate::opcost::time(crate::opcost::Op::Scratch);
+                list.scratch_held(u64::from(size))
+            };
+            let Some((buffer, gpu, to)) = scratch else {
                 host.make_null(index);
                 return;
             };

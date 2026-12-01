@@ -20,10 +20,18 @@ use std::sync::{Arc, OnceLock, Weak};
 /// How many buffers at or below the address the map's walk looks at.
 const REACH: usize = 64;
 
+/// With `VICTORY_SNAP_RANGE`: how many changes of the table a snapshot may be behind, and how many buffers nearer than the
+/// answer one of them may put in the walk's way (a buffer registered between the answer and the ask that does not reach the
+/// ask's end is skipped by the walk, but it takes one of its [`REACH`] places): an answer is only given from the nearest
+/// `REACH - RANGE_SLACK` buffers, so that no run of at most `RANGE_SLACK` such registrations can push it out of the walk.
+pub(super) const RANGE_SLACK: usize = 16;
+
 /// The buffers of the table when its count of changes was `stamp`: their starts and ends in the map's order, and for each
 /// a hold on its copy once it is known.
 pub(super) struct Snap<T> {
     stamp: u64,
+    /// With `VICTORY_SNAP_RANGE`: the count of the log of changes (`crate::changes`) when the table was read.
+    log: u64,
     starts: Vec<u64>,
     ends: Vec<u64>,
     copies: Vec<OnceLock<Weak<T>>>,
@@ -43,6 +51,7 @@ impl<T> Snap<T> {
             .collect();
         Snap {
             stamp,
+            log: 0,
             starts,
             ends,
             copies,
@@ -51,6 +60,17 @@ impl<T> Snap<T> {
 
     pub(super) fn stamp(&self) -> u64 {
         self.stamp
+    }
+
+    /// The same, said to hold as long as no change of the log after `log` lies in an ask's range.
+    pub(super) fn with_log(mut self, log: u64) -> Snap<T> {
+        self.log = log;
+        self
+    }
+
+    /// The count of the log of changes this snapshot was made at.
+    pub(super) fn log(&self) -> u64 {
+        self.log
     }
 
     /// The number of buffers.
@@ -62,10 +82,32 @@ impl<T> Snap<T> {
     /// The buffer the walk of the map finds for the range `[address, end)`: of the `REACH` that start at or below
     /// `address`, nearest first, the first that ends at or past `end`.
     fn find(&self, address: u64, end: u64) -> Option<usize> {
+        self.find_within(address, end, REACH)
+    }
+
+    /// As [`Snap::find`] among the `reach` nearest only.
+    fn find_within(&self, address: u64, end: u64, reach: usize) -> Option<usize> {
         let at_or_below = self.starts.partition_point(|&start| start <= address);
-        (at_or_below.saturating_sub(REACH)..at_or_below)
+        (at_or_below.saturating_sub(reach)..at_or_below)
             .rev()
             .find(|&i| self.ends[i] >= end)
+    }
+
+    /// As [`Snap::answer`] for a snapshot that is behind the table (`VICTORY_SNAP_RANGE`): the buffer is looked for among
+    /// the nearest `REACH - RANGE_SLACK`, and `still(log)` says whether nothing logged since the snapshot lies in the ask's
+    /// range and the snapshot is not more than `RANGE_SLACK` changes behind (it is asked after the hold was taken, with a
+    /// fence between, as `answer`'s is). The buffer's own change, a registration over it or a let-go of its copy, is a
+    /// change of the range the ask lies in.
+    pub(super) fn answer_ranged(
+        &self,
+        address: u64,
+        end: u64,
+        still: impl Fn(u64) -> bool,
+    ) -> Option<Arc<T>> {
+        let i = self.find_within(address, end, REACH - RANGE_SLACK)?;
+        let copy = self.copies[i].get()?.upgrade()?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        still(self.log).then_some(copy)
     }
 
     /// The copy of the buffer that holds `[address, end)`, if it is known and still held; `still` says whether the
@@ -370,5 +412,49 @@ mod tests {
                 best[0], best[1]
             );
         }
+    }
+    /// A snapshot that is behind the table (`VICTORY_SNAP_RANGE`) answers while the caller says nothing in the ask's range
+    /// changed, never from a buffer further than `REACH - RANGE_SLACK` below the ask, and not once the caller says no.
+    #[test]
+    fn a_snapshot_behind_the_table_answers_by_the_range_and_only_from_the_nearest() {
+        let mut map = BTreeMap::new();
+        map.insert((0x1000, 1), 0x2000u64);
+        // 60 small buffers between the big one and the ask that do not reach it.
+        for i in 0..60u64 {
+            map.insert((0x3000 + i * 0x10, 2 + i as usize), 0x3000 + i * 0x10 + 8);
+        }
+        map.insert((0x9000, 100), 0xa000);
+        let snap: Snap<u8> = Snap::build(1, map.iter().map(|(k, &e)| (k.0, e))).with_log(40);
+        assert_eq!(snap.log(), 40);
+        let copy = Arc::new(7u8);
+        // The nearest: found, and kept as a hold once known.
+        assert!(snap.resolve(0x9100, 0x9104, 0x9000, 0xa000, &copy));
+        assert_eq!(snap.answer_ranged(0x9100, 0x9104, |log| log == 40).as_deref(), Some(&7));
+        // The caller says something changed there: nothing.
+        assert_eq!(snap.answer_ranged(0x9100, 0x9104, |_| false), None);
+        // The big buffer is the 62nd below an ask beyond the small ones: within the walk's reach (64), past the 48 an
+        // answer from a snapshot that is behind may come from.
+        assert_eq!(walk(&map, 0x8000, 0x8004).map(|(k, _)| k.0), None);
+        let mut small = map.clone();
+        for i in 0..30u64 {
+            small.remove(&(0x3000 + i * 0x10, 2 + i as usize));
+        }
+        let snap: Snap<u8> = Snap::build(1, small.iter().map(|(k, &e)| (k.0, e))).with_log(1);
+        assert_eq!(walk(&small, 0x1800, 0x1804).map(|(k, _)| k.0), Some(0x1000));
+        let big = Arc::new(9u8);
+        assert!(snap.resolve(0x1800, 0x1804, 0x1000, 0x2000, &big));
+        assert_eq!(snap.answer_ranged(0x1800, 0x1804, |_| true).as_deref(), Some(&9));
+        // With 31 small ones below an ask above them, the big one is the 33rd: answered; with 61, the 62nd: not.
+        let mut few = BTreeMap::new();
+        few.insert((0x1000, 1), 0x20_0000u64);
+        for i in 0..50u64 {
+            few.insert((0x3000 + i * 0x10, 2 + i as usize), 0x3000 + i * 0x10 + 8);
+        }
+        let snap: Snap<u8> = Snap::build(1, few.iter().map(|(k, &e)| (k.0, e))).with_log(1);
+        assert_eq!(walk(&few, 0x8000, 0x8004).map(|(k, _)| k.0), Some(0x1000));
+        assert!(snap.resolve(0x8000, 0x8004, 0x1000, 0x20_0000, &big));
+        // The 51st below: within 64, past 48.
+        assert_eq!(snap.answer_ranged(0x8000, 0x8004, |_| true), None);
+        assert_eq!(snap.answer(0x8000, 0x8004, |_| true).as_deref(), Some(&9));
     }
 }

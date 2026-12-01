@@ -80,7 +80,9 @@ pub fn enabled() -> bool {
         1 => false,
         _ => {
             // (`VICTORY_TITLE_OWN` counts the waits of these locks too: they are taken out of the scope they happen in.)
-            let on = std::env::var_os("VICTORY_LOCK_STATS").is_some_and(|v| v == "1") || crate::crit::own::on();
+            let on = std::env::var_os("VICTORY_LOCK_STATS").is_some_and(|v| v == "1") || crate::crit::own::on()
+                // (`VICTORY_LIST_OPS=2` says for each operation how much of its time was a counted lock's wait.)
+                || crate::opcost::wants_lock_waits();
             // The first decision stands: a state put there meanwhile (a test turns the counting on) is not overwritten by one
             // that was read before it.
             match STATE.compare_exchange(0, if on { 2 } else { 1 }, Relaxed, Relaxed) {
@@ -107,6 +109,7 @@ pub fn note(slot: usize, waited: Option<Duration>) {
         stat.ns.fetch_add(ns, Relaxed);
         stat.longest.fetch_max(ns, Relaxed);
         crate::crit::own::lock_wait(ns);
+        crate::opcost::lock_waited(ns);
     }
 }
 

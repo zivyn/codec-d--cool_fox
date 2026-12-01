@@ -2193,6 +2193,7 @@ impl State {
         compute: bool,
         use_: crate::memory::Use,
     ) -> Option<crate::memory::Ready> {
+        let _time = crate::opcost::time(crate::opcost::Op::MemoryReady);
         let heap = match self.heaps[0] {
             0 => None,
             h => {
@@ -2256,7 +2257,12 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let _time = crate::opcost::time(crate::opcost::Op::Prepare);
+        let made = {
+            let _time = crate::opcost::time(crate::opcost::Op::Pipeline);
+            crate::pipeline::host_pipeline(self.pipeline as This)
+        };
+        let Some(p) = made else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -3079,6 +3085,7 @@ impl State {
     /// what the title set there, the number its user data holds. None if no
     /// slot could be had: the draw is dropped.
     fn root_srv_index(&mut self, list: &HostList, t: &crate::pipeline::Translated, slot: u8, compute: bool) -> Option<u32> {
+        let _time = crate::opcost::time(crate::opcost::Op::RootSrv);
         let address = match self.roots_ref(compute).get(usize::from(slot)) {
             Some(&Root::View(address)) => Some(address),
             _ => {
@@ -3454,6 +3461,7 @@ impl State {
     /// after the GPU copy finishes so concurrent `VICTORY_THIN=1` lists can
     /// never submit a bake draw ahead of its texture uploads.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
+        let _time = crate::opcost::time(crate::opcost::Op::EarlyTextures);
         let (early_ms, bake_ms) = early_budgets();
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;

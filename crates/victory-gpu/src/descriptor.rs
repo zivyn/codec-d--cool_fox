@@ -28,6 +28,8 @@ pub(crate) mod ring;
 #[cfg(windows)]
 pub(crate) mod runs;
 #[cfg(windows)]
+pub(crate) mod slots;
+#[cfg(windows)]
 pub(crate) mod sparse;
 #[cfg(windows)]
 pub(crate) mod usage;

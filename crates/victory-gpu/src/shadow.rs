@@ -9098,11 +9098,23 @@ fn make_copy(start: u64, len: u64, size: u64, gpu_only: bool) -> Option<Arc<Shad
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", start));
-            tracing::info!(
-                start = format_args!("{:#x}", start),
-                len,
-                "a buffer's host copy is in the card's memory"
-            );
+            // (A count a second: ~700 lines a process otherwise, FIRSTBIND1; `VICTORY_LOG_EACH=1` for a line each.)
+            static ON_CARD: crate::eventlog::Tally =
+                crate::eventlog::Tally::new("buffers' host copies put in the card's memory since the last of these lines");
+            if crate::eventlog::each() {
+                tracing::info!(
+                    start = format_args!("{:#x}", start),
+                    len,
+                    "a buffer's host copy is in the card's memory"
+                );
+            } else {
+                tracing::debug!(
+                    start = format_args!("{:#x}", start),
+                    len,
+                    "a buffer's host copy is in the card's memory"
+                );
+                ON_CARD.count();
+            }
             let card = Card {
                 staging: buffer,
                 before: Mutex::default(),

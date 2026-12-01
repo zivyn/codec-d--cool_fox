@@ -38,6 +38,12 @@ const BLOCK: usize = crate::watch::PAGE;
 const ARMS_PER_PASS: u32 = 128;
 /// Askings of one pass at most (each re-guards the blocks it finds written).
 const ASKS_PER_PASS: usize = 512;
+/// Slots armed at their upload (`VICTORY_TEX_WATCH_UPLOAD`): the most blocks one pass arms (each block is a guarded 64 KiB
+/// at every view: the guard lock), the most ns it spends asking for it, and the biggest texture armed (4 MiB; a bigger one is
+/// left to its looks).
+const UPLOAD_BLOCKS_PER_PASS: usize = 256;
+const UPLOAD_NS_PER_PASS: u64 = 300_000;
+const UPLOAD_MAX_BLOCKS: usize = 64;
 /// Slots on private memory asked about in one pass.
 const KERNEL_PER_PASS: usize = 64;
 /// Slots armed at most.
@@ -109,6 +115,9 @@ struct State {
     /// The frame of the pass and what it armed.
     frame: u64,
     arms: u32,
+    /// Of the arms at an upload in that frame: the blocks, and the ns the askings took.
+    up_blocks: usize,
+    up_ns: u64,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -152,6 +161,8 @@ pub(crate) enum Arm {
     Not,
     /// The pass has armed enough slots: look again soon.
     Later,
+    /// (`arm_upload`) the slot was armed before, on this memory: nothing done.
+    Already,
 }
 
 /// The blocks of `[at, at + len)`.
@@ -187,7 +198,22 @@ fn remove_locked(st: &mut State, index: u32) {
 /// Slot `index`'s texture, whole, was found as it was at a look of the pass at `frame`: from now on a write to its memory
 /// is told ([`poll`]). `at` and `len` are its memory. Not for a slot already armed on the same memory.
 pub(crate) fn arm(index: u32, at: u64, len: u64, frame: u64) -> Arm {
-    let level = level();
+    arm_at(index, at, len, frame, level(), false)
+}
+
+/// [`arm`] at the upload of a suspicious source (`VICTORY_TEX_WATCH_UPLOAD`, MOSAIC4): whatever `VICTORY_TEX_WATCH` says,
+/// as at level 1 (view memory guarded), within the same arms of a pass.
+pub(crate) fn arm_upload(index: u32, at: u64, len: u64, frame: u64) -> Arm {
+    arm_at(index, at, len, frame, 1, true)
+}
+
+/// What the watch has cost the title's threads and the pass, since the start: the faults on watched blocks (a write that
+/// opened one) and the ns spent asking and arming (`arm`, `poll`).
+pub(crate) fn cost() -> (u64, u64) {
+    (crate::watch::texblocks::seen()[0], COUNTS[count::POLL_NS].load(Relaxed) + COUNTS[count::ARM_NS].load(Relaxed))
+}
+
+fn arm_at(index: u32, at: u64, len: u64, frame: u64, level: u8, upload: bool) -> Arm {
     if level == 0 || len == 0 {
         return Arm::Not;
     }
@@ -197,16 +223,30 @@ pub(crate) fn arm(index: u32, at: u64, len: u64, frame: u64) -> Arm {
     {
         let mut st = lock();
         if st.frame != frame {
-            (st.frame, st.arms) = (frame, 0);
+            (st.frame, st.arms, st.up_blocks, st.up_ns) = (frame, 0, 0, 0);
         }
         if let Some(old) = st.slots.get(&index) {
             if old.at == at && old.len == len && (old.guard || !guard) {
-                return Arm::Armed;
+                return if upload { Arm::Already } else { Arm::Armed };
             }
         }
         if st.arms >= ARMS_PER_PASS {
             tally(count::LATER, 1);
             return Arm::Later;
+        }
+        if upload {
+            // By blocks and by time, not by slots: each block is guarded at every view of its pages, under the guard lock the
+            // title's threads fault on. A big texture is left to its looks.
+            let blocks = blocks_of(at, len).len();
+            if blocks > UPLOAD_MAX_BLOCKS {
+                tally(count::NOT, 1);
+                return Arm::Not;
+            }
+            if st.up_blocks + blocks > UPLOAD_BLOCKS_PER_PASS || st.up_ns > UPLOAD_NS_PER_PASS {
+                tally(count::LATER, 1);
+                return Arm::Later;
+            }
+            st.up_blocks += blocks;
         }
         if st.slots.len() >= MOST_ARMED && !st.slots.contains_key(&index) {
             tally(count::REFUSED, 1);
@@ -251,6 +291,9 @@ pub(crate) fn arm(index: u32, at: u64, len: u64, frame: u64) -> Arm {
         });
     tally(count::ARM_NS, began.elapsed().as_nanos() as u64);
     let mut st = lock();
+    if upload {
+        st.up_ns += began.elapsed().as_nanos() as u64;
+    }
     let st = &mut *st;
     match answer {
         Some((kernel, (now, pages))) => {
@@ -293,7 +336,7 @@ type Ask<'a> = dyn FnMut(usize, usize, bool) -> Option<(u64, Vec<(usize, u64)>)>
 /// at once. Takes the blocks touched since the last pass (and the next few slots on private memory) and asks the journal
 /// about the slots that lie there.
 pub(crate) fn poll(frame: u64) -> Vec<u32> {
-    if level() == 0 {
+    if level() == 0 && !crate::mosaic4::watch_upload_on() {
         return Vec::new();
     }
     resolve(frame, &mut |start, end, guard| {
@@ -308,7 +351,7 @@ fn resolve(frame: u64, ask: &mut Ask<'_>) -> Vec<u32> {
     {
         let mut st = lock();
         if st.frame != frame {
-            (st.frame, st.arms) = (frame, 0);
+            (st.frame, st.arms, st.up_blocks, st.up_ns) = (frame, 0, 0, 0);
         }
         let mut cand: Vec<u32> = std::mem::take(&mut st.pending);
         for block in &blocks {
@@ -741,6 +784,58 @@ mod views {
                 park_until: 0,
             },
         );
+    }
+
+    /// Arming at an upload is capped by blocks (and a big texture is left to its looks), not by slots.
+    #[test]
+    fn arming_at_an_upload_is_capped_by_blocks_and_a_big_texture_is_left_alone() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let memory = vec![0u8; 80 * BLOCK];
+        let at = memory.as_ptr() as u64;
+        let frame = 9_000_001;
+        // (The pass's time cap is a clock: a slow machine must not make it the reason a fourth one waits.)
+        let no_time_spent = || lock().up_ns = 0;
+        // Over 64 blocks: not armed at an upload, whatever the pass has done.
+        assert_eq!(arm_upload(0xfee0_0600, at, (70 * BLOCK) as u64, frame), Arm::Not);
+        // 60 or 61 blocks each: four fit in the 256 of the pass (whether or not the memory is watchable), the fifth waits.
+        for k in 0..4 {
+            no_time_spent();
+            let kind = arm_upload(0xfee0_0610 + k, at, (60 * BLOCK) as u64, frame);
+            assert!(matches!(kind, Arm::Armed | Arm::Not), "{k}: {kind:?}");
+        }
+        no_time_spent();
+        assert_eq!(arm_upload(0xfee0_0620, at, (60 * BLOCK) as u64, frame), Arm::Later);
+        // The next pass has a new allowance.
+        no_time_spent();
+        let again = arm_upload(0xfee0_0620, at, (60 * BLOCK) as u64, frame + 1);
+        assert!(matches!(again, Arm::Armed | Arm::Not), "{again:?}");
+        for k in 0..4 {
+            disarm(0xfee0_0610 + k);
+        }
+        disarm(0xfee0_0620);
+    }
+
+    /// MOSAIC4 (`VICTORY_TEX_WATCH_UPLOAD`): a slot armed at its upload is told of a write through an alias with
+    /// `VICTORY_TEX_WATCH` off.
+    #[test]
+    fn a_slot_armed_at_its_upload_is_told_of_a_write_with_the_watch_off() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _two = crate::mosaic4::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const SIZE: usize = 3 * BLOCK;
+        let (section, main, alias) = two_views(SIZE);
+        let slot = 0xfee0_0500;
+        crate::mosaic4::TEST_FORCE[2].store(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(arm_upload(slot, main as u64, SIZE as u64, 1), Arm::Armed);
+        assert!(poll(1).is_empty(), "nothing written yet");
+        // SAFETY: the view is read-write once the handler has opened it.
+        unsafe { ((alias + BLOCK + 24) as *mut u8).write(2) };
+        assert_eq!(poll(2), [slot], "told by the watch, through an alias");
+        assert!(cost().0 > 0, "the fault was counted");
+        crate::mosaic4::TEST_FORCE[2].store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(poll(3).is_empty(), "off: no pass");
+        crate::mosaic4::TEST_FORCE[2].store(0, std::sync::atomic::Ordering::SeqCst);
+        disarm(slot);
+        drop_views(section, &[main, alias], SIZE);
     }
 
     #[test]

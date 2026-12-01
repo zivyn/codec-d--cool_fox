@@ -23,16 +23,94 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-/// `VICTORY_RECHECK_MS=1`: the looks are also due by time ([`gap_ms`]). Live in the A/B.
-pub(crate) fn clock_on() -> bool {
+/// `VICTORY_RECHECK_MS`: 0 off; 1 the looks of every uploaded texture are also due by time ([`gap_ms`]); 2 only those of
+/// the SUSPICIOUS ones are (a source that was blank at its upload, or noisy by the MOSAIC score, and a slot on screen or
+/// found changed late), by the dense table ([`blank_gap_ms`]); the others keep the frame schedule. Live in the A/B.
+pub(crate) fn mode() -> u8 {
     #[cfg(test)]
     match TEST_FORCE[0].load(Relaxed) {
+        1 => return 1,
+        2 => return 0,
+        3 => return 2,
+        _ => {}
+    }
+    crate::ab::live_value!("VICTORY_RECHECK_MS", u8, mode_of)
+}
+
+pub(crate) fn mode_of(text: Option<&str>) -> u8 {
+    match text.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
+/// Whether the looks have a clock at all ([`mode`] 1 or 2).
+pub(crate) fn clock_on() -> bool {
+    mode() != 0
+}
+
+/// `VICTORY_TEX_WATCH_UPLOAD=1`: a suspicious source is armed on the write watch (`crate::texwatch`, as `VICTORY_TEX_WATCH`
+/// arms a slot) at its upload, so that a CPU fill of its memory is told at once. Live in the A/B.
+pub(crate) fn watch_upload_on() -> bool {
+    #[cfg(test)]
+    match TEST_FORCE[2].load(Relaxed) {
         1 => return true,
         2 => return false,
         _ => {}
     }
-    crate::ab::live_flag!("VICTORY_RECHECK_MS")
+    crate::ab::live_flag!("VICTORY_TEX_WATCH_UPLOAD")
 }
+
+/// `VICTORY_BLANK_DEFER=1`: a texture whose source is blank at its first upload is not uploaded yet; it is looked at again
+/// every [`DEFER_GAP_MS`] and uploaded as it is after [`DEFER_MS`]. Live in the A/B.
+pub(crate) fn defer_on() -> bool {
+    #[cfg(test)]
+    match TEST_FORCE[3].load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    crate::ab::live_flag!("VICTORY_BLANK_DEFER")
+}
+
+/// `VICTORY_UPLOAD_STABLE=1`: a texture that was uploaded is uploaded again only when its memory reads the same at two
+/// looks a short interval apart ([`STABLE_GAP_MS`]), not at the first change seen (a copy made while the title is still
+/// filling the memory is a mosaic of its own), or after [`STABLE_MS`] of change. Live in the A/B.
+pub(crate) fn stable_on() -> bool {
+    #[cfg(test)]
+    match TEST_FORCE[4].load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    crate::ab::live_flag!("VICTORY_UPLOAD_STABLE")
+}
+
+/// The interval between the two looks of [`stable_on`], the least between them, and how long a memory may keep changing
+/// before it is uploaded as it is.
+pub(crate) const STABLE_GAP_MS: u64 = 100;
+pub(crate) const STABLE_LEAST_MS: u64 = 50;
+pub(crate) const STABLE_MS: u64 = 2_000;
+
+/// Re-uploads held for stability: first sights of a change (waited); looks that found the memory still changing; confirmed
+/// by two equal looks (uploaded); uploaded for the limit.
+pub(crate) static STABLE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A texture that reached the limit of [`STABLE_MS`] once is STREAMING: for [`STREAM_MS`] it is uploaded without waiting for
+/// a second sight, but at most once every [`STREAM_GAP_MS`] (a texture the title rewrites every frame, a video or a
+/// progressive fill, would otherwise never be uploaded while notices keep coming, or only every 2 s).
+pub(crate) const STREAM_MS: u64 = 10_000;
+pub(crate) const STREAM_GAP_MS: u64 = 250;
+
+/// How long a blank source waits for the title to fill it before it is uploaded as it is (black textures exist), and the
+/// gap between the looks meanwhile.
+pub(crate) const DEFER_MS: u64 = 2_000;
+pub(crate) const DEFER_GAP_MS: u64 = 250;
+/// Only a source of all zeros (not one repeated word: a flat colour is a picture) and of at least this many bytes is put
+/// off, and at most this many slots at a time (a load has thousands of blank textures).
+pub(crate) const DEFER_MIN_BYTES: u64 = 64 << 10;
+pub(crate) const DEFER_MOST: usize = 256;
 
 /// `VICTORY_ALIAS_NOTICES=1`: a write noted at one address makes due the slots at the other addresses of the same pages.
 /// Live in the A/B.
@@ -46,12 +124,11 @@ pub(crate) fn alias_on() -> bool {
     crate::ab::live_flag!("VICTORY_ALIAS_NOTICES")
 }
 
-/// A test sets a switch for the process (the variables are read once): 0 as the environment says, 1 on, 2 off.
+/// A test sets a switch for the process (the variables are read once): 0 as the environment says, 1 on, 2 off (3: the
+/// mode 2 of the first). In the order of [`mode`], [`alias_on`], [`watch_upload_on`], [`defer_on`], [`stable_on`].
 #[cfg(test)]
-pub(crate) static TEST_FORCE: [std::sync::atomic::AtomicU8; 2] = [
-    std::sync::atomic::AtomicU8::new(0),
-    std::sync::atomic::AtomicU8::new(0),
-];
+pub(crate) static TEST_FORCE: [std::sync::atomic::AtomicU8; 5] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; 5];
 
 /// Milliseconds since each upload for the looks, by default: 0.25, 0.75, 2, 4, 8, 14, 22, 32 and 60 s. The first five are
 /// where the frame schedule has looks too (4, 16, 56, 176, 576 frames: at 80 ms a frame 0.3, 1.3, 4.5, 14, 46 s); the rest
@@ -172,29 +249,32 @@ pub(crate) fn due(frames: Option<u64>, ms: Option<u64>, frame: u64, clock: u64) 
 }
 
 /// What the pass does after a look (`next`): the (frame, moment) of the next look and the number of clean looks so far, or
-/// `None` at the end of the schedule. `looks` is the number of clean looks so far (the look just made is the `looks`-th),
+/// `None` at the end of the schedule. `mode` is [`mode`] and `suspicious` whether the slot is one that mode 2 follows by
+/// the clock (its looks use the dense table [`blank_gap_ms`] in either mode). `looks` is the number of clean looks so far
+/// (the look just made is the `looks`-th),
 /// `late` says (asked only at the end of the table) whether the slot was ever found changed late, `every` is
 /// `VICTORY_HEAP_RECHECK_EVERY`, `late_every` `VICTORY_TEX_RECHECK_LATE`, both in frames; `frames` the frame schedule.
 /// The one function the pass and the tests use.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn next_look(
     looks: u8,
-    blank: bool,
+    suspicious: bool,
     late: impl FnOnce() -> bool,
     every: Option<u64>,
     late_every: Option<u64>,
-    clock_on: bool,
+    mode: u8,
     frames: &[u64],
     frame: u64,
     clock: u64,
 ) -> Option<((u64, u64), u8)> {
     let next = usize::from(looks) + 1;
-    let gap = if blank {
+    let gap = if suspicious {
         blank_gap_ms(next)
     } else {
         gap_ms(next)
     };
-    let (by_frames, by_time) = (frames.get(next).copied(), if clock_on { gap } else { None });
+    let by_clock = mode == 1 || (mode == 2 && suspicious);
+    let (by_frames, by_time) = (frames.get(next).copied(), if by_clock { gap } else { None });
     if by_frames.is_some() || by_time.is_some() {
         return Some((due(by_frames, by_time, frame, clock), looks + 1));
     }
@@ -202,7 +282,7 @@ pub(crate) fn next_look(
     // by `late_ms`, whichever is first), and the diagnostic every-N-frames one.
     let late = late();
     let by_frames = every.or_else(|| late_every.filter(|_| late));
-    let by_time = if clock_on && late { late_ms() } else { None };
+    let by_time = if mode != 0 && late { late_ms() } else { None };
     (by_frames.is_some() || by_time.is_some())
         .then(|| (due(by_frames, by_time, frame, clock), looks))
 }
@@ -211,9 +291,21 @@ pub(crate) fn next_look(
 /// blank ones, summed (the line says the mean).
 pub(crate) static ZERO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// More of the suspicious sources: 0 uploads whose source was noisy by the MOSAIC score; 1 found filled by the write watch
+/// (a notice, `VICTORY_TEX_WATCH_UPLOAD`); 2 the ms those had shown the old bytes, summed; 3 armed at the upload; 4 not
+/// armed for the cap of the pass (their looks go on); 5 not watchable; 6 first uploads put off (`VICTORY_BLANK_DEFER`);
+/// 7 looks at a source that was put off; 8 of them filled before the end of the wait; 9 uploaded as they were at its end.
+pub(crate) static SUSPECT: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Whether a source that is not blank is suspicious all the same for the clock: noisy by the MOSAIC score at its upload.
+pub(crate) fn noisy_source(at: u64) -> bool {
+    crate::mosaic::is_suspect(at)
+}
+
 /// Looks handed to the pass because they were due by their time alone; looks of that kind left for a later pass by the
-/// budget; the oldest one left, in ms overdue, at its worst (the line says it).
-pub(crate) static LOOKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// budget; the oldest one left, in ms overdue, at its worst; the budget granted in the passes that had such looks (the line
+/// says them).
+pub(crate) static LOOKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Since the start, for `VICTORY_ALIAS_NOTICES`: 0, written ranges of a pass that had pages shown at other addresses; 1,
 /// ranges at those addresses given to the slot search (joined); 2, slots made due only by them (not due by the address
@@ -380,6 +472,11 @@ pub(crate) fn used() -> bool {
         || alias_on()
         || LATE_SEEN[0].load(Relaxed) != 0
         || ZERO[0].load(Relaxed) != 0
+        || SUSPECT.iter().any(|c| c.load(Relaxed) != 0)
+        || watch_upload_on()
+        || defer_on()
+        || stable_on()
+        || STABLE.iter().any(|c| c.load(Relaxed) != 0)
         || LOOKS
             .iter()
             .chain(ALIAS.iter())
@@ -388,7 +485,23 @@ pub(crate) fn used() -> bool {
 
 /// The memory line's text.
 pub(crate) fn line() -> String {
-    let [timed, deferred, oldest] = [0, 1, 2].map(|i| LOOKS[i].load(Relaxed));
+    let [timed, deferred, oldest, reserved] = [0, 1, 2, 3].map(|i| LOOKS[i].load(Relaxed));
+    let [
+        noisy,
+        by_watch,
+        watch_ms,
+        armed,
+        arm_later,
+        arm_not,
+        put_off,
+        off_looks,
+        off_filled,
+        off_as_is,
+    ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|i| SUSPECT[i].load(Relaxed));
+    let retried = SUSPECT[10].load(Relaxed);
+    let (faults, watch_ns) = crate::texwatch::cost();
+    let [st_wait, st_moving, st_steady, st_limit, st_stream] =
+        [0, 1, 2, 3, 4].map(|i| STABLE[i].load(Relaxed));
     let [ranges, expanded, slots, us, capped, dropped] =
         [0, 1, 2, 3, 4, 5].map(|i| ALIAS[i].load(Relaxed));
     let [blank, filled, blank_ms] = [0, 1, 2].map(|i| ZERO[i].load(Relaxed));
@@ -402,12 +515,25 @@ pub(crate) fn line() -> String {
          {uploaded} of them uploaded, counted in the diagnostics build), {:.1} ms, {capped} passes left part of the written \
          ranges for the next (cap of {ALIAS_PAGES} pages), {dropped} written ranges dropped (list full); late findings \
          described: {seen} seen, {aliased} with pages shown elsewhere; zero sources: {blank} uploads from blank memory, \
-         {filled} found filled by a look, mean lasted {:.1} s",
+         {filled} found filled by a look, mean lasted {:.1} s; suspicious sources (mode {}): {} tracked ({blank} blank, \
+         {noisy} noisy), found filled {filled} by a look and {by_watch} by the write watch (mean lasted {:.1} s and {:.1} s); \
+         the budget of the clock's looks: {reserved} granted, {timed} used, {deferred} left; the write watch armed at the upload: \
+         {armed} armed ({retried} by a retry at a look), {arm_later} refused for the caps of the pass (blocks, time, arms; retried), {arm_not} not watchable, {faults} faults of \
+         the title's threads on watched blocks, {:.1} ms asking and arming; re-uploads held for stability (VICTORY_UPLOAD_STABLE={}): {st_wait} first sights of a change, {st_moving} looks that found it \
+         still changing, {st_steady} uploaded after two equal looks, {st_limit} uploaded for the limit of {STABLE_MS} ms (then streaming), {st_stream} uploaded as streaming; \
+         blank sources put off: {put_off} slots, \
+         {off_looks} looks at them, {off_filled} filled before the end of the wait, {off_as_is} uploaded as they were",
         u8::from(clock_on()),
         budget(),
         u8::from(alias_on()),
         us as f64 / 1e3,
         blank_ms as f64 / 1e3 / filled.max(1) as f64,
+        mode(),
+        blank + noisy,
+        blank_ms as f64 / 1e3 / filled.max(1) as f64,
+        watch_ms as f64 / 1e3 / by_watch.max(1) as f64,
+        watch_ns as f64 / 1e6,
+        u8::from(stable_on()),
     )
 }
 
@@ -418,6 +544,20 @@ pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mode_of_the_clock_is_off_one_or_two() {
+        assert_eq!(
+            [None, Some("1"), Some(" 2 "), Some("3"), Some("")].map(mode_of),
+            [0, 1, 2, 0, 0]
+        );
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (forced, mode_now) in [(1, 1), (2, 0), (3, 2)] {
+            TEST_FORCE[0].store(forced, Relaxed);
+            assert_eq!((mode(), clock_on()), (mode_now, mode_now != 0));
+        }
+        TEST_FORCE[0].store(0, Relaxed);
+    }
 
     #[test]
     fn a_switch_can_be_forced_on_and_off_whatever_the_environment_says() {
@@ -437,65 +577,62 @@ mod tests {
     #[test]
     fn the_next_look_follows_the_frames_the_table_and_the_late_rule() {
         let frames = [4u64, 12, 40, 120, 400];
-        let next = |looks, late, clock_on| {
+        let next = |looks, late, mode| {
             next_look(
                 looks,
                 false,
                 || late,
                 None,
                 Some(120),
-                clock_on,
+                mode,
                 &frames,
                 100,
                 5_000,
             )
         };
         // Without the clock: frames only, then the late looks if late, else the end.
-        assert_eq!(next(0, false, false), Some(((112, 0), 1)));
-        assert_eq!(next(3, false, false), Some(((500, 0), 4)));
-        assert_eq!(next(4, false, false), None);
-        assert_eq!(next(4, true, false), Some(((220, 0), 4)));
-        // With it: both, then the table alone, then the late rule with its own time, then the end.
-        assert_eq!(next(0, false, true), Some(((112, 5_500), 1)));
-        assert_eq!(next(4, false, true), Some(((u64::MAX, 5_000 + 6_000), 5)));
+        assert_eq!(next(0, false, 0), Some(((112, 0), 1)));
+        assert_eq!(next(3, false, 0), Some(((500, 0), 4)));
+        assert_eq!(next(4, false, 0), None);
+        assert_eq!(next(4, true, 0), Some(((220, 0), 4)));
+        // Mode 1: both, then the table alone, then the late rule with its own time, then the end.
+        assert_eq!(next(0, false, 1), Some(((112, 5_500), 1)));
+        assert_eq!(next(4, false, 1), Some(((u64::MAX, 5_000 + 6_000), 5)));
         let last = (DEFAULT_TABLE_MS.len() - 1) as u8;
-        assert_eq!(next(last, false, true), None);
-        assert_eq!(next(last, true, true), Some(((220, 5_000 + 8_000), last)));
-        // A blank source is followed closely for a minute: every 2 s to 30 s, where the default table has gaps up to 10 s.
-        let blank = |looks, clock_on| {
+        assert_eq!(next(last, false, 1), None);
+        assert_eq!(next(last, true, 1), Some(((220, 5_000 + 8_000), last)));
+        // Mode 2: an ordinary texture keeps the frame schedule, and its late looks have the clock.
+        assert_eq!(next(0, false, 2), Some(((112, 0), 1)));
+        assert_eq!(next(4, false, 2), None);
+        assert_eq!(next(4, true, 2), Some(((220, 5_000 + 8_000), 4)));
+        // A suspicious source (blank at its upload, noisy, on screen) is followed closely for a minute: every 2 s to 30 s,
+        // where the default table has gaps up to 10 s, in either mode.
+        let blank = |looks, mode| {
             next_look(
                 looks,
                 true,
                 || false,
                 None,
                 Some(120),
-                clock_on,
+                mode,
                 &frames,
                 100,
                 5_000,
             )
         };
-        assert_eq!(blank(0, true), Some(((112, 5_500), 1)));
-        assert_eq!(blank(5, true), Some(((u64::MAX, 7_000), 6)));
-        assert_eq!(blank(19, true), None);
+        for mode in [1, 2] {
+            assert_eq!(blank(0, mode), Some(((112, 5_500), 1)));
+            assert_eq!(blank(5, mode), Some(((u64::MAX, 7_000), 6)));
+            assert_eq!(blank(19, mode), None);
+        }
         assert_eq!(
-            blank(5, false),
+            blank(5, 0),
             None,
             "no clock: the frames' five looks, then nothing"
         );
         // The diagnostic every-N-frames look applies to every slot.
         assert_eq!(
-            next_look(
-                4,
-                false,
-                || false,
-                Some(7),
-                None,
-                false,
-                &frames,
-                100,
-                5_000
-            ),
+            next_look(4, false, || false, Some(7), None, 0, &frames, 100, 5_000),
             Some(((107, 0), 4))
         );
     }

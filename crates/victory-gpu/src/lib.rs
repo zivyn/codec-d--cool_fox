@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 mod ambient;
+mod eventlog;
 #[cfg(windows)]
 mod background;
 #[cfg(windows)]

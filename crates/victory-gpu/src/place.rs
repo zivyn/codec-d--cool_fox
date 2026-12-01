@@ -2126,7 +2126,9 @@ mod tests {
             // (Whether there is a slot left depends on how many threads the other tests have had in it.)
             match take_hist(tid) {
                 Some((counts, last)) => {
-                    assert_eq!(counts.iter().sum::<u32>(), 1);
+                    // (At least this thread's sample: the process hands a thread id out again, and the table keeps the
+                    // samples of an earlier thread that had the same one.)
+                    assert!(counts.iter().sum::<u32>() >= 1);
                     assert!(last.is_some());
                 }
                 None => assert!(TABLE.next.load(Relaxed) >= SLOTS.min(254)),

@@ -3509,7 +3509,8 @@ void main() { seen.Store(0, a + b + c + d + e + f); }
         let args = crate::draw::fold::fold_args(&[(0, 0, 1), (3, 0, 1)], &[4, 2]);
         assert_eq!(args, [(0, 0, 1), (2, 0, 0), (3, 0, 1), (4, 0, 0)]);
         for (what, args) in [("mixed", args), ("a CBV and a higher constant", vec![(2, 0, 0), (3, 0, 1)]), ("constants then a CBV", vec![(0, 0, 2), (2, 0, 0)])] {
-            for kind in [0, 2, 10] {
+            // (Kind 10, a mesh dispatch, needs a device with mesh shaders: the software one has none.)
+            for kind in [0, 2] {
                 crate::draw::fold::make_signature_why(&warp.device, &worker.root, kind, &args)
                     .unwrap_or_else(|e| panic!("{what}, kind {kind}: {e:?}"));
             }

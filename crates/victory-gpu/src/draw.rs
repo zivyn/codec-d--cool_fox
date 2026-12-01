@@ -3974,7 +3974,14 @@ impl State {
         // that changed half way must not leave a slot unpublished.
         let bake_ahead = sync.is_some() && bake_async();
         let _in_a_bakes_pass = bake_ahead.then(crate::texture::ahead::bake_pass);
-        for (index, write) in due {
+        // MOSAIC7 (`VICTORY_LOOK_CAP`): the clock's looks (the first `timed` of the list) take at most a time of the pass; the
+        // ones not reached stay due, in the same order, for the next pass. Their time is counted whatever the switch says.
+        let mut cap = crate::mosaic4::LookCap::new(timed);
+        let mut timed_us = None;
+        for (n, (index, write)) in due.into_iter().enumerate() {
+            if n == timed {
+                timed_us = Some(began.elapsed().as_micros() as u64);
+            }
             // `VICTORY_RECHECK_MS`: the byte budget of uploads stops the uploads, not the looks (a look reads 48 KiB and
             // uploads nothing; a look that finds a change leaves its slot for a pass with bytes to spare). The time of
             // the pass stops both.
@@ -3982,6 +3989,9 @@ impl State {
             if began.elapsed() > span || (over && clock == 0) {
                 served = false;
                 break;
+            }
+            if cap.leaves(n, || began.elapsed().as_micros() as u64) {
+                continue;
             }
             if over {
                 served = false;
@@ -4558,6 +4568,7 @@ impl State {
                 None => host.texture_slot_done(index, write, again),
             }
         }
+        cap.finish(timed_us.unwrap_or_else(|| began.elapsed().as_micros() as u64));
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }

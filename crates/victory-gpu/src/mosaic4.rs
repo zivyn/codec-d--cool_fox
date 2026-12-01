@@ -125,10 +125,95 @@ pub(crate) fn alias_on() -> bool {
 }
 
 /// A test sets a switch for the process (the variables are read once): 0 as the environment says, 1 on, 2 off (3: the
-/// mode 2 of the first). In the order of [`mode`], [`alias_on`], [`watch_upload_on`], [`defer_on`], [`stable_on`].
+/// mode 2 of the first). In the order of [`mode`], [`alias_on`], [`watch_upload_on`], [`defer_on`], [`stable_on`],
+/// [`cap_on`].
 #[cfg(test)]
-pub(crate) static TEST_FORCE: [std::sync::atomic::AtomicU8; 5] =
-    [const { std::sync::atomic::AtomicU8::new(0) }; 5];
+pub(crate) static TEST_FORCE: [std::sync::atomic::AtomicU8; 6] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; 6];
+
+/// `VICTORY_LOOK_CAP=1` (MOSAIC7): the looks the clock hands a pass ([`budget_now`]; the first of the pass's list) stop when
+/// the pass has spent [`cap_us`] on them (their own looks and the uploads they lead to); the ones not reached stay due, in
+/// their order (young chains first, then the longest overdue), for the next pass. Off: as before (a count, never a time).
+/// Live in the A/B.
+pub(crate) fn cap_on() -> bool {
+    #[cfg(test)]
+    match TEST_FORCE[5].load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    crate::ab::live_flag!("VICTORY_LOOK_CAP")
+}
+
+/// The time one pass may spend on the clock's looks with [`cap_on`]: `VICTORY_LOOK_CAP_MS` (default 6, 0.5 to 100; read
+/// once), as microseconds. A look costs 7-10 us, so 6 ms is some 600 looks: the steady rate of the dayroom (MOSAIC6-DAY:
+/// 40-85 a frame) is far under it, and a burst (the first pass after a quiet time, a load) is spread over passes.
+pub(crate) fn cap_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| cap_us_of(std::env::var("VICTORY_LOOK_CAP_MS").ok().as_deref()))
+}
+
+pub(crate) fn cap_us_of(text: Option<&str>) -> u64 {
+    let ms = text
+        .and_then(|t| t.trim().parse::<f64>().ok())
+        .filter(|ms| ms.is_finite())
+        .unwrap_or(6.0);
+    (ms.clamp(0.5, 100.0) * 1000.0) as u64
+}
+
+/// What the passes did with the clock's looks (counted always, two clock reads a pass): 0 passes that took some; 1
+/// microseconds they took, summed; 2 the most one pass took; 3 passes that took over 5 ms; 4 over 20 ms; 5 passes cut by the
+/// cap; 6 looks left for a later pass by the cap.
+pub(crate) static CAP: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The cap of one pass: asked, for each slot of the pass's list in turn, whether the slot is left for the next pass. The
+/// clock's looks are the first `timed` of the list; a slot past them (due by its frame) is never left.
+pub(crate) struct LookCap {
+    cap_us: u64,
+    timed: usize,
+    cut: bool,
+    left: u64,
+}
+
+impl LookCap {
+    /// The cap of a pass whose list begins with `timed` clock looks (`VICTORY_LOOK_CAP` off: none).
+    pub(crate) fn new(timed: usize) -> Self {
+        let cap_us = if timed != 0 && cap_on() { cap_us() } else { 0 };
+        Self {
+            cap_us,
+            timed,
+            cut: false,
+            left: 0,
+        }
+    }
+
+    /// Whether slot `n` of the list is left for the next pass; `spent_us` (asked only while the cap has not cut) is the
+    /// time the pass has spent on the clock's looks so far.
+    pub(crate) fn leaves(&mut self, n: usize, spent_us: impl FnOnce() -> u64) -> bool {
+        if n >= self.timed || self.cap_us == 0 {
+            return false;
+        }
+        if !self.cut && spent_us() >= self.cap_us {
+            self.cut = true;
+        }
+        self.left += u64::from(self.cut);
+        self.cut
+    }
+
+    /// The pass is over: it spent `spent_us` on the clock's looks. Counted.
+    pub(crate) fn finish(self, spent_us: u64) {
+        if self.timed == 0 {
+            return;
+        }
+        CAP[0].fetch_add(1, Relaxed);
+        CAP[1].fetch_add(spent_us, Relaxed);
+        CAP[2].fetch_max(spent_us, Relaxed);
+        CAP[3].fetch_add(u64::from(spent_us > 5_000), Relaxed);
+        CAP[4].fetch_add(u64::from(spent_us > 20_000), Relaxed);
+        CAP[5].fetch_add(u64::from(self.cut), Relaxed);
+        CAP[6].fetch_add(self.left, Relaxed);
+    }
+}
 
 /// Milliseconds since each upload for the looks, by default: 0.25, 0.75, 2, 4, 8, 14, 22, 32 and 60 s. The first five are
 /// where the frame schedule has looks too (4, 16, 56, 176, 576 frames: at 80 ms a frame 0.3, 1.3, 4.5, 14, 46 s); the rest
@@ -476,6 +561,8 @@ pub(crate) fn used() -> bool {
         || watch_upload_on()
         || defer_on()
         || stable_on()
+        || cap_on()
+        || CAP[0].load(Relaxed) != 0
         || STABLE.iter().any(|c| c.load(Relaxed) != 0)
         || LOOKS
             .iter()
@@ -507,6 +594,15 @@ pub(crate) fn line() -> String {
     let [blank, filled, blank_ms] = [0, 1, 2].map(|i| ZERO[i].load(Relaxed));
     let [served, uploaded] = [0, 1].map(|i| SERVED[i].load(Relaxed));
     let [seen, aliased] = [0, 1].map(|i| LATE_SEEN[i].load(Relaxed));
+    let [
+        cap_passes,
+        cap_sum,
+        cap_max,
+        cap_5,
+        cap_20,
+        cap_cut,
+        cap_left,
+    ] = [0, 1, 2, 3, 4, 5, 6].map(|i| CAP[i].load(Relaxed));
     format!(
         "mosaic4: looks by the clock (VICTORY_RECHECK_MS={}): {timed} looks handed to the passes because they were due by \
          their time alone, {deferred} left for a later pass by the budget of {} (x1 to x4 by the frame time), the oldest one \
@@ -522,7 +618,10 @@ pub(crate) fn line() -> String {
          the title's threads on watched blocks, {:.1} ms asking and arming; re-uploads held for stability (VICTORY_UPLOAD_STABLE={}): {st_wait} first sights of a change, {st_moving} looks that found it \
          still changing, {st_steady} uploaded after two equal looks, {st_limit} uploaded for the limit of {STABLE_MS} ms (then streaming), {st_stream} uploaded as streaming; \
          blank sources put off: {put_off} slots, \
-         {off_looks} looks at them, {off_filled} filled before the end of the wait, {off_as_is} uploaded as they were",
+         {off_looks} looks at them, {off_filled} filled before the end of the wait, {off_as_is} uploaded as they were; \
+         time of the passes on the clock's looks (VICTORY_LOOK_CAP={}, {:.1} ms a pass at most): {cap_passes} passes took some, \
+         {:.2} ms a pass on average, {:.1} ms at the most, {cap_5} over 5 ms, {cap_20} over 20 ms, {cap_cut} cut by the cap, \
+         {cap_left} looks left by it for a later pass",
         u8::from(clock_on()),
         budget(),
         u8::from(alias_on()),
@@ -534,6 +633,10 @@ pub(crate) fn line() -> String {
         watch_ms as f64 / 1e3 / by_watch.max(1) as f64,
         watch_ns as f64 / 1e6,
         u8::from(stable_on()),
+        u8::from(cap_on()),
+        cap_us() as f64 / 1e3,
+        cap_sum as f64 / 1e3 / cap_passes.max(1) as f64,
+        cap_max as f64 / 1e3,
     )
 }
 
@@ -557,6 +660,68 @@ mod tests {
             assert_eq!((mode(), clock_on()), (mode_now, mode_now != 0));
         }
         TEST_FORCE[0].store(0, Relaxed);
+    }
+
+    #[test]
+    fn the_cap_of_a_pass_is_a_time_in_microseconds_between_half_a_ms_and_a_hundred() {
+        assert_eq!(
+            [
+                None,
+                Some("6"),
+                Some(" 2.5 "),
+                Some("0"),
+                Some("1000"),
+                Some("x"),
+                Some("nan")
+            ]
+            .map(cap_us_of),
+            [6_000, 6_000, 2_500, 500, 100_000, 6_000, 6_000]
+        );
+    }
+
+    /// The clock's looks (the first `timed` of a pass's list) are left for the next pass once the pass has spent its time on
+    /// them, in order; the slots after them are never left; with the switch off nothing is.
+    #[test]
+    fn a_pass_leaves_the_clocks_looks_that_follow_its_time_and_nothing_else() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cost = std::cell::Cell::new(0u64);
+        // Each look costs 1 ms (the default cap is 6 ms): 6 are taken, the other 4 of the 10 are left, the 5 after them are
+        // not the clock's.
+        TEST_FORCE[5].store(1, Relaxed);
+        let before = [0, 1, 3, 4, 5, 6].map(|i| CAP[i].load(Relaxed));
+        let mut cap = LookCap::new(10);
+        let mut left = Vec::new();
+        for n in 0..15 {
+            if cap.leaves(n, || cost.get()) {
+                left.push(n);
+            } else if n < 10 {
+                cost.set(cost.get() + 1_000);
+            }
+        }
+        assert_eq!(left, [6, 7, 8, 9]);
+        cap.finish(cost.get());
+        let after = [0, 1, 3, 4, 5, 6].map(|i| CAP[i].load(Relaxed));
+        // Passes, microseconds, over 5 ms, over 20 ms, cut, looks left.
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(|i| after[i] - before[i]),
+            [1, 6_000, 1, 0, 1, 4]
+        );
+        // The most one pass took is kept.
+        assert!(CAP[2].load(Relaxed) >= 6_000);
+        // Off: none is left, a pass without clock looks is not counted.
+        TEST_FORCE[5].store(2, Relaxed);
+        let mut cap = LookCap::new(10);
+        assert!((0..15).all(|n| !cap.leaves(n, || u64::MAX)));
+        cap.finish(30_000);
+        assert_eq!(CAP[0].load(Relaxed) - before[0], 2);
+        assert_eq!(CAP[4].load(Relaxed) - before[3], 1);
+        let passes = CAP[0].load(Relaxed);
+        TEST_FORCE[5].store(1, Relaxed);
+        let mut none = LookCap::new(0);
+        assert!(!none.leaves(0, || u64::MAX));
+        none.finish(1_000);
+        assert_eq!(CAP[0].load(Relaxed), passes);
+        TEST_FORCE[5].store(0, Relaxed);
     }
 
     #[test]

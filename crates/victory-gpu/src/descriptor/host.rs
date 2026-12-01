@@ -7618,6 +7618,61 @@ mod tests {
         assert!((1..=3000u32).all(|slot| served.contains(&slot)));
     }
 
+    /// MOSAIC7: a burst of looks falling due at once (the first pass after a quiet time) is spread over passes by the time
+    /// the pass may spend: the slots the cap leaves are untouched and stay due, the young chains are first in every pass
+    /// (a face's first looks are not behind the burst), every look is served, none twice, and the passes are as many as the
+    /// cap says.
+    #[test]
+    fn a_burst_of_looks_is_spread_by_the_time_cap_and_the_young_are_still_first() {
+        let _one = crate::mosaic4::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::mosaic4::TEST_FORCE[5].store(1, std::sync::atomic::Ordering::SeqCst);
+        let mut q = TextureQueue::default();
+        for slot in 1..=2000u32 {
+            q.written(slot, 0, 0, false);
+        }
+        for (slot, write) in q.due(0, 5000) {
+            // The sixth look of old chains, all overdue since the same moment (the A phase of a bundle).
+            q.recheck_by(slot, write, (u64::MAX, 100), (0x1000, 0x1000), 7, 5, 0);
+        }
+        let mut served = std::collections::HashSet::new();
+        let (mut clock, mut passes, mut busiest) = (10_000u64, 0u32, 0usize);
+        loop {
+            let young = 6000 + passes;
+            q.written(young, 0, 0, false);
+            let write = q.due(0, 10).iter().find(|d| d.0 == young).unwrap().1;
+            q.recheck_by(young, write, (u64::MAX, clock - 50), (0x1000, 0x1000), 7, 0, 0);
+            // The pass takes up to the budget of looks from the queue, and the cap leaves those past 1 ms each x 6.
+            let (taken, left_by_budget) = q.timed(1, clock, 4096);
+            assert_eq!(taken[0].0, young, "the young chain is first, behind {left_by_budget} old looks");
+            let spent = std::cell::Cell::new(0u64);
+            let mut cap = crate::mosaic4::LookCap::new(taken.len());
+            let mut did = 0;
+            for (n, &(slot, write)) in taken.iter().enumerate() {
+                if cap.leaves(n, || spent.get()) {
+                    continue;
+                }
+                spent.set(spent.get() + 1_000);
+                did += 1;
+                assert!(served.insert(slot), "slot {slot} served twice");
+                q.recheck_by(slot, write, (u64::MAX, clock + 60_000), (0x1000, 0x1000), 7, 5, 0);
+            }
+            busiest = busiest.max(did);
+            cap.finish(spent.get());
+            passes += 1;
+            clock += 240;
+            if taken.len() == did {
+                break;
+            }
+            assert!(passes < 1000, "the burst does not drain");
+        }
+        crate::mosaic4::TEST_FORCE[5].store(0, std::sync::atomic::Ordering::SeqCst);
+        // No pass took more than the 6 ms of the default cap (6 looks of 1 ms), the 2000 old ones and the young of every pass
+        // were all served, in about 2000 / 5 passes (5 old + 1 young a pass).
+        assert_eq!(busiest, 6);
+        assert!((1..=2000u32).all(|slot| served.contains(&slot)));
+        assert!((399..=402).contains(&passes), "{passes}");
+    }
+
     /// `VICTORY_BLANK_DEFER`: a first upload whose source reads blank waits, by the clock, for the title to fill it; after
     /// the window it is uploaded as it is; one that is filled before is uploaded at once; a slot that was never put off is
     /// not touched.

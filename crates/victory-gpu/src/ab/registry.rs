@@ -150,6 +150,7 @@ pub(crate) const LIVE: &[(&str, Kind)] = &[
     ("VICTORY_LIST_URGENT", Kind::Flag),
     ("VICTORY_LIST_VIEWS", Kind::Flag),
     ("VICTORY_LOCK_ASIDE", Kind::Flag),
+    ("VICTORY_LOOK_CAP", Kind::Flag),
     ("VICTORY_LUX", Kind::Float),
     ("VICTORY_MAKE_ASIDE", Kind::OnByDefault),
     ("VICTORY_MAPPING_STRIPES", Kind::Flag),

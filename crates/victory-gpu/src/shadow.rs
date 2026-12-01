@@ -7690,6 +7690,11 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        // A copy with blocks given on the card (`prop`) has a CPU side that is behind title memory by design: nothing is
+        // compared with it, the range is copied whole and sent (REVIEW79 S3.1).
+        if self.ahead_n() != 0 {
+            return self.copy(from, to);
+        }
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -7756,7 +7761,13 @@ impl Shadow {
         }
         let _counted = crate::propcount::taking(self, from, to);
         let Some(card) = self.card.as_ref().filter(|_| self.keeps_stores()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
+            if known
+                && self.card.is_some()
+                && self.ahead_n() == 0
+                && self.landing.load(Ordering::Acquire)
+                && land_echo()
+                && !crate::host::upcheck::on()
+            {
                 return self.take_landed(from, to);
             }
             return self.copy(from, to);

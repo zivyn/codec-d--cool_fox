@@ -154,6 +154,8 @@ struct Entry {
     hi: usize,
     /// Whether the twin is at another view of the pages.
     alias: bool,
+    /// The frame the mark was made in (`ahead_age`: a mark that stands for very long is said).
+    frame: u64,
 }
 
 /// The blocks of a copy that its card side holds from another copy's, and its CPU side does not.
@@ -323,7 +325,10 @@ fn give(a: &Arc<Shadow>, b: &Arc<Shadow>, src_block: usize, dst_block: usize, be
         Propagated::Conflict => CONFLICT,
     };
     add(out, 1);
-    add(FALLBACK_BYTES, (hi - lo) as u64);
+    // (A conflict leaves the earlier mark standing and given: its bytes are not a fall back to the refresh.)
+    if out != CONFLICT {
+        add(FALLBACK_BYTES, (hi - lo) as u64);
+    }
 }
 
 /// The copies on the card the landings asked for since the last call, to be recorded at the start of the list of the
@@ -407,6 +412,45 @@ fn drain_with(mine: impl Fn(&Arc<Shadow>) -> bool) -> Vec<Given> {
                 out.push(Given { src: f.src, dst: f.dst, src_at, at, len, alias: f.alias });
             }
         }
+    }
+    out
+}
+
+/// The copies of a drain (as pairs of the identity of the source's buffer and of the destination's) in passes, in order, as lists of
+/// the pairs' indices: within a pass no buffer is the source of one pair and the destination of another (one barrier call would
+/// name it in two states), and no pair has the same buffer on both sides (it cannot happen: two copies never share a buffer; such
+/// a pair is left out and said). Everything is in one pass unless a copy is both a source and a destination in the drain.
+pub(crate) fn passes(pairs: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    let mut left: Vec<usize> = Vec::with_capacity(pairs.len());
+    for (i, &(src, dst)) in pairs.iter().enumerate() {
+        if src == dst {
+            tracing::error!("a propagation pair names one buffer as its source and its destination: not recorded");
+            debug_assert!(false, "a pair with one buffer on both sides");
+        } else {
+            left.push(i);
+        }
+    }
+    let mut out = Vec::new();
+    while !left.is_empty() {
+        let (mut sources, mut dests): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        let (mut this, mut later) = (Vec::new(), Vec::new());
+        for i in left {
+            let (src, dst) = pairs[i];
+            if dests.contains(&src) || sources.contains(&dst) {
+                later.push(i);
+                continue;
+            }
+            if !sources.contains(&src) {
+                sources.push(src);
+            }
+            if !dests.contains(&dst) {
+                dests.push(dst);
+            }
+            this.push(i);
+        }
+        // (The first pair of a pass always goes in: it makes progress.)
+        out.push(this);
+        left = later;
     }
     out
 }
@@ -521,6 +565,13 @@ impl Shadow {
         if *stamp == 0 || *stamp < before || !(clean || crate::watch::block_published(block)) {
             return Propagated::NotHeld;
         }
+        // A stamp at or above this landing's note is a refresh of the twin AFTER the note: it read title memory with the landed
+        // bytes in it (and any later write of the title's), and its send may already be on the queue. A copy from the source's
+        // card side would go after that send and could carry older bytes over newer ones, with the block stamped current and
+        // nothing to retake it (REVIEW79 S1.1). The twin took the block itself: nothing to give.
+        if *stamp >= now {
+            return Propagated::NotHeld;
+        }
         // Bytes of either that are not on the card yet, or a copy of this one's under way: left to the refresh.
         if self.dirty_in(lo, hi) {
             return Propagated::DirtyTwin;
@@ -532,6 +583,7 @@ impl Shadow {
             return Propagated::Full;
         }
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut replaced = false;
         {
             let mut blocks = self.ahead.blocks.lock().unwrap_or_else(|e| e.into_inner());
             // (Declared written, or left the watch, since the look above: settled by whoever did that, which looks here
@@ -557,8 +609,10 @@ impl Shadow {
                 lo: mv.lo,
                 hi: mv.hi,
                 alias: mv.alias,
+                frame: crate::frame::current(),
             };
             if blocks.insert(block, entry).is_some() {
+                replaced = true;
                 add(REPLACED, 1);
             } else {
                 AHEAD_NOW.fetch_add(1, Ordering::Relaxed);
@@ -571,7 +625,8 @@ impl Shadow {
         drop(copied);
         self.ledger.settle(&[(block, stamped)]);
         self.ahead.given.fetch_add(1, Ordering::Relaxed);
-        let bytes = (hi - lo) as u64;
+        // (A mark that replaced an earlier one for the same bytes is a block given once: its bytes are counted once.)
+        let bytes = if replaced { 0 } else { (hi - lo) as u64 };
         add(DONE, 1);
         add(DONE_BYTES, bytes);
         if mv.alias {
@@ -617,6 +672,33 @@ impl Shadow {
         add(CANCELLED, cancelled);
         add(FORCED, forced);
         add(RETAKEN_BYTES, bytes);
+    }
+
+    /// The marks are dropped with no read and no send: the copy is superseded (a newer copy of the same memory took its place and
+    /// nothing will use this one), so nothing is owed to it. The queued copies find no mark and are dropped; the count of blocks
+    /// ahead goes down with them.
+    pub(crate) fn ahead_forget(&self) {
+        if self.ahead_n() == 0 {
+            return;
+        }
+        let mut blocks = self.ahead.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let n = blocks.len() as u64;
+        blocks.clear();
+        self.ahead.n.store(0, Ordering::Release);
+        AHEAD_NOW.fetch_sub(n, Ordering::Relaxed);
+    }
+
+    /// The frame block `block`'s mark was made in, and whether its copy on the card is still waiting for its list.
+    pub(crate) fn ahead_age(&self, block: usize) -> Option<(u64, bool)> {
+        if self.ahead_n() == 0 {
+            return None;
+        }
+        self.ahead
+            .blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&block)
+            .map(|e| (e.frame, e.waiting.is_some()))
     }
 
     /// Every ahead block is taken from title memory into the CPU side and sent up (the copy is about to be written by

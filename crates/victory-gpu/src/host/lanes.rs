@@ -667,9 +667,15 @@ impl Route {
         dirty: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)],
         declared: &[Declared],
         looked: &[&crate::picked::Range],
+        only_read: &[u64],
     ) {
         for (shadow, _) in dirty {
-            self.fp.card_write(shadow.id(), 0, u32::MAX);
+            // (A copy that a card-side propagation only reads, `crate::shadow::prop`: the flights that write it come first.)
+            if only_read.contains(&shadow.id()) {
+                self.fp.card_read(shadow.id(), 0, u32::MAX);
+            } else {
+                self.fp.card_write(shadow.id(), 0, u32::MAX);
+            }
         }
         for (shadow, ranges) in declared {
             self.fp.card_write(shadow.id(), 0, u32::MAX);

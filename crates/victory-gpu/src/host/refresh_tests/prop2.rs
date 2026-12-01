@@ -32,7 +32,13 @@ fn bytes(at: usize, len: usize) -> &'static [u8] {
 /// the source over the twin's), then what changed on the CPU sides goes up. `all`: the source of any copy has the lower index.
 fn step(all: &[&Carded]) {
     let twins: Vec<&Arc<Shadow>> = all.iter().map(|c| &c.shadow).collect();
-    for g in prop::drain_of(&twins) {
+    step_with(all, prop::drain_of(&twins));
+}
+
+/// [`step`] with the copies of an earlier drain (a list recorded before, whose copies the card runs first, ahead of the sends of this
+/// one).
+fn step_with(all: &[&Carded], given: Vec<prop::Given>) {
+    for g in given {
         let at = |s: &Arc<Shadow>| {
             all.iter()
                 .position(|c| Arc::ptr_eq(&c.shadow, s))
@@ -474,6 +480,86 @@ fn two_sources_landing_in_one_block_leave_the_block_to_the_refresh() {
         assert_eq!(&c.card.lock().unwrap().2[..], bytes(region, len), "class {}: the card side of a copy is title memory", c.class);
     }
     twin_is_title(&b, "two sources");
+}
+
+/// REVIEW79 S1.1: a twin that took the block itself AFTER the landing's note (its stamp is at or above the note) is not given it: a
+/// copy of the source's card side would go after the twin's own send and could carry older bytes over newer ones, with the block
+/// stamped current and nothing to retake it.
+#[test]
+fn a_twin_that_took_the_block_after_the_landing_is_not_given_it() {
+    let (region, a, b, ranges) = pair(4);
+    let block = (region + PAGE) / BLOCK;
+    let (from, to) = (PAGE + 2 * 4096, PAGE + 3 * 4096);
+    fly(&a, from, to, 0x7400_0001);
+    // The landing alone (nothing asked of the twins): the block is noted written.
+    land(&a, &[(from, to)], 0);
+    let (_, written) = crate::watch::writes(region, region + 4 * PAGE, true).expect("a view");
+    let note = written.iter().find(|w| w.0 == block).map_or(0, |w| w.1);
+    assert!(note > 0, "the landing noted the block");
+    // The title writes the block after the note, and the twin's refresh takes it whole, stamping it above the note.
+    title_write(region + from + 12, 0x55);
+    submission(&ranges, 1);
+    assert!(b.shadow.stamp_of(block) >= note, "the twin took the block after the note");
+    // The landing job's own call, late.
+    let mv = prop::Move { src_block: block, dst_block: block, lo: 0, hi: PAGE, alias: false };
+    assert_eq!(b.shadow.prop_landed(&a.shadow, mv, 0, note, true), prop::Propagated::NotHeld);
+    assert!(!b.shadow.is_ahead(block) && b.shadow.ahead_waiting() == 0, "nothing is marked or queued");
+    step(&[&a, &b]);
+    twin_is_title(&b, "late call");
+    assert_eq!(&a.card.lock().unwrap().2[..], bytes(region, 4 * PAGE), "the source's card side is title memory");
+}
+
+/// A list recorded with the copy (a drain) is followed by a title write, a refresh that takes the block whole and its send: the card
+/// runs the copy first, the send after it, and the twin ends as title memory (the `FORCED` order).
+#[test]
+fn a_send_taken_after_the_copy_was_drained_goes_after_it() {
+    let (region, a, b, ranges) = pair(4);
+    let block = (region + PAGE) / BLOCK;
+    let (from, to) = (PAGE + 2 * 4096, PAGE + 3 * 4096);
+    fly(&a, from, to, 0x7400_0002);
+    land(&a, &[(from, to)], prop::MODE_BIT);
+    assert!(b.shadow.is_ahead(block));
+    let drained = prop::drain_of(&[&b.shadow]);
+    assert!(!drained.is_empty(), "the copy was taken out for its list");
+    title_write(region + from + 8, 0);
+    submission(&ranges, 1);
+    assert!(!b.shadow.is_ahead(block), "the refresh took the block");
+    step_with(&[&a, &b], drained);
+    twin_is_title(&b, "forced");
+    assert_eq!(&a.card.lock().unwrap().2[..], bytes(region, 4 * PAGE), "the source's card side is title memory");
+}
+
+/// REVIEW79 S2.1: the copies of a drain are in passes, in none of which a buffer is the source of one and the destination of another.
+#[test]
+fn the_copies_of_a_drain_are_in_passes_where_no_buffer_has_two_roles() {
+    assert_eq!(prop::passes(&[(1, 2), (2, 3), (4, 2), (5, 6)]), vec![vec![0, 2, 3], vec![1]]);
+    assert_eq!(prop::passes(&[(1, 2), (3, 2), (1, 4)]), vec![vec![0, 1, 2]], "no pass is made of nothing");
+    let mut random = Random(0x5EED_0000_0000_0079);
+    for round in 0..300 {
+        let n = 1 + random.below(12);
+        let pairs: Vec<(usize, usize)> = (0..n)
+            .map(|_| {
+                let src = 1 + random.below(6);
+                let mut dst = 1 + random.below(6);
+                if dst == src {
+                    dst = src % 6 + 1;
+                }
+                (src, dst)
+            })
+            .collect();
+        let passes = prop::passes(&pairs);
+        let mut seen = vec![0; n];
+        for pass in &passes {
+            assert!(!pass.is_empty(), "round {round}");
+            for &i in pass {
+                seen[i] += 1;
+                for &j in pass {
+                    assert_ne!(pairs[i].0, pairs[j].1, "round {round}: buffer {} is a source and a destination in one pass", pairs[i].0);
+                }
+            }
+        }
+        assert!(seen.iter().all(|&k| k == 1), "round {round}: every pair once, in {passes:?} for {pairs:?}");
+    }
 }
 
 /// Where the twin of the stress test is: over the source's own span, over part of it (starting in the middle of a block, ending

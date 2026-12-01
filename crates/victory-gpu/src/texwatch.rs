@@ -815,6 +815,39 @@ mod views {
         disarm(0xfee0_0620);
     }
 
+    /// The pass's time cap at an upload, on the state alone (FLAKE8): the cap is what the pass has spent asking (`up_ns`), more
+    /// than `UPLOAD_NS_PER_PASS` makes the next one wait, and the new pass starts from nothing. The test says how much the pass
+    /// spent instead of spending it on the clock (the test above must not depend on the clock, and this one pins what it
+    /// leaves out).
+    #[test]
+    fn an_upload_pass_that_spent_its_time_asking_makes_the_next_arming_wait_and_a_new_pass_does_not() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let memory = vec![0u8; 4 * BLOCK];
+        let at = memory.as_ptr() as u64;
+        let frame = 9_000_011;
+        let slots = [0xfee0_0630, 0xfee0_0631, 0xfee0_0632, 0xfee0_0633];
+        let set = |ns: u64| lock().up_ns = ns;
+        // The first arming begins the pass (its frame is new, what the state held is cleared).
+        let kind = arm_upload(slots[0], at, BLOCK as u64, frame);
+        assert!(matches!(kind, Arm::Armed | Arm::Not), "{kind:?}");
+        // At the cap exactly: still within it.
+        set(UPLOAD_NS_PER_PASS);
+        let kind = arm_upload(slots[1], at, BLOCK as u64, frame);
+        assert!(matches!(kind, Arm::Armed | Arm::Not), "at the cap: {kind:?}");
+        // Over it: waits, and the state says nothing was armed.
+        set(UPLOAD_NS_PER_PASS + 1);
+        let blocks = lock().up_blocks;
+        assert_eq!(arm_upload(slots[2], at, BLOCK as u64, frame), Arm::Later);
+        assert_eq!(lock().up_blocks, blocks, "a waiting one takes no blocks");
+        // The next pass starts from nothing.
+        set(UPLOAD_NS_PER_PASS + 1);
+        let kind = arm_upload(slots[2], at, BLOCK as u64, frame + 1);
+        assert!(matches!(kind, Arm::Armed | Arm::Not), "{kind:?}");
+        for slot in slots {
+            disarm(slot);
+        }
+    }
+
     /// MOSAIC4 (`VICTORY_TEX_WATCH_UPLOAD`): a slot armed at its upload is told of a write through an alias with
     /// `VICTORY_TEX_WATCH` off.
     #[test]
